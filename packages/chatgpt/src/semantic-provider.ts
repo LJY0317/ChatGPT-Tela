@@ -12,7 +12,7 @@ import {
 import { WebRetainedContextUnproven, capturePrivateDiagnosticValue, diagnosticFingerprint, emitDiagnosticEvent, withDiagnosticContext, type WebRetainedContextReason } from "@chatgpt-tela/core";
 import { ChatGptDomSurfaceDriver } from "./dom-driver";
 import { decideChatGptApproval, type ChatGptApprovalAutomationMode } from "./approval-policy";
-import { ChatGptApprovalObservation, approvalPreparationFailureSummary, approvalObservationSummary, type ApprovalObservationTransition } from "./approval-observation";
+import { ChatGptApprovalObservation, approvalPreparationFailure, approvalObservationSummary, type ApprovalObservationTransition } from "./approval-observation";
 import {
   contextAttachmentReference,
   createChatGptContextAttachment,
@@ -2241,11 +2241,19 @@ export class ChatGptSemanticProvider implements WebConversationProvider, ChatGpt
           logApprovalTransition(tracked.approvalObservation.dispatched(card, Date.now(),
             action.status === "dispatched" ? action.revisionFingerprint : undefined));
         } else {
-          preparationFailure = approvalPreparationFailureSummary(action.reason);
+          const failure = approvalPreparationFailure(action.reason);
+          preparationFailure = failure.summary;
           const previous = tracked.approvalFailureCaptured.get(observedApproval.cardFingerprint);
           if (previous?.revisionFingerprint !== observedApproval.revisionFingerprint || previous.reason !== action.reason) {
             tracked.approvalFailureCaptured.set(observedApproval.cardFingerprint,
               { revisionFingerprint: observedApproval.revisionFingerprint, reason: action.reason });
+            emitDiagnosticEvent("chatgpt_tela_work", "approval_preparation_failed", {
+              ...tracked.diagnosticLineage,
+              reason_class: failure.reasonClass,
+              approval_mode: this.#approvalAutomationMode,
+              approval_card_count: observedApproval.cardCount,
+              card_fingerprint: diagnosticFingerprint(observedApproval.cardFingerprint),
+            });
             await waitOwned(signal, () => captureBrowserDiagnosticEvidence(surface, "approval_preparation_failed"));
           }
         }

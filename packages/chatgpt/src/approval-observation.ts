@@ -106,12 +106,21 @@ export function approvalObservationSummary(phase: ApprovalObservationPhase): str
   }
 }
 
-/** Fixed public explanations only; an adapter's raw reason is never displayed. */
-export function approvalPreparationFailureSummary(reason: string): string {
-  const detail = reason === "card_changed" ? "The approval card changed before the click."
-    : reason === "occluded" || reason === "outside_viewport" ? "The approval button could not be reached."
-    : reason === "options_unverified" || reason === "options_already_attempted" ? "The approval menu could not be verified."
-    : reason === "target_missing" || reason === "changed" ? "The current approval button could not be verified."
-    : "Automatic approval could not be verified.";
-  return `${detail} Review the current card in the owned browser; the accepted request will not be resent.`;
+const approvalPreparationExplanations = new Map([
+  ["card_changed", "The approval card changed before the click."],
+  ["occluded", "The approval button could not be reached."],
+  ["outside_viewport", "The approval button could not be reached."],
+  ["options_unverified", "The approval menu could not be verified."],
+  ["options_already_attempted", "The approval menu could not be verified."],
+  ["target_missing", "The current approval button could not be verified."],
+  ["changed", "The current approval button could not be verified."],
+]);
+
+/** Use fixed classifications and explanations for both logs and progress. */
+export function approvalPreparationFailure(reason: string): { reasonClass: string; summary: string } {
+  const detail = approvalPreparationExplanations.get(reason);
+  return {
+    reasonClass: detail === undefined ? "unclassified" : reason,
+    summary: `${detail ?? "Automatic approval could not be verified."} Review the current card in the owned browser; the accepted request will not be resent.`,
+  };
 }

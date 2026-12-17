@@ -2410,12 +2410,16 @@ describe("ChatGPT semantic provider", () => {
       expect(driver.approvalCalls).toBe(1);
     } finally { await surface.host.close(); }
   });
-  test.each([["occluded", "could not be reached"], ["card_changed", "changed before the click"],
-    ["PRIVATE_UNTRUSTED_REASON", "could not be verified"]])("approval preparation failure is explained without leaking adapter text: %s", async (reason, explanation) => {
+  test.each([["occluded", "could not be reached", "occluded"], ["card_changed", "changed before the click", "card_changed"],
+    ["PRIVATE_UNTRUSTED_REASON", "could not be verified", "unclassified"]])("approval preparation failure is explained and recorded without leaking adapter text: %s", async (reason, explanation, reasonClass) => {
     const driver = new FixtureDriver(fixture("ready-new-chat"));
     driver.processApprovalCard = async () => ({status:"none",reason:reason!});
     const surface = await leaseFor(driver);
     const provider = new ChatGptSemanticProvider({approvalAutomationMode:"full_access"});
+    const diagnostics: unknown[] = [];
+    const stop = observeDiagnosticEvents(event => {
+      if (event.stage === "approval_preparation_failed") diagnostics.push(event);
+    });
     let accepted: any;
     try {
       const pending = provider.submitTurn(surface.lease, request());
@@ -2427,9 +2431,10 @@ describe("ChatGPT semantic provider", () => {
       driver.queued.push({...driver.current,revision:"pending-unreachable",approval:recognizedApproval});
       const event = await provider.waitForTurnEvent(surface.lease,accepted);
       expect(event.state === "proven" && event.value).toMatchObject({kind:"progress",summary:expect.stringContaining(explanation!)});
-      expect(JSON.stringify(event)).not.toContain("PRIVATE_UNTRUSTED_REASON");
+      expect(diagnostics).toMatchObject([{ reason_class: reasonClass, approval_card_count: 1 }]);
+      expect(JSON.stringify({ event, diagnostics })).not.toContain("PRIVATE_UNTRUSTED_REASON");
       expect(driver.activated).toHaveLength(1);
-    } finally { if (accepted) await provider.cancelTurn(surface.lease,accepted); await surface.host.close(); }
+    } finally { stop?.(); if (accepted) await provider.cancelTurn(surface.lease,accepted); await surface.host.close(); }
   });
   test("different owned approvals proceed without prior assistant text changes; the same card is never clicked twice", async () => {
     const driver = new FixtureDriver(fixture("ready-new-chat"));
