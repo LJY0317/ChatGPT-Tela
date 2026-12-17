@@ -53,3 +53,56 @@ enum TelaRequestBudget {
     path.hasPrefix("v1/ingress?") ? 30 : 4
   }
 }
+
+struct TelaWebConfig: Decodable, Equatable {
+  struct Provider: Decodable, Equatable {
+    let enabled: Bool
+    let mode: String
+    let concurrency: Int
+  }
+  let approvalAutomation: String
+  let enabledProviders: [String]
+  let providers: [String: Provider]
+
+  var valid: Bool {
+    ["off", "full_access"].contains(approvalAutomation)
+  }
+  var autoApproveToolRequests: Bool { approvalAutomation == "full_access" }
+  func isEnabled(_ provider: String) -> Bool { providers[provider]?.enabled == true }
+}
+
+struct TelaWebProviderPresentation: Equatable {
+  let enabled: Bool?
+  var statusLabel: String {
+    switch enabled {
+    case true: return "Connected"
+    case false: return "Not connected"
+    case nil: return "Status unavailable"
+    }
+  }
+  var primaryActionTitle: String { enabled == true ? "Sign in again…" : "Connect…" }
+  var canDisable: Bool { enabled == true }
+}
+
+struct TelaWorkFirstPromptPresentation: Equatable {
+  static let providerNames: [(id: String, name: String)] = [
+    ("chatgpt", "ChatGPT"), ("gemini", "Gemini"), ("ai-studio", "AI Studio"), ("claude", "Claude"),
+  ]
+  let providerId: String
+  let providerName: String
+  var prompt: String {
+    String(format: telaText("Ask %@ to review this plan and point out anything missing."), providerName)
+  }
+  init?(enabledProviders: [String], preferredProvider: String? = nil) {
+    let selectedId: String?
+    if let preferredProvider, enabledProviders.contains(preferredProvider) {
+      selectedId = preferredProvider
+    } else {
+      selectedId = enabledProviders.first { id in Self.providerNames.contains { $0.id == id } }
+    }
+    guard let selectedId,
+          let match = Self.providerNames.first(where: { $0.id == selectedId }) else { return nil }
+    providerId = match.id
+    providerName = match.name
+  }
+}

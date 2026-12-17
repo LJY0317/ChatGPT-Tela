@@ -41,12 +41,13 @@ import {
   type GeminiApprovalSnapshot,
 } from "./approval";
 import { selectGeminiConnector } from "./connector";
-import { describeHistoryEntry, HistoryRenameFence, hasAgentHistoryPrefix, settleHistoryAnimations } from "@tela/chatgpt";
+import { describeHistoryEntry, HistoryRenameFence, hasAgentHistoryPrefix, historyConversationFingerprint, historyPrefixState, settleHistoryAnimations, type ObservedHistoryPrefix } from "@tela/chatgpt";
 import { geminiDiagnostic, geminiFailureReason } from "./diagnostics";
 import { discoverGeminiModels, GEMINI_UI_SELECTION_TIMEOUT_MS, selectGeminiEffort, selectGeminiModel } from "./model-discovery";
 import {
   mutateGeminiHistory,
   geminiAccountFingerprintFromEmail,
+  observeGeminiHistoryPrefix,
   observeGeminiHistoryTitle,
   observeGeminiSidebarLinkCount,
   readGeminiAccountEmail,
@@ -1220,6 +1221,9 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
         turns: new Map(),
         recoveredDrafts,
       });
+      if (reopening && conversationId) {
+        await this.observeReopenedHistoryPrefix(surface, conversationId, input.mode, controller.signal);
+      }
       geminiDiagnostic("web_session_open_completed", { mode: input.mode, duration_ms: Date.now() - started,
         composer_count: snapshot.composerCount, user_count: snapshot.userMessages.length,
         assistant_count: snapshot.assistantMessages.length, document_hidden: snapshot.documentHidden ?? false,
@@ -1234,6 +1238,44 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       const detail = error instanceof Error ? error.message : String(error);
       throw new DelegationProviderFailureError(detail, classifyDelegationFailure({ detail, submissionState: "not_submitted" }));
     }
+  }
+
+  /** Best-effort single-shot prefix observation on verified natural reopen only.
+   * Never throws or alters open/ask behavior. */
+  private async observeReopenedHistoryPrefix(
+    surface: BrowserSurfaceLease,
+    conversationId: string,
+    mode: WebExecutionMode,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const conversationFingerprint = historyConversationFingerprint("gemini", conversationId);
+    if (!conversationFingerprint) return;
+    let prefix: ObservedHistoryPrefix = { state: "unobserved", linkCount: 0 };
+    const timeout = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const bounded = AbortSignal.any([signal, timeout.signal]);
+      const probe = observeGeminiHistoryPrefix(surface, conversationId, this.entrypoint, bounded);
+      probe.catch(() => undefined);
+      prefix = await Promise.race([
+        probe,
+        new Promise<ObservedHistoryPrefix>(resolve => {
+          timer = setTimeout(() => { timeout.abort(); resolve({ state: "unobserved", linkCount: 0 }); }, 1000);
+        }),
+      ]);
+    } catch {
+      // Best-effort diagnostic only: never fail or alter session reopen / ask.
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    geminiDiagnostic("web_history_prefix_observed", {
+      observation_context: "follow_up_reopen",
+      mode,
+      prefix_state: prefix.state,
+      link_count: prefix.linkCount,
+      ...(prefix.titleLength !== undefined ? { title_length: prefix.titleLength } : {}),
+      conversation_fingerprint: conversationFingerprint,
+    });
   }
 
   async submitTurn(session: DelegationSession, input: GeminiSubmitTurnInput, steering?: { readonly turn: GeminiTurnState; readonly steeringId?: string }): Promise<DelegationTurn> {
@@ -2135,7 +2177,9 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       if (ownership === "unproven") {
         const last = snapshot.assistantMessages.at(-1);
         const expected = session.ownershipReceipt?.authors.at(-1)?.answerFingerprint;
+        const conversationFingerprint = historyConversationFingerprint("gemini", session.conversationId);
         geminiDiagnostic("web_history_ownership_unproven", {
+          ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
           account_known: Boolean(account), account_matches: account === session.accountFingerprint,
           conversation_matches: snapshot.conversationId === session.conversationId,
           user_count: snapshot.userMessages.length, assistant_count: snapshot.assistantMessages.length,
@@ -2155,23 +2199,45 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
 
   /** One best-effort prefix attempt on the original completed first-turn lease. */
   async renameCreatedConversation(record: ArchivedDelegationTranscript): Promise<void> {
-    if (!hasRemoteCleanupReceipt(record) || record.session.providerId !== this.id || record.session.usage?.submittedTurns !== 1
-      || record.turns.length !== 1 || record.turns[0]?.status !== "completed") return;
-    const id = record.session.conversationId!;
+    const id = record.session.conversationId;
+    const conversationFingerprint = historyConversationFingerprint("gemini", id);
+    const skip = (skipReason: string, extra: Record<string, string | number | boolean> = {}) => {
+      geminiDiagnostic("web_history_rename_skipped", {
+        action: "rename", phase: "eligibility", mode: record.session.mode, skip_reason: skipReason,
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+        ...extra,
+      });
+    };
+    if (record.session.providerId !== this.id) { skip("provider_mismatch"); return; }
+    if (record.session.kind === "temporary") { skip("temporary_chat"); return; }
+    if (record.session.usage?.submittedTurns !== 1 || record.turns.length !== 1) { skip("not_first_turn"); return; }
+    if (record.turns[0]?.status !== "completed") { skip("turn_not_completed", { status: record.turns[0]?.status ?? "unknown" }); return; }
+    if (!hasRemoteCleanupReceipt(record) || !id) { skip("receipt_missing"); return; }
     // Task archives have a logical ID distinct from the live provider lease.
-    const matches = [...this.sessions.values()].filter(s => s.conversationId === id && s.createdHere
-      && s.turns.size === 1 && !s.closing && s.renameFence && s.turns.has(record.turns[0]!.id));
-    if (matches.length !== 1) return;
+    const byConversation = [...this.sessions.values()].filter(s => s.conversationId === id);
+    if (byConversation.length === 0) { skip("lease_missing"); return; }
+    const createdHere = byConversation.filter(s => s.createdHere);
+    if (createdHere.length === 0) { skip("lease_not_created_here"); return; }
+    const open = createdHere.filter(s => !s.closing);
+    if (open.length === 0) { skip("lease_closing"); return; }
+    const matchingTurn = open.filter(s => s.turns.size === 1 && s.turns.has(record.turns[0]!.id));
+    if (matchingTurn.length === 0) { skip("lease_turn_mismatch"); return; }
+    const matches = matchingTurn.filter(s => s.renameFence);
+    if (matches.length === 0) { skip("fence_missing"); return; }
+    if (matches.length > 1) { skip("lease_ambiguous", { lease_count: matches.length }); return; }
     const state = matches[0]!;
     const fence = state.renameFence;
     delete state.renameFence;
-    if (!fence) return;
+    if (!fence) { skip("fence_missing"); return; }
     const turn = state.turns.get(record.turns[0]!.id);
     const signal = AbortSignal.any([state.controller.signal, AbortSignal.timeout(20000)]);
     const fencedSignal = fence.inputSignal ? AbortSignal.any([signal, fence.inputSignal]) : signal;
     try {
       if (!fence.intact()) {
-        geminiDiagnostic("web_history_mutation_unproven", { action: "rename", phase: "title", reason_class: "input_ownership_unproven" });
+        geminiDiagnostic("web_history_mutation_unproven", {
+          action: "rename", phase: "title", reason_class: "input_ownership_unproven",
+          ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+        });
         return;
       }
       const title = await waitForGeminiHistoryTitle(
@@ -2184,13 +2250,29 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
         undefined,
         { prompt: turn?.prompt ?? record.turns[0]!.prompt, ...(turn?.selectedConnector ? { selectedConnector: turn.selectedConnector } : {}) },
       );
-      if (!title || hasAgentHistoryPrefix(title)) return;
-      await mutateGeminiHistory(state.surface, id, "rename", title, this.entrypoint,
-        async () => fence.intact() && await this.inspectConversation(state.session, record) === "owned" && fence.intact(),
-        fencedSignal);
+      if (!title) return;
+      if (hasAgentHistoryPrefix(title)) {
+        skip("already_prefixed", { phase: "title", prefix_state: "present", title_length: title.length });
+        return;
+      }
+      let ownershipReason: string | undefined;
+      await mutateGeminiHistory(state.surface, id, "rename", title, this.entrypoint, async () => {
+        ownershipReason = undefined;
+        if (!fence.intact()) { ownershipReason = "input_ownership_unproven"; return false; }
+        const ownership = await this.inspectConversation(state.session, record);
+        if (ownership !== "owned") {
+          ownershipReason = ownership;
+          return false;
+        }
+        if (!fence.intact()) { ownershipReason = "input_ownership_unproven"; return false; }
+        return true;
+      }, fencedSignal, () => ownershipReason);
     } catch (error) {
-      geminiDiagnostic("web_history_mutation_unproven", { action: "rename", phase: "title",
-        reason_class: geminiFailureReason(error, "title") });
+      geminiDiagnostic("web_history_mutation_unproven", {
+        action: "rename", phase: "title",
+        reason_class: geminiFailureReason(error, "title"),
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+      });
     }
   }
 
@@ -2209,11 +2291,18 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     if (!validGeminiConversationUrl(targetUrl, this.entrypoint)) return "unproven";
     const leaseId = randomUUID();
     const ownerSignal = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(60000)]);
-    geminiDiagnostic("web_history_cleanup_started", { mode: session.mode });
+    const conversationFingerprint = historyConversationFingerprint("gemini", id);
+    geminiDiagnostic("web_history_cleanup_started", {
+      mode: session.mode,
+      ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+    });
     const surface = await this.options.browserHost.acquire({ taskId: "gemini-cleanup-" + leaseId, epochId: leaseId });
     let phase = "observe_target";
     const finish = (outcome: "deleted" | "already_missing" | "user_continued" | "unproven") => {
-      geminiDiagnostic("web_history_cleanup_finished", { outcome, phase });
+      geminiDiagnostic("web_history_cleanup_finished", {
+        outcome, phase,
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+      });
       return outcome;
     };
     try {
@@ -2269,6 +2358,14 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       if (before !== "owned") return finish("unproven");
       phase = "observe_history_title";
       const title = await rendered(() => observeGeminiHistoryTitle(surface, id, this.entrypoint, ownerSignal));
+      geminiDiagnostic("web_history_prefix_observed", {
+        observation_context: "cleanup_reopen",
+        mode: session.mode,
+        prefix_state: historyPrefixState(title),
+        link_count: title ? 1 : 0,
+        ...(title ? { title_length: title.length } : {}),
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+      });
       if (!title) {
         geminiDiagnostic("web_history_structure", await describeHistoryEntry(surface, id, ownerSignal));
         return finish("unproven");
@@ -2283,7 +2380,10 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       await surface.navigate(this.entrypoint);
       await navigate();
       const after = await conversation();
-      geminiDiagnostic("web_history_cleanup_reverify", { outcome: after ?? "unproven" });
+      geminiDiagnostic("web_history_cleanup_reverify", {
+        outcome: after ?? "unproven",
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+      });
       return finish(after === "missing" ? "deleted" : "unproven");
     } catch {
       return finish("unproven");

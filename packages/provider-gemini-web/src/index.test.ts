@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -44,20 +44,34 @@ test("detects login from Google session cookie names without reading cookie valu
   expect(await manager.inspectLogin(unavailable)).toBe("unknown");
 });
 
-test("persists only verified login and user-confirmed connector setup", () => {
+test("persists verified login without recording fake connector confirmation while reading historical connectorStatus", () => {
   const root = mkdtempSync(join(tmpdir(), "tela-gemini-profile-"));
   try {
     const manager = new GeminiWebProfileManager({ profileRoot: root });
     const profile = manager.resolve(1);
-    expect(() => manager.saveSetup(profile, { loginStatus: "signed_out", connectorConfirmed: true }))
+    expect(() => manager.saveSetup(profile, { loginStatus: "signed_out" }))
       .toThrow("verified Google login");
-    expect(() => manager.saveSetup(profile, { loginStatus: "signed_in", connectorConfirmed: false }))
-      .toThrow("user confirmation");
-    const saved = manager.saveSetup(profile, { loginStatus: "signed_in", connectorConfirmed: true });
+    const saved = manager.saveSetup(profile, { loginStatus: "signed_in" });
+    expect(saved.connectorStatus).toBeUndefined();
     expect(manager.readSavedState(profile)).toEqual(saved);
-    expect(JSON.parse(readFileSync(profile.statePath, "utf8"))).toMatchObject({
+    const raw = JSON.parse(readFileSync(profile.statePath, "utf8")) as Record<string, unknown>;
+    expect(raw).toMatchObject({ profileId: "Profile1-Gemini-Tela", loginStatus: "signed_in" });
+    expect("connectorStatus" in raw).toBe(false);
+
+    // Existing saved records with an earlier real connectorStatus remain readable.
+    writeFileSync(profile.statePath, JSON.stringify({
+      version: 1, slot: 1, profileId: "Profile1-Gemini-Tela",
+      loginStatus: "signed_in", connectorStatus: "user_confirmed", verifiedAt: "2026-12-08T00:00:00Z",
+    }));
+    expect(manager.readSavedState(profile)).toMatchObject({
       profileId: "Profile1-Gemini-Tela", loginStatus: "signed_in", connectorStatus: "user_confirmed",
     });
+
+    writeFileSync(profile.statePath, JSON.stringify({
+      version: 1, slot: 1, profileId: "Profile1-Gemini-Tela",
+      loginStatus: "signed_in", connectorStatus: "unknown", verifiedAt: "2026-12-08T00:00:00Z",
+    }));
+    expect(() => manager.readSavedState(profile)).toThrow("does not match this profile");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

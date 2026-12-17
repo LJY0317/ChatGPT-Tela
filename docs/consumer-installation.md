@@ -98,9 +98,16 @@ Home exposes approved folders, local MCP/plugin setup and connection
 configuration. Start Chat, choose Prepare Plugin when offered and complete
 the install/consent in the official host. Use Apply Chat settings when folder
 changes have not yet been applied. Remote access has its own enable/disable
-control. Work in the combined edition offers independent profile sign-in,
-inspection and an on-demand capacity snapshot; Settings includes diagnostics
-and maintenance. Closing the UI is not stopping accepted work.
+control. Work in the combined edition (**Delegate to another AI**) shows AI
+connection states (**Not connected**, **Connected**, **Sign in again…**,
+**Turn off…**), a copyable first natural-language request example once a
+provider is connected, optional file and command tool guidance with a single
+**Auto-approve tool requests** switch, and a collapsible **Advanced** section
+for concurrency limits, profile slots, inspection, and manual status refresh.
+Settings includes diagnostics and maintenance. Provider login alone supports
+chat delegation, while connecting MCP is optional for file or command tasks
+(Gemini web connects to Tela Remote MCP; Tela Local MCP is for standalone local
+hosts). Closing the UI is not stopping accepted work.
 
 ## Connect Tela Chat
 

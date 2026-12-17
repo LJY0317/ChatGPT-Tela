@@ -3,7 +3,9 @@
 Remote is optional in either edition. It reaches the computer hosting Gateway;
 it is not proof of the caller's physical device, and it does not authorize
 access to another device. Local stdio authority is separate. Web delegates
-using Remote share its admission, so disabling it can affect their tool calls.
+using Remote share its admission, so disabling it can affect their tool calls;
+in particular, Gemini web connects to **Tela Remote MCP** for file and command
+tools, whereas **Tela Local MCP** is only for standalone local hosts.
 
 ## Configure and connect
 

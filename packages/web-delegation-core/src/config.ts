@@ -1,6 +1,7 @@
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
-import { readFileSync, mkdirSync, writeFileSync, renameSync, rmSync } from "node:fs";
+import { chmodSync, closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import type { WebExecutionMode, WebProviderId } from "./index";
 import { DEFAULT_CONVERSATION_IDLE_DAYS, type WebConversationKind } from "./conversation-policy";
 import type { DelegationFallbackMode } from "./failure";
@@ -20,21 +21,22 @@ export type WebApprovalAutomation = "off" | "full_access";
 export interface WebDelegationConfig {
   readonly approvalAutomation: WebApprovalAutomation;
   readonly conversationPolicy: { readonly idleDays: number; readonly cleanup: "auto" | "manual" };
-  readonly defaultProvider: WebProviderId;
   readonly providers: Readonly<Record<WebProviderId, WebProviderConfig>>;
   readonly fallback: { readonly mode: DelegationFallbackMode; readonly providers: readonly WebProviderId[] };
 }
 
+export const WEB_PROVIDER_IDS: readonly WebProviderId[] = Object.freeze(["chatgpt", "gemini", "ai-studio", "claude"]);
+
 // Each provider has its own default mode. Existing Codex delegation is separate.
+// Fresh installations keep every Web provider disabled until its login is verified.
 export const DEFAULT_WEB_DELEGATION_CONFIG: WebDelegationConfig = Object.freeze({
-  defaultProvider: "chatgpt",
-  approvalAutomation: "off",
+  approvalAutomation: "full_access",
   conversationPolicy: Object.freeze({ idleDays: DEFAULT_CONVERSATION_IDLE_DAYS, cleanup: "auto" }),
   providers: Object.freeze({
-    gemini: Object.freeze({ enabled: true, mode: "task" }),
-    chatgpt: Object.freeze({ enabled: true, mode: "chat", conversationKind: "saved" }),
-    "ai-studio": Object.freeze({ enabled: true, mode: "playground" }),
-    claude: Object.freeze({ enabled: true, mode: "chat" }),
+    gemini: Object.freeze({ enabled: false, mode: "task" }),
+    chatgpt: Object.freeze({ enabled: false, mode: "chat", conversationKind: "saved" }),
+    "ai-studio": Object.freeze({ enabled: false, mode: "playground" }),
+    claude: Object.freeze({ enabled: false, mode: "chat" }),
   }),
   fallback: Object.freeze({ mode: "ask-first", providers: Object.freeze([]) }),
 });
@@ -65,10 +67,13 @@ function record(value: unknown, label: string, keys: readonly string[]): Record<
 }
 
 export function parseWebDelegationConfig(value: unknown): WebDelegationConfig {
-  const raw = record(value, "web delegation config", ["defaultProvider", "providers", "fallback", "approvalAutomation", "conversationPolicy"]);
+  // Older setWebConcurrency serialized the former defaultProvider field alongside
+  // resolved settings. Ignore it on read (provider selection never uses it) and
+  // drop it on write so upgrades preserve explicit enabled/disabled, approvalAutomation,
+  // and concurrency without failing on existing files.
+  const raw = record(value, "web delegation config", ["providers", "fallback", "approvalAutomation", "conversationPolicy", "defaultProvider"]);
   const policy = raw.conversationPolicy === undefined ? {} : record(raw.conversationPolicy, "conversationPolicy", ["idleDays", "cleanup"]);
-  // Older setWebConcurrency writes the fully resolved config, including the
-  // former default 30. Without provenance that value means the old default;
+  // Without provenance idleDays 30 means the old default;
   // every other explicit value is retained. Do not rewrite the user's file.
   const idleDays = policy.idleDays === undefined || policy.idleDays === 30 ? DEFAULT_CONVERSATION_IDLE_DAYS : policy.idleDays;
   if (typeof idleDays !== "number" || !Number.isSafeInteger(idleDays) || idleDays < 1 || idleDays > 365) throw new Error("conversationPolicy.idleDays must be 1 to 365");
@@ -76,9 +81,7 @@ export function parseWebDelegationConfig(value: unknown): WebDelegationConfig {
   if (cleanup !== "auto" && cleanup !== "manual") throw new Error("conversationPolicy.cleanup must be auto or manual");
   const approvalAutomation = raw.approvalAutomation === undefined ? DEFAULT_WEB_DELEGATION_CONFIG.approvalAutomation : raw.approvalAutomation;
   if (approvalAutomation !== "off" && approvalAutomation !== "full_access") throw new Error("approvalAutomation must be off or full_access");
-  const defaultProvider = raw.defaultProvider === undefined ? DEFAULT_WEB_DELEGATION_CONFIG.defaultProvider : raw.defaultProvider;
-  if (!isWebProviderId(defaultProvider)) throw new Error("defaultProvider must be chatgpt, gemini, ai-studio or claude");
-  const providers = raw.providers === undefined ? {} : record(raw.providers, "providers", ["chatgpt", "gemini", "ai-studio", "claude"]);
+  const providers = raw.providers === undefined ? {} : record(raw.providers, "providers", WEB_PROVIDER_IDS);
   function parseProvider(id: WebProviderId): WebProviderConfig {
     const defaults = DEFAULT_WEB_DELEGATION_CONFIG.providers[id];
     const provider = providers[id] === undefined ? {} : record(providers[id], id, ["enabled", "mode", "concurrency", "profileConcurrency", "contextBudgetBytes", ...(id === "chatgpt" ? ["conversationKind"] : [])]);
@@ -110,7 +113,7 @@ export function parseWebDelegationConfig(value: unknown): WebDelegationConfig {
     throw new Error("fallback.providers must contain only chatgpt, gemini, ai-studio or claude provider ids");
   }
   if (new Set(fallbackProviders).size !== fallbackProviders.length) throw new Error("fallback.providers must not contain duplicates");
-  return Object.freeze({ defaultProvider, approvalAutomation, conversationPolicy: Object.freeze({ idleDays, cleanup }), providers: Object.freeze({
+  return Object.freeze({ approvalAutomation, conversationPolicy: Object.freeze({ idleDays, cleanup }), providers: Object.freeze({
     chatgpt: parseProvider("chatgpt"), gemini: parseProvider("gemini"),
     "ai-studio": parseProvider("ai-studio"),
     claude: parseProvider("claude"),
@@ -134,13 +137,33 @@ export function readWebDelegationConfig(path: string): WebDelegationConfig {
   return raw === undefined ? DEFAULT_WEB_DELEGATION_CONFIG : parseWebDelegationConfig(raw);
 }
 
+export function enabledWebProviders(config: WebDelegationConfig): readonly WebProviderId[] {
+  return Object.freeze(WEB_PROVIDER_IDS.filter(providerId => config.providers[providerId].enabled));
+}
+
+function connectProviderHint(providerId: WebProviderId): string {
+  return `tela web connect --provider ${providerId}`;
+}
+
 export function resolveWebDelegationTarget(config: WebDelegationConfig, input: {
   readonly providerId?: WebProviderId;
   readonly mode?: WebExecutionMode;
 } = {}): { readonly providerId: WebProviderId; readonly mode: WebExecutionMode } {
-  const providerId = input.providerId ?? config.defaultProvider;
+  let providerId = input.providerId;
+  if (providerId === undefined) {
+    const enabled = enabledWebProviders(config);
+    if (enabled.length === 0) {
+      throw new Error("No Web delegation providers are enabled. Connect a provider first with tela web connect --provider <chatgpt|gemini|ai-studio|claude>, or in Tela Work.");
+    }
+    if (enabled.length > 1) {
+      throw new Error(`Multiple Web delegation providers are enabled (${enabled.join(", ")}). Choose one with --provider <${enabled.join("|")}>.`);
+    }
+    providerId = enabled[0]!;
+  }
   const provider = config.providers[providerId];
-  if (!provider.enabled) throw new Error(`Web delegation provider ${providerId} is disabled. Enable it or explicitly choose another provider.`);
+  if (!provider.enabled) {
+    throw new Error(`Web delegation provider ${providerId} is disabled. Connect it with ${connectProviderHint(providerId)} (or in Tela Work), or pass another enabled --provider.`);
+  }
   const mode = input.mode ?? provider.mode;
   validateMode(providerId, mode);
   return { providerId, mode };
@@ -158,24 +181,163 @@ export function webConcurrency(config: WebDelegationConfig, provider: WebProvide
   return (slot === undefined ? undefined : entry.profileConcurrency?.[String(slot)]) ?? entry.concurrency ?? 2;
 }
 
-export function setWebConcurrency(path: string, provider: WebProviderId, limit: number, slot?: number): WebDelegationConfig {
-  validateConcurrency(limit);
-  const raw = readRawWebDelegationConfig(path);
-  const current = raw === undefined ? {} : raw;
-  parseWebDelegationConfig(current);
-  // Preserve the validated raw values and omissions rather than serializing resolved defaults.
-  const config = current as { providers?: Partial<Record<WebProviderId, Partial<WebProviderConfig>>> };
-  const providers = config.providers ?? {};
-  const entry = providers[provider] ?? {};
-  const updated = { ...config, providers: { ...providers, [provider]: {
-    ...entry, ...(slot === undefined ? { concurrency: limit } : {
-      profileConcurrency: { ...entry.profileConcurrency, [String(slot)]: limit },
-    }),
-  } } };
-  const next = parseWebDelegationConfig(updated);
+type RawWebDelegationConfig = {
+  approvalAutomation?: WebApprovalAutomation;
+  providers?: Partial<Record<WebProviderId, Partial<WebProviderConfig>>>;
+  [key: string]: unknown;
+};
+
+export interface WebDelegationConfigWriteOptions {
+  readonly lockTimeoutMs?: number;
+  /** @internal Test seam to simulate OS replacement failures without touching the original file. */
+  readonly replaceFile?: (temporaryPath: string, targetPath: string) => void;
+}
+
+const DEFAULT_CONFIG_LOCK_TIMEOUT_MS = 10_000;
+const CONFIG_LOCK_POLL_INTERVAL_MS = 25;
+
+function isSqliteBusyError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const errcode = (error as { errcode?: unknown }).errcode;
+  if (typeof errcode === "number") return (errcode & 0xff) === 5;
+  const message = (error as { message?: unknown }).message;
+  return typeof message === "string" && /database is locked/i.test(message);
+}
+
+/** OS-backed writer lock scoped to web-delegation.json. The kernel releases the lock on process exit or crash,
+ *  and a live slow holder is never stolen via mtime expiration or path-unlink races. */
+async function withWebDelegationConfigLock<T>(
+  path: string,
+  timeoutMs: number,
+  action: () => T,
+): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+    throw new Error("web delegation config lock timeout must be a non-negative finite number");
+  }
+  assertRegularConfigTarget(path);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const lockPath = `${path}.lock.sqlite`;
+  try { closeSync(openSync(lockPath, "wx", 0o600)); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+  const stat = lstatSync(lockPath);
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    throw new Error("web delegation config lock path must be a regular non-symlink file");
+  }
+  const database = new DatabaseSync(lockPath);
+  let locked = false;
+  try {
+    database.exec("PRAGMA busy_timeout=0");
+    const deadline = performance.now() + timeoutMs;
+    for (;;) {
+      try { database.exec("BEGIN IMMEDIATE"); locked = true; break; }
+      catch (error) {
+        if (!isSqliteBusyError(error)) throw error;
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) {
+          throw new Error("timed out waiting for Tela web delegation config lock", { cause: error });
+        }
+        await new Promise(resolve => setTimeout(resolve, Math.min(CONFIG_LOCK_POLL_INTERVAL_MS, remaining)));
+      }
+    }
+    const current = lstatSync(lockPath);
+    if (current.dev !== stat.dev || current.ino !== stat.ino || current.isSymbolicLink()) {
+      throw new Error("web delegation config lock file was replaced");
+    }
+    return action();
+  } finally {
+    try { if (locked) database.exec("ROLLBACK"); }
+    finally { database.close(); }
+  }
+}
+
+function assertRegularConfigTarget(path: string): void {
+  let stat;
+  try {
+    stat = lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    throw new Error("web delegation config path must be a regular non-symlink file");
+  }
+}
+
+function writeAtomicWebDelegationConfig(
+  path: string,
+  content: string,
+  replaceFile: (temporaryPath: string, targetPath: string) => void = renameSync,
+): void {
   const temporary = path + ".tmp-" + randomUUID();
-  try { writeFileSync(temporary, JSON.stringify(updated, null, 2) + "\n", { mode: 0o600, flag: "wx" }); renameSync(temporary, path); }
-  finally { rmSync(temporary, { force: true }); }
-  return next;
+  let created = false;
+  try {
+    const fd = openSync(
+      temporary,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    created = true;
+    try {
+      writeFileSync(fd, content, "utf8");
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    if (process.platform !== "win32") {
+      chmodSync(temporary, 0o600);
+    }
+    replaceFile(temporary, path);
+    created = false;
+  } finally {
+    if (created) rmSync(temporary, { force: true });
+  }
+}
+
+async function updateWebDelegationConfig(
+  path: string,
+  mutate: (current: RawWebDelegationConfig) => RawWebDelegationConfig,
+  options: WebDelegationConfigWriteOptions = {},
+): Promise<WebDelegationConfig> {
+  return withWebDelegationConfigLock(path, options.lockTimeoutMs ?? DEFAULT_CONFIG_LOCK_TIMEOUT_MS, () => {
+    assertRegularConfigTarget(path);
+    const raw = readRawWebDelegationConfig(path);
+    const current = raw === undefined ? {} : raw;
+    parseWebDelegationConfig(current);
+    // Preserve validated raw values and omissions rather than serializing resolved defaults,
+    // while stripping the removed defaultProvider key if present from an older install.
+    const { defaultProvider: _removedDefaultProvider, ...preserved } = current as RawWebDelegationConfig;
+    const updated = mutate(preserved);
+    const next = parseWebDelegationConfig(updated);
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    writeAtomicWebDelegationConfig(path, JSON.stringify(updated, null, 2) + "\n", options.replaceFile);
+    return next;
+  });
+}
+
+export async function setWebConcurrency(path: string, provider: WebProviderId, limit: number, slot?: number, options?: WebDelegationConfigWriteOptions): Promise<WebDelegationConfig> {
+  validateConcurrency(limit);
+  return updateWebDelegationConfig(path, config => {
+    const providers = config.providers ?? {};
+    const entry = providers[provider] ?? {};
+    return { ...config, providers: { ...providers, [provider]: {
+      ...entry, ...(slot === undefined ? { concurrency: limit } : {
+        profileConcurrency: { ...entry.profileConcurrency, [String(slot)]: limit },
+      }),
+    } } };
+  }, options);
+}
+
+export async function setWebProviderEnabled(path: string, provider: WebProviderId, enabled: boolean, options?: WebDelegationConfigWriteOptions): Promise<WebDelegationConfig> {
+  return updateWebDelegationConfig(path, config => {
+    const providers = config.providers ?? {};
+    const entry = providers[provider] ?? {};
+    return { ...config, providers: { ...providers, [provider]: { ...entry, enabled } } };
+  }, options);
+}
+
+export async function setWebApprovalAutomation(path: string, approvalAutomation: WebApprovalAutomation, options?: WebDelegationConfigWriteOptions): Promise<WebDelegationConfig> {
+  if (approvalAutomation !== "off" && approvalAutomation !== "full_access") {
+    throw new Error("approvalAutomation must be off or full_access");
+  }
+  return updateWebDelegationConfig(path, config => ({ ...config, approvalAutomation }), options);
 }

@@ -625,7 +625,12 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
         }
         return;
       }
-      resolveWebDelegationTarget(config, { providerId: scope.providerId, mode: message.kind === "control" ? controlMode! : message.request.mode });
+      try {
+        resolveWebDelegationTarget(config, { providerId: scope.providerId, mode: message.kind === "control" ? controlMode! : message.request.mode });
+      } catch (error) {
+        if (message.kind === "ask") throw new WebAskRefusal("invalid_request", error instanceof Error ? error.message : String(error), "broker_admission");
+        throw error;
+      }
       const keys = aliases("sessionId" in request ? request.sessionId : undefined);
       if (message.kind === "control") {
         if (scope.providerId === "gemini" && controlMode === "task") {

@@ -126,5 +126,5 @@ export async function runPackagedBootstrapCommand(args: readonly string[], optio
         ...(options.pathOptions?.home ? { home: options.pathOptions.home } : {}) });
     });
   }
-  throw new CliRefusalError("Work setup is not included in this package edition");
+  throw new CliRefusalError("usage: configure | bootstrap-status");
 }

@@ -10,19 +10,25 @@ The provider locates the control when the page is ready for that action. Immedia
 
 ## Profile setup and modes
 
-ChatGPT: `tela setup --slot N`. Other providers:
+Connect any provider with `tela web connect --provider <provider>` (default slot 1; pass `--slot N` only when using another profile slot):
 ```sh
-tela web profile setup --provider gemini --slot 1
-tela web profile setup --provider ai-studio --slot 1
-tela web profile setup --provider claude --slot 1
+tela web connect --provider chatgpt
+tela web connect --provider gemini
+tela web connect --provider ai-studio
+tela web connect --provider claude
 ```
 
 Sign in in the isolated window. Finish setup through the window's native
 menu/control, or close it to run the provider's finish path. A failed login
-proof leaves setup available; cancellation is not verified sign-in. Gemini
-also records the setup confirmation of Tela Remote in Chat and Task, but
-each later request verifies the selected connector again. Use
-`--connector "Tela Remote"` for authorized tools.
+proof leaves setup available and does not enable the provider; cancellation is
+not verified sign-in. On verified sign-in, Tela enables only that provider in
+`web-delegation.json` without overwriting existing settings or concurrency
+limits. Provider login alone is enough for chat delegation; connecting MCP is
+optional when delegating file or command work. In Gemini web, connect **Tela
+Remote MCP** (which is separate from **Tela Local MCP** for standalone local
+hosts). Gemini setup verifies Google sign-in only without recording connector
+confirmation; each request that passes `--connector "Tela Remote"` verifies the
+selected connector live.
 
 | Provider | Mode | Scope |
 | --- | --- | --- |
@@ -41,19 +47,20 @@ The configuration file is `web-delegation.json` in Tela's configuration director
 
 ```json
 {
-  "defaultProvider": "gemini",
-  "approvalAutomation": "off",
+  "approvalAutomation": "full_access",
   "providers": {
     "gemini": { "enabled": true, "mode": "task" },
-    "chatgpt": { "enabled": true, "mode": "chat" },
-    "ai-studio": { "enabled": true, "mode": "playground" },
-    "claude": { "enabled": true, "mode": "chat" }
+    "chatgpt": { "enabled": false, "mode": "chat" },
+    "ai-studio": { "enabled": false, "mode": "playground" },
+    "claude": { "enabled": false, "mode": "chat" }
   },
   "fallback": { "mode": "ask-first", "providers": ["gemini", "ai-studio"] }
 }
 ```
 
-ChatGPT is the default provider when no configuration file is present; the example above explicitly selects Gemini. The default slot is 1, and all four providers default to enabled. When a provider's `mode` is omitted, Gemini defaults to `task`, ChatGPT to `chat`, AI Studio to `playground`, and Claude to `chat`, including when the file is absent. Explicit `providers.<provider>.mode` values and `--provider`/`--mode` overrides are honored within each provider's supported modes. For `--session`, the archived session's owning provider, mode and slot take precedence over defaults; conflicting explicit selections are rejected.
+Fresh installs start with all four Web providers disabled and no global default provider. Completing verified sign-in enables only that provider; use `tela web disable --provider P` (or **Turn off…** in macOS Control Center → Work) to turn a provider off while keeping saved profiles, concurrency limits, and approval settings intact. An already-enabled provider is never automatically disabled when sign-in expires—Tela reports login required instead.
+
+For a new `web ask`, an explicit `--provider` wins. If `--provider` is omitted and exactly one provider is enabled, Tela uses it; if none are enabled, Tela guides you to connect a provider; if two or more are enabled, Tela asks you to pass `--provider`. The default slot is 1, and per-profile concurrency defaults to 2 (configurable 1–5 per active provider or slot, independent of account quota). When a provider's `mode` is omitted, Gemini defaults to `task`, ChatGPT to `chat`, AI Studio to `playground`, and Claude to `chat`. Explicit `providers.<provider>.mode` values and `--provider`/`--mode` overrides are honored within each provider's supported modes. For `--session`, the archived session's owning provider, mode and slot always take precedence and never silently switch to another provider; conflicting explicit selections are rejected.
 
 An explicit `--connector` selects one connected app for the prompt. Each
 provider controls consent for individual actions. Selecting an app does not
@@ -65,8 +72,7 @@ connector breaks the chain. Use `--connector NAME` to override the choice or
 provider consent. New conversations, rotation and observation do not inherit
 a connector. For other providers, specify the connector when needed.
 
-Tool approval automation is independent of local MCP permissions and off by default.
-Set `"approvalAutomation": "full_access"` in the same file only when the profile owner wants Tela to approve recognized tool requests in owned ChatGPT and Gemini Web turns. ChatGPT prefers conversation consent; Gemini prefers **Always Allow**, then one-time consent. Gemini's Always Allow may persist in the provider beyond this task. Use `--no-auto-approval` on an individual `web ask` to disable Tela clicks for that invocation; it does not revoke already granted provider permissions. A pending, ambiguous, or unverified approval returns `waiting_approval` (with observed Gemini connector/tool names when available); the prompt is not resent. Gemini Task remains the default mode. No connector-name allowlist is inferred from display labels.
+Tool approval automation is independent of local MCP permissions and defaults to `"full_access"` on fresh installs while preserving any explicit `"off"` across re-login and upgrades. Turn it off or back on with `tela web approval --set off|full_access` or the single **Auto-approve tool requests** switch in macOS Control Center → Work. When enabled, ChatGPT keeps its existing consent selection and Gemini prefers **Always Allow**, then one-time consent. Gemini's Always Allow may persist in the provider beyond this task. Use `--no-auto-approval` on an individual `web ask` to disable Tela clicks for that invocation without changing saved config; it does not revoke already granted provider permissions. A pending, ambiguous, or unverified approval returns `waiting_approval` (with observed Gemini connector/tool names when available); the prompt is not resent. Gemini Task remains the default mode. No connector-name allowlist is inferred from display labels.
 
 `fallback` is an independent quota policy, not the local MCP `full-access` permission. `mode` defaults to `ask-first`; `providers` is an explicit allowlist of fallback provider IDs. A provider is listed as a candidate only when it is enabled, registered in the active runtime and supports its configured mode. Quota failures return structured `failure` and `fallback` objects, including the failure code, observed remaining percentage/reset time, submission state and candidate list. `ask-first` returns `user_approval_required` and never switches silently. `auto` returns `auto_failover_available` only for an explicitly opted-in, newly created session whose quota failure is confirmed `not_submitted` and has an available allowlisted candidate. It does not migrate an existing session or resend a `submitted` or `unconfirmed` turn. The CLI runtime currently owns the selected provider only, so its candidate list can be empty until another provider is registered in that runtime.
 
@@ -77,6 +83,10 @@ Use `tela web --help` for exact arguments. Source development uses
 Principal commands:
 
 ```sh
+tela web connect --provider chatgpt|gemini|ai-studio|claude [--slot N]
+tela web config
+tela web approval [--set off|full_access]
+tela web disable --provider chatgpt
 tela web models --provider chatgpt --slot 1
 tela web sessions --brief --provider gemini --slot 1
 tela web ask --provider gemini --slot 1 --session ID --follow-up < change.txt
@@ -89,13 +99,12 @@ tela web capacity
 tela web cleanup --provider chatgpt --slot 1 --dry-run
 ```
 
-After setup, for example:
+After connecting a provider, send a first request:
 
 ```sh
-tela web models --provider gemini --slot 1
-tela web ask --provider gemini --slot 1 --connector "Tela Remote" --reason new_topic --reason-note "First connector check" < prompt.txt
-tela web tasks --slot 1
-tela web transcripts --provider gemini
+tela web ask < prompt.txt
+# Optional: include a connected app for file or command tools
+tela web ask --provider gemini --connector "Tela Remote" < prompt.txt
 ```
 
 ChatGPT asks use **Latest** (최신) and **High** by default. The family can

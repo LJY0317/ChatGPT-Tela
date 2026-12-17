@@ -135,7 +135,7 @@ export async function runSharedPackagedCommand(args: readonly string[], edition:
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return true;
   }
-  if (args[0] === "configure" || args[0] === "setup" || args[0] === "bootstrap-status") {
+  if (args[0] === "configure" || args[0] === "bootstrap-status") {
     const result = await (handlers.bootstrap ?? runPackagedBootstrapCommand)(args, {
       payloadRoot: payloadRootForLauncherExecutable(), launcherExecutablePath: process.execPath,
       ...(args[0] === "configure" && args[1] === "--stdin"

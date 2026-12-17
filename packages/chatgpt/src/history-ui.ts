@@ -1,5 +1,5 @@
 import { BROWSER_DOCUMENT_LIFETIME, BROWSER_INPUT_OWNERSHIP, BROWSER_PAGE_AUTOMATION, BrowserPointerTargetChangedError, waitForDomMutationOrRecheck, type BrowserPageAutomation, type BrowserSurfaceLease } from "@tela/browser-host";
-import { emitDiagnosticEvent } from "@tela/core";
+import { diagnosticFailureClass, diagnosticFingerprint, emitDiagnosticEvent } from "@tela/core";
 
 // Read an exact title large enough to cover even an archived full-prompt title.
 // By default the full editor value must fit together with the prefix; truncation
@@ -33,6 +33,13 @@ export class HistoryRenameFence {
 export const AGENT_HISTORY_PREFIX = "[Tela Agent] ";
 export function hasAgentHistoryPrefix(title: string): boolean {
   return title.trimStart().startsWith(AGENT_HISTORY_PREFIX) || title.trim() === AGENT_HISTORY_PREFIX.trimEnd();
+}
+export function historyPrefixState(title: string | undefined): "present" | "absent" | "unobserved" {
+  if (title === undefined || !title.trim()) return "unobserved";
+  return hasAgentHistoryPrefix(title) ? "present" : "absent";
+}
+export function historyConversationFingerprint(providerId: "chatgpt" | "gemini", conversationId: string | undefined): string | undefined {
+  return conversationId?.trim() ? diagnosticFingerprint(`${providerId}:${conversationId.trim()}`) : undefined;
 }
 export function historyEditorMatches(value: string | undefined, expected: string): boolean {
   // HTML text inputs remove CR/LF rather than replacing them with spaces.
@@ -239,20 +246,37 @@ export async function prependFocusedHistoryTitle(page: BrowserPageAutomation, te
 
 /** Our own step codes only; never page text. */
 export function historyFailureCode(error: unknown): string {
-  return error instanceof Error ? /^[a-z_]{1,40}$/.test(error.message) ? error.message : error.name : "unknown";
+  if (error instanceof BrowserPointerTargetChangedError) return "pointer_target_changed";
+  if (error instanceof Error) {
+    if (/^[a-z][a-z0-9_]{0,39}$/.test(error.message)) return error.message;
+    return diagnosticFailureClass(error);
+  }
+  return "unknown";
 }
 
 type Point = { x: number; y: number };
 type HistoryStage = "title" | "trigger" | "menu" | "dialog" | "editor" | "deleteSettled";
+type HistoryDiagnosticPhase = "title" | "trigger" | "menu" | "dialog" | "editor" | "readback" | "delete_settled";
+export type HistoryTriggerState =
+  | "ready" | "route_mismatch" | "link_missing" | "link_hidden" | "link_ambiguous"
+  | "row_missing" | "title_changed" | "title_rejected" | "menu_open" | "dialog_open"
+  | "trigger_missing" | "trigger_hidden" | "trigger_ambiguous" | "trigger_disabled"
+  | "trigger_pointer_events_none" | "trigger_outside_viewport"
+  | "trigger_occluded_in_row" | "trigger_occluded_external" | "trigger_unhittable" | "unobserved";
 type HistoryProbe = { title?: string; titleLength?: number; titleRejection?: string; point?: Point; fileOption?: "absent" | "unchecked" | "checked"; filePoint?: Point; value?: string; maxLength?: number; focused?: boolean; settled?: boolean;
-  menuCount?: number; triggerCount?: number; triggerExpanded?: boolean; menuLinked?: boolean; itemCount?: number };
+  linkCount?: number; visibleLinkCount?: number; menuCount?: number; dialogCount?: number; triggerCount?: number; visibleTriggerCount?: number; triggerExpanded?: boolean; menuLinked?: boolean; itemCount?: number;
+  triggerState?: HistoryTriggerState };
 
 // No DOM writes or synthetic clicks. Every action is scoped to the exact
 // canonical history link, its unique menu and the newly opened dialog/editor.
 // Unrecognized localizations, controls and ambiguous targets fail closed.
 const HISTORY_ACTION = String.raw`function (request) {
   const { id, stage, action, title } = request;
-  if (location.origin !== "https://chatgpt.com" || stage !== "deleteSettled" && location.pathname !== "/c/" + id) return null;
+  if (location.origin !== "https://chatgpt.com" || stage !== "deleteSettled" && location.pathname !== "/c/" + id) {
+    return stage === "trigger"
+      ? { triggerState: "route_mismatch", linkCount: 0, visibleLinkCount: 0, triggerCount: 0, visibleTriggerCount: 0, menuCount: 0, dialogCount: 0 }
+      : null;
+  }
   const visible = e => e instanceof HTMLElement && getComputedStyle(e).display !== "none"
     && getComputedStyle(e).visibility !== "hidden" && e.getClientRects().length > 0;
   const text = e => (e?.innerText || e?.textContent || "").replace(/\s+/g, " ").trim();
@@ -271,9 +295,11 @@ const HISTORY_ACTION = String.raw`function (request) {
   const matchingLinks = links(document).filter(e => e.closest('nav,aside,[data-testid*=sidebar]')
     && new URL(e.getAttribute("href"), location.href).pathname === "/c/" + id);
   const dialogs = [...document.querySelectorAll('[role=dialog],[role=alertdialog]')].filter(visible);
+  const menus = [...document.querySelectorAll('[role=menu]')].filter(visible);
   if (stage === "deleteSettled") return { settled: !dialogs.length && (location.pathname === "/" || location.pathname === "/c/" + id && !matchingLinks.length) };
-  const link = one(matchingLinks.filter(e => visible(e) && e.closest('nav,aside,[data-testid*=sidebar]')
-    && new URL(e.getAttribute("href"), location.href).pathname === "/c/" + id));
+  const visibleMatchingLinks = matchingLinks.filter(e => visible(e) && e.closest('nav,aside,[data-testid*=sidebar]')
+    && new URL(e.getAttribute("href"), location.href).pathname === "/c/" + id);
+  const link = one(visibleMatchingLinks);
   if (!link && stage === "editor" && !matchingLinks.length) {
     // While a title is edited the row shows only a field; the row element
     // itself still carries the conversation ID.
@@ -282,26 +308,32 @@ const HISTORY_ACTION = String.raw`function (request) {
     let holder = input;
     while (holder && ![...holder.attributes].some(a => a.value.includes(id))) holder = holder.parentElement;
     if (!holder || !holder.closest('nav,aside,[data-testid*=sidebar]') || links(holder).length
-      || dialogs.length || [...document.querySelectorAll('[role=menu]')].some(visible)) return null;
+      || dialogs.length || menus.length) return null;
     return { value: input.value, maxLength: input.maxLength, focused: document.activeElement === input, point: point(input) };
   }
-  if (!link) return null;
+  if (!link) {
+    if (stage === "trigger") {
+      const triggerState = visibleMatchingLinks.length > 1 ? "link_ambiguous" : matchingLinks.length > 0 ? "link_hidden" : "link_missing";
+      return { triggerState, linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length,
+        triggerCount: 0, visibleTriggerCount: 0, menuCount: menus.length, dialogCount: dialogs.length };
+    }
+    return stage === "title" ? { linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length, menuCount: menus.length, dialogCount: dialogs.length } : null;
+  }
   let row;
   // A title observation only needs the unique canonical link. The menu
   // trigger may not have been rendered before hover. Mutation still requires
   // the exact row and control, never a guessed neighbouring menu.
   if (stage !== "title") {
     for (let candidate=link; candidate; candidate=candidate.parentElement) {
-      if (!candidate.closest('nav,aside,[data-testid*=sidebar]')) return null;
+      if (!candidate.closest('nav,aside,[data-testid*=sidebar]')) break;
       const contained = links(candidate);
-      if (candidate !== link && (contained.length !== 1 || contained[0] !== link)) return null;
+      if (candidate !== link && (contained.length !== 1 || contained[0] !== link)) break;
       if (candidate.querySelector('button[aria-haspopup=menu],[role=button][aria-haspopup=menu]')
         || stage === "editor" && candidate.querySelector('input:not([type=checkbox]),[role=textbox]')) { row = candidate; break; }
     }
-    if (!row) return null;
+    if (!row && stage !== "trigger") return null;
   }
   const currentTitle = (link.innerText || link.textContent || "").trim();
-  const menus = [...document.querySelectorAll('[role=menu]')].filter(visible);
   if (stage === "editor") {
     if (menus.length || dialogs.length) return null;
     const input = one([...row.querySelectorAll('input:not([type=checkbox])')].filter(e => visible(e) && e.type === "text" && !e.disabled && !e.readOnly));
@@ -310,16 +342,66 @@ const HISTORY_ACTION = String.raw`function (request) {
   }
   const rejection = !currentTitle ? "empty" : currentTitle.length > ${HISTORY_TITLE_READ_LIMIT} ? "too_long"
     : currentTitle === "New chat" || currentTitle === "새 채팅" ? "default_title" : undefined;
-  if (title !== undefined && currentTitle !== title) return { titleLength: currentTitle.length, titleRejection: "title_changed" };
+  if (title !== undefined && currentTitle !== title) {
+    return stage === "trigger"
+      ? { triggerState: "title_changed", titleLength: currentTitle.length, titleRejection: "title_changed",
+          linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length, triggerCount: 0, visibleTriggerCount: 0, menuCount: menus.length, dialogCount: dialogs.length }
+      : { titleLength: currentTitle.length, titleRejection: "title_changed" };
+  }
   if (stage === "title") {
     const reason = rejection || (menus.length ? "menu_open" : dialogs.length ? "dialog_open" : undefined);
-    return reason ? { titleLength: currentTitle.length, titleRejection: reason } : { title: currentTitle, point: point(link) };
+    return reason
+      ? { titleLength: currentTitle.length, titleRejection: reason, linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length, menuCount: menus.length, dialogCount: dialogs.length }
+      : { title: currentTitle, linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length, menuCount: menus.length, dialogCount: dialogs.length, point: point(link) };
   }
-  if (rejection) return null;
-  const triggers = [...row.querySelectorAll('button[aria-haspopup=menu],[role=button][aria-haspopup=menu]')].filter(visible);
+  if (rejection) {
+    return stage === "trigger"
+      ? { triggerState: "title_rejected", titleLength: currentTitle.length, titleRejection: rejection,
+          linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length, triggerCount: 0, visibleTriggerCount: 0, menuCount: menus.length, dialogCount: dialogs.length }
+      : null;
+  }
+  if (!row) {
+    const triggerState = menus.length ? "menu_open" : dialogs.length ? "dialog_open" : "trigger_missing";
+    return { triggerState, linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length,
+      triggerCount: 0, visibleTriggerCount: 0, menuCount: menus.length, dialogCount: dialogs.length };
+  }
+  const allTriggers = [...row.querySelectorAll('button[aria-haspopup=menu],[role=button][aria-haspopup=menu]')];
+  const triggers = allTriggers.filter(visible);
   const trigger = one(triggers);
+  if (stage === "trigger") {
+    const p = !menus.length && !dialogs.length && trigger ? point(trigger) : undefined;
+    let triggerState = "ready";
+    if (!p) {
+      if (menus.length) triggerState = "menu_open";
+      else if (dialogs.length) triggerState = "dialog_open";
+      else if (triggers.length === 0) triggerState = allTriggers.length > 0 ? "trigger_hidden" : "trigger_missing";
+      else if (triggers.length > 1) triggerState = "trigger_ambiguous";
+      else if (trigger.matches(":disabled,[aria-disabled=true]")) triggerState = "trigger_disabled";
+      else if (getComputedStyle(trigger).pointerEvents === "none") triggerState = "trigger_pointer_events_none";
+      else {
+        const r = trigger.getBoundingClientRect();
+        const x = Math.round(r.left + r.width / 2), y = Math.round(r.top + r.height / 2);
+        if (typeof innerWidth === "number" && typeof innerHeight === "number" && (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight)) {
+          triggerState = "trigger_outside_viewport";
+        } else {
+          const hit = document.elementFromPoint(x, y);
+          triggerState = hit && (row.contains(hit) || link.contains(hit)) ? "trigger_occluded_in_row"
+            : hit ? "trigger_occluded_external" : "trigger_unhittable";
+        }
+      }
+    }
+    return {
+      triggerState,
+      linkCount: matchingLinks.length,
+      visibleLinkCount: visibleMatchingLinks.length,
+      triggerCount: allTriggers.length,
+      visibleTriggerCount: triggers.length,
+      menuCount: menus.length,
+      dialogCount: dialogs.length,
+      ...(p ? { point: p } : {}),
+    };
+  }
   if (!trigger) return stage === "menu" ? { menuCount: menus.length, triggerCount: triggers.length } : null;
-  if (stage === "trigger") return !menus.length && !dialogs.length && point(trigger) ? { point: point(trigger) } : null;
   const actionLabels = action === "delete" ? ["Delete", "Delete chat", "삭제", "채팅 삭제"] : ${JSON.stringify(RENAME_ACTION_LABELS)};
   if (stage === "menu") {
     const menu = one(menus);
@@ -368,8 +450,32 @@ const HISTORY_ACTION = String.raw`function (request) {
 export async function observeChatGptHistoryTitle(surface: BrowserSurfaceLease, id: string, signal?: AbortSignal, diagnose = false): Promise<string | undefined> {
   const result = await surface.capability(BROWSER_PAGE_AUTOMATION)?.evaluate<{ id: string; stage: HistoryStage }, HistoryProbe | null>(HISTORY_ACTION, { id, stage: "title" }, signal);
   if (typeof result?.title === "string" && result.title.length > 0 && result.title.length <= HISTORY_TITLE_READ_LIMIT) return result.title;
+  const conversationFingerprint = historyConversationFingerprint("chatgpt", id);
   if (diagnose) emitDiagnosticEvent("chatgpt_tela_work", "web_history_mutation_unproven", { action: "rename", phase: "title",
-    reason_class: result?.titleRejection ?? "entry_unproven", title_length: result?.titleLength ?? result?.title?.length ?? 0 });
+    reason_class: result?.titleRejection ?? "entry_unproven", title_length: result?.titleLength ?? result?.title?.length ?? 0,
+    ...(result?.linkCount !== undefined ? { link_count: result.linkCount } : {}), ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}) });
+}
+
+export interface ObservedHistoryPrefix {
+  readonly state: "present" | "absent" | "unobserved";
+  readonly linkCount: number;
+  readonly titleLength?: number;
+}
+
+/** Single-shot, read-only sidebar prefix check reusing HISTORY_ACTION stage="title"
+ * so natural reopen diagnostics inspect the exact same sidebar row and title as rename/cleanup. */
+export async function observeChatGptHistoryPrefix(
+  surface: BrowserSurfaceLease,
+  id: string,
+  signal?: AbortSignal,
+): Promise<ObservedHistoryPrefix> {
+  const result = await surface.capability(BROWSER_PAGE_AUTOMATION)
+    ?.evaluate<{ id: string; stage: HistoryStage }, HistoryProbe | null>(HISTORY_ACTION, { id, stage: "title" }, signal);
+  const linkCount = typeof result?.visibleLinkCount === "number" ? result.visibleLinkCount : 0;
+  if (typeof result?.title === "string" && result.title.length > 0 && result.title.length <= HISTORY_TITLE_READ_LIMIT) {
+    return { state: historyPrefixState(result.title), linkCount: linkCount || 1, titleLength: result.title.length };
+  }
+  return { state: "unobserved", linkCount };
 }
 
 /** Wait briefly via DOM mutations for a newly created ChatGPT sidebar row and
@@ -384,22 +490,42 @@ export async function waitForChatGptHistoryTitle(
 ): Promise<string | undefined> {
   const page = surface.capability(BROWSER_PAGE_AUTOMATION);
   if (!page) return undefined;
+  const started = Date.now();
+  const conversationFingerprint = historyConversationFingerprint("chatgpt", id);
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   let last: HistoryProbe | null | undefined;
+  let waitCount = 0;
   while (intact() && !deadline.aborted) {
     const revision = await page.mutationRevision(deadline);
     last = await page.evaluate<{ id: string; stage: HistoryStage }, HistoryProbe | null>(HISTORY_ACTION, { id, stage: "title" }, deadline);
-    if (typeof last?.title === "string" && last.title.length > 0 && last.title.length <= HISTORY_TITLE_READ_LIMIT) return last.title;
-    const transient = !last || last.titleRejection === "empty" || last.titleRejection === "default_title";
+    if (typeof last?.title === "string" && last.title.length > 0 && last.title.length <= HISTORY_TITLE_READ_LIMIT) {
+      if (diagnose) emitDiagnosticEvent("chatgpt_tela_work", "web_history_title_observed", {
+        action: "rename",
+        settle_outcome: hasAgentHistoryPrefix(last.title) ? "already_prefixed" : waitCount === 0 ? "immediate" : "settled_after_wait",
+        prefix_state: historyPrefixState(last.title),
+        title_length: last.title.length,
+        wait_count: waitCount,
+        duration_ms: Date.now() - started,
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+      });
+      return last.title;
+    }
+    const transient = !last || (!last.titleRejection && (last.visibleLinkCount ?? last.linkCount) === 0)
+      || last.titleRejection === "empty" || last.titleRejection === "default_title";
     if (!transient) break;
+    waitCount++;
     try { await waitForDomMutationOrRecheck(page, revision, deadline); } catch { break; }
   }
   if (!intact()) {
-    if (diagnose) emitDiagnosticEvent("chatgpt_tela_work", "web_history_mutation_unproven", { action: "rename", phase: "title", reason_class: "input_ownership_unproven" });
+    if (diagnose) emitDiagnosticEvent("chatgpt_tela_work", "web_history_mutation_unproven", { action: "rename", phase: "title", reason_class: "input_ownership_unproven",
+      settle_outcome: "aborted_by_input", wait_count: waitCount, duration_ms: Date.now() - started,
+      ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}) });
     return undefined;
   }
   if (diagnose) emitDiagnosticEvent("chatgpt_tela_work", "web_history_mutation_unproven", { action: "rename", phase: "title",
-    reason_class: last?.titleRejection ?? "entry_unproven", title_length: last?.titleLength ?? last?.title?.length ?? 0 });
+    reason_class: last?.titleRejection ?? "entry_unproven", settle_outcome: "unproven", title_length: last?.titleLength ?? last?.title?.length ?? 0,
+    ...(last?.linkCount !== undefined ? { link_count: last.linkCount } : {}), wait_count: waitCount, duration_ms: Date.now() - started,
+    ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}) });
   return undefined;
 }
 
@@ -417,15 +543,21 @@ export async function mutateChatGptHistory(surface: BrowserSurfaceLease, id: str
   const input = surface.capability(BROWSER_INPUT_OWNERSHIP);
   const boundary = input?.current();
   const fenced = document && boundary ? AbortSignal.any([signal, document.signal, boundary.signal]) : signal;
-  let stage: HistoryStage = "trigger";
+  const conversationFingerprint = historyConversationFingerprint("chatgpt", id);
+  let stage: HistoryDiagnosticPhase = "trigger";
   const intact = () => !!document && !document.signal.aborted && !!boundary?.available && !boundary.signal.aborted
     && input?.current().revision === boundary.revision && !signal.aborted;
+  let hoverDispatched = false;
+  let triggerEvidence: HistoryProbe | null | undefined;
   let editorEvidence: ReturnType<typeof historyEditorEvidence> | undefined;
   let menuEvidence: HistoryProbe | null | undefined;
+  let readbackEvidence: HistoryProbe | null | undefined;
   const observe = async (phase: HistoryStage, expected: string | null, signal: AbortSignal) => {
     const value = await page!.evaluate<unknown, HistoryProbe | null>(HISTORY_ACTION, { id, action, stage: phase, ...(expected === null ? {} : { title: expected }) }, signal);
+    if (phase === "trigger") triggerEvidence = value;
     if (phase === "editor" && expected !== null) editorEvidence = historyEditorEvidence(value, expected);
     if (phase === "menu") menuEvidence = value;
+    if (phase === "title" && stage === "readback") readbackEvidence = value;
     return value;
   };
   const probe = (stage: HistoryStage, expected = title) => observe(stage, expected, fenced);
@@ -437,12 +569,13 @@ export async function mutateChatGptHistory(surface: BrowserSurfaceLease, id: str
       const now = proven && intact() ? await recheck() : undefined;
       if (samePoint(p, now) && intact()) return true;
       emitDiagnosticEvent("chatgpt_tela_work", "web_history_click_refused", { action, phase: stage, proven, intact: intact(),
-        target_state: now ? "moved" : "missing", ...(now ? { shift_x: now.x - p.x, shift_y: now.y - p.y } : {}) });
+        target_state: now ? "moved" : "missing", ...(now ? { shift_x: now.x - p.x, shift_y: now.y - p.y } : {}),
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}) });
       return false;
     });
   };
-  const wait = async (phase: HistoryStage, accept: (value: HistoryProbe) => boolean, expected: string | null = title): Promise<HistoryProbe> => {
-    stage = phase;
+  const wait = async (phase: HistoryStage, accept: (value: HistoryProbe) => boolean, expected: string | null = title, diagPhase?: HistoryDiagnosticPhase): Promise<HistoryProbe> => {
+    stage = diagPhase ?? (phase === "deleteSettled" ? "delete_settled" : phase);
     const deadline = AbortSignal.any([fenced, AbortSignal.timeout(5000)]);
     let linkedMenuSeen = false;
     const checkMenu = (value: HistoryProbe | null) => {
@@ -473,6 +606,7 @@ export async function mutateChatGptHistory(surface: BrowserSurfaceLease, id: str
       const entry = await probe("title");
       if (!entry?.point) throw Error("entry_unproven");
       await page.pointerMove(entry.point, fenced);
+      hoverDispatched = true;
       const trigger = await wait("trigger", value => !!value.point);
       await click(trigger.point, async () => (await probe("trigger"))?.point);
       const menu = await wait("menu", value => !!value.point);
@@ -483,14 +617,15 @@ export async function mutateChatGptHistory(surface: BrowserSurfaceLease, id: str
     try { await chooseCommand(); } catch (error) {
       // The official UI can close the menu by itself before a command is
       // chosen. Nothing was dispatched, so open it once more.
-      if ((stage as HistoryStage) !== "menu" || !intact()) throw error;
+      if ((stage as HistoryDiagnosticPhase) !== "menu" || !intact()) throw error;
       let closed = error instanceof Error && error.message === "menu_closed";
       if (error instanceof BrowserPointerTargetChangedError) {
         const now = await probe("menu");
         closed = now?.menuCount === 0 && now.triggerExpanded === false;
       }
       if (!closed) throw error;
-      emitDiagnosticEvent("chatgpt_tela_work", "web_history_menu_closed", { action, reason_class: historyFailureCode(error) });
+      emitDiagnosticEvent("chatgpt_tela_work", "web_history_menu_closed", { action, reason_class: historyFailureCode(error),
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}) });
       await chooseCommand();
     }
     if (action === "rename") {
@@ -498,7 +633,14 @@ export async function mutateChatGptHistory(surface: BrowserSurfaceLease, id: str
       if (!editor.focused) await click(editor.point, async () => { const e = await probe("editor"); return e && e.value === editor.value ? e.point : undefined; });
       let current = await probe("editor");
       if (!intact() || !current || current.value === undefined || current.value !== editor.value || !current.focused) throw Error("editor_unproven");
-      if (hasAgentHistoryPrefix(current.value)) return true;
+      if (hasAgentHistoryPrefix(current.value)) {
+        emitDiagnosticEvent("chatgpt_tela_work", "web_history_rename_skipped", {
+          action: "rename", phase: "editor", skip_reason: "already_prefixed", prefix_state: "present",
+          editor_mode: "inline", title_length: current.value.length,
+          ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+        });
+        return true;
+      }
       const renamed = agentHistoryTitle(current.value, current.maxLength);
       if (!renamed) throw Error("title_limit");
       if (!await prove() || !intact()) throw Error("ownership_unproven");
@@ -512,8 +654,18 @@ export async function mutateChatGptHistory(surface: BrowserSurfaceLease, id: str
         const next = intact() && await prove() ? await probe("editor", renamed) : undefined;
         return intact() && next?.value === renamed && next.focused === true;
       });
-      await wait("title", value => value.title !== undefined && normalizeTitleWhitespace(value.title) === normalizeTitleWhitespace(renamed), null);
-      emitDiagnosticEvent("chatgpt_tela_work", "web_history_mutation_verified", { action, verified: true });
+      await wait("title", value => value.title !== undefined && normalizeTitleWhitespace(value.title) === normalizeTitleWhitespace(renamed), null, "readback");
+      emitDiagnosticEvent("chatgpt_tela_work", "web_history_mutation_verified", {
+        action,
+        verified: true,
+        verification_scope: "immediate_dom_readback",
+        prefix_state: "present",
+        editor_mode: "inline",
+        title_length: title.length,
+        renamed_length: renamed.length,
+        ...(current.maxLength !== undefined ? { editor_max_length: current.maxLength } : {}),
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+      });
       return true;
     }
     let dialog = await wait("dialog", value => !!value.point && !!value.fileOption);
@@ -532,26 +684,54 @@ export async function mutateChatGptHistory(surface: BrowserSurfaceLease, id: str
       await wait("deleteSettled", value => value.settled === true);
       settled = true;
     } catch { /* never repeat Delete */ }
-    emitDiagnosticEvent("chatgpt_tela_work", "web_history_mutation_verified", { action, verified: settled });
+    emitDiagnosticEvent("chatgpt_tela_work", "web_history_mutation_verified", {
+      action, verified: settled, verification_scope: "delete_settled_dom",
+      ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+    });
     return true;
   } catch (error) {
     const rawOwnership = ownershipDiagnostic?.();
     const ownership = typeof rawOwnership === "string" ? { reason: rawOwnership } : rawOwnership;
+    const reasonClass = historyFailureCode(error);
+    const phase = stage as HistoryDiagnosticPhase;
     let editorFailureEvidence: RenameEditorFailureEvidence | undefined;
-    if (action === "rename" && (stage as HistoryStage) === "editor" && (!editorEvidence || editorEvidence.editor_match === "missing") && page) {
+    if (action === "rename" && phase === "editor" && (!editorEvidence || editorEvidence.editor_match === "missing") && page) {
       try { editorFailureEvidence = await observeRenameEditorFailureEvidence(page, signal); } catch { /* diagnostic only */ }
     }
-    emitDiagnosticEvent("chatgpt_tela_work", "web_history_mutation_unproven", { action, phase: stage, reason_class: historyFailureCode(error),
+    emitDiagnosticEvent("chatgpt_tela_work", "web_history_mutation_unproven", { action, phase, reason_class: reasonClass,
+      ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
       ...(ownership?.reason ? { ownership_reason: ownership.reason } : {}),
       ...(ownership?.reason === "author_mismatch" ? ownership.authorDiagnostic : {}),
-      ...((stage as HistoryStage) === "editor" && editorEvidence ? editorEvidence : {}),
-      ...((stage as HistoryStage) === "menu" ? {
+      ...(phase === "trigger" && reasonClass !== "ownership_unproven" ? {
+        hover_dispatched: hoverDispatched,
+        trigger_probe_available: !!triggerEvidence,
+        trigger_state: triggerEvidence?.triggerState ?? "unobserved",
+        ...(triggerEvidence?.linkCount !== undefined ? { link_count: triggerEvidence.linkCount } : {}),
+        ...(triggerEvidence?.visibleLinkCount !== undefined ? { visible_link_count: triggerEvidence.visibleLinkCount } : {}),
+        ...(triggerEvidence?.triggerCount !== undefined ? { trigger_count: triggerEvidence.triggerCount } : {}),
+        ...(triggerEvidence?.visibleTriggerCount !== undefined ? { visible_trigger_count: triggerEvidence.visibleTriggerCount } : {}),
+        ...(triggerEvidence?.menuCount !== undefined ? { menu_count: triggerEvidence.menuCount } : {}),
+        ...(triggerEvidence?.dialogCount !== undefined ? { dialog_count: triggerEvidence.dialogCount } : {}),
+        ...(triggerEvidence ? { trigger_hittable: !!triggerEvidence.point } : {}),
+        ...(triggerEvidence?.titleRejection === "title_changed" ? { title_changed: true } : {}),
+        ...(triggerEvidence?.titleLength !== undefined ? { title_length: triggerEvidence.titleLength } : {}),
+      } : {}),
+      ...(phase === "editor" ? { editor_mode: "inline", ...(editorEvidence ?? {}) } : {}),
+      ...(phase === "menu" ? {
         menu_probe_available: !!menuEvidence,
         ...(menuEvidence?.menuCount !== undefined ? { menu_count: menuEvidence.menuCount } : {}),
         ...(menuEvidence?.triggerCount !== undefined ? { trigger_count: menuEvidence.triggerCount } : {}),
         ...(menuEvidence?.triggerExpanded !== undefined ? { trigger_expanded: menuEvidence.triggerExpanded } : {}),
         ...(menuEvidence?.menuLinked !== undefined ? { menu_linked: menuEvidence.menuLinked } : {}),
         ...(menuEvidence?.itemCount !== undefined ? { item_count: menuEvidence.itemCount, item_hittable: !!menuEvidence.point } : {}),
+      } : {}),
+      ...(phase === "readback" ? {
+        verification_scope: "immediate_dom_readback",
+        prefix_state: historyPrefixState(readbackEvidence?.title),
+        title_length: readbackEvidence?.titleLength ?? readbackEvidence?.title?.length ?? 0,
+        ...(readbackEvidence?.linkCount !== undefined ? { link_count: readbackEvidence.linkCount } : {}),
+        ...(readbackEvidence?.menuCount !== undefined ? { menu_count: readbackEvidence.menuCount } : {}),
+        ...(readbackEvidence?.dialogCount !== undefined ? { dialog_count: readbackEvidence.dialogCount } : {}),
       } : {}),
       ...(editorFailureEvidence ?? {}) });
     if (action === "delete") {

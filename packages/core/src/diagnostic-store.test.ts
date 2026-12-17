@@ -482,3 +482,61 @@ test("author mismatch structure retains only closed first-character classes and 
   expect(stored).toMatchObject({ ...fields, author_first_kind: "format" });
   expect(JSON.stringify(stored)).not.toContain("PRIVATE_");
 });
+
+test("web history title diagnostics retain only closed vocabularies, counts, and fingerprints without leaking text or IDs", () => {
+  const convFp = fp("chatgpt:55555555-1111-4111-8111-111111111111");
+  const reqFp = fp("synthetic-history-request");
+  const validFields = {
+    request_fingerprint: reqFp,
+    conversation_fingerprint: convFp,
+    action: "rename",
+    phase: "trigger",
+    reason_class: "timeout",
+    editor_match: "whitespace",
+    target_state: "moved",
+    editor_mode: "dialog",
+    verification_scope: "immediate_dom_readback",
+    prefix_state: "present",
+    observation_context: "follow_up_reopen",
+    settle_outcome: "deadline_fallback",
+    provisional_kind: "both",
+    trigger_state: "trigger_occluded_external",
+    skip_reason: "already_prefixed",
+    hover_dispatched: true,
+    link_count: 1,
+    visible_trigger_count: 1,
+    title_length: 42,
+  };
+  const projected = event("web_history_mutation_unproven", {
+    ...validFields,
+    raw_title: "SECRET_TITLE",
+    url: "https://chatgpt.com/c/55555555-1111-4111-8111-111111111111",
+    prompt: "SECRET_PROMPT",
+    account_id: "owner@example.com",
+  });
+  expect(projected).toMatchObject(validFields);
+  expect(JSON.stringify(projected)).not.toContain("SECRET_");
+  expect(JSON.stringify(projected)).not.toContain("55555555");
+  expect(JSON.stringify(projected)).not.toContain("owner@example.com");
+
+  // Mixed-case exception names and arbitrary strings must not survive structural projection.
+  const invalid = event("web_history_mutation_unproven", {
+    reason_class: "TimeoutError",
+    trigger_state: "custom_dom_selector",
+    skip_reason: "arbitrary_text",
+    verification_scope: "persisted_forever",
+    prefix_state: "[Tela Agent] raw title",
+    settle_outcome: "waited_5s",
+    provisional_kind: "prompt_text",
+    observation_context: "background_timer",
+    editor_mode: "custom",
+    editor_match: "raw",
+    target_state: "gone",
+  });
+  for (const key of [
+    "reason_class", "trigger_state", "skip_reason", "verification_scope", "prefix_state",
+    "settle_outcome", "provisional_kind", "observation_context", "editor_mode", "editor_match", "target_state",
+  ]) {
+    expect(invalid).not.toHaveProperty(key);
+  }
+});

@@ -164,6 +164,7 @@ extension TelaControlCenterController {
   func verifyRefreshComposition(unmarkOnly: Bool = false, onRemote: Bool = false) async -> Bool {
     selectedPage = onRemote ? .remote : .work
     bootstrapState = "missing"
+    if !onRemote { showWorkAdvanced = true }
     buildWindow()
     guard let w = window, !w.isVisible, let field = endpointField,
           w.makeFirstResponder(field), let editor = field.currentEditor() as? NSTextView,
@@ -227,6 +228,7 @@ extension TelaControlCenterController {
   func verifyRefreshFocus() async -> Bool {
     selectedPage = .work
     bootstrapState = "missing"
+    showWorkAdvanced = true
     buildWindow()
     guard let w = window, !w.isVisible else { print("hidden panel unavailable"); return false }
     w.contentView?.layoutSubtreeIfNeeded()
@@ -274,6 +276,101 @@ extension TelaControlCenterController {
     check(!w.isVisible && !NSApp.isActive, "panel remains hidden and app inactive")
     return passed
   }
+
+  func verifyWorkOnboardingControls() -> Bool {
+    selectedPage = .work
+    bootstrapState = "configured"
+    bootstrapEdition = "full"
+    webConfig = try! JSONDecoder().decode(TelaWebConfig.self, from: Data("""
+      {"approvalAutomation":"full_access","enabledProviders":[],"providers":{
+        "chatgpt":{"enabled":false,"mode":"chat","concurrency":2},
+        "gemini":{"enabled":false,"mode":"task","concurrency":2},
+        "ai-studio":{"enabled":false,"mode":"playground","concurrency":2},
+        "claude":{"enabled":false,"mode":"chat","concurrency":2}
+      }}
+      """.utf8))
+    buildWindow()
+    guard let w = window, !w.isVisible, let content = w.contentView else { return false }
+    var passed = true
+    func check(_ condition: Bool, _ label: String) {
+      print(condition ? "PASS " + label : "FAIL " + label)
+      passed = passed && condition
+    }
+    func switches(_ view: NSView) -> [NSSwitch] {
+      (view as? NSSwitch).map { [$0] } ?? view.subviews.flatMap(switches)
+    }
+    func popups(_ view: NSView) -> [NSPopUpButton] {
+      (view as? NSPopUpButton).map { [$0] } ?? view.subviews.flatMap(popups)
+    }
+    func buttons(_ view: NSView) -> [NSButton] {
+      (view as? NSButton).map { [$0] } ?? view.subviews.flatMap(buttons)
+    }
+    func containsText(_ view: NSView, _ text: String) -> Bool {
+      if let field = view as? NSTextField, field.stringValue == text { return true }
+      return view.subviews.contains { containsText($0, text) }
+    }
+    let initialSwitches = switches(content)
+    check(initialSwitches.count == 1 && initialSwitches[0].action == #selector(toggleWebApprovalAutomation(_:))
+      && initialSwitches[0].state == .on, "fresh install shows one ON tool approval switch")
+    check(popups(content).isEmpty, "Work page adds no timing or permission-strength popups")
+    check(containsText(content, telaText("Delegate to another AI")), "Work page uses consumer title")
+    check(containsText(content, telaText("AI connections")), "Work page uses consumer AI connections heading")
+    check(containsText(content, telaText("File and command tools")), "Work page uses consumer tools heading")
+    check(containsText(content, telaText("Auto-approve tool requests")), "Work page labels auto-approval switch")
+    check(containsText(content, telaText("Optional: sign-in alone works for chat. Connect Tela Remote MCP in Gemini web only if you also want file or command tools (Tela Local MCP is only for local apps, not Gemini web).")),
+      "Work page distinguishes Gemini web Tela Remote MCP from Tela Local MCP")
+    check(!containsText(content, telaText("Try your first request")), "fresh install hides first prompt example before any provider connects")
+    check(!containsText(content, telaText("Tasks at the same time")), "default Work screen keeps concurrency diagnostics inside Advanced")
+    check(!containsText(content, telaText("Profiles and inspection")), "default Work screen keeps profile slots and inspection inside Advanced")
+    let initialButtons = buttons(content)
+    check(initialButtons.filter { $0.action == #selector(disableWebProvider(_:)) }.isEmpty,
+      "fresh install has no Turn off buttons while all providers are disabled")
+    check(initialButtons.filter { $0.action == #selector(openWebInspection(_:)) }.isEmpty,
+      "default Work screen hides Inspect buttons until Advanced is opened")
+    check(initialButtons.filter { $0.action == #selector(refreshPage) }.isEmpty,
+      "default Work screen hides manual Refresh status until Advanced is opened")
+    check(initialButtons.filter { $0.action == #selector(openLoginSetup(_:)) }.allSatisfy { $0.title == telaText("Connect…") },
+      "disabled providers present Connect…")
+
+    webConfig = try! JSONDecoder().decode(TelaWebConfig.self, from: Data("""
+      {"approvalAutomation":"off","enabledProviders":["gemini"],"providers":{
+        "chatgpt":{"enabled":false,"mode":"chat","concurrency":2},
+        "gemini":{"enabled":true,"mode":"task","concurrency":2},
+        "ai-studio":{"enabled":false,"mode":"playground","concurrency":2},
+        "claude":{"enabled":false,"mode":"chat","concurrency":2}
+      }}
+      """.utf8))
+    lastConnectedProvider = "gemini"
+    renderCurrentPage()
+    let updatedSwitches = switches(content)
+    check(updatedSwitches.count == 1 && updatedSwitches[0].state == .off, "explicit off renders approval switch OFF")
+    let updatedButtons = buttons(content)
+    let disableButtons = updatedButtons.filter { $0.action == #selector(disableWebProvider(_:)) }
+    check(disableButtons.count == 1 && disableButtons[0].identifier?.rawValue == "gemini",
+      "only connected provider shows Turn off…")
+    check(updatedButtons.filter { $0.action == #selector(openLoginSetup(_:)) && $0.identifier?.rawValue == "gemini" }
+      .allSatisfy { $0.title == telaText("Sign in again…") }, "connected provider shows Sign in again…")
+    check(updatedButtons.filter { $0.action == #selector(openLoginSetup(_:)) && $0.identifier?.rawValue == "chatgpt" }
+      .allSatisfy { $0.title == telaText("Connect…") }, "disconnected provider keeps Connect…")
+    check(containsText(content, telaText("Try your first request")), "connected provider reveals copyable first request section")
+    check(containsText(content, "Ask Gemini to review this plan and point out anything missing."), "first request example names the connected provider")
+    check(updatedButtons.contains { $0.action == #selector(copyWorkFirstPrompt) && $0.title == telaText("Copy example") },
+      "first request section provides Copy example without auto-send")
+    if let toggle = updatedButtons.first(where: { $0.action == #selector(toggleWorkAdvanced) }) {
+      toggleWorkAdvanced()
+      check(showWorkAdvanced && containsText(content, telaText("Tasks at the same time"))
+        && containsText(content, telaText("Profiles and inspection")),
+        "expanding Advanced reveals concurrency and profile inspection")
+      check(buttons(content).contains { $0.action == #selector(openWebInspection(_:)) }
+        && buttons(content).contains { $0.action == #selector(refreshPage) },
+        "expanding Advanced reveals Inspect and Refresh controls")
+      _ = toggle
+    } else {
+      check(false, "Work page exposes Advanced disclosure toggle")
+    }
+    check(!w.isVisible && !NSApp.isActive, "Work onboarding check keeps panel hidden")
+    return passed
+  }
 }
 
 @main struct WorkRefreshFocusProbe {
@@ -291,6 +388,7 @@ extension TelaControlCenterController {
     let remoteComposition = await TelaControlCenterController(homeDirectory: home).verifyRefreshComposition(onRemote: true)
     let remote = TelaControlCenterController(homeDirectory: home).verifyFourTabRemotePresentation()
     let localMcp = TelaControlCenterController(homeDirectory: home).verifyLocalMcpPermissionSetup()
-    exit(focus && composition && unmark && remoteComposition && remote && localMcp ? 0 : 1)
+    let workOnboarding = TelaControlCenterController(homeDirectory: home).verifyWorkOnboardingControls()
+    exit(focus && composition && unmark && remoteComposition && remote && localMcp && workOnboarding ? 0 : 1)
   }
 }

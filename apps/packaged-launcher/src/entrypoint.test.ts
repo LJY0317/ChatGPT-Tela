@@ -112,7 +112,8 @@ test("one compiled runtime dispatches isolated daemons, CLI and a real owned com
     expect(help.out).toContain("tela web ask");
     const webHelp = await run(["web", "--help"]);
     expect(webHelp.code).toBe(0);
-    expect(webHelp.out).toContain("Gemini in task mode");
+    expect(webHelp.out).toContain("Fresh installs start with all Web providers disabled");
+    expect(webHelp.out).toContain("Gemini task");
     if (process.platform !== "win32") {
       // Exercise the compiled launcher with a stand-in Electron executable.
       // The real entrypoints are bundled and relocated by the package builder.
@@ -133,6 +134,20 @@ test("one compiled runtime dispatches isolated daemons, CLI and a real owned com
       mkdirSync(webHome);
       const env = { HOME: webHome, USERPROFILE: webHome, XDG_STATE_HOME: join(webHome, "state"), XDG_CONFIG_HOME: join(webHome, "config") };
       try {
+        const freshConfig = await run(["web", "config"], env);
+        expect(freshConfig.code).toBe(0);
+        expect(JSON.parse(freshConfig.out)).toMatchObject({ approvalAutomation: "full_access", enabledProviders: [] });
+        const disabledAsk = await run(["web", "ask", "--provider", "gemini", "--connector", "Tela Remote"], env, "  exact prompt\nsecond line\n");
+        expect(disabledAsk.code).toBe(1);
+        expect(disabledAsk.err).toBe("");
+        expect(JSON.parse(disabledAsk.out)).toMatchObject({ error: "invalid_request", message: expect.stringContaining("gemini is disabled"), submissionState: "not_submitted" });
+        expect(disabledAsk.out).not.toContain("exact prompt");
+        const flags = ["--provider", "gemini", "--slot", "2"];
+        const setupResult = await run(["web", "connect", ...flags], env);
+        expect(setupResult).toEqual({ code: 7, out: [realpathSync(join(root, setup)), ...flags, ""].join("\n"), err: "" });
+        const webConfigRoot = resolveProductPaths({ home: webHome, environment: env }).configRoot;
+        mkdirSync(webConfigRoot, { recursive: true });
+        writeFileSync(join(webConfigRoot, "web-delegation.json"), JSON.stringify({ providers: { gemini: { enabled: true } } }));
         const models = ["models", "--provider", "gemini", "--slot", "2"];
         const modelResult = await run(["web", ...models], env);
         expect(modelResult.code).toBe(1);
@@ -145,9 +160,6 @@ test("one compiled runtime dispatches isolated daemons, CLI and a real owned com
         expect(JSON.parse(askResult.out)).toMatchObject({ error: "broker_unavailable",
           message: expect.stringContaining("installed ownership manifest"), submissionState: "not_submitted", nextAction: "retry_request" });
         expect(askResult.out).not.toContain("exact prompt");
-        const flags = ["--provider", "gemini", "--slot", "2"];
-        const setupResult = await run(["web", "profile", "setup", ...flags], env);
-        expect(setupResult).toEqual({ code: 7, out: [realpathSync(join(root, setup)), ...flags, ""].join("\n"), err: "" });
         const transcripts = await run(["web", "transcripts"], env);
         expect(transcripts.code).toBe(0);
         expect(JSON.parse(transcripts.out)).toEqual({ transcripts: [] });

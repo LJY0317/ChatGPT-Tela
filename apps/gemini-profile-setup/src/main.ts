@@ -1,6 +1,9 @@
+import { join } from "node:path";
 import { app, BrowserWindow, dialog, Menu } from "electron";
 import { configureProductBrowserStorage } from "@tela/electron-host";
 import { ProfileBrowserInUseError } from "@tela/core";
+import { resolveProductPaths } from "@tela/product-lifecycle";
+import { setWebProviderEnabled } from "@tela/web-delegation-core";
 import { GeminiWebProfileManager } from "@tela/provider-gemini-web";
 import { ensureAiStudioUserDataDirectory, inspectAiStudioLogin, resolveAiStudioWebProfile } from "@tela/provider-ai-studio-web";
 import { ensureClaudeUserDataDirectory, inspectClaudeLogin, resolveClaudeWebProfile } from "@tela/provider-claude-web";
@@ -22,9 +25,9 @@ async function main(): Promise<void> {
   else ensureAiStudioUserDataDirectory(profile);
   const name = gemini ? "Gemini" : claude ? "Claude" : "AI Studio";
   const next = gemini
-    ? "Sign in, check Tela Remote in both Chat and Task, then choose Finish setup from the app menu."
-    : claude ? "Sign in to Claude, configure Tela Remote if needed, then choose Finish setup from the app menu."
-      : "Sign in to Google in the AI Studio Playground, then choose Finish setup from the app menu.";
+    ? "Sign in to Google for Gemini chat delegation. Connect Tela Remote MCP in Gemini only if delegating file or command tools (Tela Local MCP is for standalone local hosts, not Gemini web). Then choose Finish setup from the app menu."
+    : claude ? "Sign in to Claude for chat delegation (connect Tela Remote MCP only if delegating file or command tools), then choose Finish setup from the app menu."
+      : "Sign in to Google in the AI Studio Playground for text delegation, then choose Finish setup from the app menu.";
   try { configureProductBrowserStorage(app, profile.userDataDir); }
   catch (error) {
     if (!(error instanceof ProfileBrowserInUseError)) throw error;
@@ -47,13 +50,16 @@ async function main(): Promise<void> {
       : new URL(window.webContents.getURL()).origin === new URL(profile.entrypoint).origin
         ? claude ? inspectClaudeLogin(window.webContents.session) : inspectAiStudioLogin(window.webContents.session)
         : "signed_out",
-    saveSetup: () => { if (gemini) profiles.saveSetup(gemini, { loginStatus: "signed_in", connectorConfirmed: true }); },
+    saveSetup: async () => {
+      if (gemini) profiles.saveSetup(gemini, { loginStatus: "signed_in" });
+      await setWebProviderEnabled(join(resolveProductPaths().configRoot, "web-delegation.json"), options.provider, true);
+    },
     close: async () => { if (!window.isDestroyed()) window.destroy(); },
     exit: code => {
       exiting = true;
       process.stdout.write(`${JSON.stringify({ stage: options.provider + "-profile-setup-complete", provider: options.provider,
         slot: profile.slot, profileId: profile.profileId, readiness: code === 0 ? "verified" : "cancelled",
-        ...(code === 0 && gemini ? { connectorStatus: "user_confirmed", statePath: gemini.statePath } : {}) })}\n`);
+        ...(code === 0 && gemini ? { statePath: gemini.statePath } : {}) })}\n`);
       if (code === 0) app.quit();
       else app.exit(code);
     },

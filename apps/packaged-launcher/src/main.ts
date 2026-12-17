@@ -7,7 +7,6 @@ import { readProductConfig } from "@tela/product-config";
 import { resolveProductPaths, PackagedServiceShutdownNotStartedError, readPackagedProductManifest, packagedProductManifestPath } from "@tela/product-lifecycle";
 import { existsSync } from "node:fs";
 import { readServiceRuntimeDescriptor } from "@tela/service-protocol";
-import { runWorkBootstrapCommand } from "./work-bootstrap";
 import { runWorkMaintenanceCommand } from "./work-maintenance";
 import { LocalServiceClient, ServiceShutdownNotStartedError } from "@tela/service-protocol/client";
 import { PRODUCT_BRAND, writeDiagnosticIncident, type StructuralDiagnosticEvent } from "@tela/core";
@@ -30,7 +29,6 @@ const USAGE = `${PRODUCT_BRAND.name} packaged runtime
 Usage:
   tela configure --file <product-config.json>
   tela configure --stdin [--if-missing]
-  tela setup [--slot <profile>]
   tela ingress status --public [--public-dns-url <DNS-JSON-URL>]
   tela remote-mcp <status|disable>
   tela remote-mcp enable [--allow-unauthenticated-development]
@@ -184,7 +182,7 @@ async function main(): Promise<void> {
     process.stdout.write(`${JSON.stringify({ ...result, ref }, null, 2)}\n`);
     return;
   }
-  if (await runSharedPackagedCommand(args, "full", { bootstrap: runWorkBootstrapCommand, maintenance: runWorkMaintenanceCommand,
+  if (await runSharedPackagedCommand(args, "full", { maintenance: runWorkMaintenanceCommand,
     web: webArgs => runPackagedWebCommand(webArgs, launcherRoot) })) return;
   if (args[0] === "maintenance-open") {
     process.stdout.write(`${JSON.stringify(await openMaintenanceWindow(payloadRootForLauncherExecutable(), process.execPath, args.slice(1)))}\n`);

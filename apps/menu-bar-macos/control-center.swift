@@ -320,7 +320,12 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
   var updater: (any TelaUpdateController)?
   private var ingressStatus: ControlCenterIngressStatus?
   private var webCapacity: TelaWebCapacity?
+  private var webConfig: TelaWebConfig?
+  private var changingWebConfig = false
   private var webProfileMessage: String?
+  private var showWorkAdvanced = false
+  private var lastConnectedProvider: String?
+  private var workExampleCopiedMessage: String?
   private var refreshingPage: ControlCenterPage?
   private var refreshing: Bool { refreshingPage != nil }
   private var refreshPageReadsSkipped = false
@@ -369,7 +374,7 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
   private var chatFolderMessage = ""
   private var changingChatFolders = false
   private var launchingMaintenance = false
-  private var operationInProgress: Bool { remoteChanging || localCommandBusy || changingDiagnosticCapture || changingServices || changingChatFolders || savingConfiguration || settingUp || preparingLocalPlugin || launchingMaintenance }
+  private var operationInProgress: Bool { remoteChanging || localCommandBusy || changingDiagnosticCapture || changingServices || changingChatFolders || savingConfiguration || settingUp || preparingLocalPlugin || launchingMaintenance || changingWebConfig }
   private var preferenceError = false
   private var languageMessage: String?
 
@@ -769,18 +774,6 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
     }
   }
 
-  @objc private func openGeminiSetup(_ sender: NSButton) { setUpGeminiProfile(slot: sender.tag) }
-
-  private func addGeminiProfiles() {
-    guard !chatOnlyEdition else { return }
-    let section = listSection("Gemini Web")
-    for profile in geminiProfiles {
-      let setup = actionButton("Set up Gemini Profile", action: #selector(openGeminiSetup(_:)))
-      setup.tag = profile.slot
-      setup.isEnabled = canSetUpGeminiProfile(profile.slot)
-      row(profile.title, subtitle: geminiProfileSummary(profile), control: setup, in: section)
-    }
-  }
 #endif
   private var remoteStateLabel: String {
     if remoteChanging && remoteSnapshot == nil { return "Checking status…" }
@@ -1235,54 +1228,105 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
         divider(in: connections)
       }
       if chatOnlyEdition {
-        addStatus("Work / Codex", value: "Not included", to: connections)
+        addStatus("Delegate to another AI", value: "Not included", to: connections)
       } else {
-        row("Work / Codex", subtitle: "Independent Web profiles",
+        row("Delegate to another AI", subtitle: "AI connections",
           control: actionButton("Open Work", action: #selector(openWork)), in: connections)
       }
       if bootstrapState == "configured", let warning = ingressStatus?.warning {
         divider(in: connections)
         addStatus("External ChatGPT connector", value: "Unavailable", subtitle: warning, to: connections)
       }
-#if !TELA_CHAT_GUI
-      addGeminiProfiles()
-#endif
       stack.addArrangedSubview(actionButton("Refresh status", action: #selector(refreshPage)))
     case .remote:
       renderRemotePage()
     case .work:
-      if installedServiceControlsAvailable() && bootstrapState != "configured" {
-        renderFirstUse()
-      } else {
-        pageHeader("")
-      }
+      pageHeader("Sign in to an AI account to start delegating chat.", title: "Delegate to another AI")
       addTelaControl()
-      if remoteSnapshot?.desiredAdmission == "blocked" {
-        append(secondary("Remote access is blocked; Web tool requests may be unavailable."), to: stack)
-      }
-      append(secondary("Use tela web ask to delegate work."), to: stack)
-      append(secondary("Sign in or inspect a profile when no delegation is active."), to: stack)
       if let webProfileMessage { append(secondary(webProfileMessage), to: stack) }
-      for (provider, name) in [("chatgpt", "ChatGPT"), ("gemini", "Gemini"), ("ai-studio", "AI Studio"), ("claude", "Claude")] {
-        let section = card(name)
-        let observed = webCapacity?.profiles.filter { $0.providerId == provider } ?? []
-        let slots = Set(observed.map(\.profileSlot)).union([1]).sorted()
-        for slot in slots {
-          let actions = NSStackView()
-          actions.orientation = .horizontal
-          actions.spacing = 8
-          for (title, action) in [("Sign in…", #selector(openLoginSetup(_:))), ("Inspect…", #selector(openWebInspection(_:)))] {
-            let button = actionButton(title, action: action)
-            button.tag = slot
-            button.identifier = NSUserInterfaceItemIdentifier(provider)
-            button.isEnabled = installedServiceControlsAvailable() && !operationInProgress
-            actions.addArrangedSubview(button)
-          }
-          let status = observed.first(where: { $0.profileSlot == slot })?.status ?? "Not checked"
-          row(String(format: telaText("Profile %d"), slot), subtitle: status, control: actions, in: section)
+      let connections = listSection("AI connections")
+      for (provider, name) in TelaWorkFirstPromptPresentation.providerNames {
+        let presentation = TelaWebProviderPresentation(enabled: webConfig?.isEnabled(provider))
+        let actions = NSStackView()
+        actions.orientation = .horizontal
+        actions.spacing = 8
+        let connectButton = actionButton(presentation.primaryActionTitle, action: #selector(openLoginSetup(_:)))
+        connectButton.tag = 1
+        connectButton.identifier = NSUserInterfaceItemIdentifier(provider)
+        connectButton.isEnabled = installedServiceControlsAvailable() && !operationInProgress
+        actions.addArrangedSubview(connectButton)
+        if presentation.canDisable {
+          let disableButton = actionButton("Turn off…", action: #selector(disableWebProvider(_:)))
+          disableButton.identifier = NSUserInterfaceItemIdentifier(provider)
+          disableButton.isEnabled = installedServiceControlsAvailable() && !operationInProgress
+          actions.addArrangedSubview(disableButton)
         }
+        row(name, subtitle: presentation.statusLabel, control: actions, in: connections)
       }
-      stack.addArrangedSubview(actionButton("Refresh status", action: #selector(refreshPage)))
+      if let firstPrompt = TelaWorkFirstPromptPresentation(
+        enabledProviders: webConfig?.enabledProviders ?? [],
+        preferredProvider: lastConnectedProvider
+      ) {
+        let starter = listSection("Try your first request")
+        append(secondary("Paste this in your chat or coding app to test delegation:"), to: starter)
+        let copyButton = actionButton("Copy example", action: #selector(copyWorkFirstPrompt))
+        row(firstPrompt.providerName, control: copyButton, in: starter)
+        let sample = label(firstPrompt.prompt)
+        sample.isSelectable = true
+        append(sample, to: starter)
+        if let workExampleCopiedMessage { append(secondary(workExampleCopiedMessage), to: starter) }
+      }
+      let tools = listSection("File and command tools")
+      append(secondary("Optional: sign-in alone works for chat. Connect Tela Remote MCP in Gemini web only if you also want file or command tools (Tela Local MCP is only for local apps, not Gemini web)."), to: tools)
+      if remoteSnapshot?.desiredAdmission == "blocked" {
+        append(secondary("Remote access is off; file and command tools are currently unavailable."), to: tools)
+      }
+      let approvalToggle = NSSwitch()
+      approvalToggle.state = webConfig?.autoApproveToolRequests == true ? .on : .off
+      approvalToggle.target = self
+      approvalToggle.action = #selector(toggleWebApprovalAutomation(_:))
+      approvalToggle.isEnabled = installedServiceControlsAvailable() && !operationInProgress && webConfig != nil
+      row("Auto-approve tool requests",
+          subtitle: "Automatically approves recognized tool requests in ChatGPT and Gemini Web.",
+          control: approvalToggle, in: tools)
+      stack.addArrangedSubview(actionButton(showWorkAdvanced ? "Hide advanced options" : "Show advanced options",
+                                            action: #selector(toggleWorkAdvanced)))
+      if showWorkAdvanced {
+        let concurrency = listSection("Tasks at the same time")
+        for (provider, name) in TelaWorkFirstPromptPresentation.providerNames {
+          let limit = webConfig?.providers[provider]?.concurrency ?? 2
+          let observed = webCapacity?.profiles.filter { $0.providerId == provider } ?? []
+          let activeSummary = observed.isEmpty
+            ? telaText("Not checked")
+            : observed.map { String(format: telaText("Profile %d: %@"), $0.profileSlot, telaText($0.status)) }.joined(separator: " · ")
+          addStatus(name, value: String(format: telaText("Up to %d"), limit), subtitle: activeSummary, to: concurrency)
+        }
+        let profilesSection = listSection("Profiles and inspection")
+        append(secondary("Sign in to a specific profile slot or inspect an open profile when no delegation is active."), to: profilesSection)
+        for (provider, name) in TelaWorkFirstPromptPresentation.providerNames {
+          let presentation = TelaWebProviderPresentation(enabled: webConfig?.isEnabled(provider))
+          let observed = webCapacity?.profiles.filter { $0.providerId == provider } ?? []
+          let slots = Set(observed.map(\.profileSlot)).union([1]).sorted()
+          for slot in slots {
+            let actions = NSStackView()
+            actions.orientation = .horizontal
+            actions.spacing = 8
+            for (title, action) in [(presentation.primaryActionTitle, #selector(openLoginSetup(_:))), ("Inspect…", #selector(openWebInspection(_:)))] {
+              let button = actionButton(title, action: action)
+              button.tag = slot
+              button.identifier = NSUserInterfaceItemIdentifier(provider)
+              button.isEnabled = installedServiceControlsAvailable() && !operationInProgress
+              actions.addArrangedSubview(button)
+            }
+            let status = observed.first(where: { $0.profileSlot == slot })?.status ?? "Not checked"
+            row("\(name) · " + String(format: telaText("Profile %d"), slot), subtitle: status, control: actions, in: profilesSection)
+          }
+        }
+        if installedServiceControlsAvailable() && bootstrapState != "configured" {
+          renderFirstUse()
+        }
+        stack.addArrangedSubview(actionButton("Refresh status", action: #selector(refreshPage)))
+      }
     case .settings:
       pageHeader("")
       let language = listSection("Appearance")
@@ -1666,7 +1710,6 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
 
   private func renderFirstUse() {
     guard let stack = detailStack else { return }
-    pageHeader("", title: "Set up Web models")
     if bootstrapState == "checking" {
       append(secondary("Checking your installation…"), to: stack)
       return
@@ -1778,10 +1821,9 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
 
   @objc private func openLoginSetup(_ sender: NSButton) {
     guard let provider = sender.identifier?.rawValue else { return }
-    let slot = String(sender.tag)
-    let arguments = provider == "chatgpt" ? ["setup", "--slot", slot]
-      : ["web", "profile", "setup", "--provider", provider, "--slot", slot]
-    openWebProfile(arguments)
+    var arguments = ["web", "connect", "--provider", provider]
+    if sender.tag > 1 { arguments += ["--slot", String(sender.tag)] }
+    openWebProfile(arguments, isSetup: true, connectedProvider: provider)
   }
 
   @objc private func openWebInspection(_ sender: NSButton) {
@@ -1789,18 +1831,41 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
     openWebProfile(["web", "inspect", "--provider", provider, "--slot", String(sender.tag)])
   }
 
-  private func openWebProfile(_ arguments: [String]) {
+  @objc private func toggleWorkAdvanced() {
+    showWorkAdvanced.toggle()
+    renderCurrentPage()
+  }
+
+  @objc private func copyWorkFirstPrompt() {
+    guard let firstPrompt = TelaWorkFirstPromptPresentation(
+      enabledProviders: webConfig?.enabledProviders ?? [],
+      preferredProvider: lastConnectedProvider
+    ) else { return }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(firstPrompt.prompt, forType: .string)
+    workExampleCopiedMessage = "Example prompt copied."
+    renderCurrentPage()
+  }
+
+  private func openWebProfile(_ arguments: [String], isSetup: Bool = false, connectedProvider: String? = nil) {
     guard !operationInProgress, let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
     settingUp = true
     webProfileMessage = nil
+    workExampleCopiedMessage = nil
     renderCurrentPage()
     Task {
       let result = await Task.detached { Self.runLauncher(launcher, arguments: arguments) }.value
       settingUp = false
       if result.0 != 0 {
-        webProfileMessage = "Couldn’t open the profile. Finish active work and try again."
+        webProfileMessage = isSetup
+          ? "Sign-in wasn’t completed. Finish active work and try again."
+          : "Couldn’t open the profile. Finish active work and try again."
       }
       await refreshCurrentPage()
+      if isSetup && result.0 == 0, let connectedProvider, webConfig?.isEnabled(connectedProvider) == true {
+        lastConnectedProvider = connectedProvider
+        renderCurrentPage()
+      }
     }
   }
 
@@ -1808,6 +1873,64 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
     guard let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
     let result = await Task.detached { Self.runLauncher(launcher, arguments: ["web", "capacity"], capture: true) }.value
     webCapacity = result.0 == 0 ? try? JSONDecoder().decode(TelaWebCapacity.self, from: result.1) : nil
+  }
+
+  private static func decodeWebConfig(_ result: (Int32, Data)) -> TelaWebConfig? {
+    guard result.0 == 0, let decoded = try? JSONDecoder().decode(TelaWebConfig.self, from: result.1),
+          decoded.valid else { return nil }
+    return decoded
+  }
+
+  private func loadWebConfig() async {
+    guard let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
+    let result = await Task.detached { Self.runLauncher(launcher, arguments: ["web", "config"], capture: true) }.value
+    webConfig = Self.decodeWebConfig(result)
+  }
+
+  @objc private func toggleWebApprovalAutomation(_ sender: NSSwitch) {
+    guard !operationInProgress, installedServiceControlsAvailable(), webConfig != nil,
+          let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else {
+      renderCurrentPage(); return
+    }
+    let target = sender.state == .on ? "full_access" : "off"
+    changingWebConfig = true
+    webProfileMessage = nil
+    renderCurrentPage()
+    Task {
+      let result = await Task.detached { Self.runLauncher(launcher, arguments: ["web", "approval", "--set", target], capture: true) }.value
+      changingWebConfig = false
+      if result.0 != 0 {
+        webProfileMessage = "Couldn’t update tool approval automation."
+      }
+      await loadWebConfig()
+      renderCurrentPage()
+    }
+  }
+
+  @objc private func disableWebProvider(_ sender: NSButton) {
+    guard !operationInProgress, installedServiceControlsAvailable(),
+          let provider = sender.identifier?.rawValue,
+          let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
+    let displayNames = ["chatgpt": "ChatGPT", "gemini": "Gemini", "ai-studio": "AI Studio", "claude": "Claude"]
+    let name = displayNames[provider] ?? provider
+    let alert = NSAlert()
+    alert.messageText = String(format: telaText("Turn off %@?"), name)
+    alert.informativeText = String(format: telaText("Tela will stop delegating to %@. Saved sign-in and transcripts are kept. Connect again later to turn it back on."), name)
+    alert.addButton(withTitle: telaText("Turn off"))
+    alert.addButton(withTitle: telaText("Cancel"))
+    guard alert.runModal() == .alertFirstButtonReturn else { return }
+    changingWebConfig = true
+    webProfileMessage = nil
+    renderCurrentPage()
+    Task {
+      let result = await Task.detached { Self.runLauncher(launcher, arguments: ["web", "disable", "--provider", provider], capture: true) }.value
+      changingWebConfig = false
+      if result.0 != 0 {
+        webProfileMessage = "Couldn’t turn off the provider."
+      }
+      await loadWebConfig()
+      renderCurrentPage()
+    }
   }
 
   // The installed login item owns startup; service registrations remain on demand.
@@ -1990,7 +2113,10 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
     async let ingress = loadRefreshIngressStatus(for: page)
     serviceStates = ["gateway": await gateway, "chat": await chat]
     ingressStatus = await ingress
-    if page == .work && !chatOnlyEdition && isRefreshPageSelected(page) { await loadWebCapacity() }
+    if page == .work && !chatOnlyEdition && isRefreshPageSelected(page) {
+      await loadWebConfig()
+      await loadWebCapacity()
+    }
     if (try? TelaPreferencesStore.read(at: preferencesURL)) != nil {
       telaReloadUILanguage(at: preferencesURL)
       preferenceError = false

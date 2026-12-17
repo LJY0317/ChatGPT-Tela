@@ -5,17 +5,20 @@ import { expect, spyOn, test } from "bun:test";
 import { runSharedPackagedCommand } from "./shared-cli";
 import { runUninstallCli } from "../../cli/src/uninstall-command";
 import { runWebCli } from "../../cli/src/web-command";
-import { DEFAULT_WEB_DELEGATION_CONFIG, FileTranscriptArchive } from "@tela/web-delegation-core";
+import { FileTranscriptArchive, parseWebDelegationConfig } from "@tela/web-delegation-core";
 
 test("only the full edition dispatches the optional Web handler", async () => {
   const calls: (readonly string[])[] = [];
   const web = async (args: readonly string[]) => { calls.push(args); };
   const commands = [["--help"], ["tasks", "--slot", "2"], ["steer", "--session", "id"], ["cancel", "--session", "id"],
+    ["config"], ["disable", "--provider", "gemini"], ["approval", "--set", "off"],
     ["ask", "--provider", "gemini", "--session", "id", "--follow-up"],
-    ["profile", "setup", "--provider", "ai-studio", "--slot", "2"],
+    ["connect", "--provider", "chatgpt"],
+    ["connect", "--provider", "gemini"],
+    ["connect", "--provider", "ai-studio", "--slot", "2"],
     ["models", "--provider", "ai-studio", "--slot", "2"],
     ["ask", "--provider", "ai-studio", "--model", "gemini-pro"],
-    ["transcripts", "--provider", "ai-studio"], ["profile", "setup", "--provider", "claude", "--slot", "2"],
+    ["transcripts", "--provider", "ai-studio"], ["connect", "--provider", "claude", "--slot", "2"],
     ["models", "--provider", "claude", "--slot", "2"], ["ask", "--provider", "claude", "--connector", "Tela Remote"],
     ["transcripts", "--provider", "claude"], ["transcripts", "--full"]];
   for (const args of commands) {
@@ -33,7 +36,10 @@ test("packaged Web controls forward parsed requests to the broker while help sta
   const launched: unknown[] = [];
   const output: string[] = [];
   const log = spyOn(console, "log").mockImplementation(value => { output.push(String(value)); });
-  const web = (args: readonly string[]) => runWebCli(args, { archive, config: DEFAULT_WEB_DELEGATION_CONFIG, readPrompt: async () => "exact prompt", broker: async (_scope, message) => { launched.push(message); return { ok: true }; } });
+  const enabledAll = parseWebDelegationConfig({ providers: {
+    chatgpt: { enabled: true }, gemini: { enabled: true }, "ai-studio": { enabled: true }, claude: { enabled: true },
+  } });
+  const web = (args: readonly string[]) => runWebCli(args, { archive, config: enabledAll, readPrompt: async () => "exact prompt", broker: async (_scope, message) => { launched.push(message); return { ok: true }; } });
   try {
     expect(await runSharedPackagedCommand(["web", "--help"], "full", { web })).toBe(true);
     expect(output.join("\n")).toContain("web tasks [--slot N]");

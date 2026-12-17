@@ -26,7 +26,7 @@ export function parseGeminiProfileSetupArguments(args: readonly string[]): Gemin
 
 export function createGeminiSetupCompletion(input: {
   readonly inspectLogin: () => Promise<GeminiLoginStatus>;
-  readonly saveSetup: () => void;
+  readonly saveSetup: () => void | Promise<void>;
   readonly close: () => Promise<void>;
   readonly exit: (code: number) => void;
   readonly needsLogin: (status: GeminiLoginStatus) => Promise<void>;
@@ -44,7 +44,7 @@ export function createGeminiSetupCompletion(input: {
           await input.needsLogin(loginStatus);
           return;
         }
-        input.saveSetup();
+        await input.saveSetup();
       }
       await input.close();
       closed = true;

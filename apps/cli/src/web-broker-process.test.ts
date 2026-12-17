@@ -151,7 +151,7 @@ test("real Electron broker binds staggered asks to distinct composers, mutation 
         });
         const gate = new ProfileInputGate();
         const service = await serveProfileBroker({
-          scope, config: () => parseWebDelegationConfig({}), archive: new FileTranscriptArchive({ directory: ${JSON.stringify(join(root,"archive"))} }),
+          scope, config: () => parseWebDelegationConfig({ providers: { claude: { enabled: true } } }), archive: new FileTranscriptArchive({ directory: ${JSON.stringify(join(root,"archive"))} }),
           idleMilliseconds: 1500,
           inspect: () => {
             const inspection = openWebInspectionWindow({ BrowserWindow,
@@ -249,7 +249,7 @@ test("real Electron broker binds staggered asks to distinct composers, mutation 
     await Promise.race([accepted, early, new Promise<never>((_, reject) => setTimeout(() => reject(Error("hidden fixture did not accept both sends")), 12000))]);
     ownerPid = pid();
     expect(ownerPid).toBeGreaterThan(0);
-    expect((await webCapacity(parseWebDelegationConfig({}), "claude"))[0]).toMatchObject({ active: 2, limit: 2, brokerState: "running" });
+    expect((await webCapacity(parseWebDelegationConfig({ providers: { claude: { enabled: true } } }), "claude"))[0]).toMatchObject({ active: 2, limit: 2, brokerState: "running" });
     expect(await invokeProfileBroker(scope, { kind: "inspect", request: { ...scope, close: true } }, start)).toMatchObject({ error: "delegation_active", active: 2 });
     if (process.platform !== "win32") process.kill(ownerPid!, "SIGTERM");
     held.get("first")!.end("answer-first");

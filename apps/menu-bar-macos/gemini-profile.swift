@@ -18,12 +18,16 @@ struct TelaGeminiProfile: Equatable {
   var summary: String {
     switch status {
     case .unchecked: return telaText("Not checked")
-    case .unverified: return telaText("Login and connector setup not verified")
-    case .verified: return telaText("Saved setup: login verified, connector confirmed")
+    case .unverified: return telaText("Login not verified")
+    case .verified: return telaText("Saved setup: login verified")
     case .unavailable: return telaText("Status unavailable")
     }
   }
-  var setupArguments: [String] { ["web", "profile", "setup", "--provider", "gemini", "--slot", String(slot)] }
+  var setupArguments: [String] {
+    slot == 1
+      ? ["web", "connect", "--provider", "gemini"]
+      : ["web", "connect", "--provider", "gemini", "--slot", String(slot)]
+  }
 }
 
 enum TelaGeminiProfileStore {
@@ -32,7 +36,7 @@ enum TelaGeminiProfileStore {
     let slot: Int
     let profileId: String
     let loginStatus: String
-    let connectorStatus: String
+    let connectorStatus: String?
     let verifiedAt: String
   }
 
@@ -73,8 +77,9 @@ enum TelaGeminiProfileStore {
           return .init(slot: slot, status: .unavailable)
         }
         let record = try JSONDecoder().decode(Record.self, from: Data(contentsOf: url))
+        let connectorValid = record.connectorStatus == nil || record.connectorStatus == "user_confirmed"
         let verified = record.version == 1 && record.slot == slot && record.profileId == "Profile\(slot)-Gemini-Tela"
-          && record.loginStatus == "signed_in" && record.connectorStatus == "user_confirmed" && !record.verifiedAt.isEmpty
+          && record.loginStatus == "signed_in" && connectorValid && !record.verifiedAt.isEmpty
         return .init(slot: slot, status: verified ? .verified : .unavailable)
       } catch {
         return .init(slot: slot, status: .unavailable)

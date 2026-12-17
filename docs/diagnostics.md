@@ -309,6 +309,16 @@ The authoritative age, eligibility, replacement and verification rules
 are in [conversation lifecycle](multi-provider-web-delegation.md#conversation-lifecycle).
 Local archive compaction is not provider conversation deletion.
 
+### Conversation title prefixing
+
+New ChatGPT and Gemini conversations record structural prefix diagnostics correlated by request and one-way conversation fingerprints without logging titles, prompts, URLs, conversation IDs, or accounts:
+
+- `web_history_rename_skipped` records why prefixing was not attempted or stopped (such as temporary chat, reused conversation, missing receipt/lease/fence, or already prefixed).
+- `web_history_title_observed` records one summary after title observation/settlement (`settle_outcome`, `provisional_kind`, `prefix_state`, title lengths, wait count, duration) without per-poll entries.
+- `web_history_mutation_unproven` records the normalized `phase` (`title`, `reveal`, `trigger`, `menu`, `editor`, `readback`), lowercase `reason_class` (such as `timeout`, `aborted`, `pointer_target_changed`, `title_limit`, `ownership_unproven`), and stage-specific structural evidence (including `trigger_state` with row/link/trigger/menu/dialog counts and clickability classification on trigger failures).
+- `web_history_mutation_verified` marks rename completion as `verification_scope: "immediate_dom_readback"`, proving immediate same-DOM sidebar readback on the active lease rather than server-side persistence or later display on another device.
+- `web_history_prefix_observed` records sidebar prefix presence (`present`, `absent`, `unobserved`) only once after verified natural reopen for a follow-up (`follow_up_reopen`) or cleanup (`cleanup_reopen`) by reusing the same read-only history-row title probe (never on hot-path turn snapshots, and never failing open/ask); without extra navigation or background observers.
+
 ## Maintenance and update
 
 Packaged `application-update` workers write payload-free phase events to

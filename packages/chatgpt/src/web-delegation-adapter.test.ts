@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BROWSER_MAIN_FRAME_HTTP_STATUS, BROWSER_PAGE_AUTOMATION, ControlledBrowserHost } from "@tela/browser-host";
-import { conversationBodyFingerprint, conversationPolicy, unresolvedDelegationTurn, DelegationProviderFailureError, FileTranscriptArchive, WebDelegationManager, WebDelegationOrchestrator, type DelegationTurn } from "@tela/web-delegation-core";
+import { conversationBodyFingerprint, conversationPolicy, parseWebDelegationConfig, unresolvedDelegationTurn, DelegationProviderFailureError, FileTranscriptArchive, WebDelegationManager, WebDelegationOrchestrator, type DelegationTurn } from "@tela/web-delegation-core";
 import type { ChatGptTurnObservation } from "./surface";
 import {
   CHATGPT_SURFACE_DRIVER, ChatGptExistingDraftError, ChatGptSemanticProvider, ChatGptWebDelegationAdapter, chatGptWebFamilyKey, chatGptWebModelId,
@@ -187,6 +187,7 @@ test("archived remounted history recovers only the last proven terminal turn and
     let submitted!: () => void;
     const sent = new Promise<void>(resolve => { submitted = resolve; });
     const orchestrator = new WebDelegationOrchestrator({ manager, archive, profileSlot: 2,
+      config: parseWebDelegationConfig({ providers: { chatgpt: { enabled: true } } }),
       pollIntervalMs: 1, onSubmittedTurn: () => submitted() });
     try {
       const next = orchestrator.ask({ sessionId: session.id, prompt: "Explicit next instruction", signal: AbortSignal.timeout(2000) });
@@ -889,6 +890,7 @@ test("live message delivery timeout wakes up immediately, notifies failure with 
     const orchestrator = new WebDelegationOrchestrator({
       manager,
       archive,
+      config: parseWebDelegationConfig({ providers: { chatgpt: { enabled: true } } }),
       profileSlot: 2,
       eventDriven: true,
       onSubmittedTurn: saved => {
@@ -920,6 +922,7 @@ test("live message delivery timeout wakes up immediately, notifies failure with 
     const followUpOrchestrator = new WebDelegationOrchestrator({
       manager,
       archive,
+      config: parseWebDelegationConfig({ providers: { chatgpt: { enabled: true } } }),
       profileSlot: 2,
       eventDriven: true,
     });

@@ -30,7 +30,7 @@ test("the standalone Chat compilation root excludes Work execution modules", () 
       expect(contains(module)).toBe(true);
     for (const module of ["apps/packaged-launcher/src/main.ts", "apps/packaged-launcher/src/entrypoint.ts",
       "apps/packaged-launcher/src/application-update.ts",
-      "apps/packaged-launcher/src/update-work.ts", "apps/packaged-launcher/src/work-bootstrap.ts",
+      "apps/packaged-launcher/src/update-work.ts",
       "apps/packaged-launcher/src/work-maintenance.ts", "apps/cli/src/profile-ownership.ts",
       "packages/default-desktop-target/src/doctor.ts",
       "apps/cli/src/delegation-command.ts", "apps/cli/src/web-command.ts", "apps/cli/src/web-runtime.ts",

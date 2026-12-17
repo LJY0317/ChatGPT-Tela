@@ -63,5 +63,5 @@ export async function inspectClaudeLogin(session: {
 }
 
 export function claudeLoginGuidance(slot: number): string {
-  return "Claude login is required in the Claude profile. Run tela web profile setup --provider claude --slot " + slot;
+  return "Claude login is required in the Claude profile. Run tela web connect --provider claude" + (slot === 1 ? "" : " --slot " + slot);
 }

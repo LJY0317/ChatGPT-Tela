@@ -1,9 +1,12 @@
+import { join } from "node:path";
 import {
   bindChatGptTelaAccount, configureProductBrowserStorage, loadElectronProfileSetupConfig,
   ProfileBrowserInUseError, resolveChatGptTelaBrowserProfile, startElectronProfileSetupRuntime,
 } from "@tela/chatgpt-profile";
 import { app, BrowserWindow, dialog, Menu } from "electron";
 import { PRODUCT_BRAND } from "@tela/core";
+import { resolveProductPaths } from "@tela/product-lifecycle";
+import { setWebProviderEnabled } from "@tela/web-delegation-core";
 import { createSetupCompletion } from "./completion";
 
 async function main(): Promise<void> {
@@ -17,8 +20,12 @@ async function main(): Promise<void> {
       const observed = await surface.probeChatGptProfile(AbortSignal.timeout(30_000));
       bindChatGptTelaAccount(profile, observed.account.accountFingerprint);
     };
+    const activateProvider = async () => {
+      await setWebProviderEnabled(join(resolveProductPaths().configRoot, "web-delegation.json"), "chatgpt", true);
+    };
     if (!config.revealWhenReady) {
       await verify();
+      await activateProvider();
       process.stdout.write(`${JSON.stringify({ stage: "profile-setup", slot: config.slot,
         profileId: config.profileId, readiness: "proven", accountBinding: "verified", setupBrowser: "not-needed" })}\n`);
       await runtime.stop();
@@ -27,7 +34,7 @@ async function main(): Promise<void> {
     }
     // Show login immediately. A human chooses when to prove readiness; no background polling.
     let exiting = false;
-    const completion = createSetupCompletion({ verify, close: () => runtime.stop(),
+    const completion = createSetupCompletion({ verify, onVerified: activateProvider, close: () => runtime.stop(),
       exit: code => {
         exiting = true;
         process.stdout.write(`${JSON.stringify({ stage: "profile-setup-complete", slot: config.slot,
@@ -66,7 +73,7 @@ async function main(): Promise<void> {
     process.once("SIGINT", () => perform(completion.finish));
     process.once("SIGTERM", () => perform(completion.cancel));
     process.stdout.write(`${JSON.stringify({ stage: "profile-setup", slot: config.slot, setupBrowser: "visible",
-      next: `Sign in, create the ${PRODUCT_BRAND.remoteMcp} Plugin, then choose Finish setup or close this window.` })}\n`);
+      next: `Sign in for ChatGPT chat delegation (connect ${PRODUCT_BRAND.remoteMcp} only if delegating file or command tools), then choose Finish setup or close this window.` })}\n`);
   } catch (error) {
     await runtime.stop();
     throw error;

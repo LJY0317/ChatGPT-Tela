@@ -19,12 +19,14 @@ export interface GeminiWebProfile {
   readonly entrypoint: string;
 }
 
+export type GeminiConnectorStatus = "user_confirmed";
+
 export interface GeminiWebProfileState {
   readonly version: 1;
   readonly slot: number;
   readonly profileId: string;
   readonly loginStatus: "signed_in";
-  readonly connectorStatus: "user_confirmed";
+  readonly connectorStatus?: GeminiConnectorStatus;
   readonly verifiedAt: string;
 }
 
@@ -105,8 +107,9 @@ function readState(profile: GeminiWebProfile): GeminiWebProfileState | undefined
   const value: unknown = JSON.parse(readFileSync(profile.statePath, "utf8"));
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Gemini profile state is invalid");
   const record = value as Partial<GeminiWebProfileState>;
+  const connectorValid = record.connectorStatus === undefined || record.connectorStatus === "user_confirmed";
   if (record.version !== 1 || record.slot !== profile.slot || record.profileId !== profile.profileId
-    || record.loginStatus !== "signed_in" || record.connectorStatus !== "user_confirmed"
+    || record.loginStatus !== "signed_in" || !connectorValid
     || typeof record.verifiedAt !== "string" || !record.verifiedAt) {
     throw new Error("Gemini profile state does not match this profile");
   }
@@ -139,15 +142,13 @@ export class GeminiWebProfileManager {
     }
   }
 
-  saveSetup(profile: GeminiWebProfile, input: { readonly loginStatus: GeminiLoginStatus; readonly connectorConfirmed: boolean }): GeminiWebProfileState {
+  saveSetup(profile: GeminiWebProfile, input: { readonly loginStatus: GeminiLoginStatus }): GeminiWebProfileState {
     if (input.loginStatus !== "signed_in") throw new Error("Gemini setup requires a verified Google login");
-    if (!input.connectorConfirmed) throw new Error("Gemini setup requires user confirmation of the Tela Remote connector");
     const record: GeminiWebProfileState = Object.freeze({
       version: 1,
       slot: profile.slot,
       profileId: profile.profileId,
       loginStatus: "signed_in",
-      connectorStatus: "user_confirmed",
       verifiedAt: new Date().toISOString(),
     });
     mkdirSync(dirname(profile.statePath), { recursive: true, mode: 0o700 });

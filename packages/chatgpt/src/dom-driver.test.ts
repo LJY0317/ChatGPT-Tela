@@ -3877,4 +3877,25 @@ describe("current ChatGPT DOM surface driver", () => {
     expect(Array.from(inspected!.preview).length).toBe(80);
   });
 
+  test("observe does not scan sidebar a[href] links on hot-path conversation snapshots", async () => {
+    const convId = "55555555-1111-4111-8111-111111111111";
+    const nav = new FixtureElement({ "data-fixture-tag": "NAV" });
+    const link = new FixtureElement({ "data-fixture-tag": "A", href: "/c/" + convId });
+    link.innerText = link.textContent = "[Tela Agent] Confidential Chat";
+    link.closest = selector => selector?.includes("nav") ? nav : null;
+    const root = new FixtureElement({}, { "a[href]": [link] });
+    let hrefScans = 0;
+    const origQsa = root.querySelectorAll.bind(root);
+    root.querySelectorAll = (selector: string) => {
+      if (selector === "a[href]") hrefScans++;
+      return origQsa(selector);
+    };
+    const page = new RendererFixturePage(root);
+    page.raw.url = "https://chatgpt.com/c/" + convId;
+    const snapshot = await new ChatGptDomSurfaceDriver(page).observe();
+    expect(hrefScans).toBe(0);
+    expect("sidebarHistoryPrefix" in snapshot).toBe(false);
+    expect(JSON.stringify(snapshot)).not.toContain("Confidential");
+  });
+
 });

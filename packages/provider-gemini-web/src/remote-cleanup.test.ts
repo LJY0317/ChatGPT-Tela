@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
-import { observeDiagnosticEvents, type StructuralDiagnosticEvent } from "@tela/core";
+import { diagnosticFingerprint, observeDiagnosticEvents, withDiagnosticContext, type StructuralDiagnosticEvent } from "@tela/core";
 import {
   BROWSER_DOCUMENT_LIFETIME,
   BROWSER_INPUT_OWNERSHIP,
@@ -14,15 +14,16 @@ import {
   type BrowserPageAutomation,
 } from "@tela/browser-host";
 import { FileTranscriptArchive, type ArchivedDelegationTranscript } from "@tela/web-delegation-core";
-import { agentHistoryTitle, mutateChatGptHistory, observeChatGptHistoryTitle, readAuthorPayload, prependFocusedHistoryTitle, settleHistoryAnimations } from "@tela/chatgpt";
+import { agentHistoryTitle, historyConversationFingerprint, mutateChatGptHistory, observeChatGptHistoryTitle, readAuthorPayload, prependFocusedHistoryTitle, settleHistoryAnimations } from "@tela/chatgpt";
 import { withGeminiDom } from "./dom-fixture";
 import { observeGeminiPageSource } from "./chat";
-import { mutateGeminiHistory, observeGeminiHistoryTitle, waitForGeminiHistoryTitle } from "./history-ui";
+import { mutateGeminiHistory, observeGeminiHistoryPrefix, observeGeminiHistoryTitle, waitForGeminiHistoryTitle } from "./history-ui";
 import { GeminiWebChatProvider, geminiConnectorBodyFingerprint, isGeminiTaskGroupProtected, readGeminiAccountEmail, type GeminiTask } from "./index";
 
 const EMAIL = "owner@example.com";
 const ACCOUNT = createHash("sha256").update("gemini-account:" + EMAIL).digest("hex");
 const CONV_ID = "0123456789abcdef";
+const GEMINI_CONV_FP = historyConversationFingerprint("gemini", CONV_ID)!;
 const ENTRYPOINT = "https://gemini.google.com/app";
 const CONV_URL = "https://gemini.google.com/app/" + CONV_ID;
 
@@ -34,6 +35,7 @@ class FakeElement {
   disabled = false;
   readOnly = false;
   value = "";
+  style: { display?: string; visibility?: string; pointerEvents?: string } = {};
   constructor(readonly attributes: Record<string, string> = {}, readonly x = 0) {}
   get id() { return this.attributes.id ?? ""; }
   getAttribute(name: string) { return this.attributes[name] ?? null; }
@@ -64,11 +66,21 @@ class FakeInputElement extends FakeElement { tagName = "INPUT"; select() {} }
 type Locale = "en" | "ko";
 type RenameMode = "dialog" | "inline";
 type ScrollScenario = "growing" | "stalled" | "changed_title" | "duplicate" | "ownership_lost";
+type GeminiTriggerFailureMode =
+  | "trigger_missing"
+  | "trigger_disabled"
+  | "trigger_ambiguous"
+  | "trigger_occluded_in_row"
+  | "trigger_occluded_external"
+  | "menu_open"
+  | "title_changed";
 
 function createFixture(options: { readonly locale?: Locale; readonly renameMode?: RenameMode; readonly scroll?: ScrollScenario;
   readonly mode?: "chat" | "task"; readonly selectedConnector?: string;
   readonly maxLength?: number; readonly clipPrefix?: boolean; readonly changeConfirm?: boolean;
-  readonly editorValueOnOpen?: (title: string) => string } = {}) {
+  readonly editorValueOnOpen?: (title: string) => string;
+  readonly triggerFailure?: GeminiTriggerFailureMode;
+  readonly readbackStalls?: boolean } = {}) {
   const locale = options.locale ?? "en";
   const renameMode = options.renameMode ?? "dialog";
   let route = ENTRYPOINT;
@@ -99,6 +111,8 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
   let opens = 0, hovered = false, confirmEnabled = false;
   const clicks: number[] = [];
   const navigations: string[] = [];
+  let titleProbeCount = 0;
+  let failTitleProbe = false;
   let listTop = 0, listHeight = 2400, targetTop = 1200, scrollWrites = 0;
   const scrollEffects: (string | undefined)[] = [];
   const boundary = new AbortController();
@@ -129,6 +143,15 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
   const page = {
     async evaluate<Argument, Result>(source: string, argument: Argument, _signal?: AbortSignal, effect?: "input" | "click"): Promise<Result> {
       if (source.includes("const { id, stage, action, title, expectedOrigin } = request")) {
+        const req = argument as { stage?: string } | null;
+        if (req?.stage === "title") {
+          titleProbeCount++;
+          if (failTitleProbe) throw new Error("simulated gemini title probe error");
+        }
+        if (req?.stage === "trigger") {
+          if (options.triggerFailure === "title_changed") title = "Changed during trigger";
+          if (options.triggerFailure === "menu_open") phase = "menu";
+        }
         const row = new FakeElement({}, 1);
         const link = named(new FakeElement({ href: "/app/" + CONV_ID }, 2), title);
         link.parentElement = row;
@@ -140,6 +163,8 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
           "aria-controls": "conv-menu",
         }, 10);
         const trigger2 = new FakeElement({ "aria-haspopup": "menu", "aria-expanded": "false" }, 11);
+        const overlay = new FakeElement({ "aria-label": "overlay" }, 99);
+        if (options.triggerFailure === "trigger_disabled") trigger1.disabled = true;
         let viewport: FakeElement | undefined;
         if (options.scroll) {
           viewport = Object.assign(new FakeElement(), { clientHeight: 400, clientTop: 0 });
@@ -168,7 +193,10 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
             element.getBoundingClientRect = () => ({ left: element.x - 1, top: targetTop - listTop, width: 2, height: 2 });
           }
         }
-        const triggers = duplicateTriggers ? [trigger1, trigger2] : [trigger1];
+        const triggers =
+          options.triggerFailure === "trigger_missing" ? []
+          : options.triggerFailure === "trigger_ambiguous" || duplicateTriggers ? [trigger1, trigger2]
+          : [trigger1];
         row.selectors['a[href]'] = [link];
         row.selectors['button[aria-haspopup="menu"],[role="button"][aria-haspopup="menu"]'] = triggers;
 
@@ -238,6 +266,8 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
           getElementById() { return null; },
           elementFromPoint(x: number, y: number) {
             if (viewport && [link.x, trigger1.x, trigger2.x].includes(x) && (y < 0 || y >= 400)) return null;
+            if (x === trigger1.x && options.triggerFailure === "trigger_occluded_in_row") return link;
+            if (x === trigger1.x && options.triggerFailure === "trigger_occluded_external") return overlay;
             return x === trigger1.x && !hovered ? link : allHitTargets.find(el => el.x === x) ?? null;
           },
         };
@@ -249,8 +279,14 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
           URL, Event,
           location: new URL(route),
           innerHeight: 600,
-          getComputedStyle: (element: FakeElement) => ({ display: "block", visibility: "visible", opacity: "1",
-            overflowY: element === viewport ? "auto" : "visible" }),
+          innerWidth: 1280,
+          getComputedStyle: (element: FakeElement) => ({
+            display: element?.style?.display ?? "block",
+            visibility: element?.style?.visibility ?? "visible",
+            pointerEvents: element?.style?.pointerEvents ?? "auto",
+            opacity: "1",
+            overflowY: element === viewport ? "auto" : "visible",
+          }),
         }) as Result;
       }
       if (source.includes("focusGeminiComposer")) return { count: 1, focused: true, text: composerText } as Result;
@@ -309,7 +345,7 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
       } else if (point.x === 50 && (phase === "rename_dialog" || phase === "inline_editor")) {
         focused = true;
       } else if (point.x === 51 && phase === "rename_dialog") {
-        confirmations++; title = editorValue;
+        confirmations++; if (!options.readbackStalls) title = editorValue;
         phase = "closed";
         focused = false;
       } else if (point.x === 40 && phase === "delete_dialog") {
@@ -342,7 +378,7 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
         return;
       }
       if (key === "Enter" && phase === "inline_editor" && focused) {
-        confirmations++; title = editorValue;
+        confirmations++; if (!options.readbackStalls) title = editorValue;
         phase = "closed";
         focused = false;
         return;
@@ -354,6 +390,9 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
       if (editorValue.startsWith("[Tela Agent]") && !confirmEnabled) { confirmEnabled = true; return; }
       if (humanDuringTitleWait) { humanDuringTitleWait = false; humanInput(); return; }
       if (pendingTitle !== undefined) { title = pendingTitle; pendingTitle = undefined; return; }
+      if (options.triggerFailure || options.readbackStalls || !linkedMenu) {
+        throw new DOMException("The operation timed out.", "TimeoutError");
+      }
       if (!rendering) throw new Error("no further mutations in fixture");
       rendering = false;
     },
@@ -417,6 +456,8 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
     setRenderingLate() { rendering = true; },
     setPendingTitle(value: string) { pendingTitle = value; },
     setHumanDuringTitleWait() { humanDuringTitleWait = true; },
+    setFailTitleProbe(value: boolean) { failTitleProbe = value; },
+    get titleProbeCount() { return titleProbeCount; },
   };
 }
 
@@ -1339,4 +1380,286 @@ test("real DOM settles Gemini sidebar title mutations and enforces input maxLeng
     expect(await page.evaluate<null, unknown>(`() => [document.getElementById("conv-link").textContent, document.body.dataset.seen]`, null))
       .toEqual([expected, expected]);
   }, CONV_URL);
+}, 20_000);
+
+test("Gemini rename diagnostics cover trigger/menu/readback/ownership failures, provisional settle summaries, skips, and passive reopen prefix state without leaking text", () => withRecord(async (record, archive) => {
+  const reqFp = diagnosticFingerprint("gemini-title-diagnostics-req");
+
+  // 1. Trigger failure classifications distinguish missing, disabled, ambiguous, occluded, menu_open, and title_changed.
+  for (const [failure, expected] of [
+    ["trigger_missing", { trigger_state: "trigger_missing", trigger_count: 0, visible_trigger_count: 0 }],
+    ["trigger_disabled", { trigger_state: "trigger_disabled", trigger_count: 1, visible_trigger_count: 1 }],
+    ["trigger_ambiguous", { trigger_state: "trigger_ambiguous", trigger_count: 2, visible_trigger_count: 2 }],
+    ["trigger_occluded_in_row", { trigger_state: "trigger_occluded_in_row", trigger_count: 1, visible_trigger_count: 1 }],
+    ["trigger_occluded_external", { trigger_state: "trigger_occluded_external", trigger_count: 1, visible_trigger_count: 1 }],
+    ["menu_open", { trigger_state: "menu_open", menu_count: 1 }],
+    ["title_changed", { trigger_state: "title_changed", title_changed: true }],
+  ] as const) {
+    const events: StructuralDiagnosticEvent[] = [];
+    const stop = observeDiagnosticEvents(event => events.push(event));
+    const f = createFixture({ triggerFailure: failure });
+    try {
+      await withDiagnosticContext({ request_fingerprint: reqFp }, async () => {
+        const session = await f.provider.openSession({ mode: "chat", profileSlot: 2 });
+        const submitted = await f.provider.submitTurn(session, { prompt: "question" });
+        const turn = await f.provider.observeTurn(session, submitted.id);
+        const current = archive.save({
+          session: { ...session, id: "logical-" + session.id, kind: "saved", ownership: "created", accountFingerprint: ACCOUNT,
+            conversationId: CONV_ID, conversationUrl: CONV_URL },
+          turns: [{ ...turn!, sessionId: "logical-" + session.id }],
+        });
+        f.setTitle("Secret Gemini Title");
+        await f.provider.renameCreatedConversation(current);
+        const fail = events.find(e => e.stage === "web_history_mutation_unproven");
+        expect(fail).toMatchObject({
+          request_fingerprint: reqFp,
+          conversation_fingerprint: GEMINI_CONV_FP,
+          action: "rename",
+          phase: "trigger",
+          reason_class: "timeout",
+          hover_dispatched: true,
+          trigger_probe_available: true,
+          trigger_hittable: false,
+          ...expected,
+        });
+        const serialized = JSON.stringify(events);
+        expect(serialized).not.toContain("Secret Gemini Title");
+        expect(serialized).not.toContain(CONV_ID);
+        expect(serialized).not.toContain(EMAIL);
+        await f.provider.closeSession(session);
+      });
+    } finally { stop?.(); await f.host.close(); }
+  }
+
+  // 2. Unlinked menu failure records phase="menu" with menu_linked=false.
+  {
+    const events: StructuralDiagnosticEvent[] = [];
+    const stop = observeDiagnosticEvents(event => events.push(event));
+    const f = createFixture();
+    try {
+      f.unlinkMenu();
+      const session = await f.provider.openSession({ mode: "chat", profileSlot: 2 });
+      const submitted = await f.provider.submitTurn(session, { prompt: "question" });
+      const turn = await f.provider.observeTurn(session, submitted.id);
+      const current = archive.save({
+        session: { ...session, id: "logical-" + session.id, kind: "saved", ownership: "created", accountFingerprint: ACCOUNT,
+          conversationId: CONV_ID, conversationUrl: CONV_URL },
+        turns: [{ ...turn!, sessionId: "logical-" + session.id }],
+      });
+      f.setTitle("Unlinked Menu Title");
+      await f.provider.renameCreatedConversation(current);
+      expect(events.find(e => e.stage === "web_history_mutation_unproven")).toMatchObject({
+        conversation_fingerprint: GEMINI_CONV_FP,
+        action: "rename",
+        phase: "menu",
+        reason_class: "timeout",
+        menu_probe_available: true,
+        menu_count: 1,
+        menu_linked: false,
+      });
+      await f.provider.closeSession(session);
+    } finally { stop?.(); await f.host.close(); }
+  }
+
+  // 3. Provisional deadline fallback + maxLength truncation records one title summary + immediate_dom_readback verified with truncated=true.
+  {
+    const events: StructuralDiagnosticEvent[] = [];
+    const stop = observeDiagnosticEvents(event => events.push(event));
+    const longPrompt = "P".repeat(200);
+    const f = createFixture({ mode: "task", selectedConnector: "DemoTool", maxLength: 128 });
+    try {
+      await withDiagnosticContext({ request_fingerprint: reqFp }, async () => {
+        f.setUserMessages(["You said\n@DemoTool\n" + longPrompt]);
+        const session = await f.provider.openSession({ mode: "task", profileSlot: 2 });
+        const submitted = await f.provider.submitTurn(session, { prompt: longPrompt });
+        const turn = await f.provider.observeTurn(session, submitted.id);
+        const current = archive.save({
+          session: { ...session, id: "logical-" + session.id, kind: "saved", ownership: "created", accountFingerprint: ACCOUNT,
+            conversationId: CONV_ID, conversationUrl: CONV_URL },
+          turns: [{ ...turn!, sessionId: "logical-" + session.id }],
+        });
+        f.setTitle("@DemoTool " + longPrompt);
+        await f.provider.renameCreatedConversation(current);
+        const observed = events.filter(e => e.stage === "web_history_title_observed");
+        expect(observed).toHaveLength(1);
+        expect(observed[0]).toMatchObject({
+          request_fingerprint: reqFp,
+          conversation_fingerprint: GEMINI_CONV_FP,
+          settle_outcome: "deadline_fallback",
+          provisional_kind: "both",
+          prefix_state: "absent",
+          title_changed_in_wait: false,
+        });
+        expect(events.find(e => e.stage === "web_history_mutation_verified")).toMatchObject({
+          request_fingerprint: reqFp,
+          conversation_fingerprint: GEMINI_CONV_FP,
+          action: "rename",
+          verified: true,
+          verification_scope: "immediate_dom_readback",
+          prefix_state: "present",
+          editor_mode: "dialog",
+          truncated: true,
+          editor_max_length: 128,
+        });
+        await f.provider.closeSession(session);
+      });
+    } finally { stop?.(); await f.host.close(); }
+  }
+
+  // 4. Readback timeout after confirm records phase="readback" with immediate_dom_readback scope.
+  {
+    const events: StructuralDiagnosticEvent[] = [];
+    const stop = observeDiagnosticEvents(event => events.push(event));
+    const f = createFixture({ readbackStalls: true });
+    try {
+      const session = await f.provider.openSession({ mode: "chat", profileSlot: 2 });
+      const submitted = await f.provider.submitTurn(session, { prompt: "question" });
+      const turn = await f.provider.observeTurn(session, submitted.id);
+      const current = archive.save({
+        session: { ...session, id: "logical-" + session.id, kind: "saved", ownership: "created", accountFingerprint: ACCOUNT,
+          conversationId: CONV_ID, conversationUrl: CONV_URL },
+        turns: [{ ...turn!, sessionId: "logical-" + session.id }],
+      });
+      f.setTitle("Stalled Readback Title");
+      await f.provider.renameCreatedConversation(current);
+      expect(f.confirmations).toBe(1);
+      expect(events.find(e => e.stage === "web_history_mutation_unproven")).toMatchObject({
+        conversation_fingerprint: GEMINI_CONV_FP,
+        action: "rename",
+        phase: "readback",
+        reason_class: "timeout",
+        verification_scope: "immediate_dom_readback",
+        prefix_state: "absent",
+        title_length: "Stalled Readback Title".length,
+      });
+      expect(JSON.stringify(events)).not.toContain("Stalled Readback Title");
+      await f.provider.closeSession(session);
+    } finally { stop?.(); await f.host.close(); }
+  }
+
+  // 5. Early-return skip reasons and passive reopen prefix observation (follow_up_reopen + cleanup_reopen).
+  {
+    const events: StructuralDiagnosticEvent[] = [];
+    const stop = observeDiagnosticEvents(event => events.push(event));
+    const f = createFixture();
+    try {
+      await f.provider.renameCreatedConversation({ ...record, session: { ...record.session, providerId: "chatgpt" } });
+      await f.provider.renameCreatedConversation({ ...record, session: { ...record.session, kind: "temporary" } });
+      await f.provider.renameCreatedConversation({ ...record, turns: [record.turns[0]!, { ...record.turns[0]!, id: "t2" }] });
+      await f.provider.renameCreatedConversation({ ...record, turns: [{ ...record.turns[0]!, status: "failed" }] });
+      const { ownershipReceipt: _r, ...noReceipt } = record.session;
+      await f.provider.renameCreatedConversation({ ...record, session: noReceipt });
+      await f.provider.renameCreatedConversation(record);
+      expect(events.filter(e => e.stage === "web_history_rename_skipped").map(e => e.skip_reason)).toEqual([
+        "provider_mismatch", "temporary_chat", "not_first_turn", "turn_not_completed", "receipt_missing", "lease_missing",
+      ]);
+
+      // Fresh open + ask does NOT run sidebar prefix probe or emit web_history_prefix_observed.
+      events.length = 0;
+      const probesBeforeFresh = f.titleProbeCount;
+      const fresh = await f.provider.openSession({ mode: "chat", profileSlot: 2 });
+      const freshTurn = await f.provider.submitTurn(fresh, { prompt: "question" });
+      await f.provider.observeTurn(fresh, freshTurn.id);
+      expect(f.titleProbeCount).toBe(probesBeforeFresh);
+      expect(events.filter(e => e.stage === "web_history_prefix_observed")).toHaveLength(0);
+      await f.provider.closeSession(fresh);
+
+      // Verified natural follow-up reopen runs GEMINI_HISTORY_ACTION stage="title" once without extra navigation or mutation logs.
+      events.length = 0;
+      const navCountBeforeReopen = f.navigations.length;
+      const probesBeforeReopen = f.titleProbeCount;
+      f.setTitle("Plain Reopened");
+      const reopened = await f.provider.openSession({ mode: "chat", profileSlot: 2, conversationId: CONV_ID });
+      expect(f.navigations.length).toBe(navCountBeforeReopen + 1);
+      expect(f.titleProbeCount).toBe(probesBeforeReopen + 1);
+      expect(events.find(e => e.stage === "web_history_prefix_observed")).toMatchObject({
+        conversation_fingerprint: GEMINI_CONV_FP,
+        observation_context: "follow_up_reopen",
+        prefix_state: "absent",
+        link_count: 1,
+        title_length: "Plain Reopened".length,
+      });
+      expect(events.filter(e => e.stage === "web_history_mutation_unproven" || e.stage === "web_history_title_observed")).toHaveLength(0);
+      await f.provider.closeSession(reopened);
+
+      events.length = 0;
+      f.setTitle("[Tela Agent] Plain Reopened");
+      const reopenedPrefixed = await f.provider.openSession({ mode: "chat", profileSlot: 2, conversationId: CONV_ID });
+      expect(events.find(e => e.stage === "web_history_prefix_observed")).toMatchObject({
+        conversation_fingerprint: GEMINI_CONV_FP,
+        observation_context: "follow_up_reopen",
+        prefix_state: "present",
+        link_count: 1,
+        title_length: "[Tela Agent] Plain Reopened".length,
+      });
+      await f.provider.closeSession(reopenedPrefixed);
+
+      // Probe error on reopen never affects openSession and falls back to unobserved.
+      events.length = 0;
+      f.setFailTitleProbe(true);
+      const reopenedOnProbeFailure = await f.provider.openSession({ mode: "chat", profileSlot: 2, conversationId: CONV_ID });
+      f.setFailTitleProbe(false);
+      expect(events.find(e => e.stage === "web_history_prefix_observed")).toMatchObject({
+        conversation_fingerprint: GEMINI_CONV_FP,
+        observation_context: "follow_up_reopen",
+        prefix_state: "unobserved",
+        link_count: 0,
+      });
+      await f.provider.closeSession(reopenedOnProbeFailure);
+
+      // Failed account verification during reopen never runs prefix probe.
+      events.length = 0;
+      const probesBeforeAccountMismatch = f.titleProbeCount;
+      await expect(f.provider.openSession({ mode: "chat", profileSlot: 2, conversationId: CONV_ID, expectedAccountFingerprint: "b".repeat(64) })).rejects.toThrow();
+      expect(f.titleProbeCount).toBe(probesBeforeAccountMismatch);
+      expect(events.filter(e => e.stage === "web_history_prefix_observed")).toHaveLength(0);
+
+      events.length = 0;
+      f.setTitle("[Tela Agent] Kept Prefix");
+      expect(await f.provider.cleanupConversation(record, () => true)).toBe("deleted");
+      expect(events.find(e => e.stage === "web_history_prefix_observed")).toMatchObject({
+        conversation_fingerprint: GEMINI_CONV_FP,
+        observation_context: "cleanup_reopen",
+        prefix_state: "present",
+        title_length: "[Tela Agent] Kept Prefix".length,
+      });
+      expect(JSON.stringify(events)).not.toContain("Kept Prefix");
+    } finally { stop?.(); await f.host.close(); }
+  }
+}));
+
+test("real DOM keeps observeGeminiPageSource free of sidebar scanning while observeGeminiHistoryPrefix reads the same sidebar row as rename", async () => {
+  // Sidebar rendered inside <main> + an unrelated answer link to the same conversation must inspect only the sidebar row and strip row buttons.
+  const cases = [
+    {
+      html: `<main><nav><a href="/app/${CONV_ID}">[Tela Agent] Prefixed Chat<button>More</button></a></nav><article><a href="/app/${CONV_ID}">Unrelated Answer Link</a></article></main>`,
+      expected: { state: "present", linkCount: 1, titleLength: 26 },
+      expectedTitle: "[Tela Agent] Prefixed Chat",
+    },
+    {
+      html: `<main><nav><a href="/app/${CONV_ID}">Plain Chat Title<button>More</button></a></nav><article><a href="/app/${CONV_ID}">[Tela Agent] Fake Answer Link</a></article></main>`,
+      expected: { state: "absent", linkCount: 1, titleLength: 16 },
+      expectedTitle: "Plain Chat Title",
+    },
+    {
+      html: `<main><nav><a href="/app/fedcba9876543210">Other Chat</a></nav><article><a href="/app/${CONV_ID}">[Tela Agent] Answer Only</a></article></main>`,
+      expected: { state: "unobserved", linkCount: 0 },
+      expectedTitle: undefined,
+    },
+  ] as const;
+  for (const { html, expected, expectedTitle } of cases) {
+    await withGeminiDom(html, async page => {
+      const pageSnapshot = await page.evaluate<undefined, Record<string, unknown>>(observeGeminiPageSource, undefined);
+      expect("sidebarHistoryPrefix" in pageSnapshot).toBe(false);
+      const surface = { capability: (cap: { key: symbol }) => cap.key === BROWSER_PAGE_AUTOMATION.key ? page : undefined } as never;
+      const [prefix, title] = await Promise.all([
+        observeGeminiHistoryPrefix(surface, CONV_ID, ENTRYPOINT),
+        observeGeminiHistoryTitle(surface, CONV_ID, ENTRYPOINT),
+      ]);
+      expect(title).toBe(expectedTitle);
+      expect(prefix).toEqual(expected);
+      expect(JSON.stringify(prefix)).not.toContain("Prefixed Chat");
+      expect(JSON.stringify(prefix)).not.toContain("Plain Chat Title");
+    }, CONV_URL);
+  }
 }, 20_000);

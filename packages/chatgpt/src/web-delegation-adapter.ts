@@ -33,7 +33,7 @@ import {
 import { observeChatGptAccountIdentity } from "./account-identity";
 import { hasSteeringActivity, unresolvedDelegationTurn } from "@tela/web-delegation-core";
 import { expectedConversationAuthors, inspectChatGptConversationDetail, type AuthorMismatchDiagnostic, type ChatGptOwnershipInspection, type ChatGptOwnershipReason } from "./conversation-ownership";
-import { describeHistoryEntry, HistoryRenameFence, hasAgentHistoryPrefix, mutateChatGptHistory, observeChatGptHistoryTitle, waitForChatGptHistoryTitle } from "./history-ui";
+import { describeHistoryEntry, HistoryRenameFence, hasAgentHistoryPrefix, historyConversationFingerprint, historyFailureCode, historyPrefixState, mutateChatGptHistory, observeChatGptHistoryPrefix, observeChatGptHistoryTitle, waitForChatGptHistoryTitle, type ObservedHistoryPrefix } from "./history-ui";
 
 export interface ChatGptWebDelegationAdapterOptions {
   /** Host must be owned by this exact profile slot. */
@@ -213,6 +213,9 @@ export class ChatGptWebDelegationAdapter implements WebDelegationProvider {
         createdHere: !temporary && conversationId === undefined,
       };
       this.sessions.set(id, state);
+      if (conversationId !== undefined) {
+        await this.observeReopenedHistoryPrefix(surface, conversationId, controller.signal);
+      }
       return session;
     } catch (error) {
       controller.abort(error);
@@ -220,6 +223,38 @@ export class ChatGptWebDelegationAdapter implements WebDelegationProvider {
       finally { if (conversationId !== undefined) this.releaseConversation(conversationId, id); }
       throw error;
     }
+  }
+
+  /** Best-effort single-shot prefix observation on verified natural reopen only.
+   * Never throws or alters open/ask behavior. */
+  private async observeReopenedHistoryPrefix(surface: BrowserSurfaceLease, conversationId: string, signal: AbortSignal): Promise<void> {
+    const conversationFingerprint = historyConversationFingerprint("chatgpt", conversationId);
+    if (!conversationFingerprint) return;
+    let prefix: ObservedHistoryPrefix = { state: "unobserved", linkCount: 0 };
+    const timeout = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const bounded = AbortSignal.any([signal, timeout.signal]);
+      const probe = observeChatGptHistoryPrefix(surface, conversationId, bounded);
+      probe.catch(() => undefined);
+      prefix = await Promise.race([
+        probe,
+        new Promise<ObservedHistoryPrefix>(resolve => {
+          timer = setTimeout(() => { timeout.abort(); resolve({ state: "unobserved", linkCount: 0 }); }, 1000);
+        }),
+      ]);
+    } catch {
+      // Best-effort diagnostic only: never fail or alter session reopen / ask.
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    emitDiagnosticEvent("chatgpt_tela_work", "web_history_prefix_observed", {
+      observation_context: "follow_up_reopen",
+      prefix_state: prefix.state,
+      link_count: prefix.linkCount,
+      ...(prefix.titleLength !== undefined ? { title_length: prefix.titleLength } : {}),
+      conversation_fingerprint: conversationFingerprint,
+    });
   }
 
   async submitTurn(session: DelegationSession, input: SubmitDelegationTurnInput): Promise<DelegationTurn> {
@@ -487,27 +522,53 @@ export class ChatGptWebDelegationAdapter implements WebDelegationProvider {
 
   /** One best-effort prefix attempt on the original completed first-turn lease. */
   async renameCreatedConversation(record: ArchivedDelegationTranscript): Promise<void> {
-    if (!hasRemoteCleanupReceipt(record) || record.session.providerId !== this.id || record.session.usage?.submittedTurns !== 1
-      || record.turns.length !== 1 || record.turns[0]?.status !== "completed") return;
-    const id = record.session.conversationId!;
+    const id = record.session.conversationId;
+    const conversationFingerprint = historyConversationFingerprint("chatgpt", id);
+    const skip = (skipReason: string, extra: Record<string, string | number | boolean> = {}) => {
+      emitDiagnosticEvent("chatgpt_tela_work", "web_history_rename_skipped", {
+        action: "rename", phase: "eligibility", skip_reason: skipReason,
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+        ...extra,
+      });
+    };
+    if (record.session.providerId !== this.id) { skip("provider_mismatch"); return; }
+    if (record.session.kind === "temporary") { skip("temporary_chat"); return; }
+    if (record.session.usage?.submittedTurns !== 1 || record.turns.length !== 1) { skip("not_first_turn"); return; }
+    if (record.turns[0]?.status !== "completed") { skip("turn_not_completed", { status: record.turns[0]?.status ?? "unknown" }); return; }
+    if (!hasRemoteCleanupReceipt(record) || !id) { skip("receipt_missing"); return; }
     // Archive identity may differ from the provider lease identity.
-    const matches = [...this.sessions.values()].filter(s => s.conversationId === id && s.createdHere
-      && s.turns.size === 1 && !s.activeTurn && !s.closing && s.renameFence
+    const byConversation = [...this.sessions.values()].filter(s => s.conversationId === id);
+    if (byConversation.length === 0) { skip("lease_missing"); return; }
+    const createdHere = byConversation.filter(s => s.createdHere);
+    if (createdHere.length === 0) { skip("lease_not_created_here"); return; }
+    const open = createdHere.filter(s => !s.closing);
+    if (open.length === 0) { skip("lease_closing"); return; }
+    const matchingTurn = open.filter(s => s.turns.size === 1 && !s.activeTurn
       && s.turns.get(record.turns[0]!.id)?.status === "completed");
-    if (matches.length !== 1) return;
+    if (matchingTurn.length === 0) { skip("lease_turn_mismatch"); return; }
+    const matches = matchingTurn.filter(s => s.renameFence);
+    if (matches.length === 0) { skip("fence_missing"); return; }
+    if (matches.length > 1) { skip("lease_ambiguous", { lease_count: matches.length }); return; }
     const state = matches[0]!;
     const fence = state.renameFence;
     delete state.renameFence;
-    if (!fence) return;
+    if (!fence) { skip("fence_missing"); return; }
     const signal = AbortSignal.any([state.controller.signal, AbortSignal.timeout(20000)]);
     const fencedSignal = fence.inputSignal ? AbortSignal.any([signal, fence.inputSignal]) : signal;
     try {
       if (!fence.intact()) {
-        emitDiagnosticEvent("chatgpt_tela_work", "web_history_mutation_unproven", { action: "rename", phase: "title", reason_class: "input_ownership_unproven" });
+        emitDiagnosticEvent("chatgpt_tela_work", "web_history_mutation_unproven", {
+          action: "rename", phase: "title", reason_class: "input_ownership_unproven",
+          ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+        });
         return;
       }
       const title = await waitForChatGptHistoryTitle(state.surface, id, () => fence.intact(), fencedSignal, true);
-      if (!title || hasAgentHistoryPrefix(title)) return;
+      if (!title) return;
+      if (hasAgentHistoryPrefix(title)) {
+        skip("already_prefixed", { phase: "title", prefix_state: "present", title_length: title.length });
+        return;
+      }
       let ownershipDiag: { reason?: ChatGptOwnershipReason; authorDiagnostic?: AuthorMismatchDiagnostic } | undefined;
       await mutateChatGptHistory(state.surface, id, "rename", title, async () => {
         if (!fence.intact()) return false;
@@ -521,8 +582,11 @@ export class ChatGptWebDelegationAdapter implements WebDelegationProvider {
           throw error;
         }
       }, fencedSignal, () => ownershipDiag);
-    } catch {
-      emitDiagnosticEvent("chatgpt_tela_work", "web_history_mutation_unproven", { action: "rename", phase: "title", reason_class: "observation_failed" });
+    } catch (error) {
+      emitDiagnosticEvent("chatgpt_tela_work", "web_history_mutation_unproven", {
+        action: "rename", phase: "title", reason_class: historyFailureCode(error),
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+      });
     }
   }
 
@@ -539,12 +603,14 @@ export class ChatGptWebDelegationAdapter implements WebDelegationProvider {
     const url = CHATGPT_SAVED_CHAT_URL + "c/" + id;
     const leaseId = randomUUID();
     const ownerSignal = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(45000)]);
+    const conversationFingerprint = historyConversationFingerprint("chatgpt", id);
     const surface = await this.options.browserHost.acquire({ taskId: "chatgpt-cleanup-" + leaseId, epochId: leaseId });
     let phase = "observe_target";
     let ownershipDiag: { reason?: ChatGptOwnershipReason; authorDiagnostic?: AuthorMismatchDiagnostic } | undefined;
     const unproven = (reason = ownershipDiag?.reason) => {
       emitDiagnosticEvent("chatgpt_tela_work", "web_history_cleanup_unproven", {
         phase,
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
         ...(reason ? { ownership_reason: reason } : {}),
         ...(reason === "author_mismatch" ? ownershipDiag?.authorDiagnostic : {}),
       });
@@ -609,6 +675,13 @@ export class ChatGptWebDelegationAdapter implements WebDelegationProvider {
       phase = "observe_history_title";
       ownershipDiag = undefined;
       const title = await rendered(() => observeChatGptHistoryTitle(surface, id, ownerSignal), 5000);
+      emitDiagnosticEvent("chatgpt_tela_work", "web_history_prefix_observed", {
+        observation_context: "cleanup_reopen",
+        prefix_state: historyPrefixState(title),
+        link_count: title ? 1 : 0,
+        ...(title ? { title_length: title.length } : {}),
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+      });
       if (!title) {
         emitDiagnosticEvent("chatgpt_tela_work", "web_history_structure", await describeHistoryEntry(surface, id, ownerSignal));
         return unproven();

@@ -21,8 +21,9 @@ import { writeServiceRuntimeDescriptor } from "@tela/service-protocol";
 import { runPackagedServicesCommand, startLocalMcpChat } from "./services";
 import { preparePackagedServiceLaunch } from "./runtime";
 import { localMcpClientConfig } from "./local-mcp-setup";
-import { readConfigurationInput, runPackagedBootstrapCommand as runChatBootstrapCommand } from "./bootstrap";
-import { runWorkBootstrapCommand as runPackagedBootstrapCommand } from "./work-bootstrap";
+import { readConfigurationInput, runPackagedBootstrapCommand } from "./bootstrap";
+import { runSharedPackagedCommand } from "./shared-cli";
+import { runPackagedWebCommand } from "./web";
 import { readProductConfigIfPresent, writeProductConfig } from "@tela/product-config";
 import { resolveChatGptTelaBrowserProfile } from "@tela/chatgpt-profile/browser-profile";
 import { prepareInstalledProfileOwnership } from "../../cli/src/profile-ownership";
@@ -298,7 +299,7 @@ test("install -> update -> keep-data removal -> reinstall -> complete removal pr
     expect(await runPackagedBootstrapCommand(["configure", "--stdin", "--if-missing"], {
       ...bootstrap, configurationInput,
     })).toMatchObject({ configured: true });
-    expect(await runChatBootstrapCommand(["bootstrap-status"], bootstrap)).toEqual({
+    expect(await runPackagedBootstrapCommand(["bootstrap-status"], bootstrap)).toEqual({
       configuration: "configured", publicUrl: "https://example.test/mcp", exposureKind: "existing-https", localPort: 18743,
     });
     const remoteCallsBefore = runner.calls.length;
@@ -342,7 +343,7 @@ test("install -> update -> keep-data removal -> reinstall -> complete removal pr
     writeFileSync(join(paths.logsRoot, "fixture.log"), "synthetic diagnostic\n");
     writeFileSync(join(paths.serviceState("chat"), "fixture-state.txt"), "synthetic chat state\n");
     const setupProfile = resolveChatGptTelaBrowserProfile({ slot: 1, platform: "linux", homeDirectory: home, environment: {} });
-    await runPackagedBootstrapCommand(["setup"], { ...bootstrap, launchSetup: async launch => {
+    await runPackagedWebCommand(["connect", "--provider", "chatgpt"], bootstrap.payloadRoot, { ...bootstrap, launchSetup: async launch => {
       expect(launch.arguments[0]).toBe(realpathSync(join(paths.binaryRoot, "runtime/profile-setup.cjs")));
       expect(launch.environment.TELA_PROFILE_SETUP_REVEAL).toBe("1");
       const removal = await runProductUninstall({ ...options, mode: "dry-run", removeData: true, serviceRegistrationRunner: runner });
@@ -370,7 +371,7 @@ test("install -> update -> keep-data removal -> reinstall -> complete removal pr
     });
     expect(legacy.browserProfile.state).toBe("external-existing");
     expect(readOwnershipManifest(paths.installManifest)?.resources.some(row => row.id === "browser-profile:3")).toBe(false);
-    await expect(runPackagedBootstrapCommand(["setup", "--slot", "1"], { ...bootstrap, launchSetup: async () => { throw new Error("fixture setup failed"); } })).rejects.toThrow("fixture setup failed");
+    await expect(runPackagedWebCommand(["connect", "--provider", "chatgpt", "--slot", "1"], bootstrap.payloadRoot, { ...bootstrap, launchSetup: async () => { throw new Error("fixture setup failed"); } })).rejects.toThrow("fixture setup failed");
     const afterFailure = await runProductUninstall({ ...options, mode: "dry-run", removeData: true, serviceRegistrationRunner: runner });
     expect(afterFailure.activityBlockers).toEqual([]);
     const browser = join(paths.stateRoot, "services", "codex", "browser-fixture");
@@ -544,23 +545,23 @@ test("Tela Chat reuses owned lifecycle and never installs or starts Work compone
     expect(install).toMatchObject({ verify: { ready: true } });
     const installId = readOwnershipManifest(paths.installManifest)!.installId;
     expect([...runner.loaded].sort()).toEqual([unit, gatewayUnit].sort());
-    expect(await runChatBootstrapCommand(["bootstrap-status"], controls)).toEqual({ configuration: "missing", edition: "chat" });
+    expect(await runPackagedBootstrapCommand(["bootstrap-status"], controls)).toEqual({ configuration: "missing", edition: "chat" });
     expect(await runPackagedRemoteMcpCommand(["remote-mcp", "status"], controls)).toMatchObject({ policy: "disabled", endpointConfigured: false, observedAdmission: "unknown", desiredAdmission: "blocked" });
     await expect(runPackagedRemoteMcpCommand(["remote-mcp", "enable", "--allow-unauthenticated-development"], controls)).rejects.toThrow("Configure");
-    await expect(runChatBootstrapCommand(["setup"], controls)).rejects.toThrow("not included");
+    await expect(runSharedPackagedCommand(["web", "connect", "--provider", "chatgpt"], "chat")).rejects.toThrow("not included");
     expect(existsSync(join(paths.configRoot, "product-v1.json"))).toBe(false);
     expect(await runPackagedServicesCommand(["services", "start"], controls)).toMatchObject({ success: true, services: [{ service: "chat", state: "running" }] });
     expect(runner.running.has(gatewayUnit)).toBe(false);
     const configurationInput = JSON.stringify({ version: 1, exposure: {
       kind: "existing-https", publicUrl: "https://example.invalid/mcp", localPort: 18743, authentication: "none", allowUnauthenticatedPublicEndpoint: true,
     } });
-    await expect(runChatBootstrapCommand(["configure", "--stdin", "--enable-app-owned-desktop"], { ...controls, configurationInput })).rejects.toThrow("usage");
+    await expect(runPackagedBootstrapCommand(["configure", "--stdin", "--enable-app-owned-desktop"], { ...controls, configurationInput })).rejects.toThrow("usage");
     expect(existsSync(join(paths.configRoot, "product-v1.json"))).toBe(false);
-    expect(await runChatBootstrapCommand(["configure", "--stdin", "--if-missing"], { ...controls, configurationInput })).toMatchObject({ configured: true });
-    expect(await runChatBootstrapCommand(["bootstrap-status"], controls)).toMatchObject({ configuration: "configured", edition: "chat" });
+    expect(await runPackagedBootstrapCommand(["configure", "--stdin", "--if-missing"], { ...controls, configurationInput })).toMatchObject({ configured: true });
+    expect(await runPackagedBootstrapCommand(["bootstrap-status"], controls)).toMatchObject({ configuration: "configured", edition: "chat" });
     expect(await runPackagedRemoteMcpCommand(["remote-mcp", "status"], controls)).toMatchObject({ policy: "disabled", desiredAdmission: "blocked", applied: false });
     const savedConfig = readFileSync(join(paths.configRoot, "product-v1.json"), "utf8");
-    await expect(runChatBootstrapCommand(["configure", "--stdin"], { ...controls, configurationInput: configurationInput.replace("18743", "18744") })).rejects.toThrow("route migration");
+    await expect(runPackagedBootstrapCommand(["configure", "--stdin"], { ...controls, configurationInput: configurationInput.replace("18743", "18744") })).rejects.toThrow("route migration");
     expect(readFileSync(join(paths.configRoot, "product-v1.json"), "utf8")).toBe(savedConfig);
     expect(existsSync(join(paths.stateRoot, "services", "codex"))).toBe(false);
     expect(await runPackagedServicesCommand(["services", "start", "gateway"], controls)).toMatchObject({ success: true, services: [{ service: "gateway", state: "running" }] });

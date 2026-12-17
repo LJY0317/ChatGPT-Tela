@@ -109,6 +109,28 @@ const PROJECTION_ENUMS: Readonly<Record<string, readonly string[]>> = {
   input_part_kind: ["absent", "null", "array", "record", "string", "scalar"],
   input_part_type_class: ["absent", "invalid", "unknown", "input_text", "output_text", "text", "input_image", "input_file", "image", "file", "resource", "resource_link", "audio", "input_audio", "encrypted_content"],
   question_relation: ["absent", "call_only", "matched", "item_only"],
+  editor_match: ["missing", "exact", "whitespace", "prefix", "different"],
+  target_state: ["moved", "missing"],
+  editor_mode: ["inline", "dialog"],
+  verification_scope: ["immediate_dom_readback", "delete_settled_dom", "reopen_route_absence"],
+  prefix_state: ["present", "absent", "unobserved"],
+  observation_context: ["rename_readback", "follow_up_reopen", "cleanup_reopen"],
+  settle_outcome: ["immediate", "settled_after_wait", "deadline_fallback", "already_prefixed", "aborted_by_input", "unproven"],
+  provisional_kind: ["none", "length_over_hint", "source_match", "both"],
+  trigger_state: [
+    "ready", "route_mismatch", "link_missing", "link_hidden", "link_ambiguous",
+    "row_missing", "title_changed", "title_rejected", "menu_open", "dialog_open",
+    "trigger_missing", "trigger_hidden", "trigger_ambiguous", "trigger_disabled",
+    "trigger_pointer_events_none", "trigger_outside_viewport",
+    "trigger_occluded_in_row", "trigger_occluded_external", "trigger_unhittable", "unobserved",
+  ],
+  skip_reason: [
+    "temporary_chat", "turn_not_completed", "transcript_missing", "reused_conversation",
+    "conversation_policy_unproven", "archive_error", "observation_error", "provider_unsupported",
+    "provider_mismatch", "receipt_missing", "not_first_turn", "lease_missing",
+    "lease_not_created_here", "lease_closing", "lease_turn_mismatch", "fence_missing",
+    "lease_ambiguous", "already_prefixed",
+  ],
 };
 /** Never copies unclassified text, identifiers or payloads from a raw diagnostic file. */
 export function structuralDiagnosticEvent(value: unknown): StructuralDiagnosticEvent | undefined {

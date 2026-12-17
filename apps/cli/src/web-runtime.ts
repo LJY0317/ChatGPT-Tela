@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { CliRefusalError, diagnosticFingerprint, emitDiagnosticEvent, ProfileBrowserInUseError } from "@tela/core";
+import { CliRefusalError, diagnosticFailureClass, diagnosticFingerprint, emitDiagnosticEvent, ProfileBrowserInUseError } from "@tela/core";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { BROWSER_INSPECTION_INPUT, BROWSER_INPUT_PREPARATION, BROWSER_PAGE_AUTOMATION, BROWSER_USER_HIDE, waitOutsideRendererBudget, type BrowserHost, type BrowserSurfaceCapability, type BrowserSurfaceLease, type BrowserPageAutomation } from "@tela/browser-host";
 import {
   CHATGPT_SAVED_CHAT_URL, CHATGPT_SURFACE_DRIVER, CHATGPT_WEB_EFFORTS,
-  ChatGptDomSurfaceDriver, ChatGptWebDelegationAdapter, observeChatGptAccountIdentity,
+  ChatGptDomSurfaceDriver, ChatGptWebDelegationAdapter, historyConversationFingerprint, observeChatGptAccountIdentity,
   type ChatGptWebEffort,
 } from "@tela/chatgpt";
 import {
@@ -1223,11 +1223,43 @@ export async function runWebAsk(request: WebAskRequest, options: WebExecutionOpt
         runtimeError = runtimeError ? runtimeError + "; " + detail : detail;
       }
     }
-    if (result?.turn.status === "completed" && result.transcript
-      && result.conversationPolicy?.reused === false && !result.archiveError && !result.observationError) {
-      // Best effort, on the original first-turn lease only. A title/UI problem
-      // must never turn a successful delegation into a failed result.
-      try { await runtime.provider.renameCreatedConversation?.(result.transcript); } catch { /* cosmetic */ }
+    if (result) {
+      const conversationId = result.transcript?.session.conversationId ?? result.session.conversationId;
+      const conversationFingerprint = selection.providerId === "chatgpt" || selection.providerId === "gemini"
+        ? historyConversationFingerprint(selection.providerId, conversationId)
+        : undefined;
+      const renameSkipReason =
+        result.session.kind === "temporary" ? "temporary_chat"
+        : result.turn.status !== "completed" ? "turn_not_completed"
+        : !result.transcript ? "transcript_missing"
+        : result.conversationPolicy?.reused === true ? "reused_conversation"
+        : result.conversationPolicy?.reused !== false ? "conversation_policy_unproven"
+        : result.archiveError ? "archive_error"
+        : result.observationError ? "observation_error"
+        : !runtime.provider.renameCreatedConversation ? "provider_unsupported"
+        : undefined;
+      if (renameSkipReason) {
+        emitDiagnosticEvent("chatgpt_tela_work", "web_history_rename_skipped", {
+          action: "rename",
+          phase: "eligibility",
+          provider_kind: selection.providerId,
+          mode: selection.mode,
+          skip_reason: renameSkipReason,
+          status: result.turn.status,
+          turn_fingerprint: diagnosticFingerprint(result.turn.id),
+          ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+        });
+      } else {
+        // Best effort, on the original first-turn lease only. A title/UI problem
+        // must never turn a successful delegation into a failed result.
+        try { await runtime.provider.renameCreatedConversation!(result.transcript!); } catch (error) {
+          emitDiagnosticEvent("chatgpt_tela_work", "web_history_mutation_unproven", {
+            action: "rename", phase: "eligibility", provider_kind: selection.providerId, mode: selection.mode,
+            reason_class: diagnosticFailureClass(error), turn_fingerprint: diagnosticFingerprint(result.turn.id),
+            ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+          });
+        }
+      }
     }
     }
   } catch (error) {

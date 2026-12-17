@@ -9,7 +9,7 @@ import { GeminiTaskAdapter, type GeminiTask } from "@tela/provider-gemini-web";
 
 const DAY = 86400000;
 const accountFingerprint = "a".repeat(64);
-const config = parseWebDelegationConfig({});
+const config = parseWebDelegationConfig({ providers: { chatgpt: { enabled: true }, gemini: { enabled: true } } });
 function seed(archive: FileTranscriptArchive, n: number, age: number, status: DelegationTurn["status"] = "completed",
   overrides: Partial<DelegationSession> = {}) {
   const at = new Date(Date.now() - age * DAY - 1000).toISOString();

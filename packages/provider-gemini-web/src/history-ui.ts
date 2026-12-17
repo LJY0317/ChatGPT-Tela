@@ -6,7 +6,11 @@ import {
   waitForDomMutationOrRecheck,
   type BrowserSurfaceLease,
 } from "@tela/browser-host";
-import { AGENT_HISTORY_PREFIX, agentHistoryTitle, hasAgentHistoryPrefix, describeHistoryEntry, HISTORY_TITLE_READ_LIMIT, historyEditorEvidence, historyEditorMatches, historyFailureCode, prependFocusedHistoryTitle, settleHistoryAnimations } from "@tela/chatgpt";
+import {
+  AGENT_HISTORY_PREFIX, agentHistoryTitle, hasAgentHistoryPrefix, historyConversationFingerprint, historyPrefixState,
+  describeHistoryEntry, HISTORY_TITLE_READ_LIMIT, historyEditorEvidence, historyEditorMatches, historyFailureCode,
+  prependFocusedHistoryTitle, settleHistoryAnimations, type HistoryTriggerState, type ObservedHistoryPrefix,
+} from "@tela/chatgpt";
 import { geminiDiagnostic } from "./diagnostics";
 
 // Observed Gemini rename input maxLength; used only as a settle hint to give
@@ -22,34 +26,42 @@ function compactTitleText(value: string): string {
   return value.normalize("NFKC").replace(/\s+/g, "").toLowerCase();
 }
 
-function isProvisionalGeminiHistoryTitle(title: string, settle?: GeminiHistoryTitleSettleOptions): boolean {
-  if (hasAgentHistoryPrefix(title)) return false;
-  if (AGENT_HISTORY_PREFIX.length + title.length > GEMINI_OBSERVED_EDITOR_MAX_LENGTH) return true;
+export type GeminiProvisionalTitleKind = "none" | "length_over_hint" | "source_match" | "both";
+
+function classifyProvisionalGeminiHistoryTitle(title: string, settle?: GeminiHistoryTitleSettleOptions): GeminiProvisionalTitleKind {
+  if (hasAgentHistoryPrefix(title)) return "none";
+  const overHint = AGENT_HISTORY_PREFIX.length + title.length > GEMINI_OBSERVED_EDITOR_MAX_LENGTH;
+  let sourceMatch = false;
   const prompt = settle?.prompt;
-  if (!prompt) return false;
-  const compactTitle = compactTitleText(title);
-  if (!compactTitle) return false;
-  const trimmed = title.trim();
-  const hasEllipsis = trimmed.endsWith("...") || trimmed.endsWith("…");
-  const stripped = hasEllipsis ? compactTitleText(trimmed.replace(/(?:\.\.\.|…)+$/, "")) : compactTitle;
-  const promptSources = settle.selectedConnector
-    ? [prompt, `@${settle.selectedConnector} ${prompt}`, `${settle.selectedConnector} ${prompt}`]
-    : [prompt];
-  for (const source of promptSources) {
-    const compactPrompt = compactTitleText(source);
-    if (!compactPrompt) continue;
-    if (compactTitle === compactPrompt || compactTitle.endsWith(compactPrompt) || compactTitle.startsWith(compactPrompt)) {
-      return true;
-    }
-    if (hasEllipsis && stripped.length > 0 && compactPrompt.startsWith(stripped)) {
-      return true;
+  if (prompt) {
+    const compactTitle = compactTitleText(title);
+    if (compactTitle) {
+      const trimmed = title.trim();
+      const hasEllipsis = trimmed.endsWith("...") || trimmed.endsWith("…");
+      const stripped = hasEllipsis ? compactTitleText(trimmed.replace(/(?:\.\.\.|…)+$/, "")) : compactTitle;
+      const promptSources = settle.selectedConnector
+        ? [prompt, `@${settle.selectedConnector} ${prompt}`, `${settle.selectedConnector} ${prompt}`]
+        : [prompt];
+      for (const source of promptSources) {
+        const compactPrompt = compactTitleText(source);
+        if (!compactPrompt) continue;
+        if (compactTitle === compactPrompt || compactTitle.endsWith(compactPrompt) || compactTitle.startsWith(compactPrompt)) {
+          sourceMatch = true;
+          break;
+        }
+        if (hasEllipsis && stripped.length > 0 && compactPrompt.startsWith(stripped)) {
+          sourceMatch = true;
+          break;
+        }
+      }
     }
   }
-  return false;
+  return overHint && sourceMatch ? "both" : overHint ? "length_over_hint" : sourceMatch ? "source_match" : "none";
 }
 
 type Point = { readonly x: number; readonly y: number };
 type GeminiHistoryStage = "title" | "reveal" | "trigger" | "menu" | "editor" | "dialog" | "deleteSettled" | "sidebarPresence";
+type GeminiHistoryDiagnosticPhase = "title" | "reveal" | "trigger" | "menu" | "editor" | "dialog" | "readback" | "delete_settled";
 type HistoryScroll = { readonly top: number; readonly height: number; readonly distance: number };
 type GeminiHistoryProbe = {
   readonly title?: string;
@@ -63,11 +75,16 @@ type GeminiHistoryProbe = {
   readonly inDialog?: boolean;
   readonly settled?: boolean;
   readonly linkCount?: number;
+  readonly visibleLinkCount?: number;
   readonly triggerCount?: number;
+  readonly visibleTriggerCount?: number;
+  readonly triggerExpanded?: boolean;
+  readonly menuLinked?: boolean;
   readonly menuCount?: number;
   readonly itemCount?: number;
   readonly dialogCount?: number;
   readonly controlCount?: number;
+  readonly triggerState?: HistoryTriggerState;
   readonly scroll?: HistoryScroll;
 };
 
@@ -105,7 +122,11 @@ export function geminiAccountFingerprintFromEmail(email: string | undefined): st
 // Unrecognized localizations, controls, and ambiguous targets fail closed.
 const GEMINI_HISTORY_ACTION = String.raw`function (request) {
   const { id, stage, action, title, expectedOrigin } = request;
-  if (location.origin !== expectedOrigin) return null;
+  if (location.origin !== expectedOrigin) {
+    return stage === "trigger"
+      ? { triggerState: "route_mismatch", linkCount: 0, visibleLinkCount: 0, triggerCount: 0, visibleTriggerCount: 0, menuCount: 0, dialogCount: 0 }
+      : null;
+  }
   const visible = e => e instanceof HTMLElement && getComputedStyle(e).display !== "none"
     && getComputedStyle(e).visibility !== "hidden" && getComputedStyle(e).opacity !== "0"
     && e.getClientRects().length > 0;
@@ -146,11 +167,21 @@ const GEMINI_HISTORY_ACTION = String.raw`function (request) {
     const onLanding = /^\/(?:app|task|tasks)?\/?$/.test(location.pathname) && !currentConvId;
     return { settled: !dialogs.length && (onLanding || (currentConvId === id && !matchingLinks.filter(visible).length)) };
   }
-  if (currentConvId !== id) return null;
+  if (currentConvId !== id) {
+    return stage === "trigger"
+      ? { triggerState: "route_mismatch", linkCount: 0, visibleLinkCount: 0, triggerCount: 0, visibleTriggerCount: 0, menuCount: menus.length, dialogCount: dialogs.length }
+      : null;
+  }
 
   const visibleMatchingLinks = matchingLinks.filter(visible);
   const link = one(visibleMatchingLinks);
-  if (!link) return { linkCount: visibleMatchingLinks.length, triggerCount: 0 };
+  if (!link) {
+    if (stage === "trigger") {
+      const triggerState = visibleMatchingLinks.length > 1 ? "link_ambiguous" : matchingLinks.length > 0 ? "link_hidden" : "link_missing";
+      return { triggerState, linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length, triggerCount: 0, visibleTriggerCount: 0, menuCount: menus.length, dialogCount: dialogs.length };
+    }
+    return { linkCount: visibleMatchingLinks.length, visibleLinkCount: visibleMatchingLinks.length, triggerCount: 0, menuCount: menus.length, dialogCount: dialogs.length };
+  }
 
   const triggerSelector = 'button[aria-haspopup="menu"],[role="button"][aria-haspopup="menu"]';
   const inputSelector = 'input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]),[role="textbox"]';
@@ -159,15 +190,15 @@ const GEMINI_HISTORY_ACTION = String.raw`function (request) {
   // hover-only menu control has already been rendered.
   if (stage !== "title" && stage !== "reveal") {
     for (let candidate = link; candidate; candidate = candidate.parentElement) {
-      if (!inSidebar(candidate)) return null;
+      if (!inSidebar(candidate)) break;
       const contained = allConvLinks(candidate);
-      if (candidate !== link && (contained.length !== 1 || contained[0] !== link)) return null;
+      if (candidate !== link && (contained.length !== 1 || contained[0] !== link)) break;
       if (candidate.querySelector(triggerSelector) || (stage === "editor" && candidate.querySelector(inputSelector))) {
         row = candidate;
         break;
       }
     }
-    if (!row) return { linkCount: 1, triggerCount: 0 };
+    if (!row && stage !== "trigger") return { linkCount: 1, visibleLinkCount: 1, triggerCount: 0, menuCount: menus.length, dialogCount: dialogs.length };
   }
 
   const linkClone = link.cloneNode(true);
@@ -233,11 +264,16 @@ const GEMINI_HISTORY_ACTION = String.raw`function (request) {
 
   const rejection = !currentTitle ? "empty" : currentTitle.length > ${HISTORY_TITLE_READ_LIMIT} ? "too_long"
     : ["new chat", "새 채팅", "gemini"].includes(lowered(currentTitle)) ? "default_title" : undefined;
-  if (title !== undefined && currentTitle !== title) return null;
+  if (title !== undefined && currentTitle !== title) {
+    return stage === "trigger"
+      ? { triggerState: "title_changed", titleLength: currentTitle.length, titleRejection: "title_changed",
+          linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length, triggerCount: 0, visibleTriggerCount: 0, menuCount: menus.length, dialogCount: dialogs.length }
+      : null;
+  }
   if (stage === "title" || stage === "reveal") {
     const reason = rejection || (menus.length ? "menu_open" : dialogs.length ? "dialog_open" : undefined);
-    if (reason) return { titleLength: currentTitle.length, titleRejection: reason };
-    const entry = { title: currentTitle, linkCount: 1, point: point(link) };
+    if (reason) return { titleLength: currentTitle.length, titleRejection: reason, linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length, menuCount: menus.length, dialogCount: dialogs.length };
+    const entry = { title: currentTitle, linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length, menuCount: menus.length, dialogCount: dialogs.length, point: point(link) };
     if (entry.point || title === undefined) return entry;
     // An offscreen, uniquely identified row may belong to an infinite list.
     // Do not scroll a guessed list, a missing row, or an already-visible
@@ -263,27 +299,73 @@ const GEMINI_HISTORY_ACTION = String.raw`function (request) {
     if (stage === "reveal") viewport.scrollTop += center - (top + bottom) / 2;
     return { ...entry, scroll };
   }
-  if (rejection) return null;
+  if (rejection) {
+    return stage === "trigger"
+      ? { triggerState: "title_rejected", titleLength: currentTitle.length, titleRejection: rejection,
+          linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length, triggerCount: 0, visibleTriggerCount: 0, menuCount: menus.length, dialogCount: dialogs.length }
+      : null;
+  }
+  if (!row) {
+    const triggerState = menus.length ? "menu_open" : dialogs.length ? "dialog_open" : "trigger_missing";
+    return { triggerState, linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length,
+      triggerCount: 0, visibleTriggerCount: 0, menuCount: menus.length, dialogCount: dialogs.length };
+  }
 
-  const triggers = [...row.querySelectorAll(triggerSelector)].filter(visible);
+  const allTriggers = [...row.querySelectorAll(triggerSelector)];
+  const triggers = allTriggers.filter(visible);
   const trigger = one(triggers);
   if (stage === "trigger") {
     const p = !menus.length && !dialogs.length && trigger ? point(trigger) : undefined;
-    return { linkCount: 1, triggerCount: triggers.length, ...(p ? { point: p } : {}) };
+    let triggerState = "ready";
+    if (!p) {
+      if (menus.length) triggerState = "menu_open";
+      else if (dialogs.length) triggerState = "dialog_open";
+      else if (triggers.length === 0) triggerState = allTriggers.length > 0 ? "trigger_hidden" : "trigger_missing";
+      else if (triggers.length > 1) triggerState = "trigger_ambiguous";
+      else if (trigger.matches(":disabled,[aria-disabled=true]")) triggerState = "trigger_disabled";
+      else if (getComputedStyle(trigger).pointerEvents === "none") triggerState = "trigger_pointer_events_none";
+      else {
+        const r = trigger.getBoundingClientRect();
+        const x = Math.round(r.left + r.width / 2), y = Math.round(r.top + r.height / 2);
+        if (typeof innerWidth === "number" && typeof innerHeight === "number" && (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight)) {
+          triggerState = "trigger_outside_viewport";
+        } else {
+          const hit = document.elementFromPoint(x, y);
+          triggerState = hit && (row.contains(hit) || link.contains(hit)) ? "trigger_occluded_in_row"
+            : hit ? "trigger_occluded_external" : "trigger_unhittable";
+        }
+      }
+    }
+    return {
+      triggerState,
+      linkCount: matchingLinks.length,
+      visibleLinkCount: visibleMatchingLinks.length,
+      triggerCount: allTriggers.length,
+      visibleTriggerCount: triggers.length,
+      menuCount: menus.length,
+      dialogCount: dialogs.length,
+      ...(p ? { point: p } : {}),
+    };
   }
-  if (!trigger) return { linkCount: 1, triggerCount: triggers.length };
+  if (!trigger) return { linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length, triggerCount: allTriggers.length, visibleTriggerCount: triggers.length, menuCount: menus.length, dialogCount: dialogs.length };
 
   const actionLabels = action === "delete" ? deleteLabels : renameLabels;
   if (stage === "menu") {
     const menu = one(menus);
-    if (!menu || dialogs.length || trigger.getAttribute("aria-expanded") !== "true"
-      || !((menu.id && trigger.getAttribute("aria-controls") === menu.id) || (trigger.id && menu.getAttribute("aria-labelledby") === trigger.id))) {
-      return { menuCount: menus.length, itemCount: 0 };
+    const expanded = trigger.getAttribute("aria-expanded");
+    const linked = !!menu && !!((menu.id && trigger.getAttribute("aria-controls") === menu.id) || (trigger.id && menu.getAttribute("aria-labelledby") === trigger.id));
+    const evidence = {
+      menuCount: menus.length, triggerCount: triggers.length,
+      ...(expanded === "true" || expanded === "false" ? { triggerExpanded: expanded === "true" } : {}),
+      menuLinked: linked,
+    };
+    if (!menu || dialogs.length || expanded !== "true" || !linked) {
+      return { ...evidence, itemCount: 0 };
     }
     const items = [...menu.querySelectorAll('[role="menuitem"]')].filter(e => visible(e) && actionLabels.includes(lowered(label(e))));
     const item = one(items);
     const p = item ? point(item) : undefined;
-    return { menuCount: 1, itemCount: items.length, ...(p ? { point: p } : {}) };
+    return { ...evidence, itemCount: items.length, ...(p ? { point: p } : {}) };
   }
 
   if (stage !== "dialog" || action !== "delete" || menus.length) return null;
@@ -315,8 +397,31 @@ export async function observeGeminiHistoryTitle(
     signal,
   );
   if (typeof result?.title === "string" && result.title.length > 0 && result.title.length <= HISTORY_TITLE_READ_LIMIT) return result.title;
+  const conversationFingerprint = historyConversationFingerprint("gemini", id);
   if (diagnose) geminiDiagnostic("web_history_mutation_unproven", { action: "rename", phase: "title",
-    reason_class: result?.titleRejection ?? "entry_unproven", title_length: result?.titleLength ?? result?.title?.length ?? 0 });
+    reason_class: result?.titleRejection ?? "entry_unproven", title_length: result?.titleLength ?? result?.title?.length ?? 0,
+    ...(result?.linkCount !== undefined ? { link_count: result.linkCount } : {}), ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}) });
+}
+
+/** Single-shot, read-only sidebar prefix check reusing GEMINI_HISTORY_ACTION stage="title"
+ * so natural reopen diagnostics inspect the exact same sidebar row and title as rename/cleanup. */
+export async function observeGeminiHistoryPrefix(
+  surface: BrowserSurfaceLease,
+  id: string,
+  entrypoint: string,
+  signal?: AbortSignal,
+): Promise<ObservedHistoryPrefix> {
+  const expectedOrigin = new URL(entrypoint).origin;
+  const result = await surface.capability(BROWSER_PAGE_AUTOMATION)?.evaluate<unknown, GeminiHistoryProbe | null>(
+    GEMINI_HISTORY_ACTION,
+    { id, stage: "title", expectedOrigin },
+    signal,
+  );
+  const linkCount = typeof result?.visibleLinkCount === "number" ? result.visibleLinkCount : 0;
+  if (typeof result?.title === "string" && result.title.length > 0 && result.title.length <= HISTORY_TITLE_READ_LIMIT) {
+    return { state: historyPrefixState(result.title), linkCount: linkCount || 1, titleLength: result.title.length };
+  }
+  return { state: "unobserved", linkCount };
 }
 
 function readableGeminiHistoryTitle(probe: GeminiHistoryProbe | null | undefined): string | undefined {
@@ -340,11 +445,16 @@ export async function waitForGeminiHistoryTitle(
 ): Promise<string | undefined> {
   const page = surface.capability(BROWSER_PAGE_AUTOMATION);
   if (!page) return undefined;
+  const started = Date.now();
+  const conversationFingerprint = historyConversationFingerprint("gemini", id);
   const expectedOrigin = new URL(entrypoint).origin;
   const settleController = new AbortController();
   const settleTimer = setTimeout(() => settleController.abort(), timeoutMs);
   const deadline = AbortSignal.any([signal, settleController.signal]);
   let last: GeminiHistoryProbe | null | undefined;
+  let waitCount = 0;
+  let firstReadableTitle: string | undefined;
+  let firstProvisionalKind: GeminiProvisionalTitleKind = "none";
   try {
     while (intact() && !deadline.aborted) {
       let revision: number;
@@ -360,15 +470,35 @@ export async function waitForGeminiHistoryTitle(
         throw error;
       }
       const readable = readableGeminiHistoryTitle(last);
-      const transient = readable ? isProvisionalGeminiHistoryTitle(readable, settle) : !last
+      const provisionalKind = readable ? classifyProvisionalGeminiHistoryTitle(readable, settle) : "none";
+      if (readable && firstReadableTitle === undefined) {
+        firstReadableTitle = readable;
+        firstProvisionalKind = provisionalKind;
+      }
+      const transient = readable ? provisionalKind !== "none" : !last
         || (!last.titleRejection && last.linkCount === 0)
         || last.titleRejection === "empty"
         || last.titleRejection === "default_title"
         || last.titleRejection === "too_long";
       if (!transient) {
-        if (!signal.aborted && intact() && readable) return readable;
+        if (!signal.aborted && intact() && readable) {
+          if (diagnose) geminiDiagnostic("web_history_title_observed", {
+            action: "rename",
+            settle_outcome: hasAgentHistoryPrefix(readable) ? "already_prefixed" : waitCount === 0 ? "immediate" : "settled_after_wait",
+            prefix_state: historyPrefixState(readable),
+            provisional_kind: firstProvisionalKind,
+            title_changed_in_wait: firstReadableTitle !== undefined && firstReadableTitle !== readable,
+            ...(firstReadableTitle !== undefined ? { initial_title_length: firstReadableTitle.length } : {}),
+            title_length: readable.length,
+            wait_count: waitCount,
+            duration_ms: Date.now() - started,
+            ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+          });
+          return readable;
+        }
         break;
       }
+      waitCount++;
       try { await waitForDomMutationOrRecheck(page, revision, deadline); } catch { break; }
     }
     if (settleController.signal.aborted && !signal.aborted && intact()) {
@@ -384,13 +514,37 @@ export async function waitForGeminiHistoryTitle(
       }
     }
     if (!intact()) {
-      if (diagnose) geminiDiagnostic("web_history_mutation_unproven", { action: "rename", phase: "title", reason_class: "input_ownership_unproven" });
+      if (diagnose) geminiDiagnostic("web_history_mutation_unproven", {
+        action: "rename", phase: "title", reason_class: "input_ownership_unproven",
+        settle_outcome: "aborted_by_input", provisional_kind: firstProvisionalKind,
+        ...(firstReadableTitle !== undefined ? { initial_title_length: firstReadableTitle.length } : {}),
+        wait_count: waitCount, duration_ms: Date.now() - started,
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+      });
       return undefined;
     }
     const settled = !signal.aborted ? readableGeminiHistoryTitle(last) : undefined;
-    if (settled) return settled;
-    if (diagnose) geminiDiagnostic("web_history_mutation_unproven", { action: "rename", phase: "title",
-      reason_class: last?.titleRejection ?? "entry_unproven", title_length: last?.titleLength ?? last?.title?.length ?? 0 });
+    if (settled) {
+      if (diagnose) geminiDiagnostic("web_history_title_observed", {
+        action: "rename",
+        settle_outcome: hasAgentHistoryPrefix(settled) ? "already_prefixed" : "deadline_fallback",
+        prefix_state: historyPrefixState(settled),
+        provisional_kind: firstProvisionalKind !== "none" ? firstProvisionalKind : classifyProvisionalGeminiHistoryTitle(settled, settle),
+        title_changed_in_wait: firstReadableTitle !== undefined && firstReadableTitle !== settled,
+        ...(firstReadableTitle !== undefined ? { initial_title_length: firstReadableTitle.length } : {}),
+        title_length: settled.length,
+        wait_count: waitCount,
+        duration_ms: Date.now() - started,
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+      });
+      return settled;
+    }
+    if (diagnose) geminiDiagnostic("web_history_mutation_unproven", {
+      action: "rename", phase: "title", reason_class: last?.titleRejection ?? "entry_unproven",
+      settle_outcome: "unproven", provisional_kind: firstProvisionalKind, title_length: last?.titleLength ?? last?.title?.length ?? 0,
+      ...(last?.linkCount !== undefined ? { link_count: last.linkCount } : {}), wait_count: waitCount, duration_ms: Date.now() - started,
+      ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+    });
     return undefined;
   } finally {
     clearTimeout(settleTimer);
@@ -424,22 +578,32 @@ export async function mutateGeminiHistory(
   entrypoint: string,
   prove: () => Promise<boolean>,
   signal: AbortSignal,
+  ownershipDiagnostic?: () => string | undefined,
 ): Promise<boolean> {
   const page = surface.capability(BROWSER_PAGE_AUTOMATION);
   const docLifetime = surface.capability(BROWSER_DOCUMENT_LIFETIME)?.current();
   const input = surface.capability(BROWSER_INPUT_OWNERSHIP);
   const boundary = input?.current();
   const fenced = docLifetime && boundary ? AbortSignal.any([signal, docLifetime.signal, boundary.signal]) : signal;
+  const conversationFingerprint = historyConversationFingerprint("gemini", id);
   const expectedOrigin = new URL(entrypoint).origin;
-  let stage: GeminiHistoryStage = "trigger";
+  let stage: GeminiHistoryDiagnosticPhase = "trigger";
   const intact = () => (!docLifetime || !docLifetime.signal.aborted)
     && (!boundary || (boundary.available && !boundary.signal.aborted && input?.current().revision === boundary.revision))
     && !signal.aborted;
+  let hoverDispatched = false;
+  let triggerEvidence: GeminiHistoryProbe | null | undefined;
+  let menuEvidence: GeminiHistoryProbe | null | undefined;
   let editorEvidence: ReturnType<typeof historyEditorEvidence> | undefined;
+  let editorProbeEvidence: GeminiHistoryProbe | null | undefined;
+  let readbackEvidence: GeminiHistoryProbe | null | undefined;
   const observe = async (phase: GeminiHistoryStage, expected: string | null, signal: AbortSignal) => {
     const value = await page!.evaluate<unknown, GeminiHistoryProbe | null>(GEMINI_HISTORY_ACTION,
       { id, action, stage: phase, ...(expected === null ? {} : { title: expected }), expectedOrigin }, signal);
-    if (phase === "editor" && expected !== null) editorEvidence = historyEditorEvidence(value, expected);
+    if (phase === "trigger") triggerEvidence = value;
+    if (phase === "menu") menuEvidence = value;
+    if (phase === "editor") { editorProbeEvidence = value; if (expected !== null) editorEvidence = historyEditorEvidence(value, expected); }
+    if (phase === "title" && stage === "readback") readbackEvidence = value;
     return value;
   };
   const probe = (phase: GeminiHistoryStage, expected = title) => observe(phase, expected, fenced);
@@ -451,12 +615,13 @@ export async function mutateGeminiHistory(
       const now = proven && intact() ? await recheck() : undefined;
       if (samePoint(p, now) && intact()) return true;
       geminiDiagnostic("web_history_click_refused", { action, phase: stage, proven, intact: intact(),
-        target_state: now ? "moved" : "missing", ...(now ? { shift_x: now.x - p.x, shift_y: now.y - p.y } : {}) });
+        target_state: now ? "moved" : "missing", ...(now ? { shift_x: now.x - p.x, shift_y: now.y - p.y } : {}),
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}) });
       return false;
     });
   };
-  const wait = async (phase: GeminiHistoryStage, accept: (value: GeminiHistoryProbe) => boolean, expected: string | null = title): Promise<GeminiHistoryProbe> => {
-    stage = phase;
+  const wait = async (phase: GeminiHistoryStage, accept: (value: GeminiHistoryProbe) => boolean, expected: string | null = title, diagPhase?: GeminiHistoryDiagnosticPhase): Promise<GeminiHistoryProbe> => {
+    stage = diagPhase ?? (phase === "deleteSettled" ? "delete_settled" : phase === "sidebarPresence" ? "title" : phase);
     const deadline = AbortSignal.any([fenced, AbortSignal.timeout(5000)]);
     while (intact() && !deadline.aborted) {
       const revision = await page!.mutationRevision(deadline);
@@ -472,7 +637,9 @@ export async function mutateGeminiHistory(
     throw Error("ui_unproven");
   };
 
-  geminiDiagnostic("web_history_mutation_started", { action });
+  geminiDiagnostic("web_history_mutation_started", {
+    action, ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+  });
   try {
     if (!page || !intact() || !await prove()) throw Error("ownership_unproven");
     // The row's menu button is usable only while the pointer is over the row.
@@ -500,12 +667,14 @@ export async function mutateGeminiHistory(
     }
     if (!entry?.point) throw Error("entry_unproven");
     await page.pointerMove(entry.point, fenced);
+    hoverDispatched = true;
     const trigger = await wait("trigger", value => !!value.point);
     geminiDiagnostic("web_history_target_matched", {
       action,
       matched: Boolean(trigger?.point),
       link_count: trigger?.linkCount ?? 0,
-      trigger_count: trigger?.triggerCount ?? 0,
+      trigger_count: trigger?.visibleTriggerCount ?? trigger?.triggerCount ?? 0,
+      ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
     });
     await click(trigger?.point, async () => (await probe("trigger"))?.point);
 
@@ -514,6 +683,7 @@ export async function mutateGeminiHistory(
       action,
       menu_count: menu.menuCount ?? 0,
       item_count: menu.itemCount ?? 0,
+      ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
     });
     // Opening the editor or dialog changes nothing; ownership is proven again
     // right before the rename is submitted or the deletion confirmed.
@@ -525,6 +695,8 @@ export async function mutateGeminiHistory(
         action,
         dialog_count: editor.dialogCount ?? 0,
         control_count: editor.controlCount ?? 0,
+        editor_mode: editor.inDialog ? "dialog" : "inline",
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
       });
       if (!editor.focused) {
         await click(editor.point, async () => {
@@ -534,8 +706,16 @@ export async function mutateGeminiHistory(
       }
       let current = await probe("editor");
       if (!intact() || !current || current.value === undefined || current.value !== editor.value || !current.focused) throw Error("editor_changed");
-      if (hasAgentHistoryPrefix(current.value)) return true;
+      if (hasAgentHistoryPrefix(current.value)) {
+        geminiDiagnostic("web_history_rename_skipped", {
+          action: "rename", phase: "editor", skip_reason: "already_prefixed", prefix_state: "present",
+          editor_mode: current.inDialog ? "dialog" : "inline", title_length: current.value.length,
+          ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+        });
+        return true;
+      }
       const renamed = agentHistoryTitle(current.value, current.maxLength, { truncateToMaxLength: true });
+      const truncated = current.maxLength !== undefined && current.maxLength >= 0 && (AGENT_HISTORY_PREFIX.length + current.value.length) > current.maxLength;
       if (!renamed) throw Error("title_limit");
       if (!await prove() || !intact()) throw Error("ownership_unproven");
       await prependFocusedHistoryTitle(page, renamed, fenced, {
@@ -545,7 +725,15 @@ export async function mutateGeminiHistory(
       // The dialog enables its confirm button only after it sees the new value.
       current = await wait("editor", value => value.value === renamed && value.focused === true && (!value.inDialog || Boolean(value.confirmPoint)), renamed);
       if (!intact() || !await prove()) throw Error("ownership_changed");
-      geminiDiagnostic("web_history_confirm_dispatched", { action });
+      geminiDiagnostic("web_history_confirm_dispatched", {
+        action,
+        editor_mode: current.inDialog ? "dialog" : "inline",
+        title_length: title.length,
+        renamed_length: renamed.length,
+        truncated,
+        ...(current.maxLength !== undefined ? { editor_max_length: current.maxLength } : {}),
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+      });
       if (current.inDialog) {
         await click(current.confirmPoint, async () => {
           const next = await probe("editor", renamed);
@@ -559,8 +747,19 @@ export async function mutateGeminiHistory(
           return intact() && editor?.value === renamed && editor.focused === true && !editor.inDialog;
         });
       }
-      await wait("title", value => value.title === renamed.normalize("NFKC").replace(/\s+/g, " ").trim(), null);
-      geminiDiagnostic("web_history_mutation_verified", { action, verified: true });
+      await wait("title", value => value.title === renamed.normalize("NFKC").replace(/\s+/g, " ").trim(), null, "readback");
+      geminiDiagnostic("web_history_mutation_verified", {
+        action,
+        verified: true,
+        verification_scope: "immediate_dom_readback",
+        prefix_state: "present",
+        editor_mode: current.inDialog ? "dialog" : "inline",
+        title_length: title.length,
+        renamed_length: renamed.length,
+        truncated,
+        ...(current.maxLength !== undefined ? { editor_max_length: current.maxLength } : {}),
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+      });
       return true;
     }
 
@@ -569,22 +768,69 @@ export async function mutateGeminiHistory(
       action,
       dialog_count: dialog.dialogCount ?? 0,
       control_count: dialog.controlCount ?? 0,
+      ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
     });
-    geminiDiagnostic("web_history_confirm_dispatched", { action });
+    geminiDiagnostic("web_history_confirm_dispatched", {
+      action, ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+    });
     await click(dialog.point, async () => (await probe("dialog"))?.point, true);
     let settled = false;
     try {
       await wait("deleteSettled", value => value.settled === true);
       settled = true;
     } catch { /* Never repeat Delete; absence is proven by fresh navigation. */ }
-    geminiDiagnostic("web_history_mutation_verified", { action, verified: settled });
+    geminiDiagnostic("web_history_mutation_verified", {
+      action, verified: settled, verification_scope: "delete_settled_dom",
+      ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+    });
     return true;
   } catch (error) {
+    const reasonClass = historyFailureCode(error);
+    const ownershipReason = ownershipDiagnostic?.();
+    const phase = stage as GeminiHistoryDiagnosticPhase;
     geminiDiagnostic("web_history_mutation_unproven", {
       action,
-      phase: stage,
-      reason_class: historyFailureCode(error),
-      ...((stage as GeminiHistoryStage) === "editor" && editorEvidence ? editorEvidence : {}),
+      phase,
+      reason_class: reasonClass,
+      ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+      ...(ownershipReason ? { ownership_reason: ownershipReason } : {}),
+      ...(phase === "trigger" && reasonClass !== "ownership_unproven" ? {
+        hover_dispatched: hoverDispatched,
+        trigger_probe_available: !!triggerEvidence,
+        trigger_state: triggerEvidence?.triggerState ?? "unobserved",
+        ...(triggerEvidence?.linkCount !== undefined ? { link_count: triggerEvidence.linkCount } : {}),
+        ...(triggerEvidence?.visibleLinkCount !== undefined ? { visible_link_count: triggerEvidence.visibleLinkCount } : {}),
+        ...(triggerEvidence?.triggerCount !== undefined ? { trigger_count: triggerEvidence.triggerCount } : {}),
+        ...(triggerEvidence?.visibleTriggerCount !== undefined ? { visible_trigger_count: triggerEvidence.visibleTriggerCount } : {}),
+        ...(triggerEvidence?.menuCount !== undefined ? { menu_count: triggerEvidence.menuCount } : {}),
+        ...(triggerEvidence?.dialogCount !== undefined ? { dialog_count: triggerEvidence.dialogCount } : {}),
+        ...(triggerEvidence ? { trigger_hittable: !!triggerEvidence.point } : {}),
+        ...(triggerEvidence?.titleRejection === "title_changed" ? { title_changed: true } : {}),
+        ...(triggerEvidence?.titleLength !== undefined ? { title_length: triggerEvidence.titleLength } : {}),
+      } : {}),
+      ...(phase === "menu" ? {
+        menu_probe_available: !!menuEvidence,
+        ...(menuEvidence?.menuCount !== undefined ? { menu_count: menuEvidence.menuCount } : {}),
+        ...(menuEvidence?.triggerCount !== undefined ? { trigger_count: menuEvidence.triggerCount } : {}),
+        ...(menuEvidence?.triggerExpanded !== undefined ? { trigger_expanded: menuEvidence.triggerExpanded } : {}),
+        ...(menuEvidence?.menuLinked !== undefined ? { menu_linked: menuEvidence.menuLinked } : {}),
+        ...(menuEvidence?.itemCount !== undefined ? { item_count: menuEvidence.itemCount, item_hittable: !!menuEvidence.point } : {}),
+      } : {}),
+      ...(phase === "editor" ? {
+        ...(editorProbeEvidence?.inDialog !== undefined ? { editor_mode: editorProbeEvidence.inDialog ? "dialog" : "inline" } : {}),
+        ...(editorProbeEvidence?.dialogCount !== undefined ? { dialog_count: editorProbeEvidence.dialogCount } : {}),
+        ...(editorProbeEvidence?.controlCount !== undefined ? { control_count: editorProbeEvidence.controlCount } : {}),
+        ...(editorProbeEvidence?.inDialog ? { confirm_hittable: !!editorProbeEvidence.confirmPoint } : {}),
+        ...(editorEvidence ?? {}),
+      } : {}),
+      ...(phase === "readback" ? {
+        verification_scope: "immediate_dom_readback",
+        prefix_state: historyPrefixState(readbackEvidence?.title),
+        title_length: readbackEvidence?.titleLength ?? readbackEvidence?.title?.length ?? 0,
+        ...(readbackEvidence?.linkCount !== undefined ? { link_count: readbackEvidence.linkCount } : {}),
+        ...(readbackEvidence?.menuCount !== undefined ? { menu_count: readbackEvidence.menuCount } : {}),
+        ...(readbackEvidence?.dialogCount !== undefined ? { dialog_count: readbackEvidence.dialogCount } : {}),
+      } : {}),
     });
     if (action === "delete") {
       try { geminiDiagnostic("web_history_structure", await describeHistoryEntry(surface, id, signal, title)); } catch { /* diagnostic only */ }

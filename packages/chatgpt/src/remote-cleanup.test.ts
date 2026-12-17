@@ -5,13 +5,14 @@ import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { BROWSER_DOCUMENT_LIFETIME, BROWSER_INPUT_OWNERSHIP, BROWSER_MAIN_FRAME_HTTP_STATUS, BROWSER_PAGE_AUTOMATION,
   ControlledBrowserHost, type BrowserPageAutomation } from "@tela/browser-host";
-import { observeDiagnosticEvents, structuralDiagnosticEvent, type StructuralDiagnosticEvent } from "@tela/core";
+import { diagnosticFingerprint, observeDiagnosticEvents, structuralDiagnosticEvent, withDiagnosticContext, type StructuralDiagnosticEvent } from "@tela/core";
 import { conversationBodyFingerprint, FileTranscriptArchive, type ArchivedDelegationTranscript } from "@tela/web-delegation-core";
-import { CHATGPT_SURFACE_DRIVER, ChatGptWebDelegationAdapter, chatGptWebFamilyKey, type ChatGptSurfaceDriver, type ChatGptSurfaceSnapshot, type ChatGptTurnObservation } from "./index";
+import { CHATGPT_SURFACE_DRIVER, ChatGptWebDelegationAdapter, chatGptWebFamilyKey, historyConversationFingerprint, type ChatGptSurfaceDriver, type ChatGptSurfaceSnapshot, type ChatGptTurnObservation } from "./index";
 import { inspectChatGptConversation, inspectChatGptConversationDetail, type ChatGptOwnershipReason } from "./conversation-ownership";
 
 const account = "a".repeat(64);
 const id = "00000000-1111-2222-3333-444444444444";
+const convFp = historyConversationFingerprint("chatgpt", id)!;
 const url = "https://chatgpt.com/c/" + id;
 const owned = [{ key: "user:1", role: "user", contentFingerprint: conversationBodyFingerprint("question") },
   { key: "assistant:1", role: "assistant", parentUserTurnKey: "user:1", phase: "complete", text: "answer" }] as const;
@@ -28,6 +29,7 @@ class Element {
   disabled = false;
   readOnly = false;
   value = "";
+  style: { display?: string; visibility?: string; pointerEvents?: string } = {};
   constructor(readonly attributes: Record<string, string> = {}, readonly x = 0, readonly sidebar = false) {}
   get id() { return this.attributes.id ?? ""; }
   getAttribute(name: string) { return this.attributes[name] ?? null; }
@@ -40,7 +42,20 @@ class Element {
   matches(selector: string) { return selector === "input[type=checkbox]" ? this.type === "checkbox" : this.disabled; }
 }
 
-function fixture(options: { lateRoute?: boolean; maxLength?: number; clipPrefix?: boolean } = {}) {
+type TriggerFailureMode =
+  | "trigger_missing"
+  | "trigger_hidden"
+  | "trigger_ambiguous"
+  | "trigger_disabled"
+  | "trigger_pointer_events_none"
+  | "trigger_occluded_in_row"
+  | "trigger_occluded_external"
+  | "menu_open"
+  | "dialog_open"
+  | "title_changed"
+  | "link_missing";
+
+function fixture(options: { lateRoute?: boolean; maxLength?: number; clipPrefix?: boolean; triggerFailure?: TriggerFailureMode; readbackStalls?: boolean } = {}) {
   let route = "https://chatgpt.com/";
   let phase: "closed" | "menu" | "dialog" | "editor" = "closed";
   let title = "Original title", editorValue = "", focused = false;
@@ -55,6 +70,9 @@ function fixture(options: { lateRoute?: boolean; maxLength?: number; clipPrefix?
   let changeDuringEdit: string | undefined, changeDuringConfirm: string | undefined;
   let replacements = 0, confirmations = 0;
   let editorFailure: { menuOpen: boolean; dialogOpen?: boolean; visibleInputs?: number } | undefined;
+  let triggerProbeCount = 0;
+  let titleProbeCount = 0;
+  let failTitleProbe = false;
   const clicks: number[] = [], navigations: string[] = [];
   const boundary = new AbortController();
   let inputRevision = 0;
@@ -68,8 +86,24 @@ function fixture(options: { lateRoute?: boolean; maxLength?: number; clipPrefix?
       if (source.includes('execCommand("insertText"') && changeDuringEdit !== undefined) editorValue = changeDuringEdit;
       if (!source.includes("const { id, stage, action, title } = request") && !source.includes("clicked_item_gone")) return { state: "signed-in", accountFingerprint: observedAccount,
         containerFingerprint: "c".repeat(64), accountStructure: "personal" } as Result;
+      const req = argument as { stage?: string } | null;
+      if (req?.stage === "title") {
+        titleProbeCount++;
+        if (failTitleProbe) throw new Error("simulated title probe error");
+      }
+      if (req?.stage === "trigger") {
+        triggerProbeCount++;
+        if (options.triggerFailure === "title_changed") title = "Changed during trigger";
+        if (options.triggerFailure === "menu_open") phase = "menu";
+        if (options.triggerFailure === "dialog_open") phase = "dialog";
+      }
       const link = named(new Element({ href: "/c/" + id }, 1, true), title);
       const trigger = new Element({ "aria-haspopup": "menu", "aria-expanded": phase === "menu" ? "true" : "false", id: "trigger", "aria-controls": "chat-menu" }, 10);
+      const trigger2 = new Element({ "aria-haspopup": "menu", "aria-expanded": "false", id: "trigger-2" }, 11);
+      const overlay = new Element({ "aria-label": "overlay" }, 99);
+      if (options.triggerFailure === "trigger_hidden") trigger.style.visibility = "hidden";
+      if (options.triggerFailure === "trigger_disabled") trigger.disabled = true;
+      if (options.triggerFailure === "trigger_pointer_events_none") trigger.style.pointerEvents = "none";
       // Observed live: the row's menu button sits four levels above its link.
       let row = link;
       for (let depth = 0; depth < 4; depth++) {
@@ -77,7 +111,10 @@ function fixture(options: { lateRoute?: boolean; maxLength?: number; clipPrefix?
         parent.selectors["a[href]"] = [link];
         row = row.parentElement = parent;
       }
-      row.selectors['button[aria-haspopup=menu],[role=button][aria-haspopup=menu]'] = hoverOnlyTrigger && !hovered ? [] : [trigger];
+      row.selectors['button[aria-haspopup=menu],[role=button][aria-haspopup=menu]'] =
+        options.triggerFailure === "trigger_missing" ? []
+        : options.triggerFailure === "trigger_ambiguous" ? [trigger, trigger2]
+        : hoverOnlyTrigger && !hovered ? [] : [trigger];
       const rename = named(new Element({ role: "menuitem" }, 21), "Rename");
       rename.innerText = "Rename\nR"; // A shortcut hint follows the command's name.
       const remove = named(new Element({ role: "menuitem" }, 20), "Delete");
@@ -100,21 +137,32 @@ function fixture(options: { lateRoute?: boolean; maxLength?: number; clipPrefix?
       if (phase === "editor") row.selectors['input:not([type=checkbox])'] = [editor];
       const extraInputs = Array.from({ length: editorFailure?.visibleInputs ?? 0 }, () => new Element({}));
       const elements = [link, trigger, rename, remove, strong, confirm, checkbox, editor];
+      const linkHiddenByFailure = options.triggerFailure === "link_missing" && req?.stage === "trigger";
       const document = {
         activeElement: focused ? editor : null,
         execCommand(_command: string, _ui: boolean, text: string) { replacements++; editor.value = editorValue = (options.clipPrefix ? text.slice(0, 3) : text) + editorValue; return true; },
         querySelectorAll(selector: string) {
-          if (selector === "a[href]") return route === url && title && !removed && !http404 && !notice ? [link] : [];
+          if (selector === "a[href]") return route === url && title && !removed && !http404 && !notice && !linkHiddenByFailure ? [link] : [];
           if (selector === "[role=menu]") return phase === "menu" ? [menu] : [];
           if (selector === "[role=dialog],[role=alertdialog]") return phase === "dialog" ? [dialog] : [];
           if (selector === "input,textarea,[role=textbox],[contenteditable=true]") return [...(phase === "editor" ? [editor] : []), ...extraInputs];
           return [];
         },
         getElementById() { return null; },
-        elementFromPoint(x: number) { return x === trigger.x && !hovered || x === rename.x && coveredMenuItem ? link : elements.find(element => element.x === x) ?? null; },
+        elementFromPoint(x: number) {
+          if (x === trigger.x && options.triggerFailure === "trigger_occluded_in_row") return link;
+          if (x === trigger.x && options.triggerFailure === "trigger_occluded_external") return overlay;
+          if (x === trigger.x && trigger.style.pointerEvents === "none") return link;
+          return x === trigger.x && !hovered || x === rename.x && coveredMenuItem ? link : elements.find(element => element.x === x) ?? null;
+        },
       };
       return runInNewContext("(" + source + ")(argument)", { argument, document, HTMLElement: Element, URL, Event,
-        location: new URL(route), getComputedStyle: () => ({ display: "block", visibility: "visible" }) }) as Result;
+        location: new URL(route), innerWidth: 1280, innerHeight: 900,
+        getComputedStyle: (el: Element) => ({
+          display: el?.style?.display ?? "block",
+          visibility: el?.style?.visibility ?? "visible",
+          pointerEvents: el?.style?.pointerEvents ?? "auto",
+        }) }) as Result;
     },
     async pointerMove() { hovered = true; },
     async pointerClick(point: { x: number; y: number }, _signal?: AbortSignal, revalidate?: () => Promise<boolean>) {
@@ -136,14 +184,16 @@ function fixture(options: { lateRoute?: boolean; maxLength?: number; clipPrefix?
       if (changeDuringConfirm !== undefined) editorValue = changeDuringConfirm;
       if (revalidate && !await revalidate()) throw Error("keyboard_target_changed");
       if (key !== "Enter" || phase !== "editor" || !focused) throw Error("unexpected key");
-      confirmations++; title = editorValue; phase = "closed"; focused = false;
+      confirmations++; if (!options.readbackStalls) title = editorValue; phase = "closed"; focused = false;
     },
     async mutationRevision() { return clicks.length; },
     async waitForDomMutation() {
       if (humanDuringTitleWait) { humanDuringTitleWait = false; humanInput(); return; }
       if (pendingTitle !== undefined) { title = pendingTitle; pendingTitle = undefined; return; }
       if (hydrating) { hydrating = false; return; }
-      if (editorFailure || menuNeverOpens || coveredMenuItem || !linkedMenu) throw new DOMException("The operation timed out.", "TimeoutError");
+      if (editorFailure || menuNeverOpens || coveredMenuItem || !linkedMenu || options.triggerFailure || options.readbackStalls) {
+        throw new DOMException("The operation timed out.", "TimeoutError");
+      }
       throw Error("fixture has no further UI mutations");
     },
   } as unknown as BrowserPageAutomation;
@@ -209,6 +259,9 @@ function fixture(options: { lateRoute?: boolean; maxLength?: number; clipPrefix?
     setHumanDuringTitleWait() { humanDuringTitleWait = true; },
     setHoverOnlyTrigger() { hoverOnlyTrigger = true; }, setMenuNeverOpens() { menuNeverOpens = true; }, setCoveredMenuItem() { coveredMenuItem = true; },
     setChangeDuringEdit(value: string) { changeDuringEdit = value; }, setChangeDuringConfirm(value: string) { changeDuringConfirm = value; },
+    setFailTitleProbe(value: boolean) { failTitleProbe = value; },
+    get triggerProbeCount() { return triggerProbeCount; },
+    get titleProbeCount() { return titleProbeCount; },
     get editorValue() { return editorValue; }, get replacements() { return replacements; }, get confirmations() { return confirmations; },
     failRenameEditor(state: { menuOpen: boolean; dialogOpen?: boolean; visibleInputs?: number }) { editorFailure = state; } };
 }
@@ -623,4 +676,217 @@ test("ChatGPT first-turn rename waits for async sidebar title generation and abo
       await f.adapter.closeSession(session);
     } finally { stop?.(); await f.host.close(); }
   }
+}));
+
+test("ChatGPT trigger TimeoutError failures distinguish missing, hidden, ambiguous, disabled, occluded, open menu/dialog, and row changes without leaking text", () => withRecord(async (record, archive) => {
+  const reqFp = diagnosticFingerprint("chatgpt-trigger-incident-fixture");
+  const cases: readonly {
+    failure: TriggerFailureMode;
+    expected: Record<string, unknown>;
+  }[] = [
+    { failure: "trigger_missing", expected: { trigger_state: "trigger_missing", link_count: 1, visible_link_count: 1, trigger_count: 0, visible_trigger_count: 0, menu_count: 0, dialog_count: 0, trigger_hittable: false } },
+    { failure: "trigger_hidden", expected: { trigger_state: "trigger_hidden", trigger_count: 1, visible_trigger_count: 0, trigger_hittable: false } },
+    { failure: "trigger_ambiguous", expected: { trigger_state: "trigger_ambiguous", trigger_count: 2, visible_trigger_count: 2, trigger_hittable: false } },
+    { failure: "trigger_disabled", expected: { trigger_state: "trigger_disabled", trigger_count: 1, visible_trigger_count: 1, trigger_hittable: false } },
+    { failure: "trigger_pointer_events_none", expected: { trigger_state: "trigger_pointer_events_none", trigger_count: 1, visible_trigger_count: 1, trigger_hittable: false } },
+    { failure: "trigger_occluded_in_row", expected: { trigger_state: "trigger_occluded_in_row", trigger_count: 1, visible_trigger_count: 1, trigger_hittable: false } },
+    { failure: "trigger_occluded_external", expected: { trigger_state: "trigger_occluded_external", trigger_count: 1, visible_trigger_count: 1, trigger_hittable: false } },
+    { failure: "menu_open", expected: { trigger_state: "menu_open", menu_count: 1, dialog_count: 0, trigger_hittable: false } },
+    { failure: "dialog_open", expected: { trigger_state: "dialog_open", menu_count: 0, dialog_count: 1, trigger_hittable: false } },
+    { failure: "title_changed", expected: { trigger_state: "title_changed", title_changed: true, trigger_hittable: false } },
+    { failure: "link_missing", expected: { trigger_state: "link_missing", link_count: 0, visible_link_count: 0, trigger_hittable: false } },
+  ];
+  for (const { failure, expected } of cases) {
+    const events: StructuralDiagnosticEvent[] = [];
+    const stop = observeDiagnosticEvents(event => events.push(event));
+    const f = fixture({ triggerFailure: failure });
+    try {
+      await withDiagnosticContext({ request_fingerprint: reqFp }, async () => {
+        const session = await f.adapter.openSession({ mode: "chat", profileSlot: 2 });
+        await f.adapter.submitTurn(session, { prompt: "question" });
+        const live = f.adapter.getTranscript(session);
+        const current = archive.save({ session: { ...live.session, kind: "saved", ownership: "created" },
+          turns: [{ ...live.turns[0]!, chatGptRecovery: record.turns[0]!.chatGptRecovery! }] });
+        f.setTitle("Confidential Project Title");
+        await f.adapter.renameCreatedConversation(current);
+        expect(f.clicks).toEqual([]);
+        const titleObserved = events.filter(e => e.stage === "web_history_title_observed");
+        expect(titleObserved).toHaveLength(1);
+        expect(titleObserved[0]).toMatchObject({
+          request_fingerprint: reqFp,
+          conversation_fingerprint: convFp,
+          settle_outcome: "immediate",
+          prefix_state: "absent",
+          title_length: "Confidential Project Title".length,
+        });
+        const failureEvent = events.find(e => e.stage === "web_history_mutation_unproven");
+        expect(failureEvent).toMatchObject({
+          request_fingerprint: reqFp,
+          conversation_fingerprint: convFp,
+          action: "rename",
+          phase: "trigger",
+          reason_class: "timeout",
+          hover_dispatched: true,
+          trigger_probe_available: true,
+          ...expected,
+        });
+        const serialized = JSON.stringify(events);
+        expect(serialized).not.toContain("Confidential");
+        expect(serialized).not.toContain("Changed during trigger");
+        expect(serialized).not.toContain(id);
+        expect(serialized).not.toContain(url);
+        await f.adapter.closeSession(session);
+      });
+    } finally { stop?.(); await f.host.close(); }
+  }
+}));
+
+test("ChatGPT rename diagnostics record skip reasons, immediate readback scope, readback timeouts, and passive reopen prefix state", () => withRecord(async (record, archive) => {
+  const reqFp = diagnosticFingerprint("chatgpt-rename-lifecycle-req");
+  const events: StructuralDiagnosticEvent[] = [];
+  const stop = observeDiagnosticEvents(event => events.push(event));
+  const f = fixture();
+  try {
+    await withDiagnosticContext({ request_fingerprint: reqFp }, async () => {
+      // 1. Early-return skip reasons emit web_history_rename_skipped with correlated conversation_fingerprint.
+      await f.adapter.renameCreatedConversation({ ...record, session: { ...record.session, providerId: "gemini" } });
+      await f.adapter.renameCreatedConversation({ ...record, session: { ...record.session, kind: "temporary" } });
+      await f.adapter.renameCreatedConversation({ ...record, turns: [record.turns[0]!, { ...record.turns[0]!, id: "second" }] });
+      await f.adapter.renameCreatedConversation({ ...record, turns: [{ ...record.turns[0]!, status: "failed" }] });
+      const { ownershipReceipt: _receipt, ...noReceiptSession } = record.session;
+      await f.adapter.renameCreatedConversation({ ...record, session: noReceiptSession });
+      await f.adapter.renameCreatedConversation(record); // no live lease open
+      expect(events.filter(e => e.stage === "web_history_rename_skipped").map(e => e.skip_reason)).toEqual([
+        "provider_mismatch",
+        "temporary_chat",
+        "not_first_turn",
+        "turn_not_completed",
+        "receipt_missing",
+        "lease_missing",
+      ]);
+      for (const skipped of events.filter(e => e.stage === "web_history_rename_skipped")) {
+        expect(skipped.request_fingerprint).toBe(reqFp);
+        expect(skipped.conversation_fingerprint).toBe(convFp);
+      }
+
+      // 2. Successful rename records single title summary + immediate_dom_readback scope, then repeat call records fence_missing.
+      events.length = 0;
+      const titleProbesBeforeOpen = f.titleProbeCount;
+      const session = await f.adapter.openSession({ mode: "chat", profileSlot: 2 });
+      await f.adapter.submitTurn(session, { prompt: "question" });
+      expect(f.titleProbeCount).toBe(titleProbesBeforeOpen);
+      expect(events.filter(e => e.stage === "web_history_prefix_observed")).toHaveLength(0);
+      const live = f.adapter.getTranscript(session);
+      const current = archive.save({ session: { ...live.session, kind: "saved", ownership: "created" },
+        turns: [{ ...live.turns[0]!, chatGptRecovery: record.turns[0]!.chatGptRecovery! }] });
+      f.setTitle("Secret Topic");
+      await f.adapter.renameCreatedConversation(current);
+      expect(events.filter(e => e.stage === "web_history_title_observed")).toHaveLength(1);
+      expect(events.find(e => e.stage === "web_history_mutation_verified")).toMatchObject({
+        request_fingerprint: reqFp,
+        conversation_fingerprint: convFp,
+        action: "rename",
+        verified: true,
+        verification_scope: "immediate_dom_readback",
+        prefix_state: "present",
+        editor_mode: "inline",
+        title_length: "Secret Topic".length,
+        renamed_length: "[Tela Agent] Secret Topic".length,
+      });
+      await f.adapter.renameCreatedConversation(current);
+      expect(events.find(e => e.stage === "web_history_rename_skipped" && e.skip_reason === "fence_missing")).toMatchObject({
+        conversation_fingerprint: convFp,
+      });
+      await f.adapter.closeSession(session);
+
+      // 3. Natural follow-up reopen reuses HISTORY_ACTION stage="title" once after verification (no extra navigation or mutation logs),
+      // distinguishes absent/present, skips probe on failed verification, and never fails openSession on probe error.
+      events.length = 0;
+      const navCountBeforeReopen = f.navigations.length;
+      const titleProbesBeforeReopen = f.titleProbeCount;
+      f.setTitle("Plain Reopen");
+      const reopened = await f.adapter.openSession({ mode: "chat", profileSlot: 2, conversationId: id });
+      expect(f.navigations.length).toBe(navCountBeforeReopen + 1);
+      expect(f.titleProbeCount).toBe(titleProbesBeforeReopen + 1);
+      expect(events.find(e => e.stage === "web_history_prefix_observed")).toMatchObject({
+        request_fingerprint: reqFp,
+        conversation_fingerprint: convFp,
+        observation_context: "follow_up_reopen",
+        prefix_state: "absent",
+        link_count: 1,
+        title_length: "Plain Reopen".length,
+      });
+      expect(events.filter(e => e.stage === "web_history_mutation_unproven" || e.stage === "web_history_title_observed")).toHaveLength(0);
+      await f.adapter.closeSession(reopened);
+
+      events.length = 0;
+      f.setTitle("[Tela Agent] Plain Reopen");
+      const reopenedPrefixed = await f.adapter.openSession({ mode: "chat", profileSlot: 2, conversationId: id });
+      expect(events.find(e => e.stage === "web_history_prefix_observed")).toMatchObject({
+        observation_context: "follow_up_reopen",
+        prefix_state: "present",
+        link_count: 1,
+        title_length: "[Tela Agent] Plain Reopen".length,
+      });
+      await f.adapter.closeSession(reopenedPrefixed);
+
+      events.length = 0;
+      f.setFailTitleProbe(true);
+      const reopenedOnProbeFailure = await f.adapter.openSession({ mode: "chat", profileSlot: 2, conversationId: id });
+      f.setFailTitleProbe(false);
+      expect(events.find(e => e.stage === "web_history_prefix_observed")).toMatchObject({
+        observation_context: "follow_up_reopen",
+        prefix_state: "unobserved",
+        link_count: 0,
+      });
+      await f.adapter.closeSession(reopenedOnProbeFailure);
+
+      events.length = 0;
+      const titleProbesBeforeMismatch = f.titleProbeCount;
+      await expect(f.adapter.openSession({ mode: "chat", profileSlot: 2, conversationId: id, expectedAccountFingerprint: "b".repeat(64) })).rejects.toThrow();
+      expect(f.titleProbeCount).toBe(titleProbesBeforeMismatch);
+      expect(events.filter(e => e.stage === "web_history_prefix_observed")).toHaveLength(0);
+
+      // 4. Natural cleanup reopen observes passive sidebar prefix state after ownership proof.
+      events.length = 0;
+      f.setTitle("[Tela Agent] Secret Topic");
+      f.setDialogTitle("[Tela Agent] Secret Topic");
+      expect(await f.adapter.cleanupConversation(record, () => true)).toBe("deleted");
+      expect(events.find(e => e.stage === "web_history_prefix_observed")).toMatchObject({
+        request_fingerprint: reqFp,
+        conversation_fingerprint: convFp,
+        observation_context: "cleanup_reopen",
+        prefix_state: "present",
+        title_length: "[Tela Agent] Secret Topic".length,
+      });
+      expect(JSON.stringify(events)).not.toContain("Secret Topic");
+      expect(JSON.stringify(events)).not.toContain(id);
+    });
+  } finally { stop?.(); await f.host.close(); }
+
+  // 5. Readback stall after pressing Enter fails in phase="readback" with immediate_dom_readback scope.
+  const readbackEvents: StructuralDiagnosticEvent[] = [];
+  const stopReadback = observeDiagnosticEvents(event => readbackEvents.push(event));
+  const stalling = fixture({ readbackStalls: true });
+  try {
+    const session = await stalling.adapter.openSession({ mode: "chat", profileSlot: 2 });
+    await stalling.adapter.submitTurn(session, { prompt: "question" });
+    const live = stalling.adapter.getTranscript(session);
+    const current = archive.save({ session: { ...live.session, kind: "saved", ownership: "created" },
+      turns: [{ ...live.turns[0]!, chatGptRecovery: record.turns[0]!.chatGptRecovery! }] });
+    stalling.setTitle("Unpersisted Title");
+    await stalling.adapter.renameCreatedConversation(current);
+    expect(stalling.confirmations).toBe(1);
+    expect(readbackEvents.find(e => e.stage === "web_history_mutation_unproven")).toMatchObject({
+      conversation_fingerprint: convFp,
+      action: "rename",
+      phase: "readback",
+      reason_class: "timeout",
+      verification_scope: "immediate_dom_readback",
+      prefix_state: "absent",
+      title_length: "Unpersisted Title".length,
+    });
+    expect(JSON.stringify(readbackEvents)).not.toContain("Unpersisted Title");
+    await stalling.adapter.closeSession(session);
+  } finally { stopReadback?.(); await stalling.host.close(); }
 }));

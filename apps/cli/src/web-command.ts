@@ -1,16 +1,21 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CliRefusalError, PRODUCT_BRAND, ProfileBrowserInUseError, readTelaEnv } from "@tela/core";
 import { mcpDisplayNames, readProductPreferences } from "@tela/product-config";
-import { ApplicationUpdateAdmissionError, resolveProductPaths } from "@tela/product-lifecycle";
+import {
+  acquireProductActivity, ApplicationUpdateAdmissionError, ensureOwnershipManifest,
+  productActivityPath, releaseProductActivity, resolveProductPaths,
+} from "@tela/product-lifecycle";
 import { invokeProfileBroker, normalizeWebOwner, startSourceProfileBroker, waitForWebCapacityIdle, webCapacity, type ProfileScope, type BrokerRequest } from "./web-broker";
 import { spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ProductPaths } from "@tela/product-lifecycle";
+import { prepareProfileOwnership } from "./profile-ownership";
 import {
   WebAskRefusal, validateCallerReason, isWebCallerReason, recordWebAskFailure, webAskNextAction, isDelegationFailureCode,
   type WebCallerReason, type WebAskErrorCode,
-  FileTranscriptArchive, setWebConcurrency, webConcurrency, isWebExecutionMode, isWebProviderId, conversationPolicy, unresolvedDelegationTurn, activeRemoteCleanup,
+  FileTranscriptArchive, WEB_PROVIDER_IDS, enabledWebProviders, setWebApprovalAutomation, setWebConcurrency, setWebProviderEnabled, webConcurrency, isWebExecutionMode, isWebProviderId, conversationPolicy, unresolvedDelegationTurn, activeRemoteCleanup,
   isRemoteCleanupSupportedProvider, REMOTE_CLEANUP_LIMIT,
   resolveWebDelegationTarget, type ArchivedDelegationTranscript, type WebDelegationConfig, type WebExecutionMode, type WebProviderId,
 } from "@tela/web-delegation-core";
@@ -23,7 +28,7 @@ import type { GeminiTask } from "@tela/provider-gemini-web";
 import { withWebInspectionHint } from "./web-inspect";
 
 export const WEB_USAGE = [
-  "web profile setup --provider gemini|ai-studio|claude --slot N",
+  "web connect --provider chatgpt|gemini|ai-studio|claude [--slot N]",
   "web inspect --provider chatgpt|gemini|ai-studio|claude --slot N [--session ID|--close]",
   "web models --provider gemini|chatgpt|ai-studio|claude --slot N [--mode chat|task|playground]",
   "web ask [--provider gemini|chatgpt|ai-studio|claude] [--mode chat|task|playground] [--slot N] [--owner ID] [--session ID] [--follow-up|--rotate] [--replaces ID] [--reason new_topic|continuation_failed [--reason-note TEXT]] [--temporary] [--model ID] [--effort LEVEL] [--connector NAME|--no-connector] [--no-auto-approval] [--replace-draft] < prompt.txt",
@@ -36,10 +41,13 @@ export const WEB_USAGE = [
   "web capacity [--provider P] [--owner ID] [--wait-idle]",
   "web concurrency --provider P [--slot N] [--set N]",
   "web cleanup --provider gemini|chatgpt|ai-studio|claude [--slot N] [--dry-run]",
+  "web config",
+  "web disable --provider gemini|chatgpt|ai-studio|claude",
+  "web approval [--set off|full_access]",
 ] as const;
 
-export interface WebProfileSetupRequest {
-  readonly providerId: "gemini" | "ai-studio" | "claude";
+export interface WebConnectRequest {
+  readonly providerId: WebProviderId;
   readonly profileSlot: number;
 }
 
@@ -81,14 +89,14 @@ export interface WebAskRequest extends WebModelsRequest {
 
 /** Runtime adapters own session identity, provider-specific selection and execution. */
 export interface WebCommandHandlers {
-  readonly profileSetup: (request: WebProfileSetupRequest) => unknown | Promise<unknown>;
+  readonly connect: (request: WebConnectRequest) => unknown | Promise<unknown>;
   readonly inspect: (request: WebInspectRequest) => unknown | Promise<unknown>;
   readonly models: (request: WebModelsRequest) => unknown | Promise<unknown>;
   readonly ask: (request: WebAskRequest) => unknown | Promise<unknown>;
 }
 
 export interface WebCommandOptions {
-  readonly paths?: Pick<ProductPaths, "configRoot">;
+  readonly paths?: ProductPaths | Pick<ProductPaths, "configRoot">;
   readonly config?: WebDelegationConfig;
   readonly handlers?: Partial<WebCommandHandlers>;
   readonly archive?: WebCommandArchive;
@@ -102,11 +110,12 @@ export interface WebCommandOptions {
   readonly signal?: AbortSignal;
 }
 
-const HELP_DETAILS = "Defaults: ChatGPT in chat mode, Gemini in task mode, and slot 1. Configure the provider and mode in web-delegation.json in Tela's config directory."
+const HELP_DETAILS = "Fresh installs start with all Web providers disabled. Connect a provider with tela web connect --provider chatgpt|gemini|ai-studio|claude [--slot N] (slot 1 by default); verified sign-in enables only that provider. Use tela web disable --provider P to turn a provider off without deleting saved sign-in or transcripts. Provider login alone supports chat delegation; connect MCP optionally for file or command tools (connect Tela Remote MCP in Gemini web; Tela Local MCP is for standalone local hosts, not Gemini web)."
+  + "\nWhen --provider is omitted on a new web ask, Tela uses the sole enabled provider, or refuses if zero or multiple providers are enabled. Default modes: ChatGPT chat, Gemini task, AI Studio playground, Claude chat; default slot 1; default per-profile concurrency 2 (1–5). Inspect or manage settings with web config, web approval, web disable, web concurrency, or web-delegation.json in Tela's config directory."
   + "\nInspect opens a separate, human-controlled window only when the profile has no live job or maintenance in progress. A saved unresolved session without a live observer can be inspected if its provider-observed URL is known. It never adopts inspection input or results; close the window to release the profile. Use web inspect --provider P --slot N --close to close an existing inspection without starting a broker."
   + "\nAI Studio uses playground mode, supports text prompts and live model selection, and does not support --effort, --connector or Task controls."
   + "\nClaude uses chat mode, supports --model and --connector, and reveals owned tool approvals for manual decisions. Use --session ID (optionally --follow-up) for a new turn in a settled conversation."
-  + "\nTool approval automation is off by default. Set approvalAutomation to full_access in web-delegation.json to opt in for ChatGPT/Gemini; --no-auto-approval disables it for this invocation. Gemini Always Allow can persist beyond the turn."
+  + "\nTool approval automation defaults to full_access on fresh installs (existing explicit off is preserved). Manage it with web approval [--set off|full_access] or in Tela Work; --no-auto-approval disables it for this invocation. Gemini Always Allow can persist beyond the turn."
   + "\nA disabled or unavailable provider fails without switching providers."
   + "\nQuota exhaustion returns a structured failure and fallback candidates. Fallback defaults to ask-first; set fallback.mode to auto and explicitly allow providers in web-delegation.json to assess a safe transition. Submitted or unconfirmed turns are never automatically resent."
   + "\nFor --session, use the owning provider, mode and profile slot. A logical session ID survives browser restarts. --rotate --session ID creates a new conversation with only the supplied stdin, retaining the predecessor record. --replaces ID marks a new saved conversation as replacing an earlier Tela-created session (even on another provider)."
@@ -178,28 +187,93 @@ function requestedMode(options: ReadonlyMap<string, string>): WebExecutionMode |
   return mode;
 }
 
-function setupWebProfile(request: WebProfileSetupRequest, repoRoot: string): void {
+function electronExecutable(repoRoot: string): string {
+  const name = process.platform === "win32" ? "electron.cmd" : "electron";
+  const path = resolve(repoRoot, "node_modules/.bin", name);
+  if (!existsSync(path)) throw new Error(`Electron executable is missing: ${path}`);
+  return path;
+}
+
+async function connectWebProfile(
+  request: WebConnectRequest,
+  repoRoot: string,
+  paths?: ProductPaths | Pick<ProductPaths, "configRoot">,
+): Promise<void> {
+  if (request.providerId === "chatgpt") {
+    const productPaths = paths && "installManifest" in paths && "runtimeRoot" in paths
+      ? paths : resolveProductPaths();
+    const manifest = await ensureOwnershipManifest({ path: productPaths.installManifest, productVersion: "0.0.0" });
+    const activityPath = productActivityPath(productPaths.runtimeRoot, "profile-setup", String(request.profileSlot));
+    const activity = acquireProductActivity({
+      path: activityPath,
+      installId: manifest.installId,
+      kind: "profile-setup",
+      scope: String(request.profileSlot),
+    });
+    let primaryError: unknown;
+    try {
+      const ownership = await prepareProfileOwnership({
+        slot: request.profileSlot,
+        productPaths,
+        productVersion: manifest.productVersion,
+        environment: process.env,
+      });
+      const external = [ownership.browserProfile, ownership.accountBindings]
+        .filter(result => result.state === "external-existing").length;
+      if (external > 0) {
+        console.error(`Existing ${PRODUCT_BRAND.name} profile data predates install ownership; it will be preserved by uninstall unless explicitly migrated later.`);
+      }
+      const build = spawnSync(process.execPath, ["run", "profile:setup:build"], {
+        cwd: repoRoot,
+        stdio: "inherit",
+        env: process.env,
+      });
+      if (build.error) throw build.error;
+      if (build.status !== 0) throw new Error(`profile:setup:build failed with exit code ${build.status ?? -1}`);
+      const result = spawnSync(electronExecutable(repoRoot), [resolve(repoRoot, "build/profile-setup/main.cjs")], {
+        cwd: repoRoot,
+        stdio: "inherit",
+        env: {
+          ...process.env,
+          TELA_PROFILE_SETUP_SLOT: String(request.profileSlot),
+          TELA_PROFILE_SETUP_REVEAL: "1",
+        },
+      });
+      if (result.error) throw result.error;
+      if (result.status === ProfileBrowserInUseError.exitCode) {
+        throw new ProfileBrowserInUseError(`ChatGPT profile ${request.profileSlot} is busy with a running delegation or another login window; try again when it finishes.`);
+      }
+      if (result.status !== 0) throw new Error(`chatgpt connect exited with code ${result.status ?? -1}`);
+    } catch (error) {
+      primaryError = error;
+    }
+    try {
+      releaseProductActivity({ path: activityPath, expected: activity });
+    } catch (releaseError) {
+      if (primaryError) throw new AggregateError([primaryError, releaseError], "chatgpt connect failed and its activity lease could not be released");
+      throw releaseError;
+    }
+    if (primaryError) throw primaryError;
+    return;
+  }
   const result = spawnSync(process.execPath, [
     "run", "gemini:profile:setup", "--provider", request.providerId, "--slot", String(request.profileSlot),
   ], { cwd: repoRoot, stdio: "inherit" });
   if (result.error) throw result.error;
-  if (result.status !== 0) throw new Error(request.providerId + " profile setup exited with code " + (result.status ?? -1));
+  if (result.status !== 0) throw new Error(request.providerId + " connect exited with code " + (result.status ?? -1));
 }
 
 export async function runWebCommand(args: readonly string[], options: WebCommandOptions = {}): Promise<unknown> {
   const command = args[0];
   if (!command || command === "help" || command === "--help" || command === "-h") return HELP;
-  const setup = command === "profile" && args[1] === "setup";
-  if (command === "profile" && (args.length === 1 || args[1] === "--help" || args[1] === "-h")) {
-    return "Usage: tela " + WEB_USAGE[0];
-  }
-  const usage = setup ? WEB_USAGE[0] : command === "inspect" ? WEB_USAGE[1] : command === "models" ? WEB_USAGE[2]
+  const usage = command === "connect" ? WEB_USAGE[0] : command === "inspect" ? WEB_USAGE[1] : command === "models" ? WEB_USAGE[2]
     : command === "ask" ? WEB_USAGE[3] : command === "transcripts" ? WEB_USAGE[4]
     : command === "tasks" ? WEB_USAGE[5] : command === "steer" ? WEB_USAGE[6] : command === "cancel" ? WEB_USAGE[7] : command === "sessions" ? WEB_USAGE[8] : command === "close" ? WEB_USAGE[9] : command === "capacity" ? WEB_USAGE[10] : command === "concurrency" ? WEB_USAGE[11] : command === "cleanup" ? WEB_USAGE[12] : undefined;
-  if (!usage) throw new CliRefusalError("Unknown web command. Use tela web --help");
-  const rest = args.slice(setup ? 2 : 1);
-  if (rest.includes("--help") || rest.includes("-h")) return "Usage: tela " + usage + "\n\n" + HELP_DETAILS;
-  const allowed = setup ? ["--provider", "--slot"]
+  const resolvedUsage = usage ?? (command === "config" ? WEB_USAGE[13] : command === "disable" ? WEB_USAGE[14] : command === "approval" ? WEB_USAGE[15] : undefined);
+  if (!resolvedUsage) throw new CliRefusalError("Unknown web command. Use tela web --help");
+  const rest = args.slice(1);
+  if (rest.includes("--help") || rest.includes("-h")) return "Usage: tela " + resolvedUsage + "\n\n" + HELP_DETAILS;
+  const allowed = command === "connect" ? ["--provider", "--slot"]
     : command === "inspect" ? ["--provider", "--slot", "--session", "--close"]
     : command === "models" ? ["--provider", "--slot", "--mode"]
     : command === "ask" ? ["--provider", "--mode", "--slot", "--owner", "--session", "--model", "--effort", "--connector", "--no-connector", "--follow-up", "--no-auto-approval", "--replace-draft", "--rotate", "--replaces", "--reason", "--reason-note", "--temporary"]
@@ -208,12 +282,50 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
     : command === "capacity" ? ["--provider", "--owner", "--wait-idle"]
     : command === "concurrency" ? ["--provider", "--slot", "--set"]
     : command === "cleanup" ? ["--provider", "--slot", "--dry-run"]
+    : command === "config" ? []
+    : command === "disable" ? ["--provider"]
+    : command === "approval" ? ["--set"]
     : command === "tasks" ? ["--slot"]
     : command === "steer" ? ["--session", "--slot", "--provider"]
     : command === "cancel" ? ["--session", "--slot"]
     : ["--provider", "--session", "--limit", "--full"];
   const flags = parseOptions(rest, allowed);
   const providerId = requestedProvider(flags);
+
+  if (command === "config") {
+    const config = options.config ?? loadWebDelegationConfig(options.paths);
+    const providers = Object.fromEntries(WEB_PROVIDER_IDS.map(id => {
+      const entry = config.providers[id];
+      return [id, {
+        enabled: entry.enabled,
+        mode: entry.mode,
+        concurrency: webConcurrency(config, id),
+        ...(entry.profileConcurrency ? { profileConcurrency: entry.profileConcurrency } : {}),
+      }];
+    }));
+    return {
+      approvalAutomation: config.approvalAutomation,
+      enabledProviders: enabledWebProviders(config),
+      providers,
+    };
+  }
+  if (command === "disable") {
+    if (!providerId) throw new CliRefusalError("web disable requires --provider");
+    const path = join((options.paths ?? resolveProductPaths()).configRoot, "web-delegation.json");
+    const next = await setWebProviderEnabled(path, providerId, false);
+    return { providerId, enabled: false, enabledProviders: enabledWebProviders(next) };
+  }
+  if (command === "approval") {
+    if (flags.has("--set")) {
+      const value = flags.get("--set");
+      if (value !== "off" && value !== "full_access") throw new CliRefusalError("--set must be off or full_access");
+      const path = join((options.paths ?? resolveProductPaths()).configRoot, "web-delegation.json");
+      const next = await setWebApprovalAutomation(path, value);
+      return { approvalAutomation: next.approvalAutomation };
+    }
+    const config = options.config ?? loadWebDelegationConfig(options.paths);
+    return { approvalAutomation: config.approvalAutomation };
+  }
 
   if (command === "cleanup") {
     if (!providerId) throw new CliRefusalError("web cleanup requires --provider");
@@ -257,7 +369,7 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
     if (!providerId) throw new CliRefusalError("web concurrency requires --provider");
     const slot = flags.has("--slot") ? profileSlotFromArguments(rest) : undefined;
     const path = join((options.paths ?? resolveProductPaths()).configRoot, "web-delegation.json");
-    const config = flags.has("--set") ? setWebConcurrency(path, providerId, Number(flags.get("--set")), slot)
+    const config = flags.has("--set") ? await setWebConcurrency(path, providerId, Number(flags.get("--set")), slot)
       : options.config ?? loadWebDelegationConfig(options.paths);
     return { providerId, ...(slot === undefined ? {} : { profileSlot: slot }), limit: webConcurrency(config, providerId, slot) };
   }
@@ -409,11 +521,17 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
     return options.broker(request, { kind: "inspect", request });
   }
 
-  if (setup && providerId !== "gemini" && providerId !== "ai-studio" && providerId !== "claude") throw new CliRefusalError("web profile setup requires --provider gemini, ai-studio or claude");
+  if (command === "connect") {
+    if (!providerId) {
+      throw new CliRefusalError("web connect requires --provider chatgpt, gemini, ai-studio or claude");
+    }
+    const request: WebConnectRequest = { providerId, profileSlot: profileSlotFromArguments(rest) };
+    if (options.handlers?.connect) return options.handlers.connect(request);
+    return connectWebProfile(request, options.repoRoot ?? resolve(dirname(fileURLToPath(import.meta.url)), "../../.."), options.paths);
+  }
   if (command === "models" && providerId === undefined) throw new CliRefusalError("web models requires --provider");
-  if ((setup || command === "models") && !flags.has("--slot")) throw new CliRefusalError("Choose the profile with --slot");
+  if (command === "models" && !flags.has("--slot")) throw new CliRefusalError("Choose the profile with --slot");
   const mode = requestedMode(flags);
-  const config = options.config ?? loadWebDelegationConfig(options.paths);
   const sessionId = flags.get("--session");
   const followUp = flags.has("--follow-up");
   const rotate = flags.has("--rotate");
@@ -432,6 +550,7 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
   if (replacesSessionId !== undefined && (sessionId !== undefined || rotate || temporary || followUp)) {
     throw new CliRefusalError("--replaces can only be used when starting a new saved conversation");
   }
+  const config = options.config ?? loadWebDelegationConfig(options.paths);
   // Only the default runtime owns archive lookup. Explicit injected handlers
   // retain their existing session resolution contract.
   const archive = options.archive ?? new FileTranscriptArchive();
@@ -471,11 +590,6 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
   if (!rotate && archived?.session.status === "closed" && !archived.session.remoteDeletedAt) throw new WebAskRefusal(archived.session.ownership === "released" ? "ownership_released" : "session_closed", "Delegation conversation is closed", "session_admission");
   if (followUp && !(target.providerId === "gemini" && target.mode === "task") && !(target.providerId === "claude" && target.mode === "chat")) {
     throw new CliRefusalError("--follow-up is supported only for Gemini Task or Claude Chat");
-  }
-  if (setup) {
-    const request: WebProfileSetupRequest = { providerId: providerId as WebProfileSetupRequest["providerId"], profileSlot };
-    if (options.handlers?.profileSetup) return options.handlers.profileSetup(request);
-    return setupWebProfile(request, options.repoRoot ?? resolve(dirname(fileURLToPath(import.meta.url)), "../../.."));
   }
   const request: WebModelsRequest = { ...target, profileSlot };
   const execution = { config, archive, ...(options.createRuntime ? { createRuntime: options.createRuntime } : {}),

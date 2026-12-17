@@ -1,13 +1,11 @@
 import { runWebCli, WEB_USAGE } from "./web-command";
-import { DIAGNOSTIC_LIMITS, diagnosticLogPaths, diagnosticCenter, diagnosticSourcePaths, PRODUCT_BRAND, ProfileBrowserInUseError, reportCliError } from "@tela/core";
+import { DIAGNOSTIC_LIMITS, diagnosticLogPaths, diagnosticCenter, diagnosticSourcePaths, PRODUCT_BRAND, reportCliError } from "@tela/core";
 import {
   existsSync,
   lstatSync,
 } from "node:fs";
-import { spawnSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { prepareProfileOwnership } from "./profile-ownership";
 import { summarizeDiagnosticWorkload } from "./diagnostic-workload";
 import { summarizeWorkIncident } from "./work-incident";
 import { observeDesktopPerformance } from "./desktop-performance";
@@ -19,7 +17,6 @@ import {
   nativeProductConfigPath,
   readEffectiveProductConfig,
 } from "./product-config-selection";
-import { profileSlotFromArguments } from "./profile-selection";
 import { inspectNativeThreadHistoricalEvidence } from "@tela/core";
 import {
   readChatApprovedRootsConfig,
@@ -31,15 +28,12 @@ import {
   type ProductConfig,
 } from "@tela/product-config";
 import {
-  acquireProductActivity,
   ensureOwnershipManifest,
   packagedRepairJournalPath,
   packagedUpgradeJournalPath,
-  productActivityPath,
   readPackagedRepairJournal,
   readPackagedUpgradeJournal,
   readOwnershipManifest,
-  releaseProductActivity,
   resolveProductPaths,
 } from "@tela/product-lifecycle";
 import { runUninstallCli } from "./uninstall-command";
@@ -70,27 +64,6 @@ function option(name: string): string | undefined {
 
 function flag(name: string): boolean {
   return process.argv.includes(name);
-}
-
-function slot(): number {
-  return profileSlotFromArguments(process.argv.slice(2));
-}
-
-function runScript(script: string): void {
-  const result = spawnSync(process.execPath, ["run", script], {
-    cwd: repoRoot,
-    stdio: "inherit",
-    env: process.env,
-  });
-  if (result.error) throw result.error;
-  if (result.status !== 0) throw new Error(`${script} failed with exit code ${result.status ?? -1}`);
-}
-
-function electronExecutable(): string {
-  const name = process.platform === "win32" ? "electron.cmd" : "electron";
-  const path = resolve(repoRoot, "node_modules/.bin", name);
-  if (!existsSync(path)) throw new Error(`Electron executable is missing: ${path}`);
-  return path;
 }
 
 function serviceDescriptorPath(
@@ -341,58 +314,6 @@ async function configure(
     exposureOwnership: manageTailscale ? "managed-tailscale-funnel" : "external-https" }, null, 2));
 }
 
-async function setupProfile(
-  profileSlot: number,
-  productPaths: ReturnType<typeof resolveProductPaths>,
-): Promise<void> {
-  const manifest = await ensureOwnershipManifest({ path: productPaths.installManifest, productVersion: "0.0.0" });
-  const activityPath = productActivityPath(productPaths.runtimeRoot, "profile-setup", String(profileSlot));
-  const activity = acquireProductActivity({
-    path: activityPath,
-    installId: manifest.installId,
-    kind: "profile-setup",
-    scope: String(profileSlot),
-  });
-  let primaryError: unknown;
-  try {
-    const ownership = await prepareProfileOwnership({
-      slot: profileSlot,
-      productPaths,
-      productVersion: manifest.productVersion,
-      environment: process.env,
-    });
-    const external = [ownership.browserProfile, ownership.accountBindings]
-      .filter(result => result.state === "external-existing").length;
-    if (external > 0) {
-      console.error(`Existing ${PRODUCT_BRAND.name} profile data predates install ownership; it will be preserved by uninstall unless explicitly migrated later.`);
-    }
-    runScript("profile:setup:build");
-    const result = spawnSync(electronExecutable(), [resolve(repoRoot, "build/profile-setup/main.cjs")], {
-      cwd: repoRoot,
-      stdio: "inherit",
-      env: {
-        ...process.env,
-        TELA_PROFILE_SETUP_SLOT: String(profileSlot),
-        TELA_PROFILE_SETUP_REVEAL: "1",
-      },
-    });
-    if (result.error) throw result.error;
-    if (result.status === ProfileBrowserInUseError.exitCode) {
-      throw new ProfileBrowserInUseError(`ChatGPT profile ${profileSlot} is busy with a running delegation or another login window; try again when it finishes.`);
-    }
-    if (result.status !== 0) throw new Error(`profile setup exited with code ${result.status ?? -1}`);
-  } catch (error) {
-    primaryError = error;
-  }
-  try {
-    releaseProductActivity({ path: activityPath, expected: activity });
-  } catch (releaseError) {
-    if (primaryError) throw new AggregateError([primaryError, releaseError], "profile setup failed and its activity lease could not be released");
-    throw releaseError;
-  }
-  if (primaryError) throw primaryError;
-}
-
 function chatRootsPath(productPaths: ReturnType<typeof resolveProductPaths>): string {
   return join(productPaths.configRoot, "chat", "approved-roots-v1.json");
 }
@@ -552,10 +473,6 @@ async function main(): Promise<void> {
     await manageIngress(productPaths);
     return;
   }
-  if (command === "setup") {
-    await setupProfile(slot(), productPaths);
-    return;
-  }
   if (command === "thread") {
     if (process.argv[3] !== "evidence") {
       throw new Error("usage: tela thread evidence --thread UUID [--turn UUID] [--minutes 1-360]");
@@ -645,7 +562,6 @@ async function main(): Promise<void> {
     + "  chat disallow-root --path <workspace-root>\n"
     + "  ingress status [--public] [--public-dns-url <DNS-JSON-URL>]\n"
     + "  ingress adopt-existing\n"
-    + "  setup [--slot <n>]\n"
     + "  status\n"
     + "  shutdown",
   );

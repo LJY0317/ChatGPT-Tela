@@ -63,5 +63,5 @@ export async function inspectAiStudioLogin(session: {
 }
 
 export function aiStudioLoginGuidance(slot: number): string {
-  return "Google login is required in the AI Studio profile. Run tela web profile setup --provider ai-studio --slot " + slot;
+  return "Google login is required in the AI Studio profile. Run tela web connect --provider ai-studio" + (slot === 1 ? "" : " --slot " + slot);
 }

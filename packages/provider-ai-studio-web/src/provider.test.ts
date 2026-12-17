@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ComposerDraftStore, BROWSER_PAGE_AUTOMATION, type BrowserHost, type BrowserPageAutomation, type BrowserSurfaceCapability } from "@tela/browser-host";
-import { FileTranscriptArchive, WebDelegationManager, WebDelegationOrchestrator } from "@tela/web-delegation-core";
+import { FileTranscriptArchive, parseWebDelegationConfig, WebDelegationManager, WebDelegationOrchestrator } from "@tela/web-delegation-core";
 import { withGeminiDom } from "../../provider-gemini-web/src/dom-fixture";
 import { AI_STUDIO_WEB_ENTRYPOINT, AiStudioWebProvider, inspectAiStudioLogin, resolveAiStudioWebProfile } from "./index";
 
@@ -164,7 +164,10 @@ test("an uncertain Run dispatch is archived and never replayed", async () => {
     const directory = mkdtempSync(join(tmpdir(), "tela-ai-studio-uncertain-"));
     try {
       const archive = new FileTranscriptArchive({ directory });
-      const orchestrator = new WebDelegationOrchestrator({ manager, archive, profileSlot: 2 });
+      const orchestrator = new WebDelegationOrchestrator({
+        manager, archive, profileSlot: 2,
+        config: parseWebDelegationConfig({ providers: { "ai-studio": { enabled: true } } }),
+      });
       const result = await orchestrator.ask({ ...scope, conversationId: "fixture-id", prompt: "Question" });
       expect(result.turn).toMatchObject({ status: "failed", error: "Submission outcome unconfirmed: dispatch acknowledgement lost" });
       expect(result.turn.completedAt).toBeUndefined();
@@ -181,7 +184,7 @@ test("an uncertain Run dispatch is archived and never replayed", async () => {
 test("a signed-out Playground rejects with profile-specific setup guidance and releases its lease", async () => {
   await withGeminiDom("<button>Sign in</button>", async page => {
     const { provider, released } = harness(page);
-    await expect(provider.openSession(scope)).rejects.toThrow("tela web profile setup --provider ai-studio --slot 2");
+    await expect(provider.openSession(scope)).rejects.toThrow("tela web connect --provider ai-studio --slot 2");
     expect(released).toEqual(["fixture-lease"]);
   }, "https://accounts.google.com/");
 }, 20_000);

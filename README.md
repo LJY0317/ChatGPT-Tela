@@ -6,8 +6,9 @@ installation, and lets a coordinating agent delegate work to browser-based AI
 providers. Official ChatGPT Desktop and Native Codex remain independent.
 
 The default branch contains the current development preview and can be built
-from source. Existing downloads and the automatic update feed still serve an
-older preview. Their packages do not contain the features described here.
+from source. [Releases](https://github.com/LJY0317/ChatGPT-Tela/releases) lists
+the macOS Apple silicon package for manual installation. This preview is
+ad-hoc signed and has no automatic update.
 
 ## Choose an edition
 
@@ -46,25 +47,31 @@ permissions, not in a workspace sandbox. For public HTTPS, follow
 ## Independent Web work
 
 The combined Tela distribution includes the Web CLI for ChatGPT, Gemini, Claude
-and AI Studio. Sign in to an isolated provider profile, then delegate through
-the same CLI from any coordinating host.
+and AI Studio. Fresh installs start with all four Web providers disabled.
+Connect any provider with one command (`chatgpt`, `gemini`, `ai-studio`, or
+`claude`; slot 1 by default, add `--slot N` only when using another profile).
+Verified sign-in enables only that provider. Login alone is enough for chat
+delegation; connecting MCP is optional when you also want to delegate file or
+command tasks. In Gemini web, connect **Tela Remote MCP** — **Tela Local MCP**
+is for standalone local hosts and is not the same as Gemini web's connection.
 
 ```sh
-tela setup --slot 1
-tela web models --provider chatgpt --slot 1
-tela web sessions --brief --provider chatgpt --slot 1
-tela web ask --provider chatgpt --slot 1 --reason new_topic --reason-note "First setup check" < prompt.txt
-tela web capacity
+tela web connect --provider gemini
+tela web ask < prompt.txt
 ```
+
+When only one provider is connected, `tela web ask` uses it automatically.
+Pass `--provider <name>` when more than one provider is connected. Manage
+settings with `tela web config`, `tela web approval --set off|full_access`, or
+`tela web disable --provider <name>`.
 
 In Windows PowerShell, use the installed launcher from the installation
 guide and pipe an ASCII test prompt to standard input. Have the user finish
 sign-in before sending anything. This example creates a provider conversation.
 
 ~~~powershell
-& $tela setup --slot 1
-& $tela web models --provider chatgpt --slot 1
-'Reply with only TELA_OK' | & $tela web ask --provider chatgpt --slot 1 --reason new_topic --reason-note 'First setup check'
+& $tela web connect --provider gemini
+'Reply with only TELA_OK' | & $tela web ask
 ~~~
 
 ChatGPT Web asks default to **Latest + High**. Tela checks the selection before
