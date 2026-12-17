@@ -1,6 +1,6 @@
 import { BROWSER_PAGE_AUTOMATION } from "./page-automation";
 import { BROWSER_READ_ONLY_PREVIEW, type BrowserSurfaceLease } from "./index";
-import { configuredDiagnosticRoot, diagnosticContext, diagnosticFingerprint, emitDiagnosticEvent, privateDiagnosticCaptureEnabled, registerPrivateDiagnosticArtifact, writeDiagnosticIncident, structuralDiagnosticEvent, writePrivateDiagnosticArtifact } from "@chatgpt-tela/core";
+import { configuredDiagnosticRoot, diagnosticContext, diagnosticFingerprint, emitDiagnosticEvent, privateDiagnosticCaptureEnabled, registerPrivateDiagnosticArtifact, writeDiagnosticIncident, structuralDiagnosticEvent, writePrivateDiagnosticArtifact } from "@tela/core";
 
 const recent = new Map<string,number>();
 /** Diagnostic-only DOM structure. No screenshot/HTML is requested without explicit private capture. */

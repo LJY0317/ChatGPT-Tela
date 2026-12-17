@@ -22,6 +22,7 @@ coverage/
 *.diagnostics.jsonl.1
 /diagnostics/
 /private-diagnostics/
+/.tela/recovery/
 incident_*.json
 artifact_*.html
 artifact_*.jpg

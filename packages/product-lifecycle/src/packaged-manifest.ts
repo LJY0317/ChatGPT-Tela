@@ -1,10 +1,10 @@
+import { PRODUCT_IDENTIFIERS } from "@tela/core";
 import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { PackagedProductInstallSpec, PackagedServiceLaunchSpec } from "./packaged-install";
-import type { TelaServiceId } from "./layout";
 import { parseChatProcessStoreCompatibility, type ChatProcessStoreCompatibility } from "./chat-process-storage";
 
-export const PACKAGED_PRODUCT_MANIFEST = "chatgpt-tela-package-v1.json";
+export const PACKAGED_PRODUCT_MANIFEST = PRODUCT_IDENTIFIERS.packageManifest;
 
 export interface PackagedProductManifestService {
   readonly executable: string;
@@ -18,8 +18,10 @@ export interface PackagedProductManifestLauncher {
 
 export interface PackagedProductManifestProfileRuntime {
   readonly executable: string;
-  readonly entrypoint: string;
+  readonly entrypoint?: string;
   readonly setupEntrypoint?: string;
+  readonly webEntrypoint?: string;
+  readonly geminiSetupEntrypoint?: string;
 }
 
 export interface PackagedProductManifestMenuBar {
@@ -46,8 +48,9 @@ export interface PackagedLifecycleProtocol {
 
 export interface PackagedProductManifest {
   readonly version: 1;
-  readonly product: "chatgpt-tela";
+  readonly product: typeof PRODUCT_IDENTIFIERS.packageProduct;
   readonly productVersion: string;
+  readonly edition?: "chat";
   readonly launcher?: PackagedProductManifestLauncher;
   readonly profileRuntime?: PackagedProductManifestProfileRuntime;
   readonly menuBar?: PackagedProductManifestMenuBar;
@@ -55,7 +58,8 @@ export interface PackagedProductManifest {
   readonly workspaceFiles?: { readonly executable: string; readonly protocolVersion: 2 };
   readonly chatProcessStore?: ChatProcessStoreCompatibility;
   readonly lifecycle?: PackagedLifecycleProtocol;
-  readonly services: Readonly<Record<TelaServiceId, PackagedProductManifestService>>;
+  readonly macBundledAgents?: 1;
+  readonly services: Readonly<{ chat: PackagedProductManifestService; gateway?: PackagedProductManifestService }>;
 }
 
 function oneLine(value: unknown, field: string): string {
@@ -118,14 +122,18 @@ function profileRuntime(value: unknown): PackagedProductManifestProfileRuntime |
   if (value === undefined) return undefined;
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("packaged profile runtime must be an object");
   const item = value as Record<string, unknown>;
-  const extra = Object.keys(item).filter(key => !["executable", "entrypoint", "setupEntrypoint"].includes(key));
+  const extra = Object.keys(item).filter(key => !["executable", "entrypoint", "setupEntrypoint", "webEntrypoint", "geminiSetupEntrypoint"].includes(key));
   if (extra.length > 0) throw new Error(`packaged profile runtime contains unknown fields: ${extra.join(", ")}`);
   return Object.freeze({
     executable: relativePayloadPath(item.executable, "packaged profile runtime executable"),
-    entrypoint: relativePayloadPath(item.entrypoint, "packaged profile runtime entrypoint"),
+    ...(item.entrypoint === undefined ? {} : { entrypoint: relativePayloadPath(item.entrypoint, "packaged profile runtime entrypoint") }),
     ...(item.setupEntrypoint === undefined ? {} : { setupEntrypoint: relativePayloadPath(item.setupEntrypoint, "packaged profile setup entrypoint") }),
+    ...(item.webEntrypoint === undefined ? {} : { webEntrypoint: relativePayloadPath(item.webEntrypoint, "packaged Web runtime entrypoint") }),
+    ...(item.geminiSetupEntrypoint === undefined ? {} : { geminiSetupEntrypoint: relativePayloadPath(item.geminiSetupEntrypoint, "packaged Gemini setup entrypoint") }),
   });
 }
+
+export const CHAT_CONTROL_CENTER_EXECUTABLE = PRODUCT_IDENTIFIERS.macControlCenterExecutable;
 
 function menuBar(value: unknown): PackagedProductManifestMenuBar | undefined {
   if (value === undefined) return undefined;
@@ -168,16 +176,19 @@ export function parsePackagedNativeEngine(value: unknown): PackagedNativeEngine 
 export function parsePackagedProductManifest(value: unknown): PackagedProductManifest {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("packaged product manifest must be an object");
   const item = value as Record<string, unknown>;
-  const extra = Object.keys(item).filter(key => !["version", "product", "productVersion", "launcher", "profileRuntime", "menuBar", "nativeEngine", "workspaceFiles", "chatProcessStore", "lifecycle", "integrity", "services"].includes(key));
+  const extra = Object.keys(item).filter(key => !["version", "product", "productVersion", "edition", "launcher", "profileRuntime", "menuBar", "nativeEngine", "workspaceFiles", "chatProcessStore", "lifecycle", "macBundledAgents", "integrity", "services"].includes(key));
   if (extra.length > 0) throw new Error(`packaged product manifest contains unknown fields: ${extra.join(", ")}`);
-  if (item.version !== 1 || item.product !== "chatgpt-tela") throw new Error("packaged product manifest identity is unsupported");
+  if (item.version !== 1 || item.product !== PRODUCT_IDENTIFIERS.packageProduct) throw new Error("packaged product manifest identity is unsupported");
   if (!item.services || typeof item.services !== "object" || Array.isArray(item.services)) {
     throw new Error("packaged product manifest services must be an object");
   }
   const services = item.services as Record<string, unknown>;
   const serviceKeys = Object.keys(services).sort();
-  if (JSON.stringify(serviceKeys) !== JSON.stringify(["chat", "codex", "gateway"])) {
-    throw new Error("packaged product manifest must define exactly gateway, chat, and codex services");
+  if (item.edition !== undefined && item.edition !== "chat") throw Error("unsupported package edition");
+  const chatOnly = item.edition === "chat";
+  const currentServices = JSON.stringify(serviceKeys) === JSON.stringify(["chat", "gateway"]);
+  if (!currentServices) {
+    throw new Error(chatOnly ? "Tela Chat manifest must define exactly Chat and Gateway services" : "packaged product manifest must define gateway and chat services");
   }
   let workspaceFiles: PackagedProductManifest["workspaceFiles"];
   if (item.workspaceFiles !== undefined) {
@@ -200,16 +211,20 @@ export function parsePackagedProductManifest(value: unknown): PackagedProductMan
   const parsedRuntime = profileRuntime(item.profileRuntime);
   const parsedMenuBar = menuBar(item.menuBar);
   const nativeEngine = item.nativeEngine === undefined ? undefined : parsePackagedNativeEngine(item.nativeEngine);
-  if (lifecycle && !(parsedLauncher && parsedRuntime)) throw new Error("lifecycle protocol requires the launcher layout");
-  if (workspaceFiles && !(parsedLauncher && parsedRuntime)) throw new Error("file publisher requires the launcher layout");
+  if (item.macBundledAgents !== undefined && (item.macBundledAgents !== 1 || parsedLauncher?.executable !== PRODUCT_IDENTIFIERS.macLauncherPath || parsedMenuBar?.executable !== PRODUCT_IDENTIFIERS.macMenuBarPath)) throw Error("invalid bundled macOS registration layout");
+  if (chatOnly && (!parsedLauncher || parsedRuntime || nativeEngine || item.macBundledAgents
+    || parsedMenuBar && (parsedMenuBar.executable !== PRODUCT_IDENTIFIERS.macControlCenterExecutable || parsedMenuBar.maintenanceExecutable))) throw Error("Tela Chat requires a launcher and excludes Work runtime, bundled agents and full-app GUI metadata");
+  if (!chatOnly && lifecycle && !(parsedLauncher && parsedRuntime)) throw new Error("lifecycle protocol requires the launcher layout");
+  if (!chatOnly && workspaceFiles && !(parsedLauncher && parsedRuntime)) throw new Error("file publisher requires the launcher layout");
   if (nativeEngine && !(parsedLauncher && parsedRuntime)) throw new Error("packaged Native engine requires the launcher layout");
-  if ((parsedLauncher || parsedRuntime) && !(parsedLauncher && parsedRuntime)) {
+  if (!chatOnly && (parsedLauncher || parsedRuntime) && !(parsedLauncher && parsedRuntime)) {
     throw new Error("packaged launcher, profile runtime must be declared together");
   }
   return Object.freeze({
     version: 1,
-    product: "chatgpt-tela",
+    product: PRODUCT_IDENTIFIERS.packageProduct,
     productVersion: oneLine(item.productVersion, "packaged product version"),
+    ...(chatOnly ? { edition: "chat" as const } : {}),
     ...(parsedLauncher ? { launcher: parsedLauncher } : {}),
     ...(parsedRuntime ? { profileRuntime: parsedRuntime } : {}),
     ...(parsedMenuBar ? { menuBar: parsedMenuBar } : {}),
@@ -217,16 +232,17 @@ export function parsePackagedProductManifest(value: unknown): PackagedProductMan
     ...(workspaceFiles ? { workspaceFiles } : {}),
     ...(item.chatProcessStore === undefined ? {} : { chatProcessStore: parseChatProcessStoreCompatibility(item.chatProcessStore) }),
     ...(lifecycle ? { lifecycle } : {}),
+    ...(item.macBundledAgents === 1 ? { macBundledAgents: 1 as const } : {}),
     services: Object.freeze({
       gateway: service(services.gateway, "packaged gateway service"),
       chat: service(services.chat, "packaged chat service"),
-      codex: service(services.codex, "packaged codex service"),
     }),
   });
 }
 
 export function packagedProductManifestPath(payloadSourcePath: string): string {
-  return join(payloadSourcePath, ...(existsSync(join(payloadSourcePath, "Contents", "Info.plist")) ? ["Contents", "Resources"] : []), PACKAGED_PRODUCT_MANIFEST);
+  const directory = join(payloadSourcePath, ...(existsSync(join(payloadSourcePath, "Contents", "Info.plist")) ? ["Contents", "Resources"] : []));
+  return join(directory, PACKAGED_PRODUCT_MANIFEST);
 }
 
 export function readPackagedProductManifest(payloadSourcePath: string): PackagedProductManifest {
@@ -237,7 +253,9 @@ export function readPackagedProductManifest(payloadSourcePath: string): Packaged
   let value: unknown;
   try { value = JSON.parse(readFileSync(path, "utf8")) as unknown; }
   catch (error) { throw new Error("packaged product manifest is invalid JSON", { cause: error }); }
-  return parsePackagedProductManifest(value);
+  const manifest = parsePackagedProductManifest(value);
+  if (basename(path) !== PACKAGED_PRODUCT_MANIFEST) throw Error("packaged manifest filename does not match its product identity");
+  return manifest;
 }
 
 export function packagedInstallSpecFromPayload(payloadSourcePath: string): PackagedProductInstallSpec {
@@ -246,7 +264,8 @@ export function packagedInstallSpecFromPayload(payloadSourcePath: string): Packa
     ...Object.values(manifest.services).map(service => service.executable),
     manifest.launcher?.executable, manifest.menuBar?.executable, manifest.menuBar?.maintenanceExecutable,
     manifest.profileRuntime?.executable, manifest.profileRuntime?.entrypoint,
-    manifest.profileRuntime?.setupEntrypoint, manifest.nativeEngine?.executable,
+    manifest.profileRuntime?.setupEntrypoint, manifest.profileRuntime?.webEntrypoint,
+    manifest.profileRuntime?.geminiSetupEntrypoint, manifest.nativeEngine?.executable,
     manifest.workspaceFiles?.executable,
   ];
   for (const file of requiredFiles) {
@@ -254,8 +273,9 @@ export function packagedInstallSpecFromPayload(payloadSourcePath: string): Packa
       throw new Error(`packaged required file is missing: ${file}`);
     }
   }
-  const services: PackagedServiceLaunchSpec[] = (["gateway", "chat", "codex"] as const).map(serviceId => {
-    const entry = manifest.services[serviceId];
+  const declared = (["gateway", "chat"] as const).filter(id => manifest.services[id] !== undefined);
+  const services: PackagedServiceLaunchSpec[] = declared.map(serviceId => {
+    const entry = manifest.services[serviceId]!;
     if (manifest.launcher) {
       return Object.freeze({
         service: serviceId,
@@ -273,6 +293,8 @@ export function packagedInstallSpecFromPayload(payloadSourcePath: string): Packa
   return Object.freeze({
     productVersion: manifest.productVersion,
     payloadSourcePath,
+    ...(manifest.edition ? { edition: manifest.edition } : {}),
+    ...(manifest.macBundledAgents ? { macBundledAgents: manifest.macBundledAgents } : {}),
     ...(manifest.menuBar ? { menuBar: { executableRelativePath: manifest.menuBar.executable } } : {}),
     services: Object.freeze(services),
   });

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
 import {
   chmodSync,
   existsSync,
@@ -29,7 +30,10 @@ interface WorkspaceStore {
 }
 
 function canonicalDirectory(path: string): string {
-  const absolute = resolve(path);
+  const expanded = path === "~" ? homedir()
+    : path.startsWith("~/") || path.startsWith("~\\") ? resolve(homedir(), path.slice(2))
+    : path;
+  const absolute = resolve(expanded);
   const stat = lstatSync(absolute);
   if (!stat.isDirectory() || stat.isSymbolicLink()) {
     throw new Error(`workspace root must be a real directory, not a symlink: ${absolute}`);
@@ -84,8 +88,25 @@ function parseStore(value: unknown): WorkspaceStore {
   return Object.freeze({ version: 1, workspaces: Object.freeze(workspaces) });
 }
 
+function validateWorkspaceIdentity(workspace: ChatWorkspace, roots: readonly string[]): ChatWorkspace {
+  if (!existsSync(workspace.root)) throw new Error("workspace root is no longer available");
+  const root = canonicalDirectory(workspace.root);
+  if (root !== workspace.root) throw new Error("workspace root identity changed");
+  const current = identity(root);
+  if (!sameIdentity(workspace, current)) throw new Error("workspace root was replaced since it was opened");
+  if (!roots.some(allowed => inside(allowed, root))) {
+    throw new Error(workspace.kind === "user"
+      ? "workspace root is no longer inside locally approved roots"
+      : "managed workspace root is no longer inside Tela-owned roots");
+  }
+  if (workspace.device !== current.device || workspace.volume !== current.volume) {
+    return Object.freeze({ ...workspace, ...current });
+  }
+  return workspace;
+}
+
 export class ChatWorkspaceRegistry {
-  readonly #allowedRoots: readonly string[];
+  #allowedRoots: readonly string[];
   readonly #managedRoots: readonly string[];
   readonly #storePath: string;
   readonly #byId = new Map<string, ChatWorkspace>();
@@ -130,13 +151,14 @@ export class ChatWorkspaceRegistry {
   constructor(input: {
     readonly allowedRoots: readonly string[];
     readonly managedRoots?: readonly string[];
+    readonly createManagedRoots?: boolean;
     readonly storePath: string;
   }) {
-    if (input.allowedRoots.length === 0) throw new Error("Tela Chat requires at least one locally approved workspace root");
     this.#allowedRoots = Object.freeze(input.allowedRoots.map(canonicalDirectory));
-    this.#managedRoots = Object.freeze((input.managedRoots ?? []).map(root => {
+    this.#managedRoots = Object.freeze((input.managedRoots ?? []).filter(root =>
+      input.createManagedRoots !== false || existsSync(root)).map(root => {
       const absolute = resolve(root);
-      mkdirSync(absolute, { recursive: true, mode: 0o700 });
+      if (input.createManagedRoots !== false) mkdirSync(absolute, { recursive: true, mode: 0o700 });
       return canonicalDirectory(absolute);
     }));
     this.#storePath = resolve(input.storePath);
@@ -144,6 +166,20 @@ export class ChatWorkspaceRegistry {
       const store = parseStore(JSON.parse(readFileSync(this.#storePath, "utf8")) as unknown);
       for (const workspace of store.workspaces) this.#byId.set(workspace.id, workspace);
     }
+  }
+
+  get hasApprovedRoots(): boolean { return this.#allowedRoots.length > 0; }
+
+  /** Change admission without rebuilding any workspace or operation owner. */
+  applyApprovedRoots(roots: readonly string[]): void {
+    const next = Object.freeze(roots.map(canonicalDirectory));
+    const affected = new Set([...this.#byId.values()]
+      .filter(row => row.kind === "managed" ? next.length === 0
+        : this.#allowedRoots.some(root => inside(root, row.root)) && !next.some(root => inside(root, row.root)))
+      .map(row => row.id));
+    if ([...affected].some(id => this.#uses.has(id))) throw Error("workspace has an active asynchronous operation");
+    if (affected.size > 0) for (const guard of this.#removalGuards) guard(affected);
+    this.#allowedRoots = next;
   }
 
   #save(): void {
@@ -212,25 +248,9 @@ export class ChatWorkspaceRegistry {
     if ([...this.#removingRoots].some(root => inside(root, workspace.root) || inside(workspace.root, root))) {
       throw new Error("workspace removal is in progress");
     }
-    if (!existsSync(workspace.root)) throw new Error("workspace root is no longer available");
-    const root = canonicalDirectory(workspace.root);
-    if (root !== workspace.root) throw new Error("workspace root identity changed");
-    const current = identity(root);
-    if (!sameIdentity(workspace, current)) {
-      throw new Error("workspace root was replaced since it was opened");
-    }
-    const roots = workspace.kind === "user" ? this.#allowedRoots : this.#managedRoots;
-    if (!roots.some(allowed => inside(allowed, root))) {
-      throw new Error(workspace.kind === "user"
-        ? "workspace root is no longer inside locally approved roots"
-        : "managed workspace root is no longer inside Tela-owned roots");
-    }
     // Native file helpers need the current device/inode. A worker reading this
     // registry must not rewrite it; only explicit open persists identity updates.
-    if (workspace.device !== current.device || workspace.volume !== current.volume) {
-      return Object.freeze({ ...workspace, ...current });
-    }
-    return workspace;
+    return validateWorkspaceIdentity(workspace, workspace.kind === "user" ? this.#allowedRoots : this.#managedRoots);
   }
 
   list(): readonly ChatWorkspace[] {
@@ -251,8 +271,4 @@ export class ChatWorkspaceRegistry {
       throw error;
     }
   }
-}
-
-export function isPathInside(root: string, candidate: string): boolean {
-  return inside(root, candidate);
 }

@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildPackagedPayload, CURRENT_PACKAGED_LIFECYCLE,
   readOwnershipManifest, readPackagedProductManifest, resolveProductPaths,
-  type ServiceRegistrationCommandRunner, type TelaServiceId } from "@chatgpt-tela/product-lifecycle";
-import { runProductUninstall } from "@chatgpt-tela/product-uninstall";
+  type ServiceRegistrationCommandRunner, type TelaServiceId } from "@tela/product-lifecycle";
+import { runProductUninstall } from "@tela/product-uninstall";
 import { runPackagedLifecycleCommand } from "../../packaged-launcher/src/lifecycle";
 
 /** Compiled production lifecycle with fake registration; never launch a real service/profile. */
@@ -31,8 +31,8 @@ class Registrations implements ServiceRegistrationCommandRunner {
 }
 
 const root = mkdtempSync(join(tmpdir(), "tela-compiled-lifecycle-"));
-process.env.CHATGPT_TELA_DIAGNOSTIC_ENVIRONMENT = "test";
-process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = join(root, "fixture.diagnostics.jsonl");
+process.env.TELA_DIAGNOSTIC_ENVIRONMENT = "test";
+process.env.TELA_DIAGNOSTIC_FILE = join(root, "fixture.diagnostics.jsonl");
 try {
   const home = join(root, "home"), inputs = join(root, "inputs"), electron = join(inputs, "electron");
   mkdirSync(home); mkdirSync(electron, { recursive: true });
@@ -45,27 +45,27 @@ try {
     const outputPath = join(root, version);
     buildPackagedPayload({ outputPath, productVersion: version, lifecycle: CURRENT_PACKAGED_LIFECYCLE,
       launcherSourcePath: join(inputs, "launcher"),
-      services: { chat: { executableSourcePath: join(inputs, "launcher") }, codex: { executableSourcePath: join(inputs, "launcher") }, gateway: { executableSourcePath: join(inputs, "launcher") } },
+      services: { chat: { executableSourcePath: join(inputs, "launcher") }, gateway: { executableSourcePath: join(inputs, "launcher") } },
       profileRuntime: { electronBundleSourcePath: electron, electronExecutableRelativePath: "electron",
-        entrypointSourcePath: join(inputs, "runtime.cjs"), setupEntrypointSourcePath: join(inputs, "runtime.cjs") },});
+        setupEntrypointSourcePath: join(inputs, "runtime.cjs") },});
     return outputPath;
   };
   const source = payload("1.0.0"), target = payload("2.0.0"), runner = new Registrations(home);
   let failStop = true;
   const options = { platform: "linux" as const, home, environment: {}, runner,
     shutdownService: async (service: TelaServiceId) => {
-      runner.running.delete(`chatgpt-tela-${service}.service`);
-      if (failStop && service === "codex") throw new Error("synthetic shutdown failure");
+      runner.running.delete(`tela-${service}.service`);
+      if (failStop && service === "chat") throw new Error("synthetic shutdown failure");
     } };
   const paths = resolveProductPaths(options);
   const run = (command: string, path: string) => runPackagedLifecycleCommand(
     [command, "--apply", ], { ...options, defaultPayloadRoot: path });
   await run("install", source);
-  for (const service of ["chat", "codex", "gateway"]) runner.running.add(`chatgpt-tela-${service}.service`);
+  for (const service of ["chat", "gateway"]) runner.running.add(`tela-${service}.service`);
   rmSync(source, { recursive: true });
   await assert.rejects(() => run("upgrade", target), (error: unknown) => (error as { recoveryState?: string }).recoveryState === "source-restored");
   assert.equal(readOwnershipManifest(paths.installManifest)?.productVersion, "1.0.0");
-  assert.equal(runner.running.size, 3);
+  assert.equal(runner.running.size, 2);
   failStop = false;
   await run("upgrade", target);
   assert.equal(readOwnershipManifest(paths.installManifest)?.productVersion, "2.0.0");

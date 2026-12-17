@@ -68,7 +68,7 @@ test("existing trace separates MCP sessions, callback errors and transport recei
   const result=summarizeWorkIncident({paths:[path],mode:"trace",nowMs});
   const calls=result.mcpCalls as Record<string,unknown>[];
   expect(calls).toHaveLength(2);
-  expect(calls[0]).toMatchObject({scopeFingerprint:a,callback:"returned_error",transport:"send_returned",nativeTurnAttribution:"not_proven",modelReceipt:"not_observed"});
+  expect(calls[0]).toMatchObject({scopeFingerprint:a,callback:"returned_error",transport:"send_returned",taskAttribution:"not_proven",modelReceipt:"not_observed"});
   expect(calls[1]).toMatchObject({scopeFingerprint:b,callback:"threw",transport:"not_observed"});
   expect(JSON.stringify(result)).not.toContain("PRIVATE");
  }finally{rmSync(directory,{recursive:true,force:true});}

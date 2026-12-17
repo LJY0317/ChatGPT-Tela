@@ -1,21 +1,20 @@
 {
-  "name": "@chatgpt-tela/packaged-launcher",
+  "name": "@tela/packaged-launcher",
   "version": "0.0.0",
   "private": true,
   "type": "module",
   "dependencies": {
-    "@chatgpt-tela/gateway": "workspace:*",
-    "@chatgpt-tela/tailscale-ingress": "workspace:*",
-    "@chatgpt-tela/core": "workspace:*",
-    "@chatgpt-tela/development-runtime": "workspace:*",
-    "@chatgpt-tela/product-config": "workspace:*",
-    "@chatgpt-tela/product-lifecycle": "workspace:*",
-    "@chatgpt-tela/product-uninstall": "workspace:*",
-    "@chatgpt-tela/codex": "workspace:*",
-    "@chatgpt-tela/default-desktop-target": "workspace:*",
-    "@chatgpt-tela/service-protocol": "workspace:*",
-    "@chatgpt-tela/service-supervisor": "workspace:*",
-    "@chatgpt-tela/chat-service": "workspace:*"
+    "@tela/gateway": "workspace:*",
+    "@tela/tailscale-ingress": "workspace:*",
+    "@tela/core": "workspace:*",
+    "@tela/chatgpt-profile": "workspace:*",
+    "@tela/product-config": "workspace:*",
+    "@tela/product-lifecycle": "workspace:*",
+    "@tela/product-uninstall": "workspace:*",
+    "@tela/default-desktop-target": "workspace:*",
+    "@tela/service-protocol": "workspace:*",
+    "@tela/service-supervisor": "workspace:*",
+    "@tela/chat-service": "workspace:*"
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0"

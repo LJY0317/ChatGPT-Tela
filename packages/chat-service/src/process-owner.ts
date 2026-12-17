@@ -1,5 +1,6 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
-import { startWebHttpServer } from "@chatgpt-tela/http-host";
+import { startWebHttpServer } from "@tela/http-host";
+import { terminalDimensions, type TerminalDimensions } from "./command-terminal";
 
 const MAX_BODY_BYTES = 72 * 1024;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -16,8 +17,8 @@ export interface ProcessOwnerDescriptor extends ProcessOwnerBinding {
   readonly endpoint: string;
   readonly secret: string;
 }
-export type ProcessOwnerAction = "status" | "wait" | "await-completion" | "stdin" | "cancel";
-export interface ProcessOwnerRequest {
+export type ProcessOwnerAction = "status" | "wait" | "await-completion" | "stdin" | "terminal-input" | "cancel";
+export interface ProcessOwnerRequest extends TerminalDimensions {
   readonly action: ProcessOwnerAction;
   readonly requestId?: string;
   readonly chars?: string;
@@ -29,6 +30,7 @@ export interface ProcessOwnerAuthority {
   /** Observe terminal completion without consuming output or cancelling execution. */
   awaitCompletion?(observationSignal: AbortSignal): Promise<unknown>;
   write(chars: string): void;
+  terminalInput?(chars: string | undefined, dimensions: TerminalDimensions): void;
   /** Supply only when the adapter can terminate its proven owned execution tree. */
   cancelOwnedExecution?(): Promise<unknown>;
 }
@@ -122,6 +124,23 @@ export async function startProcessOwnerControl(input: {
             input.authority.write(body.chars);
             result = input.authority.status();
             break;
+          case "terminal-input": {
+            // A distinct authenticated action makes older workers refuse the
+            // entire operation, rather than silently sending without resize.
+            if (!input.authority.terminalInput) return new Response(null, { status: 409 });
+            if ((body.chars !== undefined && (typeof body.chars !== "string" || Buffer.byteLength(body.chars) > 64 * 1024))
+              || (body.columns === undefined && body.rows === undefined)) return new Response(null, { status: 400 });
+            const dimensions = {
+              ...(body.columns === undefined ? {} : { columns: body.columns as number }),
+              ...(body.rows === undefined ? {} : { rows: body.rows as number }),
+            };
+            try { terminalDimensions(dimensions); } catch { return new Response(null, { status: 400 }); }
+            if (writes.has(body.requestId) || writes.size >= MAX_WRITES) return new Response(null, { status: 409 });
+            writes.add(body.requestId);
+            input.authority.terminalInput(body.chars as string | undefined, dimensions);
+            result = input.authority.status();
+            break;
+          }
           case "cancel":
             if (!input.authority.cancelOwnedExecution) return new Response(null, { status: 409 });
             cancellation ??= Promise.resolve().then(() => input.authority.cancelOwnedExecution!());

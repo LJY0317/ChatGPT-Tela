@@ -64,7 +64,7 @@ final class TelaMaintenanceController: NSObject, NSApplicationDelegate, NSWindow
   private var review: TelaMaintenanceReview?
   private var busy = false
   private var completedRemoval = false
-  private var launcher: String { ProcessInfo.processInfo.environment["CHATGPT_TELA_PACKAGED_LAUNCHER_EXECUTABLE"] ?? "" }
+  private var launcher: String { ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) ?? "" }
   private let operations = ["repair", "uninstall"]
   private var operation: String { operations[picker.indexOfSelectedItem] }
   private let operationHelp = NSTextField(wrappingLabelWithString: "")
@@ -73,7 +73,7 @@ final class TelaMaintenanceController: NSObject, NSApplicationDelegate, NSWindow
     NSApp.setActivationPolicy(.regular)
     window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 660),
       styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-    window.title = telaText("Tela Maintenance")
+    window.title = String(format: telaText("%@ Maintenance"), ProductBrand.name)
     window.minSize = NSSize(width: 560, height: 520)
     window.delegate = self
     window.isReleasedWhenClosed = false
@@ -182,10 +182,10 @@ final class TelaMaintenanceController: NSObject, NSApplicationDelegate, NSWindow
     ])
     window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
     let environment = ProcessInfo.processInfo.environment
-    if let selected = environment["CHATGPT_TELA_MAINTENANCE_OPERATION"], let index = operations.firstIndex(of: selected) {
+    if let selected = ProductIdentity.readEnv(ProductIdentity.maintenanceOperationEnv, environment), let index = operations.firstIndex(of: selected) {
       picker.selectItem(at: index)
     }
-    if let path = environment["CHATGPT_TELA_MAINTENANCE_PAYLOAD"] {
+    if let path = ProductIdentity.readEnv(ProductIdentity.maintenancePayloadEnv, environment) {
       package = URL(fileURLWithPath: path); packageLabel.stringValue = package!.lastPathComponent
     }
     updateControls()
@@ -389,7 +389,7 @@ final class TelaMaintenanceController: NSObject, NSApplicationDelegate, NSWindow
   @objc private func applyChanges() {
     guard !busy, let review, review.blockers.isEmpty else { return }
     let alert = NSAlert(); alert.alertStyle = .warning
-    alert.messageText = operation == "uninstall" ? telaText("Remove ChatGPT Tela?") : telaText("Repair ChatGPT Tela?")
+    alert.messageText = String(format: telaText(operation == "uninstall" ? "Remove %@?" : "Repair %@?"), ProductBrand.name)
     alert.informativeText = telaText("Active work must finish before maintenance. ")
       + (operation == "uninstall" ? (removeData.state == .on ? telaText("Tela settings and saved logins will also be removed. ") : telaText("Tela settings and saved logins will be kept. ")) : telaText("Tela settings and logins will be kept. "))
       + telaText("Your projects and original ChatGPT data are preserved.")
@@ -419,7 +419,7 @@ final class TelaMaintenanceController: NSObject, NSApplicationDelegate, NSWindow
   }
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { busy ? .terminateCancel : .terminateNow }
   func applicationWillTerminate(_ notification: Notification) {
-    guard let root = ProcessInfo.processInfo.environment["CHATGPT_TELA_MAINTENANCE_WORKSPACE"] else { return }
+    guard let root = ProductIdentity.readEnv(ProductIdentity.maintenanceWorkspaceEnv) else { return }
     _ = Self.execute(launcher, ["maintenance-cleanup", "--workspace", root])
   }
 }

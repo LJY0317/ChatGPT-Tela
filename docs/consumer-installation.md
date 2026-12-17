@@ -1,104 +1,294 @@
-# Consumer installation and removal
+# Installation and local MCP
 
-Installing Tela on a computer, registering its ChatGPT plugin, granting account permission, and connecting an optional Web endpoint are separate steps. A ready local service proves only that the local runtime is ready.
+Tela Chat includes independent Local MCP and optional Remote Gateway. Tela also
+includes [independent Web delegation](multi-provider-web-delegation.md) with
+Electron and provider profiles. These are the two installation choices.
+Local MCP requires no public endpoint or provider account. Install, host
+registration, service readiness and account authorization are separate.
 
-## Install and connect
+## Install
 
-1. Install the packaged Tela application and open it.
-2. Choose **Connect to ChatGPT** and follow the official ChatGPT plugin installation and permission flow.
-3. Reuse an existing valid registration. Complete sign-in, consent, and plugin creation in ChatGPT when requested.
-4. Verify the connection with a harmless tool round trip in the intended account and workspace. If the host does not expose account or installation identity, report that linkage as unverified.
+Get the matching OS/architecture package from a trusted source; these
+instructions describe the development preview. See [build instructions](agent-workflow.md#build-packages)
+if you are building from source. The compiled launcher embeds Bun. No Bun,
+Node or Rust installation is needed to use a prebuilt package.
 
-Reconnect through the same connection flow and reauthorize only when the host requests it. Updates should retain the stable plugin identity and existing local configuration. A prepared marketplace entry, a successful login, or local service readiness is not proof that ChatGPT installed or authorized the plugin.
+Choose Tela Chat for local tools alone or Tela for Web delegation as well.
+Check the OS and processor architecture, then compare the archive SHA-256
+with the trusted release checksum before extraction. Use `shasum -a 256`
+on macOS or `Get-FileHash -Algorithm SHA256` in PowerShell. Stop on a mismatch.
+An unsigned preview can trigger Gatekeeper or SmartScreen. Report a block
+to the owner and leave OS protections in place.
 
-## Host and transport boundaries
+Run as the intended user. Keep the extracted directory separate from the
+installation. If the installed launcher already exists, inspect its
+`local-mcp doctor` result and use the appropriate maintenance operation below.
+For a new install, review the dry run before applying. Stop on errors or
+conflicting registrations. Check that the apply result has `verify.ready`
+set to true. Keep these variables in the same shell for subsequent steps.
 
-For a private/custom MCP connection, Tela prepares the connection details and opens the official ChatGPT plugin entry point. The user completes host sign-in, permission consent, creation, and removal. Keep a valid existing registration. Use standard MCP authentication for an HTTPS endpoint; never fall back silently to anonymous public access.
+**Windows PowerShell**
 
-OpenAI Secure MCP Tunnel can connect an eligible private local MCP server when `tunnel-client` runs with its `tunnel_id` and runtime API key and the tunnel is associated with the target ChatGPT workspace. Eligibility and workspace association must be established before setup. A tunnel is a private/custom connection path; public plugin distribution requires a stable public HTTPS MCP endpoint and the separate partner approval and review process.
+Sign in to the Windows desktop as the person who will use Tela. Open a
+normal PowerShell window in the folder containing `tela.exe`. An agent can
+run the commands in that same user session. Tela registers on-demand tasks
+that require an [interactive sign-in](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/ne-taskschd-task_logon_type).
+Running PowerShell as a different user can leave installation verified
+while Chat cannot start.
 
-Bundled local stdio plugins are a separate Desktop-only path. OpenAI limits local-MCP directory submissions to approved partners whose organization is allowlisted. The plugin runs in locally executed ChatGPT Desktop threads; this contract does not cover ChatGPT Web, mobile, or Tela's Electron-hosted Web workers. Personal or repository marketplace discovery is not public directory approval.
+~~~powershell
+$source = (Resolve-Path .\tela.exe).Path
+$tela = Join-Path $env:LOCALAPPDATA 'Tela\bin\tela.exe'
+& $source install --dry-run
+# After reviewing the plan
+& $source install --apply
+~~~
 
-A remote plugin routes to its configured endpoint, not automatically to the computer displaying ChatGPT. Account identity, Origin, IP address, and conversation IDs do not prove the caller's physical device. The current remote connection therefore does not guarantee current-device-only access. Do not add device discovery or remote fallback to imply that guarantee. If a surface cannot use its supported local transport, report the limitation.
+**macOS**, from the folder containing Tela.app:
 
-## Local recovery and removal
+~~~sh
+source_cli="$PWD/Tela.app/Contents/MacOS/tela"
+tela="$HOME/Applications/Tela.app/Contents/MacOS/tela"
+# For Tela Chat instead, from the directory containing its launcher, use
+# source_cli="$PWD/tela"
+# tela="$HOME/Library/Application Support/Tela/bin/tela"
+"$source_cli" install --dry-run
+# After reviewing the plan
+"$source_cli" install --apply
+~~~
 
-The packaged CLI and maintenance window use the existing owned-resource lifecycle. Start local Chat with `chatgpt-tela services start chat` after installation and configuration. A stopped service can be started through that command. If a service registration appears running but its authenticated runtime is unreachable, maintenance preserves the registration and dependent resources rather than killing an unverified process. A stopped service does not require a live Chat RPC for a local uninstall plan; task status may remain unavailable while Chat is offline.
+On Linux run `./tela install --dry-run`, review, then `./tela install --apply`.
 
-Repair uses the matching package and requires an authenticated, ready runtime before stopping a service that is still running. Review the repair plan before applying it.
+Installed executable paths (expand home/environment placeholders):
 
-Local removal previews owned-resource changes and asks for confirmation. The default keeps Tela settings and saved data; **Also remove saved Tela data** opts into removing Tela-owned credentials, profiles, caches, diagnostics, services, and routes covered by the ownership manifest. User projects, other plugins, the ChatGPT application, its login and conversation history, and server-side account data remain outside local Tela ownership.
+| OS | Installed launcher |
+| --- | --- |
+| macOS Tela | `~/Applications/Tela.app/Contents/MacOS/tela` |
+| macOS Tela Chat | `~/Library/Application Support/Tela/bin/tela` |
+| Linux | `${XDG_DATA_HOME:-$HOME/.local/share}/tela/bin/tela` |
+| Windows | `%LOCALAPPDATA%\Tela\bin\tela.exe` |
 
-ChatGPT plugin disconnection or deletion is a separate host operation. When the host does not expose a supported removal API, open its official plugin management screen and explain that account cleanup remains to be completed there. Local uninstall cannot promise server-side data erasure. Reinstall may reuse retained settings, but must not silently reauthorize a revoked connection or recreate a plugin the user removed.
+Current packages declare only Gateway and Chat services. Direct update
+and recovery of three-service previews are no longer supported. Use the
+previous release's own removal procedure with data kept, including any
+Desktop restoration it requires, then install the current package. See
+[Desktop independence](official-desktop-provider.md#upgrade-and-removal-safety).
 
-## Packaged CLI
+Release gate: the first release of this two-service-only lifecycle must not be published through the existing appcast.
 
-Extract the ZIP on Windows or the tar.gz archive on Linux and open the
-`ChatGPT-Tela` folder. Run the extracted launcher as `./chatgpt-tela` on
-Linux or `.\chatgpt-tela.exe` in PowerShell. For a source build, see the
-[package builder](../README.md#windows-and-linux-packages). The launcher uses its own package
-directory by default. Pass `--payload` to select another matching package.
+Installation leaves PATH unchanged. In the examples below replace `tela`
+with `& $tela` in PowerShell or `"$tela"` on macOS. Replace `./tela` in
+maintenance commands with `& $source` or `"$source_cli"` respectively.
+Check each native exit code before continuing (`$LASTEXITCODE` in PowerShell).
+Service registration uses launchd, systemd user units or current-user
+Scheduled Tasks. Check remote configuration with `tela bootstrap-status`.
 
-On macOS, update from Tela's menu-bar **Check for Updates…** action (when shown), or **Settings → Updates → Check for Updates…**, then follow the Sparkle dialog to **Install and Relaunch** when offered. Tela coordinates active work and running services before relaunch; defer the update if work cannot safely finish, and do not force-quit active sessions. The cross-platform CLI help lists `upgrade`, but both `upgrade --dry-run` and `upgrade --apply` are unsupported on macOS.
+A missing remote configuration is not a local installation failure. Both
+editions can start Chat independently. Start Gateway explicitly when using
+Remote. The full edition's unqualified services start/stop selects its
+declared services; Chat-only unqualified start selects Chat.
 
-```sh
-chatgpt-tela install --dry-run
-chatgpt-tela install --apply
-chatgpt-tela bootstrap-status
-chatgpt-tela configure --stdin --if-missing < product-config.json
-chatgpt-tela services start chat
-chatgpt-tela repair --dry-run --payload <matching-package-directory>
-chatgpt-tela repair --apply --payload <matching-package-directory>
-chatgpt-tela uninstall --dry-run
-chatgpt-tela uninstall --dry-run --remove-data
-```
+### macOS Control Center
 
-To install, configure, and start Chat in Windows PowerShell, run:
+Open Tela from Applications or Spotlight to show its menu/Control Center.
+For Tela Chat use `tela control-center` (or `tela control-center quit`).
+The Chat UI opens on demand; its auto-start is off.
 
-```powershell
-.\chatgpt-tela.exe install --apply
-$tela = Join-Path $env:LOCALAPPDATA 'ChatGPT Tela\bin\chatgpt-tela.exe'
-$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-Get-Content -LiteralPath .\product-config.json -Raw -Encoding UTF8 | & $tela configure --stdin --if-missing
+Home exposes approved folders, local MCP/plugin setup and connection
+configuration. Start Chat, choose Prepare Plugin when offered and complete
+the install/consent in the official host. Use Apply Chat settings when folder
+changes have not yet been applied. Remote access has its own enable/disable
+control. Work in the combined edition offers independent profile sign-in,
+inspection and an on-demand capacity snapshot; Settings includes diagnostics
+and maintenance. Closing the UI is not stopping accepted work.
+
+## Connect Tela Chat
+
+Both editions share one MCP tool contract. With an applied approved folder and a ready
+Chat service, full access lists exactly 11 named tools on both local stdio and Remote
+HTTPS. Connect once using the appropriate transport; no selector is needed.
+
+### Local clients
+
+Approve only intended folders and start Chat, then apply saved changes:
+
+~~~sh
+tela chat allow-root --path /absolute/approved/project
+tela services start chat
+tela chat apply-roots
+tela local-mcp doctor
+tela local-mcp probe
+tela local-mcp config
+~~~
+
+For example, in PowerShell with `$project` set to the absolute path of
+the folder the user approved, start with a read-only registration:
+
+~~~powershell
+& $tela chat roots
+& $tela chat allow-root --path $project
 & $tela services start chat
-```
+& $tela chat apply-roots
+& $tela local-mcp doctor --permission read-only
+& $tela local-mcp probe --permission read-only
+& $tela local-mcp config --permission read-only
+~~~
 
-Install first. `bootstrap-status`, `configure`, and service control require the installed package and its ownership receipt. `configure --if-missing` preserves an existing configuration. The `services start chat` command controls the local Chat service only.
+For an already running Chat service, skip the start step. Check
+`tela chat roots` before changing an existing folder list. In doctor output,
+look for `installation: verified`, `service: ready`, `folderPolicy: matched`
+and `next: connect-client`. Probe should report `connection: connected` and
+`discovery: available`. An exit code of zero alone only means the diagnostic
+ran. Follow `nextAction` when present. The expected `hostConnection: not-tested`
+requires a separate check in the actual client. Open the approved folder
+and read a known test file there with the user's permission.
 
-For Windows/Linux packaged installations, when a matching new package is available, review and then apply the CLI upgrade from that package:
+Use the absolute installed executable returned by the config command. Typical paths:
+macOS Tela: ~/Applications/Tela.app/Contents/MacOS/tela; macOS Tela Chat:
+~/Library/Application Support/Tela/bin/tela; Windows:
+%LOCALAPPDATA%/Tela/bin/tela.exe; Linux:
+$XDG_DATA_HOME/tela/bin/tela (defaults to $HOME/.local/share/tela/bin/tela).
+Expand environment/home placeholders before pasting into a host field.
+
+- ChatGPT Desktop: run **tela local-mcp register**, install or update
+  **Tela Local** in Plugins Directory, and select it in a locally executed thread.
+  The command prepares an owned marketplace source; the host owns installation and consent.
+- A host with a single Command field: enter the quoted absolute executable and
+  local-mcp, for example "/absolute/path/to/tela" local-mcp.
+  With separate fields, enter the absolute executable as Command and local-mcp as the sole argument.
+- Gemini CLI: inspect registrations with gemini mcp list; remove a conflicting entry through the host before adding one. For example, on macOS Tela:
+
+~~~sh
+gemini mcp add --scope user tela-local "$HOME/Applications/Tela.app/Contents/MacOS/tela" local-mcp
+~~~
+
+  Use /mcp to inspect discovery and /mcp reload after configuration changes.
+  See [Gemini CLI MCP documentation](https://geminicli.com/docs/tools/mcp-server/).
+- JSON hosts: paste the exact JSON printed by tela local-mcp config. Example:
+
+~~~json
+{"mcpServers":{"tela-local":{"command":"/absolute/path/to/tela","args":["local-mcp"]}}}
+~~~
+
+  Use the actual executable path including .exe on Windows, with JSON escaping.
+  Do not paste JSON into a Command field.
+
+Local and Remote use the same bare MCP tool IDs (host namespaces distinguish servers):
+`open_workspace`, `list_directory`, `search_text`, `read`, `read_many`,
+`apply_patch`, `exec_command`, `write_stdin`, `list_processes`, `process_status`,
+`show_changes`. The same tool schemas and authority checks apply on both transports.
+
+Permission modes use only --permission full (default, 11 tools), --permission files
+(8 tools, no shell or Git review) or --permission read-only (7 tools, no file changes).
+Use the same flag with config, doctor and probe. Opening a workspace records private
+service state; show_changes can record review state. Neither is annotated read-only.
+Restricted modes still allow opening approved workspaces without creating Git baselines.
+Full-mode commands execute with the OS user's permissions, not a workspace sandbox.
+Local restrictions do not change Remote authority. Only supported hosts that can
+launch local stdio processes can use this transport.
+
+The doctor checks installation, service, folder policy and catalog; probe additionally
+launches the generated stdio registration and verifies the permission-filtered tool
+contract without opening a workspace. Neither proves host consent. A valid empty
+catalog can mean no applied approved folders. Local MCP never starts Chat by default;
+explicitly add --auto-start to the registration (or generate it with
+tela local-mcp config --auto-start) to allow starting the owned service. Explicit stop
+intent and unverified ownership block lazy start. Verify a harmless read and then
+any permitted write/command with host consent.
+
+### Display names
+
+Both editions share the same display-name preferences; these do not change
+tool IDs, folder permissions or OAuth grants.
 
 ```sh
-chatgpt-tela upgrade --dry-run --payload <new-package-directory>
-chatgpt-tela upgrade --apply --payload <new-package-directory>
+tela mcp-names
+tela mcp-names device "My laptop"
+tela mcp-names local-suffix true
+tela mcp-names local-suffix false
+tela mcp-names device none
+tela mcp-names device auto
 ```
 
-Repair uses the matching package to restore the installed version.
-For a Linux preview with a quoted `WorkingDirectory=` in its Tela services, use the
-keep-data uninstall and install the corrected package. In-place upgrade requires
-the same service definitions and cannot replace the preview's invalid units.
+Local defaults to Tela Local; Remote uses Tela Remote (device). New local
+sessions read the saved preference. Refresh the generated ChatGPT plugin source
+with `tela local-mcp register` if needed; the host owns its own registration and
+display name. Apply Remote metadata through the normal Gateway lifecycle.
 
-For uninstall, the default keeps configuration, state, browser profiles, and credentials. Add `--remove-data` only when the user explicitly chooses to remove saved Tela data. `uninstall --apply` must run from a separately extracted package copy, not from the installed binary directory; the maintenance window stages the existing external runner for this purpose.
+## Remote HTTPS
+
+Follow [Remote MCP access](remote-mcp-access.md) to configure the canonical
+HTTPS /tela endpoint, start Gateway, enable admission and authorize in the
+host. This reaches the endpoint's computer, not necessarily the computer
+displaying the AI client. Cloud hosts cannot launch local stdio; local
+Desktop-only plugins do not work on Web/mobile clients.
+
+A prepared plugin source or ready Gateway does not prove external host
+consent. Use the host's official registration UI or documented CLI.
+
+## Repair, update and removal
+
+Review a plan before applying it; keep active commands, Web jobs and setup
+windows settled first. Use a trusted external matching package for repair.
 
 ```sh
-# Run from a separately extracted package copy.
-chatgpt-tela uninstall --apply
-chatgpt-tela uninstall --apply --remove-data
+./tela repair --dry-run
+./tela repair --apply
 ```
 
-The configuration file is the secret-free `product-v1.json` described in [product lifecycle](product-lifecycle.md); supply credentials through the documented setup flow rather than copying secrets into a public example. The [plugin setup guide](chatgpt-plugin.md) covers the MCP endpoint, authentication choice, and account connection.
+On full macOS, use Check for Updates in the menu or Settings and Sparkle's
+Install and Relaunch. The CLI whole-payload upgrade path is not supported
+for this signed app. On Windows/Linux or the standalone Chat edition use a
+matching new package (same edition):
 
-## Related operating contracts
+```sh
+./tela upgrade --dry-run
+./tela upgrade --apply
+```
 
-- [Web tasks](web-delegation.md) describes exact task registration, answer collection and automatic archival.
-- [Token efficiency](token-efficiency.md) defines instruction reuse, checkpoint/continuation budgets, and avoiding duplicate context transfer without truncating current authority or replaying uncertain work.
-- [Context continuity](context-continuity-contract.md) explains canonical Native history versus bounded Web working context and the recovery boundary for oversized history.
-- [Chat capability discovery](chat-capability-discovery.md) defines runtime capability discovery, execution effects, and why a successful command exit is not task-success evidence.
-- Same-account conversation sync does not grant access to another computer's local files or authorize cross-profile Native execution.
+Pass `--payload /absolute/package-directory` if using a different matching
+package directory. If interrupted, follow [upgrade recovery](upgrade-recovery.md).
+Do not delete journals or force-stop owners to make a plan pass.
 
-## References
+For a different edition or an unsupported older installation, use the
+installed release's own keep-data removal procedure, then a fresh install of
+the target package. Do not edit manifests. See
+[Desktop independence](official-desktop-provider.md) before removing old
+host-owned configuration dependencies.
 
-- [OpenAI: Connect and test your plugin](https://developers.openai.com/plugins/deploy/connect-chatgpt)
-- [OpenAI: Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
-- [OpenAI: Submit desktop-only plugins](https://developers.openai.com/plugins/deploy/desktop-only)
-- [OpenAI: Package your plugin](https://developers.openai.com/plugins/build/plugins)
-- [OpenAI: Authentication](https://developers.openai.com/plugins/build/auth)
+Default uninstall preserves saved configuration, state, profiles and
+credentials. Run apply from a separately extracted package, not the installed
+launcher directory. The macOS maintenance UI can stage the external runner.
+
+```sh
+./tela uninstall --dry-run
+./tela uninstall --apply
+```
+
+Only when the owner explicitly wants to remove Tela-owned saved data:
+
+```sh
+./tela uninstall --dry-run --remove-data
+./tela uninstall --apply --remove-data
+```
+
+Check the removal result for `applied: true` and `failedCount: 0`. For a
+complete removal also check `manifestRemoved: true`. Confirm the installed
+launcher and owned service registrations are gone. Leave any conflicting
+resources in place and report their names to the owner.
+
+Unverified/foreign resources remain protected. Original Desktop, user
+projects, account conversations and other applications are not owned by
+Tela's local uninstaller. Remove the MCP connection in each external host
+separately. Retained folder approvals may be reused after reinstall; prepare
+the plugin source again when offered. The host controls its consent.
+
+See [ownership lifecycle](product-lifecycle.md) for state, service
+coordination and removal boundaries. For an uncertain local command, use
+the workspace's process tools rather than issuing it again.
+
+## Host documentation
+
+- [OpenAI plugin connection](https://developers.openai.com/plugins/deploy/connect-chatgpt)
+- [OpenAI Desktop-only plugins](https://developers.openai.com/plugins/deploy/desktop-only)
+- [Gemini CLI MCP](https://geminicli.com/docs/tools/mcp-server/)

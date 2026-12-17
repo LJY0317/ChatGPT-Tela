@@ -1,41 +1,44 @@
 // One embedded Bun runtime; each invocation loads only its selected process entrypoint.
-if (process.argv[2] === "--tela-operation-owner-v1") {
+if (process.argv[2] === "--tela-open-at-login") {
+  // LaunchServices, not the one-shot launchd agent, owns the menu UI lifetime.
+  if (process.platform !== "darwin" || process.argv.length !== 3) throw Error("invalid menu login agent");
+  const { dirname } = await import("node:path");
+  const { execFileSync } = await import("node:child_process");
+  const { realpathSync } = await import("node:fs");
+  const root = dirname(dirname(dirname(realpathSync(process.execPath))));
+  if (!root.endsWith(".app")) throw Error("menu login agent requires the application bundle");
+  execFileSync("/usr/bin/open", ["-g", "-a", root], { cwd: root, stdio: "pipe" });
+} else if (process.argv[2] === "--tela-operation-owner-v1") {
   await import("../../chat-daemon/src/main");
 } else if (process.argv[2] === "--tela-daemon") {
   const service = process.argv[3];
   process.argv.splice(2, 2);
   const { launchDaemon } = await import("./daemon-entry");
+  if (service === "gateway") {
+    const { readPackagedProductManifest, packagedProductManifestPath } = await import("@tela/product-lifecycle");
+    const { existsSync } = await import("node:fs");
+    const { payloadRootForLauncherExecutable } = await import("./runtime");
+    // Internal daemon entrypoints are also bounded by the packaged edition.
+    const root = payloadRootForLauncherExecutable();
+    if (existsSync(packagedProductManifestPath(root))) {
+      const manifest = readPackagedProductManifest(root);
+      if (!manifest.services[service]) throw Error("service is not included in this package edition");
+      process.env.TELA_PRODUCT_EDITION = manifest.edition ?? "full";
+    }
+  }
   switch (service) {
     case "gateway": await launchDaemon("gateway", () => import("../../gateway-daemon/src/main")); break;
     case "chat": await launchDaemon("chat", () => import("../../chat-daemon/src/main")); break;
-    case "codex": await launchDaemon("codex", () => import("../../codex-daemon/src/main")); break;
-    default: throw new Error("packaged daemon must be gateway, chat, or codex");
+    default: throw new Error("packaged daemon must be gateway or chat");
   }
 } else if (process.argv[2] === "local-mcp") {
-  const args = process.argv.slice(3);
-  if (args.length === 0) {
-    const { serveDeviceLocalChatStdio } = await import("../../local-mcp/src/main");
-    await serveDeviceLocalChatStdio();
-  } else if (args[0] === "package" && args.length === 2) {
-    const { mkdirSync } = await import("node:fs");
-    const { prepareLocalChatPlugin } = await import("../../local-mcp/src/plugin-package");
-    // The explicit output directory must be new; do not overwrite a user's existing catalog or README.
-    mkdirSync(args[1]!);
-    process.stdout.write(JSON.stringify(prepareLocalChatPlugin(args[1]!, process.execPath)) + "\n");
-  } else if (args[0] === "status" && args.length === 1) {
-    const { readLocalPluginStatus } = await import("./local-plugin");
-    process.stdout.write(JSON.stringify(await readLocalPluginStatus({ launcherExecutablePath: process.execPath })) + "\n");
-  } else if (args[0] === "register" && args.length === 1) {
-    const { join } = await import("node:path");
-    const { homedir } = await import("node:os");
-    const { resolveProductPaths } = await import("@chatgpt-tela/product-lifecycle");
-    const { registerDeviceLocalChatPlugin } = await import("../../local-mcp/src/main");
-    const result = await registerDeviceLocalChatPlugin({ paths: resolveProductPaths(), launcherExecutablePath: process.execPath,
-      marketplacePath: join(homedir(), ".agents", "plugins", "marketplace.json") });
-    const { refreshInstalledLocalPlugin } = await import("./local-plugin");
-    const refresh = await refreshInstalledLocalPlugin({ launcherExecutablePath: process.execPath });
-    process.stdout.write(JSON.stringify({ result, refresh }) + "\n");
-  } else throw new Error("usage: chatgpt-tela local-mcp [package <destination>|register|status]");
+  const { reportCliError } = await import("./cli-error");
+  const { runLocalMcpCommand } = await import("./local-mcp-command");
+  try {
+    await runLocalMcpCommand(process.argv.slice(3));
+  } catch (error) {
+    process.exitCode = reportCliError(error);
+  }
 } else {
   await import("./main");
 }

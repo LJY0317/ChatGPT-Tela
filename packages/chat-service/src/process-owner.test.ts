@@ -2,6 +2,25 @@ import { expect, test } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
 import { callProcessOwner, startProcessOwnerControl } from "./process-owner";
 
+test("authenticated PTY resize and input are one non-replayable owner request", async () => {
+  const received: unknown[] = [];
+  const control = await startProcessOwnerControl({
+    binding: { ownerId: randomUUID(), operationId: randomUUID(), workspaceId: randomUUID() },
+    secret: randomBytes(32).toString("hex"),
+    authority: { status: () => ({}), async wait() { return {}; },
+      write(chars) { received.push(chars); },
+      terminalInput(chars, dimensions) { received.push({ chars, ...dimensions }); },
+    },
+  });
+  try {
+    const request = { action: "terminal-input" as const, requestId: randomUUID(), columns: 100, rows: 40, chars: "x" };
+    await expect(callProcessOwner(control.descriptor, { ...request, columns: 0 })).rejects.toThrow("400");
+    await callProcessOwner(control.descriptor, request);
+    await expect(callProcessOwner(control.descriptor, request)).rejects.toThrow("409");
+    expect(received).toEqual([{ chars: "x", columns: 100, rows: 40 }]);
+  } finally { await control.close(); }
+});
+
 test("owner shutdown delivers an admitted terminal observation before closing transport", async () => {
   let entered!: () => void, completed!: () => void;
   const admitted = new Promise<void>(resolve => { entered = resolve; });

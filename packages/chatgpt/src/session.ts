@@ -6,6 +6,15 @@
 export const CHATGPT_SAVED_CHAT_URL = "https://chatgpt.com/";
 export const CHATGPT_TEMPORARY_CHAT_URL = "https://chatgpt.com/?temporary-chat=true";
 
+/** Only a server-assigned canonical conversation ID may be reopened. */
+export function canonicalChatGptConversationId(value: string): string | undefined {
+  try {
+    const url = new URL(value);
+    if (url.origin !== "https://chatgpt.com" || url.username || url.password) return undefined;
+    return /^\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(url.pathname)?.[1];
+  } catch { return undefined; }
+}
+
 /** Current Web adapter: optimistic local conversation handle before server hydration. */
 export function isChatGptProvisionalConversationUrl(value: string): boolean {
   try {

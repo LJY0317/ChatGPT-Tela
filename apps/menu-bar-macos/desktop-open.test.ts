@@ -20,7 +20,12 @@ import { spawnSync } from "node:child_process";
       const compiled = spawnSync("/usr/bin/xcrun", ["swiftc", appSource, "-o", join(app, "Contents/MacOS/probe")], { encoding: "utf8" });
       expect(compiled.status, compiled.stderr).toBe(0);
     }
-    const source = readFileSync(resolve("apps/menu-bar-macos/sparkle-update.swift"), "utf8").split("/// Sparkle owns")[0]!.replace("import Sparkle\n", "");
+    // This isolated harness exercises only the two Launch Services helpers.
+    // Exclude the profile lifecycle and Sparkle implementation that follow.
+    const implementation = readFileSync(resolve("apps/menu-bar-macos/sparkle-update.swift"), "utf8");
+    const boundary = implementation.indexOf("\nenum TelaUpdateBlocked:");
+    expect(boundary).toBeGreaterThan(0);
+    const source = implementation.slice(0, boundary).replace("import Sparkle\n", "");
     const helper = join(root, "helper.swift"), harness = join(root, "main.swift"), binary = join(root, "check");
     writeFileSync(helper, source + '\nfunc recordMenuDiagnostic(_ event: String, fields: [String: Any] = [:]) {}\n');
     writeFileSync(harness, `import AppKit

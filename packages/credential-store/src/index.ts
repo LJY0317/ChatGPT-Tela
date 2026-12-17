@@ -1,3 +1,4 @@
+import { PRODUCT_IDENTIFIERS, PRODUCT_BRAND } from "@tela/core";
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import {
@@ -18,10 +19,9 @@ import {
   type OwnedResource,
   type OwnershipManifest,
   type OwnershipObservation,
-} from "@chatgpt-tela/product-lifecycle";
+} from "@tela/product-lifecycle";
 
-export const TELA_CREDENTIAL_SERVICE = "com.openai.chatgpt-tela";
-export const OPENAI_AGENT_API_KEY_CREDENTIAL_ID = "agent.openai-responses.api-key";
+export const TELA_CREDENTIAL_SERVICE = PRODUCT_IDENTIFIERS.credentialService;
 
 const MAX_SECRET_BYTES = 64 * 1024;
 const MAX_COMMAND_OUTPUT_BYTES = 128 * 1024;
@@ -137,9 +137,11 @@ function commandDetail(result: CredentialCommandResult, fallback: string): strin
 export class MacOsKeychainCredentialStore implements CredentialStore {
   readonly kind = "macos-keychain" as const;
   readonly #runner: CredentialCommandRunner;
+  readonly #service: string;
 
-  constructor(runner: CredentialCommandRunner = new SystemCredentialCommandRunner()) {
+  constructor(runner: CredentialCommandRunner = new SystemCredentialCommandRunner(), service: string = TELA_CREDENTIAL_SERVICE) {
     this.#runner = runner;
+    this.#service = service;
   }
 
   async status(): Promise<CredentialStoreStatus> {
@@ -158,7 +160,7 @@ export class MacOsKeychainCredentialStore implements CredentialStore {
   async get(idValue: string): Promise<string | undefined> {
     const id = credentialId(idValue);
     const result = await this.#runner.run("/usr/bin/security", [
-      "find-generic-password", "-a", id, "-s", TELA_CREDENTIAL_SERVICE, "-w",
+      "find-generic-password", "-a", id, "-s", this.#service, "-w",
     ]);
     if (result.exitCode === 44) return undefined;
     if (result.exitCode !== 0) throw new Error(commandDetail(result, "macOS Keychain lookup failed"));
@@ -173,8 +175,8 @@ export class MacOsKeychainCredentialStore implements CredentialStore {
       "add-generic-password",
       "-U",
       "-a", id,
-      "-s", TELA_CREDENTIAL_SERVICE,
-      "-l", `ChatGPT Tela ${id}`,
+      "-s", this.#service,
+      "-l", `${PRODUCT_BRAND.name} ${id}`,
       "-T", "/usr/bin/security",
       "-w",
     ], `${secret}\n${secret}\n`);
@@ -184,7 +186,7 @@ export class MacOsKeychainCredentialStore implements CredentialStore {
   async delete(idValue: string): Promise<boolean> {
     const id = credentialId(idValue);
     const result = await this.#runner.run("/usr/bin/security", [
-      "delete-generic-password", "-a", id, "-s", TELA_CREDENTIAL_SERVICE,
+      "delete-generic-password", "-a", id, "-s", this.#service,
     ]);
     if (result.exitCode === 44) return false;
     if (result.exitCode !== 0) throw new Error(commandDetail(result, "macOS Keychain delete failed"));
@@ -292,14 +294,16 @@ export class WindowsDpapiCredentialStore implements CredentialStore {
 export class LinuxSecretServiceCredentialStore implements CredentialStore {
   readonly kind = "linux-secret-service" as const;
   readonly #runner: CredentialCommandRunner;
+  readonly #service: string;
 
-  constructor(runner: CredentialCommandRunner = new SystemCredentialCommandRunner()) {
+  constructor(runner: CredentialCommandRunner = new SystemCredentialCommandRunner(), service: string = TELA_CREDENTIAL_SERVICE) {
     this.#runner = runner;
+    this.#service = service;
   }
 
   async status(): Promise<CredentialStoreStatus> {
     try {
-      const result = await this.#runner.run("secret-tool", ["search", "--all", "service", TELA_CREDENTIAL_SERVICE]);
+      const result = await this.#runner.run("secret-tool", ["search", "--all", "service", this.#service]);
       return Object.freeze({
         kind: this.kind,
         available: result.exitCode === 0 || result.exitCode === 1,
@@ -315,7 +319,7 @@ export class LinuxSecretServiceCredentialStore implements CredentialStore {
   async get(idValue: string): Promise<string | undefined> {
     const id = credentialId(idValue);
     const result = await this.#runner.run("secret-tool", [
-      "lookup", "service", TELA_CREDENTIAL_SERVICE, "credential", id,
+      "lookup", "service", this.#service, "credential", id,
     ]);
     if (result.exitCode === 1 && !result.stdout.trim()) return undefined;
     if (result.exitCode !== 0) throw new Error(commandDetail(result, "Linux Secret Service lookup failed"));
@@ -327,8 +331,8 @@ export class LinuxSecretServiceCredentialStore implements CredentialStore {
     const id = credentialId(idValue);
     const secret = secretValue(secretValueInput);
     const result = await this.#runner.run("secret-tool", [
-      "store", `--label=ChatGPT Tela ${id}`,
-      "service", TELA_CREDENTIAL_SERVICE,
+      "store", `--label=${PRODUCT_BRAND.name} ${id}`,
+      "service", this.#service,
       "credential", id,
     ], `${secret}\n`);
     if (result.exitCode !== 0) throw new Error(commandDetail(result, "Linux Secret Service write failed"));
@@ -339,7 +343,7 @@ export class LinuxSecretServiceCredentialStore implements CredentialStore {
     const existing = await this.get(id);
     if (existing === undefined) return false;
     const result = await this.#runner.run("secret-tool", [
-      "clear", "service", TELA_CREDENTIAL_SERVICE, "credential", id,
+      "clear", "service", this.#service, "credential", id,
     ]);
     if (result.exitCode !== 0) throw new Error(commandDetail(result, "Linux Secret Service delete failed"));
     return true;

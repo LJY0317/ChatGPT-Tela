@@ -1,4 +1,5 @@
 import { existsSync, lstatSync } from "node:fs";
+import type { ProductPaths, TelaServiceId } from "./layout";
 import {
   parseOwnedResource,
   readOwnershipManifest,
@@ -78,4 +79,36 @@ export async function prepareOwnedDirectory(input: {
   }
   writeOwnershipMarker(resource.path, current, resource.id);
   return Object.freeze({ state: "created-owned", resource });
+}
+
+/**
+ * Reserve product logs/cache and per-service state/runtime directories before
+ * a packaged service writes into them. Existing unmarked directories remain
+ * external and are never adopted.
+ */
+export async function prepareProductServiceDirectories(input: {
+  readonly paths: ProductPaths;
+  readonly installId: string;
+  readonly productVersion: string;
+  readonly services: readonly TelaServiceId[];
+  readonly includeCache?: boolean;
+}): Promise<readonly PrepareOwnedDirectoryResult[]> {
+  const directories: readonly DirectoryResource[] = [
+    ...(input.includeCache ? [{ kind: "directory" as const, id: "product-cache", owner: "product" as const, path: input.paths.cacheRoot, dataClass: "cache" as const }] : []),
+    { kind: "directory" as const, id: "product-logs", owner: "product" as const, path: input.paths.logsRoot, dataClass: "logs" as const },
+    ...input.services.flatMap(service => [
+      { kind: "directory" as const, id: `${service}-state`, owner: service, path: input.paths.serviceState(service), dataClass: "state" as const },
+      { kind: "directory" as const, id: `${service}-runtime`, owner: service, path: input.paths.serviceRuntime(service), dataClass: "runtime" as const },
+    ]),
+  ];
+  const results: PrepareOwnedDirectoryResult[] = [];
+  for (const resource of directories) {
+    results.push(await prepareOwnedDirectory({
+      manifestPath: input.paths.installManifest,
+      installId: input.installId,
+      productVersion: input.productVersion,
+      resource,
+    }));
+  }
+  return Object.freeze(results);
 }

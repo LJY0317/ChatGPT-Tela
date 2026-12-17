@@ -8,6 +8,16 @@ import type { OwnershipObservation } from "./uninstall";
 type Entry = Extract<OwnedResource, { kind: "marketplace-entry" }>;
 const ID = "local-chat-personal-marketplace";
 const NAME = "tela-local-chat";
+/** Owned personal marketplace name; also scopes official plugin queries to it. */
+export const LOCAL_MARKETPLACE_NAME = "tela-local-development";
+const CATALOG_NAME = LOCAL_MARKETPLACE_NAME;
+const CATALOG_TITLE = "Tela Local";
+function productCatalog(plugins: Record<string, unknown>[], displayName = CATALOG_TITLE): Marketplace {
+  return { name: CATALOG_NAME, interface: { displayName }, plugins };
+}
+function sameCatalog(a: Marketplace, b: Marketplace): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
 type Marketplace = Record<string, unknown> & { plugins: Record<string, unknown>[] };
 
 function fingerprint(entry: unknown): string {
@@ -64,8 +74,8 @@ export function removeLocalMarketplaceEntry(resource: Entry): { removed: boolean
   }
   const rest = marketplace.plugins.filter(x => x.name !== resource.pluginName);
   if (resource.createdFile && rest.length === 0
-    && Object.keys(marketplace).sort().join(",") === "name,plugins"
-    && marketplace.name === "tela-local-development") {
+    && (sameCatalog(marketplace, productCatalog([entry]))
+      || sameCatalog(marketplace, { name: CATALOG_NAME, plugins: [entry] }))) {
     rmSync(resource.path);
   } else {
     write(resource.path, { ...marketplace, plugins: rest });
@@ -92,8 +102,13 @@ export async function registerLocalMarketplace(input: {
   if (existing?.state === "owned") {
     // A retained entry pointing to a previous plugin source is not a valid
     // registration of the new source, even if the old entry is still intact.
-    return existing.entryFingerprint === fingerprint(entry) && observeLocalMarketplaceEntry(existing) === "owned"
-      ? "already-registered" : "preserved-user-change";
+    if (existing.entryFingerprint !== fingerprint(entry) || observeLocalMarketplaceEntry(existing) !== "owned") return "preserved-user-change";
+    const current = load(path);
+    if (current && (sameCatalog(current, productCatalog([entry], "Tela Local Chat"))
+      || existing.createdFile && sameCatalog(current, { name: CATALOG_NAME, plugins: [entry] }))) {
+      write(path, productCatalog([entry]));
+    }
+    return "already-registered";
   }
   const current = load(path);
   // An intent alone never proves creation, even if an external entry is identical.
@@ -107,8 +122,7 @@ export async function registerLocalMarketplace(input: {
   }
   const latest = load(path);
   if (latest?.plugins.some(x => x.name === NAME)) return "preserved-user-change";
-  write(path, { ...(latest ?? { name: "tela-local-development", plugins: [] }),
-    plugins: [...(latest?.plugins ?? []), entry] });
+  write(path, latest ? { ...latest, plugins: [...latest.plugins, entry] } : productCatalog([entry]));
   await mutateOwnershipManifest({ path: input.manifestPath, installId: manifest.installId,
     productVersion: manifest.productVersion, mutate(currentManifest) {
       if (JSON.stringify(currentManifest.resources.find(x => x.id === ID)) !== JSON.stringify(resource)) {

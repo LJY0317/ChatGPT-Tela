@@ -1,3 +1,4 @@
+import { PRODUCT_IDENTIFIERS } from "@tela/core";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
@@ -35,7 +36,7 @@ function roles(processes: readonly ProcessObservation[]): Map<number, Role> {
     else if (desktops.has(p.parent) && p.gpu === true) result.set(p.pid, "gpu");
     else if (desktops.has(p.parent) && p.executable.endsWith("/Codex (Renderer)")) result.set(p.pid, "renderer");
     else if (desktops.has(p.parent) && p.executable.endsWith("/Codex (Service)")) result.set(p.pid, "desktop-service");
-    else if (p.executable.includes("/ChatGPT Tela/bin/")) result.set(p.pid, "tela");
+    else if (p.executable.includes(`/${PRODUCT_IDENTIFIERS.dataDirectory}/bin/`)) result.set(p.pid, "tela");
   }
   return result;
 }

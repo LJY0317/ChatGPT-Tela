@@ -50,7 +50,7 @@ class RepairServices implements PackagedRepairServiceController {
   failResumeOnce: TelaServiceId | undefined;
 
   constructor(running: readonly TelaServiceId[]) {
-    for (const service of ["gateway", "chat", "codex"] as const) {
+    for (const service of ["gateway", "chat"] as const) {
       this.states.set(service, running.includes(service) ? "running" : "stopped");
     }
   }
@@ -80,12 +80,11 @@ function createPayload(root: string, version = "1.0.0", bytes = "healthy\n"): st
   writeFileSync(join(payload, "tela"), bytes, { mode: 0o755 });
   writeFileSync(join(payload, PACKAGED_PRODUCT_MANIFEST), `${JSON.stringify({
     version: 1,
-    product: "chatgpt-tela",
+    product: "tela",
     productVersion: version,
     services: {
       gateway: { executable: "tela", arguments: ["service", "gateway"] },
       chat: { executable: "tela", arguments: ["service", "chat"] },
-      codex: { executable: "tela", arguments: ["service", "codex"] },
     },
   })}\n`);
   return payload;
@@ -111,7 +110,7 @@ describe("same-version packaged repair", () => {
       const plan = await planPackagedRepairFromPayload({ payloadSourcePath: f.payload, platform: "linux",
         home: f.home, environment: {}, runner });
       expect(plan.payload.action).toBe("keep");
-      expect(plan.services.map(service => service.action)).toEqual(["keep", "keep", "keep"]);
+      expect(plan.services.map(service => service.action)).toEqual(["keep", "keep"]);
       const services = new RepairServices(["gateway"]);
       const result = await applyPackagedRepairFromPayload({ plan, payloadSourcePath: f.payload, services,
         platform: "linux", home: f.home, environment: {}, runner });
@@ -139,10 +138,9 @@ describe("same-version packaged repair", () => {
       expect(result).toMatchObject({ payload: "repaired", resumedServices: ["chat", "gateway"] });
       expect(readFileSync(join(f.blueprint.paths.binaryRoot, "tela"), "utf8")).toBe("healthy\n");
       expect(services.events).toEqual([
-        "stop:gateway", "stop:codex", "stop:chat",
+        "stop:gateway", "stop:chat",
         "start:chat", "start:gateway",
       ]);
-      expect(services.states.get("codex")).toBe("stopped");
       expect(existsSync(packagedRepairJournalPath(f.blueprint.paths))).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });

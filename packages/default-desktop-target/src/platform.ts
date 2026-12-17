@@ -1,4 +1,4 @@
-import { windowsPowerShellArguments } from "@chatgpt-tela/core";
+import { windowsPowerShellArguments } from "@tela/core";
 import {
   closeSync,
   existsSync,

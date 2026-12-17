@@ -3,7 +3,7 @@ import { chmodSync, closeSync, copyFileSync, mkdtempSync, openSync, readFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-export const LIFECYCLE_WORKER_ENV = "CHATGPT_TELA_LIFECYCLE_WORKER";
+export const LIFECYCLE_WORKER_ENV = "TELA_LIFECYCLE_WORKER";
 
 /** The caller may be inside the Desktop app this operation closes. Keep the
  * existing lifecycle in a separate OS session, with files rather than caller
@@ -13,7 +13,7 @@ export async function runIndependentLifecycleProcess(input: {
   executable: string; arguments: readonly string[];
   environment?: NodeJS.ProcessEnv;
 }): Promise<{ code: number; stdout: string; stderr: string }> {
-  const directory = mkdtempSync(join(tmpdir(), "chatgpt-tela-lifecycle-"));
+  const directory = mkdtempSync(join(tmpdir(), "tela-lifecycle-"));
   const executable = join(directory, process.platform === "win32" ? "launcher.exe" : "launcher");
   const stdout = join(directory, "stdout"), stderr = join(directory, "stderr");
   try {

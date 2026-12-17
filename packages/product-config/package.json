@@ -1,10 +1,11 @@
 {
-  "name": "@chatgpt-tela/product-config",
+  "name": "@tela/product-config",
   "version": "0.0.0",
   "private": true,
   "type": "module",
   "exports": "./src/index.ts",
   "dependencies": {
-    "@chatgpt-tela/product-lifecycle": "workspace:*"
+    "@tela/core": "workspace:*",
+    "@tela/product-lifecycle": "workspace:*"
   }
 }

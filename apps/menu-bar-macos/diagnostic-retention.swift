@@ -1,3 +1,6 @@
+#if canImport(TelaLocalization)
+import TelaLocalization
+#endif
 import Foundation
 
 private let menuDiagnosticLock = NSLock()
@@ -7,7 +10,7 @@ func recordMenuDiagnostic(_ event: String, fields: [String: Any] = [:],
   home: URL = FileManager.default.homeDirectoryForCurrentUser) {
   menuDiagnosticLock.lock()
   defer { menuDiagnosticLock.unlock() }
-  let directory = home.appendingPathComponent("Library/Logs/ChatGPT Tela", isDirectory: true)
+  let directory = home.appendingPathComponent(ProductIdentity.logsPath, isDirectory: true)
   let url = directory.appendingPathComponent("menu-ui-events.json")
   var rows: [[String: Any]] = []
   if let data = try? Data(contentsOf: url), data.count <= 131072,

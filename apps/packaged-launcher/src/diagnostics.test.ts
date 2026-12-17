@@ -2,14 +2,14 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { privateDiagnosticCaptureEnabled } from "@chatgpt-tela/core";
+import { privateDiagnosticCaptureEnabled } from "@tela/core";
 import { runPackagedDiagnosticsCommand } from "./diagnostics";
 
 test("packaged context report is scoped, structural and read-only", () => {
   const logsRoot = mkdtempSync(join(tmpdir(), "tela-context-report-"));
   try {
     const scope = "1".repeat(24), other = "2".repeat(24);
-    writeFileSync(join(logsRoot, "codex.diagnostics.jsonl"), [scope, other].map(scope_fingerprint => JSON.stringify({
+    writeFileSync(join(logsRoot, "web.diagnostics.jsonl"), [scope, other].map(scope_fingerprint => JSON.stringify({
       ts: "2026-10-16T00:00:00Z", event: "chatgpt_tela_work", stage: "web_turn_plan",
       scope_fingerprint, turn_fingerprint: "3".repeat(24), context_mode: "checkpoint-delta",
       logical_estimate: 200000, transfer_estimate: 8000, prompt: "PRIVATE_CONTENT",
@@ -61,7 +61,7 @@ test("packaged diagnostics rejects malformed capture without changing capture po
 test("packaged incidents use bounded product sources and never embed private payload", () => {
   const logsRoot = mkdtempSync(join(tmpdir(), "tela-packaged-diagnostics-"));
   try {
-    writeFileSync(join(logsRoot, "codex.diagnostics.jsonl"), JSON.stringify({
+    writeFileSync(join(logsRoot, "web.diagnostics.jsonl"), JSON.stringify({
       ts: "2026-10-08T00:00:00Z", event: "chatgpt_tela_work", stage: "web_turn_timeout",
       prompt: "synthetic private payload", url: "https://synthetic-private.example",
     }) + "\n");

@@ -2,14 +2,15 @@ export { diagnosePublicIngress } from "./public-ingress-diagnostics";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { diagnosticDurationMs, emitDiagnosticEvent } from "@chatgpt-tela/core";
+import { PRODUCT_BRAND, canonicalRemoteMcpUrl, diagnosticDurationMs, emitDiagnosticEvent } from "@tela/core";
+import { remoteOAuthRoutes } from "@tela/mcp";
 import type {
   HttpsMcpEndpoint,
   HttpsMcpEndpointAuthentication,
   McpEndpoint,
   McpExposureHealth,
   McpExposureProvider,
-} from "@chatgpt-tela/mcp";
+} from "@tela/mcp";
 import {
   readOwnershipManifest,
   registerOwnedResource,
@@ -18,7 +19,7 @@ import {
   type OwnershipManifest,
   type OwnershipObservation,
   type UninstallObserver,
-} from "@chatgpt-tela/product-lifecycle";
+} from "@tela/product-lifecycle";
 
 const execFileAsync = promisify(execFile);
 const MAX_TAILSCALE_OUTPUT = 2 * 1024 * 1024;
@@ -148,6 +149,22 @@ export function createTailscaleFunnelLease(input: {
   return Object.freeze({ version: 1, ...base, fingerprint: fingerprint(base) });
 }
 
+export function createRemoteMcpFunnelLeases(input: Parameters<typeof createTailscaleFunnelLease>[0] & { readonly oauth?: boolean }): readonly [TailscaleFunnelLease, ...TailscaleFunnelLease[]] {
+  const canonicalUrl = canonicalRemoteMcpUrl(new URL(input.publicUrl));
+  const canonical = createTailscaleFunnelLease({ ...input, publicUrl: canonicalUrl });
+  const additional: TailscaleFunnelLease[] = [];
+  if (input.oauth) {
+    // Own only the exact additional metadata/authorization routes. Never
+    // acquire the domain-root handler (which may belong to DevSpace).
+    for (const path of remoteOAuthRoutes(canonicalUrl).paths) {
+      additional.push(createTailscaleFunnelLease({
+        publicUrl: new URL(path, canonicalUrl), localTarget: new URL(path, input.localTarget),
+      }));
+    }
+  }
+  return [canonical, ...additional];
+}
+
 function routeIdentityFingerprint(lease: TailscaleFunnelLease): string {
   return createHash("sha256").update(JSON.stringify({
     host: lease.host,
@@ -251,12 +268,12 @@ export function tailscaleDiagnosisDetail(cause: TailscaleFunnelDiagnosisCause): 
     case "ready": return "Tailscale Funnel and the exact Tela route are ready";
     case "tailscale-cli-unavailable": return "Tailscale CLI is unavailable; install Tailscale or fix the configured CLI path";
     case "tailscale-backend-unreachable": return "Tailscale is not running or its local backend cannot be reached; open Tailscale and wait until it is connected";
-    case "tailscale-needs-login": return "Tailscale requires sign-in before ChatGPT Tela public ingress can work";
+    case "tailscale-needs-login": return `Tailscale requires sign-in before ${PRODUCT_BRAND.name} public ingress can work`;
     case "tailscale-offline": return "Tailscale is running but this device is offline from the tailnet";
-    case "tailscale-stopped": return "Tailscale backend is stopped; start Tailscale before using the ChatGPT Tela connector";
+    case "tailscale-stopped": return `Tailscale backend is stopped; start Tailscale before using the ${PRODUCT_BRAND.remoteMcp} connector`;
     case "tailscale-status-unavailable": return "Tailscale status could not be determined";
-    case "funnel-route-absent": return "Tailscale is online, but the configured ChatGPT Tela Funnel route is absent";
-    case "funnel-route-drift": return "Tailscale is online, but the configured ChatGPT Tela Funnel route no longer matches its expected target";
+    case "funnel-route-absent": return `Tailscale is online, but the configured ${PRODUCT_BRAND.name} Funnel route is absent`;
+    case "funnel-route-drift": return `Tailscale is online, but the configured ${PRODUCT_BRAND.name} Funnel route no longer matches its expected target`;
   }
 }
 
@@ -417,9 +434,10 @@ export class TailscaleFunnelLeaseManager {
     return health;
   }
 
-  async diagnose(lease: TailscaleFunnelLease, signal?: AbortSignal): Promise<TailscaleFunnelDiagnosis> {
+  async diagnose(input: TailscaleFunnelLease | readonly [TailscaleFunnelLease, ...TailscaleFunnelLease[]], signal?: AbortSignal): Promise<TailscaleFunnelDiagnosis> {
+    const leases = "version" in input ? [input] as const : input;
     const backend = await this.backendHealth(signal);
-    const ownership = this.ownership(lease);
+    let ownership = this.ownership(leases[0]);
     if (backend.state !== "ready") {
       return Object.freeze({
         availability: "unavailable" as const,
@@ -430,7 +448,11 @@ export class TailscaleFunnelLeaseManager {
     }
     let route: TailscaleFunnelLeaseState;
     try {
-      route = await this.inspect(lease, signal);
+      const routes = await this.inspectRoutes(leases, signal);
+      const failing = routes.findIndex(item => item.state !== "owned");
+      const index = failing < 0 ? 0 : failing;
+      route = routes[index]!;
+      if (index !== 0) ownership = this.ownership(leases[index]!);
     } catch {
       return Object.freeze({
         availability: "unavailable" as const,
@@ -458,14 +480,19 @@ export class TailscaleFunnelLeaseManager {
   }
 
   async inspect(lease: TailscaleFunnelLease, signal?: AbortSignal): Promise<TailscaleFunnelLeaseState> {
+    return (await this.inspectRoutes([lease], signal))[0]!;
+  }
+
+  async inspectRoutes(leases: readonly TailscaleFunnelLease[], signal?: AbortSignal): Promise<readonly TailscaleFunnelLeaseState[]> {
     const startedAt = Date.now();
     try {
-      const state = inspectTailscaleFunnelLease(lease, await this.status(signal));
-      emitDiagnosticEvent("chatgpt_tela_ingress", "inspect_complete", {
+      const snapshot = await this.status(signal);
+      const states = leases.map(lease => inspectTailscaleFunnelLease(lease, snapshot));
+      for (const state of states) emitDiagnosticEvent("chatgpt_tela_ingress", "inspect_complete", {
         state: state.state,
         duration_ms: diagnosticDurationMs(startedAt),
       });
-      return state;
+      return states;
     } catch (error) {
       emitDiagnosticEvent("chatgpt_tela_ingress", "inspect_failed", {
         duration_ms: diagnosticDurationMs(startedAt),
@@ -636,10 +663,10 @@ export class TailscaleFunnelOwnershipObserver implements UninstallObserver {
 export class TailscaleFunnelExposure implements McpExposureProvider {
   readonly kind = "tailscale-funnel";
   readonly #endpoint: HttpsMcpEndpoint;
-  readonly #lease: TailscaleFunnelLease;
+  readonly #leases: readonly [TailscaleFunnelLease, ...TailscaleFunnelLease[]];
   readonly #manager: TailscaleFunnelLeaseManager;
   readonly #probe: (endpoint: HttpsMcpEndpoint, signal?: AbortSignal) => Promise<McpExposureHealth>;
-  #acquiredThisPrepare = false;
+  #acquiredThisPrepare: TailscaleFunnelLease[] = [];
   #verified = false;
 
   constructor(input: {
@@ -649,12 +676,11 @@ export class TailscaleFunnelExposure implements McpExposureProvider {
     readonly manager: TailscaleFunnelLeaseManager;
     readonly probe: (endpoint: HttpsMcpEndpoint, signal?: AbortSignal) => Promise<McpExposureHealth>;
   }) {
-    this.#lease = createTailscaleFunnelLease({ publicUrl: input.publicUrl, localTarget: input.localTarget });
+    this.#leases = createRemoteMcpFunnelLeases({ publicUrl: input.publicUrl, localTarget: input.localTarget, oauth: input.authentication.kind === "oauth" });
     this.#manager = input.manager;
     this.#probe = input.probe;
-    const canonicalPublicUrl = new URL(
-      `https://${this.#lease.host}${this.#lease.httpsPort === 443 ? "" : `:${this.#lease.httpsPort}`}${this.#lease.publicPath}`,
-    );
+    const primary = this.#leases[0];
+    const canonicalPublicUrl = new URL(`https://${primary.host}${primary.httpsPort === 443 ? "" : `:${primary.httpsPort}`}${primary.publicPath}`);
     this.#endpoint = Object.freeze({ kind: "https" as const, url: canonicalPublicUrl, authentication: input.authentication });
   }
 
@@ -663,9 +689,11 @@ export class TailscaleFunnelExposure implements McpExposureProvider {
     if (backend.state !== "ready") {
       throw new Error(tailscaleDiagnosisDetail(diagnosisCause(backend)));
     }
-    const result = await this.#manager.acquire(this.#lease, signal ? { signal } : {});
-    if (result.state === "preserved") throw new Error(`Tailscale Funnel route cannot be acquired: ${result.detail}`);
-    this.#acquiredThisPrepare = result.state === "acquired";
+    for (const lease of this.#leases) {
+      const result = await this.#manager.acquire(lease, signal ? { signal } : {});
+      if (result.state === "preserved") throw new Error(`Tailscale Funnel route cannot be acquired: ${result.detail}`);
+      if (result.state === "acquired") this.#acquiredThisPrepare.push(lease);
+    }
     return this.#endpoint;
   }
 
@@ -673,16 +701,20 @@ export class TailscaleFunnelExposure implements McpExposureProvider {
     if (endpoint.kind !== "https" || endpoint.url.href !== this.#endpoint.url.href) {
       throw new Error("cannot verify an endpoint not owned by this Tailscale exposure");
     }
-    const route = await this.#manager.inspect(this.#lease, signal);
-    if (route.state !== "owned") return { ready: false, detail: route.state === "drift" ? route.reason : "Tailscale Funnel route is absent" };
+    const routes = await this.#manager.inspectRoutes(this.#leases, signal);
+    const unavailable = routes.find(route => route.state !== "owned");
+    if (unavailable) return { ready: false, detail: unavailable.state === "drift" ? unavailable.reason : "Tailscale Funnel route is absent" };
     const health = await this.#probe(endpoint, signal);
     if (health.ready) this.#verified = true;
     return health;
   }
 
   async stop(): Promise<void> {
-    if (this.#acquiredThisPrepare && !this.#verified) {
-      await this.#manager.release(this.#lease);
+    if (!this.#verified) {
+      while (this.#acquiredThisPrepare.length > 0) {
+        await this.#manager.release(this.#acquiredThisPrepare[this.#acquiredThisPrepare.length - 1]!);
+        this.#acquiredThisPrepare.pop();
+      }
     }
   }
 }

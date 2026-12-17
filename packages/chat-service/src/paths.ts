@@ -13,6 +13,9 @@ function inside(root: string, candidate: string): boolean {
 export function safeRelativePath(value: string): string {
   if (typeof value !== "string" || !value.trim() || /[\u0000\r\n]/.test(value)) throw new Error("workspace-relative path is invalid");
   if (isAbsolute(value)) throw new Error("workspace-relative path must not be absolute");
+  if (value === "~" || value.startsWith("~/") || value.startsWith("~\\")) {
+    throw new Error("workspace-relative paths cannot start with ~. Open the home-relative directory with open_workspace, then use a path relative to that workspace.");
+  }
   const normalized = value.replaceAll("\\", "/");
   const parts = normalized.split("/").filter(part => part !== "" && part !== ".");
   if (parts.length === 0 || parts.some(part => part === "..")) throw new Error("path escapes the workspace");

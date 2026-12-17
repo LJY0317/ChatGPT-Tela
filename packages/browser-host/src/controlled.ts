@@ -29,6 +29,8 @@ interface OwnedSurface {
   closing?: Promise<void> | undefined;
 }
 
+export const OWNED_WEB_SURFACE_LIMIT = 6;
+
 function surfaceKey(taskId: string, epochId: string): string {
   return `${taskId}\u0000${epochId}`;
 }
@@ -58,9 +60,15 @@ export class ControlledBrowserHost implements BrowserHost {
   #revision = 0;
   #closed = false;
   #closing: Promise<void> | undefined;
+  #reclaimCapacity: (() => Promise<void>) | undefined;
+  #reclaiming: Promise<void> | undefined;
 
   constructor(factory: BrowserSurfaceControllerFactory) {
     this.#factory = factory;
+  }
+
+  setCapacityReclaimer(reclaim: (() => Promise<void>) | undefined): void {
+    this.#reclaimCapacity = reclaim;
   }
 
   async acquire(input: { taskId: string; epochId: string }): Promise<BrowserSurfaceLease> {
@@ -69,8 +77,28 @@ export class ControlledBrowserHost implements BrowserHost {
       throw new Error("browser surface task and epoch ids must be non-empty");
     }
     const key = surfaceKey(input.taskId, input.epochId);
-    if (this.#leaseByKey.has(key) || this.#creating.has(key)) {
-      throw new Error("browser surface already has an active owner for this task epoch");
+    const assertAvailable = () => {
+      if (this.#closed) throw new Error("browser host is closed");
+      if (this.#leaseByKey.has(key) || this.#creating.has(key)) {
+        throw new Error("browser surface already has an active owner for this task epoch");
+      }
+    };
+    assertAvailable();
+
+    // Let the admission that requested reclamation reserve its slot first.
+    while (this.#reclaiming) {
+      await this.#reclaiming;
+      assertAvailable();
+    }
+    if (this.activeSurfaceCount >= OWNED_WEB_SURFACE_LIMIT && this.#reclaimCapacity) {
+      const reclaiming = Promise.resolve().then(this.#reclaimCapacity);
+      this.#reclaiming = reclaiming;
+      try { await reclaiming; } finally { this.#reclaiming = undefined; }
+      assertAvailable();
+    }
+    if (this.activeSurfaceCount >= OWNED_WEB_SURFACE_LIMIT) {
+      throw Object.assign(new Error("Web browser surface capacity reached (6 per profile); finish work or release a settled session"),
+        { code: "tela_web_surface_capacity" });
     }
 
     // Reserve the key before the platform factory starts. Shutdown owns pending creations too.

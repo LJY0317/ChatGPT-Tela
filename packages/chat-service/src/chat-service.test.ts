@@ -3,8 +3,8 @@ import { startChatService } from "./index";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setPrivateDiagnosticCapture, readDiagnosticTail, observeDiagnosticEvents, withDiagnosticContext } from "@chatgpt-tela/core";
-import { ChatServiceClient, ServiceHttpError } from "@chatgpt-tela/service-protocol/client";
+import { setPrivateDiagnosticCapture, readDiagnosticTail, observeDiagnosticEvents, withDiagnosticContext } from "@tela/core";
+import { ChatServiceClient, ServiceHttpError } from "@tela/service-protocol/client";
 import { createChatToolRuntime } from "./tools";
 
 
@@ -129,10 +129,10 @@ test("an idle wait returning without settling its blocker fails once instead of 
 });
 
 test("blocked shutdown is classified without exposing unresolved owner's exception text", async () => {
-  const previous = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
+  const previous = process.env.TELA_DIAGNOSTIC_FILE;
   const f = shutdownFixture();
   const log = join(f.base, "structural.jsonl");
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = log;
+  process.env.TELA_DIAGNOSTIC_FILE = log;
   let unresolved = true;
   const service = await startChatService({ bearerToken: f.token, tools: { ...f.tools,
     assertCanClose() { if (unresolved) throw Error("private /Users/someone/executable task pending"); },
@@ -149,17 +149,17 @@ test("blocked shutdown is classified without exposing unresolved owner's excepti
   } finally {
     unresolved = false;
     await service.close();
-    if (previous === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-    else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = previous;
+    if (previous === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+    else process.env.TELA_DIAGNOSTIC_FILE = previous;
     rmSync(f.base, { recursive: true, force: true });
   }
 });
 
 test("HTTP capability errors preserve a safe reason class without logging request payload", async () => {
-  const previous = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
+  const previous = process.env.TELA_DIAGNOSTIC_FILE;
   const f = shutdownFixture();
   const log = join(f.base, "http-safe.jsonl");
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = log;
+  process.env.TELA_DIAGNOSTIC_FILE = log;
   const secret = "absolute-private-location-and-command-should-not-be-logged";
   const service = await startChatService({ bearerToken: f.token, tools: { ...f.tools,
     async call() { throw Error(`Tela Chat process operation registry is at capacity; no process was started: ${secret}`); },
@@ -180,8 +180,47 @@ test("HTTP capability errors preserve a safe reason class without logging reques
     expect(safeEvents).not.toContain("opaque-fixture");
   } finally {
     await service.close();
-    if (previous === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-    else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = previous;
+    if (previous === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+    else process.env.TELA_DIAGNOSTIC_FILE = previous;
+    rmSync(f.base, { recursive: true, force: true });
+  }
+});
+
+test("409 workspace lookup and approval failures emit distinct safe reason classes without leaking IDs or paths", async () => {
+  const previous = process.env.TELA_DIAGNOSTIC_FILE;
+  const f = shutdownFixture();
+  const outside = join(f.base, "unapproved-secret-dir");
+  mkdirSync(outside);
+  const log = join(f.base, "workspace-409.jsonl");
+  process.env.TELA_DIAGNOSTIC_FILE = log;
+  const service = await startChatService({ bearerToken: f.token, tools: f.tools });
+  try {
+    const unknownWsId = "chatws_missing_secret_id";
+    const listRes = await fetch(new URL("v1/call", service.endpoint), {
+      method: "POST",
+      headers: { authorization: `Bearer ${f.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ capability: "list_directory", arguments: { workspace_id: unknownWsId } }),
+    });
+    expect(listRes.status).toBe(409);
+    const outsideRes = await fetch(new URL("v1/call", service.endpoint), {
+      method: "POST",
+      headers: { authorization: `Bearer ${f.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ capability: "open_workspace", arguments: { path: outside } }),
+    });
+    expect(outsideRes.status).toBe(409);
+    const raw = readFileSync(log, "utf8");
+    const failed = raw.trim().split("\n").map(line => JSON.parse(line) as Record<string, unknown>)
+      .filter(ev => ev.stage === "capability_call_failed");
+    expect(failed.map(ev => ({ capability: ev.capability, reason: ev.reason_class }))).toEqual([
+      { capability: "list_directory", reason: "not_found" },
+      { capability: "open_workspace", reason: "permission_rejected" },
+    ]);
+    expect(raw).not.toContain(unknownWsId);
+    expect(raw).not.toContain("unapproved-secret-dir");
+  } finally {
+    await service.close();
+    if (previous === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+    else process.env.TELA_DIAGNOSTIC_FILE = previous;
     rmSync(f.base, { recursive: true, force: true });
   }
 });
@@ -227,7 +266,7 @@ test("disconnected capability work continues to block shutdown until its actual 
 });
 
 test("unknown caller capability names cannot leak private input into structural diagnostics",async()=>{
- const {observeDiagnosticEvents}=await import('@chatgpt-tela/core');const events:any[]=[];
+ const {observeDiagnosticEvents}=await import('@tela/core');const events:any[]=[];
  const stop=observeDiagnosticEvents(row=>{if(row.stage.startsWith('capability_call_'))events.push(row)});
  const f=shutdownFixture();const service=await startChatService({bearerToken:f.token,tools:{...f.tools,
   async call(){throw Error('PRIVATE_FAILURE /some/user/source')},
@@ -244,9 +283,9 @@ test("unknown caller capability names cannot leak private input into structural 
 
 test.each([false, true])("failed patch headers and exact errors use existing opt-in capture only: %s", async enabled => {
   const f = shutdownFixture();
-  const previous = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
+  const previous = process.env.TELA_DIAGNOSTIC_FILE;
   const log = join(f.base, "events.jsonl");
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = log;
+  process.env.TELA_DIAGNOSTIC_FILE = log;
   if (enabled) setPrivateDiagnosticCapture(join(f.base, "diagnostics"), 1);
   const workspace = f.tools.workspaces.open(f.root);
   const header = `*** Add File: ${join(f.root, "private-path.txt")}`;
@@ -272,16 +311,16 @@ test.each([false, true])("failed patch headers and exact errors use existing opt
     }
   } finally {
     await service.close();
-    if (previous === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-    else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = previous;
+    if (previous === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+    else process.env.TELA_DIAGNOSTIC_FILE = previous;
     rmSync(f.base, { recursive: true, force: true });
   }
 });
 
 test("empty and populated Chat capability results survive sanitized durable readback", async () => {
   const f = shutdownFixture(), path = join(f.base, "call-events.jsonl");
-  const previous = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = path;
+  const previous = process.env.TELA_DIAGNOSTIC_FILE;
+  process.env.TELA_DIAGNOSTIC_FILE = path;
   let calls = 0;
   const service = await startChatService({ bearerToken: f.token, tools: { ...f.tools,
     async call() { return ++calls === 1 ? {} : { finished: true, privateText: "PRIVATE_RESULT", isError: true }; },
@@ -303,8 +342,8 @@ test("empty and populated Chat capability results survive sanitized durable read
     expect(JSON.stringify(rows)).not.toContain("PRIVATE_RESULT");
   } finally {
     await service.close();
-    if (previous === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-    else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = previous;
+    if (previous === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+    else process.env.TELA_DIAGNOSTIC_FILE = previous;
     rmSync(f.base, { recursive: true, force: true });
   }
 });
@@ -312,8 +351,8 @@ test("empty and populated Chat capability results survive sanitized durable read
 test("concurrent patch HTTP calls have distinct execution evidence, with failures and diagnostics isolated", async () => {
   const f = shutdownFixture();
   const log = join(f.base, "correlation.jsonl");
-  const previous = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = log;
+  const previous = process.env.TELA_DIAGNOSTIC_FILE;
+  process.env.TELA_DIAGNOSTIC_FILE = log;
   const workspace = f.tools.workspaces.open(f.root);
   const service = await startChatService({ bearerToken: f.token, tools: f.tools });
   // Throwing diagnostic observers must never alter the patch or HTTP outcome.
@@ -354,8 +393,8 @@ test("concurrent patch HTTP calls have distinct execution evidence, with failure
   } finally {
     stop?.();
     await service.close();
-    if (previous === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-    else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = previous;
+    if (previous === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+    else process.env.TELA_DIAGNOSTIC_FILE = previous;
     rmSync(f.base, { recursive: true, force: true });
   }
 });
@@ -363,8 +402,8 @@ test("concurrent patch HTTP calls have distinct execution evidence, with failure
 test("existing Chat client parent links one HTTP patch result and one failure without claiming approval", async () => {
   const f = shutdownFixture();
   const log = join(f.base, "client-correlation.jsonl");
-  const previous = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = log;
+  const previous = process.env.TELA_DIAGNOSTIC_FILE;
+  process.env.TELA_DIAGNOSTIC_FILE = log;
   const workspace = f.tools.workspaces.open(f.root);
   const service = await startChatService({ bearerToken: f.token, tools: f.tools });
   const client = new ChatServiceClient({ version: 1, service: "chat", instanceId: service.instanceId,
@@ -396,8 +435,8 @@ test("existing Chat client parent links one HTTP patch result and one failure wi
     expect(JSON.stringify(rows)).not.toContain("PRIVATE_CLIENT_BODY");
   } finally {
     await service.close();
-    if (previous === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-    else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = previous;
+    if (previous === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+    else process.env.TELA_DIAGNOSTIC_FILE = previous;
     rmSync(f.base, { recursive: true, force: true });
   }
 });

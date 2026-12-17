@@ -4,17 +4,14 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
-import { readDiagnosticTail } from "@chatgpt-tela/core";
+import { readDiagnosticTail } from "@tela/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { createChatToolRuntime, startChatService } from "@chatgpt-tela/chat-service";
+import { createChatToolRuntime, startChatService } from "@tela/chat-service";
 import {
-  CHATGPT_TELA_CHAT_CAPABILITY_CALL,
-  CHATGPT_TELA_CHAT_CAPABILITY_INVENTORY,
   startCustomMcpHttpServer,
-  type TurnBridgeBackend,
-} from "@chatgpt-tela/mcp";
+} from "@tela/mcp";
 import { DynamicChatBackend } from "./dynamic-chat-backend";
 import { createPublicMcpServer } from "./public-server";
 
@@ -29,11 +26,11 @@ function jsonContent(result: Awaited<ReturnType<Client["callTool"]>>): unknown {
 const removeFixture = registerTemporaryFixtureCleanup();
 
 describe("Web Chat independent tool path acceptance", () => {
-  test("public MCP reaches Chat workspace effects and images without invoking Native, including after a Chat outage", async () => {
+  test("public MCP reaches Chat workspace workspace effects through named tools, including after a Chat outage", async () => {
     const base = mkdtempSync(join(tmpdir(), "tela-web-chat-acceptance-"));
-    const previousDiagnostics = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
+    const previousDiagnostics = process.env.TELA_DIAGNOSTIC_FILE;
     const diagnosticFile = join(base, "events.jsonl");
-    process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = diagnosticFile;
+    process.env.TELA_DIAGNOSTIC_FILE = diagnosticFile;
     const root = join(base, "project");
     mkdirSync(root);
     writeFileSync(join(root, "AGENTS.md"), "project instruction receipt\n");
@@ -46,7 +43,7 @@ describe("Web Chat independent tool path acceptance", () => {
 
     const createTools = () => createChatToolRuntime({ allowedRoots: [root], stateRoot: join(base, "chat-state") });
     const tools = createTools();
-    await tools.initialize();
+
     const token = "c".repeat(48);
     let chat = await startChatService({ bearerToken: token, tools });
     let currentToken = token;
@@ -56,14 +53,9 @@ describe("Web Chat independent tool path acceptance", () => {
       installId: "chat-web-acceptance", pid: process.pid, endpoint: chat.endpoint.href,
       bearerToken: currentToken, startedAt: new Date(0).toISOString(),
     } : undefined);
-    let nativeCalls = 0;
-    const codex: TurnBridgeBackend = {
-      async inventory() { nativeCalls++; throw new Error("Native inventory must not handle Web work"); },
-      async invoke() { nativeCalls++; throw new Error("Native invocation must not handle Web work"); },
-    };
     const mcp = await startCustomMcpHttpServer({
       label: "web-chat-acceptance",
-      createServer: () => createPublicMcpServer({ chat: backend, codex }),
+      createServer: () => createPublicMcpServer({ transport: "remote", chat: backend }),
     });
     const transport = new StreamableHTTPClientTransport(mcp.endpointUrl, {
       requestInit: { headers: { authorization: "Bearer " + mcp.bearerToken } },
@@ -71,14 +63,11 @@ describe("Web Chat independent tool path acceptance", () => {
     const client = new Client({ name: "web-chat-acceptance", version: "1.0.0" }, { capabilities: {} });
 
     const call = (capability: string, arguments_: Record<string, unknown>) =>
-      client.callTool({ name: CHATGPT_TELA_CHAT_CAPABILITY_CALL, arguments: { capability, arguments: arguments_ } });
+      client.callTool({ name: capability, arguments: arguments_ });
     try {
       await client.connect(transport as unknown as Transport);
-      const available = jsonContent(await client.callTool({
-        name: CHATGPT_TELA_CHAT_CAPABILITY_INVENTORY, arguments: { query: "" },
-      })) as readonly { capability: string }[];
-      expect(available.map(item => item.capability)).toEqual(expect.arrayContaining([
-        "open_workspace", "apply_patch", "exec_command", "read", "view_image", "search_files",
+      expect((await client.listTools()).tools.map(item => item.name)).toEqual(expect.arrayContaining([
+        "open_workspace", "apply_patch", "exec_command", "read", "list_directory", "search_text",
       ]));
       const workspace = jsonContent(await call("open_workspace", { path: root })) as {
         id: string; instructionRevision: string; instructions: { content: string }[];
@@ -87,9 +76,9 @@ describe("Web Chat independent tool path acceptance", () => {
       expect(jsonContent(await call("open_workspace", {
         path: root, known_instruction_revision: workspace.instructionRevision,
       }))).toMatchObject({ instructionsUnchanged: true, instructions: [] });
-      expect(jsonContent(await call("search_files", {
-        workspace_id: workspace.id, query: "WEB-ROUTE", case_sensitive: false, max_results: 1,
-      }))).toMatchObject({ matches: ["src/web-route.ts"], hasMore: false, scanComplete: true });
+      expect(jsonContent(await call("search_text", {
+        workspace_id: workspace.id, query: "webRoute", case_sensitive: true, max_results: 5,
+      }))).toMatchObject({ matches: [{ path: "src/web-route.ts", line: 1 }], hasMore: false, scanComplete: true });
       jsonContent(await call("apply_patch", {
         workspace_id: workspace.id,
         patch: "*** Begin Patch\n*** Add File: notes.txt\n+created-through-chat\n*** End Patch",
@@ -97,8 +86,8 @@ describe("Web Chat independent tool path acceptance", () => {
       expect(readFileSync(join(root, "notes.txt"), "utf8")).toBe("created-through-chat\n");
       const readback = jsonContent(await call("read", {
         workspace_id: workspace.id, path: "notes.txt",
-      })) as { content: string };
-      expect(readback.content).toContain("created-through-chat");
+      })) as { fileText: string };
+      expect(readback.fileText).toContain("created-through-chat");
       const rows = readFileSync(diagnosticFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
       const completedRead = rows.find(row => row.stage === "capability_call_complete" && row.capability === "read");
       const returned = rows.find(row => row.stage === "backend_call_complete" && row.kind === "object"
@@ -131,18 +120,6 @@ describe("Web Chat independent tool path acceptance", () => {
         workspace_id: workspace.id, operation_id: operationId,
       }))).toMatchObject({ state: "exited", exitCode: 0 });
       expect(readFileSync(join(root, "command.txt"), "utf8")).toContain("command-complete");
-
-      const image = await call("view_image", { workspace_id: workspace.id, path: "sample.png" });
-      expect(image.isError).not.toBe(true);
-      const imageItems = image.content as readonly { type: string; mimeType: string; data: string }[];
-      expect(imageItems).toHaveLength(1);
-      const imageContent = imageItems[0]!;
-      expect(imageContent.type).toBe("image");
-      expect(imageContent.mimeType).toBe("image/png");
-      expect(Buffer.from(imageContent.data, "base64")).toEqual(png);
-      const extensionless = await call("view_image", { workspace_id: workspace.id, path: "extensionless-capture" });
-      expect(extensionless.isError).not.toBe(true);
-      expect(extensionless.content).toEqual([{ type: "image", mimeType: "image/png", data: png.toString("base64") }]);
       const delivered = readFileSync(diagnosticFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
       expect(delivered.find(row => row.stage === "mcp_rpc_emitted"
         && row.rpc_fingerprint === returnedRpc))
@@ -161,20 +138,12 @@ describe("Web Chat independent tool path acceptance", () => {
       const errorRows = readFileSync(diagnosticFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
       expect(errorRows.some(row => row.stage === "mcp_rpc_emitted" && row.error_result === true
         && row.kind === "text" && row.delivery === "transport_send_returned")).toBe(true);
-      const unavailableInventory = await client.callTool({
-        name: CHATGPT_TELA_CHAT_CAPABILITY_INVENTORY, arguments: { query: "" },
-      });
-      expect(unavailableInventory.isError).toBe(true);
-      expect(nativeCalls).toBe(0);
+      expect((await client.listTools()).tools).toEqual([]);
       chatAvailable = true;
-      const recoveredInventory = jsonContent(await client.callTool({
-        name: CHATGPT_TELA_CHAT_CAPABILITY_INVENTORY, arguments: { query: "" },
-      })) as readonly { capability: string }[];
-      expect(recoveredInventory.some(item => item.capability === "read")).toBe(true);
+      expect((await client.listTools()).tools.some(item => item.name === "read")).toBe(true);
       expect((jsonContent(await call("read", {
         workspace_id: workspace.id, path: "notes.txt",
-      })) as { content: string }).content).toContain("created-through-chat");
-      expect(nativeCalls).toBe(0);
+      })) as { fileText: string }).fileText).toContain("created-through-chat");
 
       // A real Chat service restart changes its private endpoint and bearer,
       // while the public MCP client and its approved workspace remain usable.
@@ -185,9 +154,8 @@ describe("Web Chat independent tool path acceptance", () => {
       // present in the same public MCP connection.
       const stoppedChat = await call("read", { workspace_id: workspace.id, path: "notes.txt" });
       expect(stoppedChat.isError).toBe(true);
-      expect(nativeCalls).toBe(0);
       const restartedTools = createTools();
-      await restartedTools.initialize();
+
       currentToken = "d".repeat(48);
       chat = await startChatService({ bearerToken: currentToken, tools: restartedTools });
       expect(chat.instanceId).not.toBe(previousInstanceId);
@@ -206,13 +174,12 @@ describe("Web Chat independent tool path acceptance", () => {
       expect(jsonContent(await call("process_status", {
         workspace_id: recovered.id, operation_id: operationId,
       }))).toMatchObject({ state: "exited", exitCode: 0 });
-      expect(nativeCalls).toBe(0);
     } finally {
       await client.close().catch(() => {});
       await mcp.stop();
       await chat.close();
-      if (previousDiagnostics === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-      else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = previousDiagnostics;
+      if (previousDiagnostics === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+      else process.env.TELA_DIAGNOSTIC_FILE = previousDiagnostics;
       removeFixture(base);
     }
   });

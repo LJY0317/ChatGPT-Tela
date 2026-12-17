@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHmac, randomUUID } from "node:crypto";
+import { withDiagnosticContext } from "@tela/core";
 import { ChatWorkspaceRegistry } from "./workspaces";
 import { ChatProcessManager } from "./processes";
 import { ProcessExecutionJournal } from "./process-execution-journal";
@@ -23,6 +24,86 @@ function fixture() {
 }
 
 describe("Tela Chat process operations", () => {
+  test.skipIf(process.platform !== "win32")("quoted Windows shell arguments survive both transports", async () => {
+    const f = fixture();
+    try {
+      for (const tty of [false, true]) {
+        const result = await f.manager.exec({ workspaceId: f.workspace.id, tty,
+          command: 'powershell.exe -NoProfile -Command "Write-Output (123+333)"', yieldTimeMs: 4000 });
+        expect(result.output).toContain("456");
+      }
+    } finally {
+      await f.manager.close();
+      removeFixture(f.base);
+    }
+  });
+
+  test("real PTY/ConPTY resize and input retain final output after process exit", async () => {
+    const f = fixture();
+    const operationId = randomUUID();
+    const executable = process.execPath;
+    // Exercise the actual installed Bun runtime, including Windows ConPTY.
+    // Keep each marker shorter than the terminal width; Windows can
+    // legitimately re-encode the VT stream instead of preserving bytes.
+    writeFileSync(join(f.root, "tty-fixture.ts"), `
+      if (!process.stdin.isTTY || !process.stdout.isTTY || !process.stderr.isTTY) process.exit(3);
+      console.log("TTY_INITIAL_" + process.stdout.columns + "x" + process.stdout.rows);
+      process.stdin.setRawMode(true);
+      process.stdin.once("data", data => {
+        console.log("TTY_RESIZED_" + process.stdout.columns + "x" + process.stdout.rows);
+        console.log("TTY_INPUT_" + data.toString());
+        process.stdout.write("last-output\\n".repeat(256) + "TTY_FINAL_MARKER", () => process.exit(0));
+      });
+      process.stdin.resume();
+    `);
+    const command = process.platform === "win32"
+      ? `"${executable}" tty-fixture.ts`
+      : "'" + executable.replace(/'/g, "'\\''") + "' tty-fixture.ts";
+    const request = { workspaceId: f.workspace.id, operationId, command, tty: true, columns: 91, rows: 31 };
+    let manager = f.manager;
+    try {
+      const live = await manager.exec({ ...request, yieldTimeMs: 1500 });
+      expect(live.state).toBe("running");
+      expect(live.ioAvailable).toBe(true);
+      expect(live.output).toContain("TTY_INITIAL_91x31");
+      await expect(manager.exec({ ...request, rows: 32, yieldTimeMs: 0 })).rejects.toThrow("does not match");
+      const complete = await manager.writeStdin({ workspaceId: f.workspace.id, sessionId: live.sessionId,
+        columns: 103, rows: 41, chars: "X", yieldTimeMs: 8000 });
+      expect(complete.state).toBe("exited");
+      expect(complete.exitCode).toBe(0);
+      expect(complete.output).toContain("TTY_RESIZED_103x41");
+      expect(complete.output).toContain("TTY_INPUT_X");
+      expect(complete.output).toContain("TTY_FINAL_MARKER");
+      expect(complete.outputTruncated).toBe(false);
+      await expect(manager.writeStdin({ workspaceId: f.workspace.id, sessionId: live.sessionId, rows: 45 }))
+        .rejects.toThrow("no longer available");
+      await manager.close();
+      manager = new ChatProcessManager({ workspaces: f.registry, storePath: f.storePath });
+      const replay = await manager.exec({ ...request, yieldTimeMs: 0 });
+      expect(replay.operationId).toBe(operationId);
+      expect(replay.outputRecovered).toBe(true);
+      expect(replay.output).toContain("TTY_FINAL_MARKER");
+      const limited = await manager.exec({ ...request, yieldTimeMs: 0, maxOutputTokens: 8 });
+      expect(Buffer.byteLength(limited.output)).toBeLessThanOrEqual(32);
+      expect(limited.outputTruncated).toBe(true);
+    } finally { await manager.close(); removeFixture(f.base); }
+  }, 15_000);
+
+  test("non-PTY resize refuses before delivering input", async () => {
+    const f = fixture();
+    try {
+      const live = await f.manager.exec({ workspaceId: f.workspace.id, interactive: true,
+        command: process.platform === "win32" ? "set /p value= & echo %value%" : "read value; printf '%s' \"$value\"",
+        yieldTimeMs: 20 });
+      await expect(f.manager.writeStdin({ workspaceId: f.workspace.id, sessionId: live.sessionId,
+        columns: 90, chars: "wrong\n" })).rejects.toThrow("terminal resize requires a live PTY");
+      const complete = await f.manager.writeStdin({ workspaceId: f.workspace.id, sessionId: live.sessionId,
+        chars: process.platform === "win32" ? "right\r\n" : "right\n", yieldTimeMs: 3000 });
+      expect(complete.state).toBe("exited");
+      if (process.platform !== "win32") expect(complete.output).toBe("right");
+    } finally { await f.manager.close(); removeFixture(f.base); }
+  });
+
   test("recent completed reservations above the former 256 limit are not discarded", async () => {
     const f = fixture();
     const now = new Date().toISOString();
@@ -107,6 +188,32 @@ describe("Tela Chat process operations", () => {
       expect(result.state).toBe("exited");
       expect(result.output).toContain("finished");
     } finally { await f.manager.close(); removeFixture(f.base); }
+  });
+
+  test("await_process waits for exact completion and cancellation leaves the process running", async () => {
+    if (process.platform === "win32") return;
+    const f = fixture();
+    let sessionId: number | undefined;
+    try {
+      const live = await f.manager.exec({ workspaceId: f.workspace.id,
+        command: "sleep 0.2; printf awaited", yieldTimeMs: 10 });
+      sessionId = live.sessionId;
+      expect(live.state).toBe("running");
+
+      const observer = new AbortController();
+      const cancelled = f.manager.awaitProcess({ workspaceId: f.workspace.id, sessionId, signal: observer.signal });
+      observer.abort();
+      await expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
+      expect(f.manager.status(f.workspace.id, live.operationId).state).toBe("running");
+
+      const completed = await f.manager.awaitProcess({ workspaceId: f.workspace.id, sessionId });
+      expect(completed.state).toBe("exited");
+      expect(completed.output).toBe("awaited");
+    } finally {
+      if (sessionId) await f.manager.writeStdin({ workspaceId: f.workspace.id, sessionId, yieldTimeMs: 1000 });
+      await f.manager.close();
+      removeFixture(f.base);
+    }
   });
 
   test("normal shutdown refuses live direct execution and preserves stdin until completion", async () => {
@@ -272,7 +379,7 @@ describe("Tela Chat process operations", () => {
       expect(existsSync(f.storePath)).toBe(false);
     } finally { await f.manager.close(); removeFixture(f.base); }
   });
-  test("uncertain owner launch preserves its reservation and never falls back to direct execution", async () => {
+  test("an absent owner executable records a start failure without falling back to direct execution", async () => {
     const f = fixture();
     const manager = new ChatProcessManager({ workspaces: f.registry, storePath: f.storePath,
       ownerWorker: { executable: join(f.base, "missing-worker"), workspaceStorePath: join(f.base, "workspaces.json"),
@@ -280,15 +387,12 @@ describe("Tela Chat process operations", () => {
     const operationId = randomUUID();
     const input = { workspaceId: f.workspace.id, operationId, command: "echo forbidden > replay.txt", yieldTimeMs: 0 };
     try {
-      await expect(manager.exec(input)).rejects.toThrow("owner");
-      const persisted = JSON.parse(readFileSync(f.storePath, "utf8"));
-      expect(persisted.operations).toHaveLength(1);
-      expect(persisted.operations[0].executionMode).toBe("owned-worker-v1");
-      expect(persisted.operations[0].state).toBe("unknown");
       await expect(manager.exec(input)).rejects.toThrow();
+      expect(manager.status(f.workspace.id, operationId)).toMatchObject({ state: "spawn_failed", liveness: "not_running" });
+      expect(await manager.exec(input)).toMatchObject({ operationId, state: "spawn_failed" });
       expect(existsSync(join(f.root, "replay.txt"))).toBe(false);
-      await expect(manager.close()).rejects.toThrow();
     } finally {
+      await manager.close();
       await f.manager.close();
       removeFixture(f.base);
     }
@@ -621,6 +725,32 @@ describe("Tela Chat process operations", () => {
       }
     } finally {
       if (sessionId) await f.manager.writeStdin({ workspaceId: f.workspace.id, sessionId, yieldTimeMs: 3000 });
+      await f.manager.close();
+      removeFixture(f.base);
+    }
+  });
+
+  test("completed process receipts remain discoverable by workspace and operation after restart, without persisting diagnostic turn IDs", async () => {
+    if (process.platform === "win32") return;
+    const f = fixture();
+    const scopeFingerprint = "a".repeat(24), turnFingerprint = "b".repeat(24);
+    try {
+      const completed = await withDiagnosticContext({ scope_fingerprint: scopeFingerprint, turn_fingerprint: turnFingerprint },
+        () => f.manager.exec({ workspaceId: f.workspace.id, command: "printf task-linked", yieldTimeMs: 1000 }));
+      expect(completed.state).toBe("exited");
+      const liveRegistry = f.manager.list({ workspaceId: f.workspace.id, includeCompleted: true });
+      expect(liveRegistry.processes).toMatchObject([{ operationId: completed.operationId, state: "exited", exitCode: 0 }]);
+      expect(liveRegistry.processes[0]).not.toHaveProperty("turnFingerprint");
+      expect(f.manager.list({ workspaceId: f.workspace.id }).processes).toHaveLength(0);
+
+      await f.manager.close();
+      const reopened = new ChatProcessManager({ workspaces: f.registry, storePath: f.storePath });
+      try {
+        const archived = reopened.list({ workspaceId: f.workspace.id, includeCompleted: true });
+        expect(archived.processes).toMatchObject([{ operationId: completed.operationId, state: "exited", exitCode: 0 }]);
+        expect(await reopened.inspect(f.workspace.id, completed.operationId)).toMatchObject({ state: "exited", exitCode: 0 });
+      } finally { await reopened.close(); }
+    } finally {
       await f.manager.close();
       removeFixture(f.base);
     }

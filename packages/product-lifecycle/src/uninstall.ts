@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import type { OwnedResource, OwnershipManifest } from "./ownership";
-import { OWNERSHIP_MARKER, readOwnershipMarker } from "./ownership";
+import { OWNERSHIP_MARKERS, readOwnershipMarker } from "./ownership";
 
 export type OwnershipObservation =
   | "missing"
@@ -133,6 +133,17 @@ export async function applyUninstallPlan(input: {
         outcome: "failed", detail: "planned resource no longer exists in the starting ownership manifest" }));
       continue;
     }
+    // A bundled registration needs the signed application and ownership ledger
+    // to finish SMAppService.unregister. Never delete these recovery inputs
+    // after an unsuccessful deregistration.
+    if (resource.kind !== "service-registration" && steps.some(step =>
+      step.outcome !== "removed" && step.outcome !== "already-absent"
+      && resources.get(step.resourceId)?.kind === "service-registration"
+      && (resources.get(step.resourceId) as Extract<OwnedResource, { kind: "service-registration" }>).identity?.macBundleProgram)) {
+      steps.push(Object.freeze({ resourceId: resource.id, owner: resource.owner, resourceKind: resource.kind,
+        outcome: "preserved", detail: "bundled macOS registration removal is incomplete; recovery inputs preserved" }));
+      continue;
+    }
     if (planned.action === "preserve") {
       steps.push(Object.freeze({ resourceId: resource.id, owner: resource.owner, resourceKind: resource.kind,
         outcome: "preserved", detail: planned.reason }));
@@ -141,7 +152,7 @@ export async function applyUninstallPlan(input: {
     // Product resources are shared dependencies, not independently removable service state.
     // A live/uncertain service must retain its binaries, shared configuration and recovery UI.
     const sharedProductBlocked = resource.owner === "product" && resource.kind !== "marketplace-entry"
-      && (["gateway", "chat", "codex"] as const).some(owner => input.blockedOwners?.has(owner));
+      && (["gateway", "chat"] as const).some(owner => input.blockedOwners?.has(owner));
     if (input.blockedOwners?.has(resource.owner) || sharedProductBlocked) {
       steps.push(Object.freeze({ resourceId: resource.id, owner: resource.owner, resourceKind: resource.kind,
         outcome: "preserved", detail: sharedProductBlocked
@@ -212,7 +223,7 @@ export class FilesystemOwnershipObserver implements UninstallObserver {
     if (resource.owner === "product" && resource.id === "upgrade-recovery-artifact" && resource.dataClass === "state") {
       // The rollback store has fixed, product-created slots. Preserve any
       // additional entries because they cannot be attributed to an upgrade.
-      if (readdirSync(resource.path).some(name => ![OWNERSHIP_MARKER, "source", "previous", "pending"].includes(name))) return "dirty";
+      if (readdirSync(resource.path).some(name => ![...OWNERSHIP_MARKERS, "source", "previous", "pending"].includes(name))) return "dirty";
     }
     return marker.installId === manifest.installId && marker.resourceId === resource.id
       ? "owned"

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { summarizeContextContinuity } from "./diagnostic-context-continuity";
 
 export function diagnosticSourcePaths(logsRoot: string): readonly string[] {
-  return Object.freeze(["gateway", "chat", "codex"].flatMap(service => {
+  return Object.freeze(["gateway", "chat", "web"].flatMap(service => {
     const source = join(logsRoot, `${service}.log.diagnostics.jsonl`);
     const packaged = join(logsRoot, `${service}.diagnostics.jsonl`);
     return [source, packaged].flatMap(diagnosticLogPaths);
@@ -38,7 +38,11 @@ export function diagnosticCenter(root: string, paths: readonly string[], command
     const selected=report.turns.slice(-limit);
     return { ...report,view,selection:{turnLimit:limit,turnsOmitted:report.turns.length-selected.length},
       turns:view==="full"?selected:selected.map(t=>({scopeFingerprint:t.scopeFingerprint,turnFingerprint:t.turnFingerprint,
-        outcome:t.outcome,completionEvidence:t.completionEvidence,summary:t.summary,
+        outcome:t.outcome,completionEvidence:t.completionEvidence,suppliedCompletionEvidence:t.suppliedCompletionEvidence,summary:t.summary,
+        steeringAdmissions:t.steeringAdmissions,
+        retentionClassifications:t.plans.map((p:any)=>({requestFingerprint:p.requestFingerprint,classification:p.classification,
+          reason:p.classificationReason,retentionReason:p.retentionReason,transferEstimate:p.transferTokenEstimate,
+          composerBytes:p.observedComposerBytes,operatingLimitEstimate:p.operatingLimitEstimate})),
         requestBoundaries:t.requestBoundaries,cycleReceipts:t.cycleReceipts})),
       sourceCoverage: source.coverage, archivedCycleEvents:source.archivedEvents,
       incidentsRead:source.incidentsRead, incidentsUnavailable:source.incidentsUnavailable,

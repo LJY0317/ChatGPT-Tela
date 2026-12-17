@@ -1,3 +1,4 @@
+import { readTelaEnv } from "./product-identity";
 import { createHash, randomUUID } from "node:crypto";
 import {
   appendFileSync,
@@ -111,7 +112,7 @@ function emitDiagnosticEventResult(
     const record = {
       ts: new Date().toISOString(),
       schema_version: 1,
-      environment: process.env.CHATGPT_TELA_DIAGNOSTIC_ENVIRONMENT === "test" ? "test" : "runtime",
+      environment: readTelaEnv(process.env, "DIAGNOSTIC_ENVIRONMENT") === "test" ? "test" : "runtime",
       instance_fingerprint: DIAGNOSTIC_INSTANCE,
       ...diagnosticContext(),
       event: safeName(event, "diagnostic event"),
@@ -180,7 +181,7 @@ export function emitDiagnosticIncident(
   }
 }
 
-type DaemonService = "gateway" | "chat" | "codex";
+type DaemonService = "gateway" | "chat";
 
 /** Record a classified fatal failure in the existing bounded incident store. */
 export function reportDaemonFailure(service: DaemonService, error: unknown, uncaught = false): void {
@@ -195,7 +196,7 @@ export function observeDaemonUncaughtFailures(service: DaemonService): void {
 }
 
 function diagnosticFilePath(): string | undefined {
-  const value = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE?.trim();
+  const value = readTelaEnv(process.env, "DIAGNOSTIC_FILE")?.trim();
   if (!value || !isAbsolute(value) || /[\u0000\r\n]/.test(value)) return undefined;
   return value;
 }
@@ -206,7 +207,7 @@ export function configuredDiagnosticRoot(): string | undefined {
 }
 
 function diagnosticMaxFileBytes(): number {
-  const parsed = Number(process.env.CHATGPT_TELA_DIAGNOSTIC_MAX_BYTES ?? "");
+  const parsed = Number(readTelaEnv(process.env, "DIAGNOSTIC_MAX_BYTES") ?? "");
   if (!Number.isSafeInteger(parsed) || parsed < 64 * 1024) return DEFAULT_MAX_FILE_BYTES;
   return Math.min(parsed, DEFAULT_MAX_FILE_BYTES);
 }

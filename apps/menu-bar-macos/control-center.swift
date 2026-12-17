@@ -23,7 +23,7 @@ private struct ControlCenterServiceStatus: Decodable {
   let state: String
 }
 
-private struct ControlCenterIngressStatus: Decodable, Equatable {
+struct ControlCenterIngressStatus: Decodable, Equatable {
   let publicAvailability: String?
   let contractVersion: Int
   let availability: String
@@ -31,84 +31,76 @@ private struct ControlCenterIngressStatus: Decodable, Equatable {
   let detail: String
   let exposureKind: String?
   let externalClientReachability: String?
-}
 
-private typealias ControlCenterProfileStatus = TelaWorkProfile
-
-private struct ControlCenterProfilesEnvelope: Decodable {
-  let profiles: [ControlCenterProfileStatus]
-}
-
-private struct ControlCenterBridgeInventory: Decodable {
-  let contractVersion: Int
-  let slot: Int
-  let revision: Int
-  let surfaces: [ControlCenterBridgeSurface]
-}
-private struct ControlCenterApprovalWait: Decodable {
-  let phase: String
-  let elapsedMs: Int
-  let operationState: String
-
-  var statusText: String {
-    if operationState == "stopping" { return "Ending this Web operation; remote outcome unconfirmed." }
-    let seconds = max(0, elapsedMs) / 1000
-    let elapsed = "\(seconds / 60)m \(seconds % 60)s"
-    if phase == "card_cleared" { return "Card cleared; task progress unconfirmed · \(elapsed)" }
-    return "Approval waiting · \(elapsed)"
-  }
-}
-
-private struct ControlCenterBridgePreview: Decodable {
-  let retention: BrowserRetention?
-  struct BrowserRetention: Decodable {
-    let total: Int
-    let target: Int
-    let active: Int
-    let undelivered: Int
-    let closing: Int
-    let otherOwners: Int
-    let reclaimable: Int
-    let surface: Surface?
-    struct Surface: Decodable {
-      let id: String
-      let state: String
-      var advice: String? {
-        switch state {
-        case "active": return "This session has unfinished work."
-        case "undelivered": return "Check this session’s result before closing it."
-        case "closing": return "This session’s close has not been confirmed."
-        case "reclaimable": return "This session is ready for automatic cleanup."
-        case "other_owner": return "Setup or another operation owns this session; task cleanup does not close it."
-        default: return nil
-        }
-      }
-    }
-    func notice(selectedSurfaceId: String?) -> String? {
-      guard total > target else { return nil }
-      let details = [(active, "active"), (undelivered, "results to check"),
-                     (closing, "close not confirmed"), (otherOwners, "setup or other operations"),
-                     (reclaimable, "ready for cleanup")]
-        .filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: ", ")
-      let advice = surface?.id == selectedSurfaceId ? surface?.advice : nil
-      return "Cleanup pending · \(total) browser windows\n\(details). "
-        + (advice ?? "Check uncollected answers or let active work finish.")
+  var warning: String? {
+    guard availability == "unavailable", cause != "remote-mcp-tools-paused" else { return nil }
+    switch cause {
+    case "tailscale-stopped", "tailscale-backend-unreachable", "tailscale-offline":
+      return "Connect Tailscale to restore the external connector."
+    case "tailscale-needs-login":
+      return "Sign in to Tailscale to restore the external connector."
+    default:
+      return detail
     }
   }
-  let approvalState: String?
-  let approvalObservationReason: String?
-  let approvalWait: ControlCenterApprovalWait?
-  let contractVersion: Int
-  let slot: Int
-  let activeSurfaceCount: Int
-  let surfaces: [ControlCenterBridgeSurface]?
-  let selectedSurfaceId: String?
-  let previewAvailable: Bool
-  let imageMimeType: String?
-  let imageBase64: String?
+}
+
+// A single on-demand snapshot of the independent Web broker, not a login check.
+private struct TelaWebCapacity: Decodable {
+  let profiles: [Profile]
+  struct Profile: Decodable {
+    let providerId: String
+    let profileSlot: Int
+    let active: Int?
+    let brokerState: String
+    let inspectActive: Bool?
+    let cleanupActive: Bool?
+
+    var status: String {
+      if brokerState == "unavailable" || active == nil { return "Status unavailable" }
+      if inspectActive == true || cleanupActive == true || (active ?? 0) > 0 { return "In use" }
+      return "No active delegation"
+    }
+  }
 }
 
 private struct TelaChatFolderStatus: Decodable { let roots: [String]; let applied: Bool }
+
+private enum TelaLocalMcpPermission: String, CaseIterable, Sendable {
+  case full, files, readOnly = "read-only"
+
+  var title: String {
+    switch self {
+    case .full: return "Full"
+    case .files: return "Files"
+    case .readOnly: return "Read-only"
+    }
+  }
+
+  var detail: String {
+    switch self {
+    case .full: return "Read, edit, and run commands."
+    case .files: return "Read and edit files; no commands."
+    case .readOnly: return "Read only; no edits or commands."
+    }
+  }
+
+  private var permissionArguments: [String] { self == .full ? [] : ["--permission", rawValue] }
+  var configArguments: [String] { ["local-mcp", "config"] + permissionArguments }
+
+  // The installed launcher generates the registration. Accept only the selected
+  // mode; an older or malformed response must not silently widen permissions.
+  func copiedConfiguration(_ result: (Int32, Data)) -> String? {
+    guard result.0 == 0, let object = try? JSONSerialization.jsonObject(with: result.1) as? [String: Any],
+          let servers = object["mcpServers"] as? [String: Any],
+          let server = servers["tela-local"] as? [String: Any],
+          let command = server["command"] as? String, command.hasPrefix("/"),
+          let args = server["args"] as? [String], args == ["local-mcp"] + permissionArguments,
+          let sanitized = try? JSONSerialization.data(withJSONObject: ["mcpServers": ["tela-local": ["command": command, "args": args]]], options: [.prettyPrinted, .sortedKeys]) else { return nil }
+    return String(data: sanitized, encoding: .utf8)
+  }
+}
+
 private struct TelaDiagnosticCaptureStatus: Decodable {
   let enabled: Bool
   let mode: String
@@ -118,18 +110,105 @@ private struct TelaDiagnosticCaptureStatus: Decodable {
 private struct TelaBootstrapStatus: Decodable {
   let configuration: String
   let publicUrl: String?
+  let edition: String?
+  let localPort: Int?
+  let exposureKind: String?
 }
+
+// A single presentation decision from the installed launcher's observed contract.
+// A saved OFF preference is not proof that the public listener has closed.
+private struct TelaRemoteAccessSnapshot: Decodable {
+  let contractVersion: Int
+  let authentication: String
+  let configurationState: String
+  let policy: String
+  let endpointConfigured: Bool
+  let desiredAdmission: String
+  let observedAdmission: String
+  let applied: Bool
+  let transportState: String
+  let routeState: String
+
+  var valid: Bool {
+    contractVersion == 1 && ["none", "oauth", "unconfigured", "unknown"].contains(authentication)
+      && ["configured", "unconfigured", "invalid"].contains(configurationState)
+      && ["legacy-enabled", "enabled", "disabled", "invalid"].contains(policy)
+      && ["allowed", "blocked"].contains(desiredAdmission)
+      && ["allowed", "blocked", "unknown"].contains(observedAdmission)
+      && ["unconfigured", "not-listening", "starting", "listening", "draining", "closing", "start-failed", "cleanup-failed", "unknown"].contains(transportState)
+      && ["unconfigured", "unknown", "present", "external", "absent", "preserved"].contains(routeState)
+  }
+
+  var verifiedOff: Bool {
+    configurationState != "invalid" && policy != "invalid" && applied && desiredAdmission == "blocked" && observedAdmission == "blocked"
+      && transportState == "not-listening" && ["absent", "external", "preserved"].contains(routeState)
+  }
+  var transitional: Bool {
+    ["starting", "draining", "closing"].contains(transportState)
+  }
+  var stateLabel: String {
+    if configurationState == "invalid" || policy == "invalid" { return "Remote settings need repair" }
+    if desiredAdmission == "blocked" {
+      if ["draining", "closing"].contains(transportState) { return "Turning off…" }
+      if verifiedOff { return "Off" }
+      if !endpointConfigured && configurationState == "unconfigured" && transportState == "unconfigured" && observedAdmission != "allowed" { return "Not configured" }
+      if !endpointConfigured && configurationState == "unconfigured" && observedAdmission != "allowed" { return "Not configured · closure unverified" }
+      return "Off not confirmed"
+    }
+    if transportState == "starting" { return "Turning on…" }
+    if transportState == "start-failed" { return "Could not turn on" }
+    if applied && observedAdmission == "allowed" && transportState == "listening" {
+      if authentication == "none" { return "Open without sign-in" }
+      if authentication == "oauth" { return "Sign-in required" }
+    }
+    return "Remote status unverified"
+  }
+  var verifiedOpen: Bool { ["Open without sign-in", "Sign-in required"].contains(stateLabel) }
+  var canEnable: Bool {
+    valid && endpointConfigured && configurationState == "configured" && ["none", "oauth"].contains(authentication) && policy != "invalid"
+      && (verifiedOff || (desiredAdmission == "allowed" && transportState == "start-failed"))
+  }
+  var canDisable: Bool {
+    valid && !verifiedOff && !transitional && (endpointConfigured || configurationState == "invalid" || observedAdmission == "allowed")
+  }
+  var retainedRoute: Bool { verifiedOff && ["external", "preserved"].contains(routeState) }
+}
+
+private struct TelaLocalDoctor: Decodable {
+  let contractVersion: Int
+  let installation: String
+  let edition: String
+  let service: String
+  let folders: String
+  let folderPolicy: String
+  let catalog: String
+  let hostConnection: String
+  let next: String
+  var message: String {
+    guard contractVersion == 1 else { return "Connection status unavailable" }
+    if installation != "verified" { return "Check Tela's installation." }
+    if service != "ready" { return "Check the Chat service." }
+    if folders == "none" { return "Choose a folder to use in ChatGPT." }
+    if folders == "invalid" { return "Folder settings unavailable. Try refreshing." }
+    if folderPolicy == "pending" { return "Folder access changed" }
+    if folderPolicy != "matched" || catalog != "available" { return "Connection status unavailable" }
+    return "Local service verified. App connection not tested."
+  }
+}
+
 
 private enum ControlCenterPage: String, CaseIterable {
   case home = "Home"
+  case remote = "Remote access"
   case work = "Work"
   case settings = "Settings"
 
   var symbol: String {
     switch self {
     case .home: return "house"
+    case .remote: return "globe"
     case .work: return "terminal"
-    case .settings: return "slider.horizontal.3"
+    case .settings: return "gearshape"
     }
   }
 }
@@ -215,32 +294,15 @@ private final class TelaActionButton: NSButton {
   }
 }
 
-private final class SessionSidebarStack: NSStackView {
-  override var isFlipped: Bool { true }
-}
-
-
 private final class FlippedDocumentView: NSView {
   override var isFlipped: Bool { true }
 }
 
 @MainActor
-final class TelaControlCenterController: NSObject, NSWindowDelegate {
+final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
   var onPreferencesChanged: (() -> Void)?
   var onConnectionProgressChanged: ((String?) -> Void)?
   var connectionOperationInProgress: Bool { operationInProgress }
-  var connectionProgressSlot: Int? { connectionProfileSlot }
-  func workInventoryDidChange() {
-    clearResolvedProfileFailure()
-    if accountInventory != profiles {
-      accountInventory = profiles
-      accountRevision += 1
-      profileAccounts.removeAll()
-      if !refreshing { refreshProfileAccounts() }
-    }
-    updateSurfaceWatches()
-    if !refreshing && (selectedPage == .work || selectedPage == .home) { renderCurrentPage() }
-  }
   private let fileManager = FileManager.default
   private let home: URL
   init(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) {
@@ -255,56 +317,43 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
   private var selectedPage: ControlCenterPage = .home
   private var serviceStates: [String: String] = [:]
   private weak var updatesSection: NSView?
-  var updater: TelaSparkleUpdater?
+  var updater: (any TelaUpdateController)?
   private var ingressStatus: ControlCenterIngressStatus?
-  let workState = TelaWorkState()
-  private var workInventory: TelaWorkInventory {
-    get { workState.inventory }
-    set { workState.inventory = newValue }
-  }
-  private var profiles: [ControlCenterProfileStatus] { workInventory.profiles }
-  private var profileAccounts: [Int: TelaAccountDisplay] = [:]
-  private var accountInventory: [TelaWorkProfile] = []
-  private var accountRevision = 0
-  private var accountTask: Task<Void, Never>?
-  private var accountRefreshPending = false
+  private var webCapacity: TelaWebCapacity?
+  private var webProfileMessage: String?
   private var refreshingPage: ControlCenterPage?
   private var refreshing: Bool { refreshingPage != nil }
-  private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
-  private var changingProfile = false { didSet {
-    clearResolvedProfileFailure()
-    onConnectionProgressChanged?(profileProgress)
-  } }
-  private var connectionProfileSlot: Int? { didSet { onConnectionProgressChanged?(profileProgress) } }
-  private var profileProgress: String? {
-    didSet { if profileProgress != oldValue { onConnectionProgressChanged?(profileProgress) } }
-  }
-  private var profileFailure: String? { didSet { profileConnectionFailure = nil } }
-  private var profileConnectionFailure: TelaProfileConnectionFailure?
-  private func clearResolvedProfileFailure() {
-    if profileConnectionFailure?.resolved(in: workInventory, operationInProgress: changingProfile) == true {
-      profileFailure = nil
-    }
-  }
+  private var refreshPageReadsSkipped = false
+  private var refreshWaiters: [CheckedContinuation<Bool, Never>] = []
   private var changingServices = false
   private var serviceAction: String?
-  private var previewLoads = 0
   private var bootstrapState = "checking"
-  var webSetupConfigured: Bool { bootstrapState == "configured" }
+  private var bootstrapEdition: String? = ProductIdentity.readEnv(ProductIdentity.productEditionEnv)
+  private var remoteSnapshot: TelaRemoteAccessSnapshot?
+  private var remoteChanging = false
+  private var remoteRevision = 0
+  private var remoteActionMessage: String?
+  private var localCommandBusy = false
+  private var localDoctorMessage: String?
+  private var localMcpPermission: TelaLocalMcpPermission = .full
+  var webSetupConfigured: Bool { bootstrapState == "configured" && !chatOnlyEdition }
   private var connectorURL: String?
+  private var connectorLocalPort: Int?
+  private var connectorExposureKind: String?
   private var savingConfiguration = false
   private var settingUp = false
   private var setupMessage: String?
+#if !TELA_CHAT_GUI
+  private(set) var geminiProfiles = [TelaGeminiProfile(slot: 1, status: .unchecked)]
+  private var geminiSetups = Set<Int>()
+  private var geminiSetupMessages: [Int: String] = [:]
+#endif
   private var preparingLocalPlugin = false
   private var localPluginMessage: String?
   private var localPluginStatus: TelaLocalPluginStatus?
-  private var retentionStatus: TelaRetentionStatus?
-  private var managingWebTask = false
-  private var webTaskMessage: String?
-  private var selectedWebTaskDetails: NSTextView?
-  private var selectableWebTasks: [TelaRetentionStatus.TrackedTask] = []
   private var endpointField: NSTextField?
   private var portField: NSTextField?
+  private var compositionRenderPending = false
   private var exposurePicker: NSPopUpButton?
   private var exposureConsent: NSButton?
   private var endpointDraft = ""
@@ -320,25 +369,12 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
   private var chatFolderMessage = ""
   private var changingChatFolders = false
   private var launchingMaintenance = false
-  private var operationInProgress: Bool { changingDiagnosticCapture || changingProfile || changingServices || changingChatFolders || savingConfiguration || settingUp || preparingLocalPlugin || launchingMaintenance }
-  private var approvalAutomation = "off"
-  private var approvalDelay = "instant"
-  private var bridgeImage: NSImage?
-  private var bridgeMessage = "No preview requested yet."
-  private var selectedPreviewSlot: Int?
-  private var bridgeSurfaces: [Int: [ControlCenterBridgeSurface]] = [:]
-  private var surfaceWatches: [Int: Task<Void, Never>] = [:]
-  private var surfaceWatchIDs: [Int: UUID] = [:]
-  private var surfaceEndpoint: String?
-  private var surfaceOwners: [Int: String] = [:]
-  private var surfaceMessages: [Int: String] = [:]
-  private var selectedBridgeSurface: String?
-  private var previewRevision = 0
+  private var operationInProgress: Bool { remoteChanging || localCommandBusy || changingDiagnosticCapture || changingServices || changingChatFolders || savingConfiguration || settingUp || preparingLocalPlugin || launchingMaintenance }
   private var preferenceError = false
   private var languageMessage: String?
 
   private var supportRoot: URL {
-    home.appendingPathComponent("Library/Application Support/ChatGPT Tela", isDirectory: true)
+    home.appendingPathComponent(ProductIdentity.applicationSupportPath, isDirectory: true)
   }
   private var runtimeServicesRoot: URL {
     supportRoot.appendingPathComponent("runtime/services", isDirectory: true)
@@ -348,6 +384,7 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
   }
 
   func show() {
+    updater?.refreshRecoveryState()
     if window == nil { buildWindow() }
     guard let window else { return }
     // Explicit Open Tela is a reveal action. An inactive utility must order the
@@ -355,48 +392,42 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
     window.makeKeyAndOrderFront(nil)
     window.orderFrontRegardless()
     onWindowStateChanged?("window_shown")
-    updateSurfaceWatches()
     Task { await refreshCurrentPage() }
   }
 
   var onWindowStateChanged: ((String) -> Void)?
-  /** Bounded own-UI decision evidence. Never serialize prompt text or auto-approve. */
-  var onDecisionStateChanged: ((String, Int, String) -> Void)?
   var windowStateEvidence: [String: Bool] {
     ["visible": window?.isVisible == true, "key": window?.isKeyWindow == true,
       "main": window?.isMainWindow == true, "onscreen": window?.occlusionState.contains(.visible) == true]
   }
   func windowDidBecomeKey(_ notification: Notification) {
     onWindowStateChanged?("window_key")
-    if selectedPage == .settings || bootstrapState == "missing" { Task { await refreshCurrentPage() } }
+    if selectedPage == .settings || selectedPage == .remote || bootstrapState == "missing" { Task { await refreshCurrentPage() } }
   }
   func windowDidResignKey(_ notification: Notification) { onWindowStateChanged?("window_not_key") }
   func windowDidChangeOcclusionState(_ notification: Notification) {
     onWindowStateChanged?("window_visibility_changed")
-    updateSurfaceWatches()
   }
 
   func showFirstUseIfNeeded() async {
     await loadBootstrapStatus()
-    if bootstrapState == "missing" { show() }
+    if bootstrapState == "missing" && !chatOnlyEdition { show() }
   }
 
   func windowShouldClose(_ sender: NSWindow) -> Bool {
     // The control center is a view over the background product. Closing it must not stop Tela.
     sender.orderOut(nil)
-    updateSurfaceWatches()
-    clearAccountDisplay()
     return false
   }
 
   private func buildWindow() {
     let window = TelaControlCenterPanel(
-      contentRect: NSRect(x: 0, y: 0, width: 880, height: 640),
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 620),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .nonactivatingPanel],
       backing: .buffered,
       defer: false
     )
-    window.title = "ChatGPT Tela"
+    window.title = chatOnlyEdition ? ProductBrand.chat : ProductBrand.name
     window.titleVisibility = .hidden
     window.titlebarAppearsTransparent = true
     window.minSize = NSSize(width: 760, height: 520)
@@ -441,11 +472,11 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
       stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
       stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 22),
     ])
-    let heading = label("ChatGPT Tela")
+    let heading = label(chatOnlyEdition ? ProductBrand.chat : ProductBrand.name)
     heading.font = .systemFont(ofSize: 14, weight: .medium)
     stack.addArrangedSubview(heading)
     stack.setCustomSpacing(20, after: heading)
-    for page in ControlCenterPage.allCases {
+    for page in ControlCenterPage.allCases where page != .work || !chatOnlyEdition {
       let button = TelaNavigationButton(title: telaText(page.rawValue), target: self, action: #selector(selectPage(_:)))
       button.setButtonType(.momentaryChange)
       button.isBordered = false
@@ -460,6 +491,8 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
       button.layer?.cornerRadius = TelaStyle.controlRadius
       button.setAccessibilityLabel(telaText(page.rawValue))
       button.identifier = NSUserInterfaceItemIdentifier(page.rawValue)
+      button.keyEquivalent = page == .settings ? "," : String(ControlCenterPage.allCases.firstIndex(of: page)! + 1)
+      button.keyEquivalentModifierMask = .command
       stack.addArrangedSubview(button)
       button.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
       button.heightAnchor.constraint(equalToConstant: 34).isActive = true
@@ -666,6 +699,429 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
     row(title, subtitle: subtitle, control: state, in: stack)
   }
 
+  // Native list sections follow the design's hairlines and platform typography.
+  // Existing complex Work session views retain their proven layouts.
+  private func listSection(_ title: String) -> NSStackView {
+    let content = NSStackView()
+    content.orientation = .vertical
+    content.alignment = .leading
+    content.distribution = .fill
+    content.spacing = 10
+    if let stack = detailStack {
+      let heading = label(title)
+      heading.font = .systemFont(ofSize: TelaStyle.bodySize, weight: .semibold)
+      append(heading, to: stack)
+      stack.setCustomSpacing(8, after: heading)
+      append(content, to: stack)
+      stack.setCustomSpacing(18, after: content)
+      divider(in: content)
+    }
+    return content
+  }
+
+  private func planned(_ title: String, subtitle: String? = nil, in stack: NSStackView) {
+    let tag = secondary("Planned")
+    tag.font = .systemFont(ofSize: TelaStyle.captionSize)
+    row(title, subtitle: subtitle, control: tag, in: stack)
+    divider(in: stack)
+  }
+
+  var chatOnlyEdition: Bool {
+#if TELA_CHAT_GUI
+    return true
+#else
+    return bootstrapEdition == "chat"
+#endif
+  }
+#if !TELA_CHAT_GUI
+  func refreshGeminiProfiles() {
+    guard !chatOnlyEdition else { return }
+    geminiProfiles = TelaGeminiProfileStore.read(homeDirectory: home)
+  }
+
+  func geminiProfileSummary(_ profile: TelaGeminiProfile) -> String {
+    if geminiSetups.contains(profile.slot) { return telaText("Gemini setup in progress…") }
+    return geminiSetupMessages[profile.slot].map { profile.summary + "\n" + telaText($0) } ?? profile.summary
+  }
+
+  func canSetUpGeminiProfile(_ slot: Int) -> Bool {
+    !chatOnlyEdition && installedServiceControlsAvailable() && !geminiSetups.contains(slot)
+  }
+
+  func setUpGeminiProfile(slot: Int) {
+    guard canSetUpGeminiProfile(slot),
+          let profile = geminiProfiles.first(where: { $0.slot == slot }),
+          let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
+    geminiSetups.insert(slot)
+    geminiSetupMessages.removeValue(forKey: slot)
+    if selectedPage == .home { renderCurrentPage() }
+    let arguments = profile.setupArguments
+    Task {
+      let result = await Task.detached { Self.runLauncher(launcher, arguments: arguments) }.value
+      geminiSetups.remove(slot)
+      refreshGeminiProfiles()
+      if result.0 != 0 {
+        geminiSetupMessages[slot] = "Gemini setup wasn’t completed."
+      } else if geminiProfiles.first(where: { $0.slot == slot })?.status != .verified {
+        geminiSetupMessages[slot] = "Gemini setup status could not be confirmed."
+      }
+      if selectedPage == .home { renderCurrentPage() }
+    }
+  }
+
+  @objc private func openGeminiSetup(_ sender: NSButton) { setUpGeminiProfile(slot: sender.tag) }
+
+  private func addGeminiProfiles() {
+    guard !chatOnlyEdition else { return }
+    let section = listSection("Gemini Web")
+    for profile in geminiProfiles {
+      let setup = actionButton("Set up Gemini Profile", action: #selector(openGeminiSetup(_:)))
+      setup.tag = profile.slot
+      setup.isEnabled = canSetUpGeminiProfile(profile.slot)
+      row(profile.title, subtitle: geminiProfileSummary(profile), control: setup, in: section)
+    }
+  }
+#endif
+  private var remoteStateLabel: String {
+    if remoteChanging && remoteSnapshot == nil { return "Checking status…" }
+    return remoteSnapshot?.stateLabel ?? "Remote status unverified"
+  }
+
+  private func addReachSummary() {
+    guard let stack = detailStack else { return }
+    let reach = listSection("Connection")
+    let local = availability(for: "chat")
+    let nodes = NSStackView()
+    nodes.orientation = .horizontal
+    nodes.alignment = .centerY
+    nodes.distribution = .fill
+    nodes.spacing = 6
+    var reachNodes: [NSStackView] = []
+    for (symbol, title, status) in [("app", "Local apps", "App connection not tested"),
+                                    ("laptopcomputer", "This Mac", local),
+                                    ("globe", "Other devices", remoteStateLabel)] {
+      if !reachNodes.isEmpty {
+        let arrow = NSImageView()
+        arrow.image = NSImage(systemSymbolName: reachNodes.count == 1 ? "arrow.right" : "arrow.left", accessibilityDescription: nil)
+        arrow.contentTintColor = .secondaryLabelColor
+        arrow.widthAnchor.constraint(equalToConstant: 18).isActive = true
+        nodes.addArrangedSubview(arrow)
+      }
+      let node = NSStackView()
+      node.orientation = .vertical
+      node.alignment = .centerX
+      node.spacing = 4
+      let image = NSImageView()
+      image.image = NSImage(systemSymbolName: symbol, accessibilityDescription: telaText(title))
+      image.contentTintColor = .secondaryLabelColor
+      image.widthAnchor.constraint(equalToConstant: 24).isActive = true
+      image.heightAnchor.constraint(equalToConstant: 24).isActive = true
+      node.addArrangedSubview(image)
+      node.addArrangedSubview(label(title))
+      let state = secondary(status)
+      state.alignment = .center
+      node.addArrangedSubview(state)
+      nodes.addArrangedSubview(node)
+      if let first = reachNodes.first { node.widthAnchor.constraint(equalTo: first.widthAnchor).isActive = true }
+      reachNodes.append(node)
+    }
+    append(nodes, to: reach)
+    divider(in: reach)
+    let open = actionButton("Remote access", action: #selector(openRemotePage))
+    row("Other devices", control: open, in: reach)
+    stack.setCustomSpacing(18, after: reach)
+  }
+
+  private func addFolderList() {
+    let folders = listSection("Local folders")
+    if !chatFoldersAvailable { append(secondary("Folder settings unavailable. Try refreshing."), to: folders) }
+    else if chatFolders.isEmpty { append(secondary("No folders added."), to: folders) }
+    for (index, path) in chatFolders.enumerated() {
+      let remove = actionButton("Remove access…", action: #selector(removeChatFolder(_:)))
+      remove.tag = index
+      remove.isEnabled = !operationInProgress
+      row(URL(fileURLWithPath: path).lastPathComponent, subtitle: path, control: remove, in: folders)
+      divider(in: folders)
+    }
+    let choose = actionButton("Choose folder…", action: #selector(chooseChatFolder))
+    choose.isEnabled = chatFoldersAvailable && !operationInProgress
+    row("Approve local folders", control: choose, in: folders)
+    if chatFoldersAvailable && !chatFoldersApplied && serviceStates["chat"] == "Ready" {
+      let apply = actionButton("Apply Chat settings…", action: #selector(applyChatFolders))
+      apply.isEnabled = !operationInProgress
+      row("Folder access changed", control: apply, in: folders)
+    }
+    if !chatFolderMessage.isEmpty { append(secondary(chatFolderMessage), to: folders) }
+    append(secondary("Approved folders allow reading and editing. Shell commands use OS user permissions."), to: folders)
+    planned("Read-only folder access", in: folders)
+  }
+
+  private func addOtherLocalApps() {
+    let apps = listSection("Local apps")
+    addLocalMcpPermissionPicker(in: apps)
+    divider(in: apps)
+    for title in ["Claude", "Gemini CLI", "Other MCP clients"] {
+      let copy = actionButton("Copy MCP configuration", action: #selector(copyLocalConfiguration))
+      copy.isEnabled = installedServiceControlsAvailable() && !operationInProgress
+      row(title, subtitle: "Local stdio · app connection not tested", control: copy, in: apps)
+      divider(in: apps)
+    }
+    let diagnostics = actionButton("Check connection", action: #selector(checkLocalConnection))
+    diagnostics.isEnabled = installedServiceControlsAvailable() && !operationInProgress
+    row("Connection check", subtitle: localDoctorMessage, control: diagnostics, in: apps)
+  }
+
+  private func addLocalMcpPermissionPicker(in section: NSStackView) {
+    let picker = NSPopUpButton()
+    for mode in TelaLocalMcpPermission.allCases {
+      picker.addItem(withTitle: telaText(mode.title))
+      picker.lastItem?.representedObject = mode.rawValue
+    }
+    picker.selectItem(at: TelaLocalMcpPermission.allCases.firstIndex(of: localMcpPermission) ?? 0)
+    picker.target = self
+    picker.action = #selector(changeLocalMcpPermission(_:))
+    picker.setAccessibilityLabel(telaText("Permissions for copied config"))
+    picker.isEnabled = installedServiceControlsAvailable() && !operationInProgress
+    row("Permissions for copied config", subtitle: localMcpPermission.detail, control: picker, in: section)
+  }
+
+  @objc private func changeLocalMcpPermission(_ sender: NSPopUpButton) {
+    guard !operationInProgress, let raw = sender.selectedItem?.representedObject as? String,
+          let mode = TelaLocalMcpPermission(rawValue: raw), mode != localMcpPermission else { return }
+    localMcpPermission = mode
+    localDoctorMessage = nil
+    renderCurrentPage()
+  }
+
+  @objc private func copyLocalConfiguration() {
+    guard !operationInProgress, let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
+    let mode = localMcpPermission
+    localCommandBusy = true
+    renderCurrentPage()
+    Task {
+      let result = await Task.detached { Self.runChatFolderCommand(launcher, mode.configArguments) }.value
+      localCommandBusy = false
+      if let text = mode.copiedConfiguration(result) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        localDoctorMessage = "Local MCP configuration copied."
+      } else { localDoctorMessage = "Local MCP configuration unavailable." }
+      renderCurrentPage()
+    }
+  }
+
+  @objc private func checkLocalConnection() {
+    guard !operationInProgress, let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
+    localCommandBusy = true
+    renderCurrentPage()
+    Task {
+      let result = await Task.detached { Self.runChatFolderCommand(launcher, ["local-mcp", "doctor"]) }.value
+      localCommandBusy = false
+      localDoctorMessage = result.0 == 0
+        ? (try? JSONDecoder().decode(TelaLocalDoctor.self, from: result.1))?.message ?? "Connection status unavailable"
+        : "Connection status unavailable"
+      renderCurrentPage()
+    }
+  }
+
+  @objc private func openRemotePage() {
+    selectedPage = .remote
+    updateNavigation()
+    renderCurrentPage()
+    detailScroll?.contentView.scroll(to: .zero)
+    Task { await refreshCurrentPage() }
+  }
+
+  private func renderRemotePage() {
+    guard let stack = detailStack else { return }
+    pageHeader(remoteStateLabel)
+    let status = listSection("Remote access")
+    if let snapshot = remoteSnapshot, snapshot.valid {
+      if snapshot.verifiedOpen || (snapshot.verifiedOff && snapshot.canEnable) {
+        let toggle = NSSwitch()
+        toggle.state = snapshot.verifiedOpen ? .on : .off
+        toggle.target = self
+        toggle.action = #selector(toggleRemoteAccess(_:))
+        toggle.isEnabled = !operationInProgress && !refreshing
+        toggle.setAccessibilityLabel(telaText("Allow remote requests"))
+        row("Allow remote requests", subtitle: snapshot.stateLabel, control: toggle, in: status)
+      } else {
+        addStatus("Allow remote requests", value: snapshot.stateLabel, to: status)
+        if snapshot.canEnable {
+          let retry = actionButton("Try turning on again…", action: #selector(enableRemoteAccess))
+          retry.isEnabled = !operationInProgress && !refreshing
+          status.addArrangedSubview(retry)
+        }
+        if snapshot.canDisable {
+          let disable = actionButton(snapshot.desiredAdmission == "blocked" ? "Retry turning off…" : "Turn off…", action: #selector(disableRemoteAccess))
+          disable.isEnabled = !operationInProgress && !refreshing
+          status.addArrangedSubview(disable)
+        }
+      }
+      divider(in: status)
+      addStatus("New requests", value: snapshot.observedAdmission == "allowed" ? "Allowed" : snapshot.observedAdmission == "blocked" ? "Blocked" : "Unverified", to: status)
+      divider(in: status)
+      let transportLabels = ["unconfigured": "Not configured", "not-listening": "Closed", "starting": "Turning on…",
+        "listening": "Listening", "draining": "Finishing accepted work", "closing": "Closing…", "start-failed": "Could not turn on",
+        "cleanup-failed": "Off not confirmed", "unknown": "Unverified"]
+      addStatus("Tela connection", value: transportLabels[snapshot.transportState] ?? "Unverified", to: status)
+      divider(in: status)
+      let routeLabels = ["unconfigured": "Not configured", "present": "Present", "external": "External route kept",
+        "absent": "Removed", "preserved": "Route preserved", "unknown": "Unverified"]
+      let route = routeLabels[snapshot.routeState] ?? "Unverified"
+      if connectorURL != nil { row("Route", subtitle: route, control: actionButton("Copy connection address", action: #selector(copyConnectionAddress)), in: status) }
+      else { addStatus("Route", value: route, to: status) }
+      if snapshot.retainedRoute { append(secondary("Tela's listener is closed. An external or unproven route remains."), to: status) }
+      if snapshot.authentication == "none" && snapshot.endpointConfigured {
+        append(secondary("This preview has no authentication. Anyone with the address can use its tools. For development only."), to: status)
+      }
+      if snapshot.endpointConfigured && !chatOnlyEdition {
+        append(secondary("Work uses this connection for tool requests. Turning it off can affect running Work."), to: status)
+      }
+    } else {
+      append(secondary("Remote status unverified"), to: status)
+      status.addArrangedSubview(actionButton("Refresh status", action: #selector(refreshPage)))
+    }
+    if bootstrapState == "configured", let snapshot = remoteSnapshot, snapshot.valid,
+       snapshot.desiredAdmission == "blocked", !snapshot.transitional {
+      if serviceStates["gateway"] == "Stopped" {
+        let start = actionButton("Start Gateway", action: #selector(startRemoteGateway))
+        start.isEnabled = !operationInProgress && !refreshing
+        row("Gateway", subtitle: "Start Gateway, then check remote access.", control: start, in: status)
+      } else if serviceStates["gateway"] == "Ready" && snapshot.transportState == "unconfigured" && !snapshot.applied {
+        let restart = actionButton("Apply remote settings…", action: #selector(restartRemoteGateway))
+        restart.isEnabled = !operationInProgress && !refreshing
+        row("Gateway", subtitle: "Start Gateway, then check remote access.", control: restart, in: status)
+      }
+    }
+    if let remoteActionMessage { append(secondary(remoteActionMessage), to: status) }
+    if bootstrapState == "missing" {
+      addRemoteConfigurationForm(to: listSection("Connection settings"))
+    } else if bootstrapState == "configured" {
+      let connection = listSection("Connection settings")
+      if let address = connectorURL {
+        let text = secondary(address); text.isSelectable = true
+        append(text, to: connection)
+      }
+      if let port = connectorLocalPort { addStatus("Local port", value: String(port), to: connection) }
+      if let kind = connectorExposureKind {
+        addStatus("Connection type", value: kind == "tailscale-funnel" ? "Tailscale Funnel" : "Existing HTTPS route", to: connection)
+      }
+      planned("Edit configured route and port", in: connection)
+      row("Remote ChatGPT plugins", control: actionButton("Manage…", action: #selector(openChatGPTPlugins)), in: connection)
+      if let setupMessage { append(secondary(setupMessage), to: connection) }
+    }
+    let access = listSection("Access control")
+    planned("Standard sign-in", in: access)
+    planned("Read, edit and command permissions", in: access)
+    planned("Signed-in devices", subtitle: "Device-level authorization is not implemented.", in: access)
+    stack.addArrangedSubview(actionButton("Refresh status", action: #selector(refreshPage)))
+  }
+
+  private func loadRemoteStatus() async {
+    guard !remoteChanging,
+          let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
+    let revision = remoteRevision
+    let result = await Task.detached { Self.runChatFolderCommand(launcher, ["remote-mcp", "status"]) }.value
+    guard revision == remoteRevision, !remoteChanging else { return }
+    remoteSnapshot = Self.decodeRemoteStatus(result)
+  }
+
+  private nonisolated static func decodeRemoteStatus(_ result: (Int32, Data)) -> TelaRemoteAccessSnapshot? {
+    guard result.0 == 0, let snapshot = try? JSONDecoder().decode(TelaRemoteAccessSnapshot.self, from: result.1),
+          snapshot.valid else { return nil }
+    return snapshot
+  }
+
+  @objc private func toggleRemoteAccess(_ sender: NSSwitch) {
+    let enable = sender.state == .on
+    sender.state = remoteSnapshot?.verifiedOpen == true ? .on : .off
+    changeRemoteAccess(enable: enable)
+  }
+  @objc private func enableRemoteAccess() { changeRemoteAccess(enable: true) }
+  @objc private func disableRemoteAccess() { changeRemoteAccess(enable: false) }
+
+  private func changeRemoteAccess(enable: Bool) {
+    guard !operationInProgress, !refreshing, let snapshot = remoteSnapshot,
+          enable ? snapshot.canEnable : snapshot.canDisable,
+          let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    let unauthenticated = snapshot.authentication == "none"
+    alert.messageText = telaText(enable ? (unauthenticated ? "Turn on unauthenticated remote access?" : "Turn on remote access?") : "Turn off remote access?")
+    alert.informativeText = telaText(enable
+      ? (unauthenticated ? "Anyone with the address can use Tela's tools. This is a development connection, not a secure sign-in." : "Only clients approved with the owner password can use remote tools.")
+      : chatOnlyEdition ? "New requests will be blocked. Accepted calls can finish before Tela closes its listener and removes only its owned route. Local Chat stays available."
+      : "New requests will be blocked. Accepted calls can finish before Tela closes its listener and removes only its owned route. Work uses this route too. Local Chat stays available.")
+    alert.addButton(withTitle: telaText(enable ? "Turn on" : "Turn off"))
+    alert.addButton(withTitle: telaText("Cancel"))
+    if enable && unauthenticated {
+      let acknowledge = NSButton(checkboxWithTitle: telaText("I understand there is no authentication."), target: nil, action: nil)
+      alert.accessoryView = acknowledge
+      guard alert.runModal() == .alertFirstButtonReturn, acknowledge.state == .on else { return }
+    } else {
+      guard alert.runModal() == .alertFirstButtonReturn else { return }
+    }
+    guard !operationInProgress, !refreshing, let current = remoteSnapshot,
+          enable ? current.canEnable : current.canDisable else { return }
+    remoteChanging = true
+    remoteRevision += 1
+    remoteSnapshot = nil // no fabricated transition or stale success while the command runs
+    remoteActionMessage = enable ? "Requesting remote access…" : "Requesting remote shutdown…"
+    renderCurrentPage()
+    Task {
+      let args = enable ? (unauthenticated ? ["remote-mcp", "enable", "--allow-unauthenticated-development"] : ["remote-mcp", "enable"]) : ["remote-mcp", "disable"]
+      let result = await Task.detached { Self.runChatFolderCommand(launcher, args) }.value
+      remoteSnapshot = Self.decodeRemoteStatus(result)
+      remoteActionMessage = result.0 == 0 && remoteSnapshot != nil ? nil : "Remote change not confirmed. Refresh status."
+      renderCurrentPage()
+      // Only observe a transition caused by this explicit action, within a bounded
+      // visible-page window. No resubmission or background connectivity probe.
+      for _ in 0..<8 {
+        guard remoteSnapshot?.transitional == true, selectedPage == .remote, window?.isVisible == true else { break }
+        try? await Task.sleep(nanoseconds: 750_000_000)
+        let next = await Task.detached { Self.runChatFolderCommand(launcher, ["remote-mcp", "status"]) }.value
+        remoteSnapshot = Self.decodeRemoteStatus(next)
+        renderCurrentPage()
+      }
+      remoteChanging = false
+      if remoteSnapshot == nil { remoteActionMessage = "Remote change not confirmed. Refresh status." }
+      renderCurrentPage()
+      onPreferencesChanged?()
+    }
+  }
+
+  @objc private func startRemoteGateway() { changeRemoteGateway(restart: false) }
+  @objc private func restartRemoteGateway() { changeRemoteGateway(restart: true) }
+
+  private func changeRemoteGateway(restart: Bool) {
+    guard !operationInProgress, !refreshing, bootstrapState == "configured",
+          let snapshot = remoteSnapshot, snapshot.desiredAdmission == "blocked", !snapshot.transitional,
+          let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv),
+          restart ? serviceStates["gateway"] == "Ready" && snapshot.transportState == "unconfigured" && !snapshot.applied
+                  : serviceStates["gateway"] == "Stopped" else { return }
+    if restart {
+      let alert = NSAlert()
+      alert.messageText = telaText("Apply remote settings?")
+      alert.informativeText = telaText("Restart only Gateway to load the saved connection settings. Check remote status afterward.")
+      alert.addButton(withTitle: telaText("Apply"))
+      alert.addButton(withTitle: telaText("Cancel"))
+      guard alert.runModal() == .alertFirstButtonReturn else { return }
+    }
+    remoteChanging = true
+    remoteRevision += 1
+    remoteSnapshot = nil
+    remoteActionMessage = "Checking status…"
+    renderCurrentPage()
+    Task {
+      let result = await Task.detached { Self.runChatFolderCommand(launcher, ["services", restart ? "restart" : "start", "gateway"]) }.value
+      remoteChanging = false
+      remoteActionMessage = result.0 == 0 ? nil : "Remote change not confirmed. Refresh status."
+      await refreshCurrentPage()
+      onPreferencesChanged?()
+    }
+  }
+
   private func pageHeader(_ subtitle: String, title: String? = nil) {
     guard let stack = detailStack else { return }
     let header = NSStackView()
@@ -692,13 +1148,13 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
   }
 
   private var activityMessage: String? {
+    if remoteChanging { return remoteActionMessage ?? "Checking status…" }
+    if localCommandBusy { return "Checking status…" }
     if changingServices { return serviceAction }
-    if changingProfile { return profileProgress ?? "Connecting…" }
     if savingConfiguration { return "Saving settings…" }
-    if settingUp { return "Waiting for sign-in…" }
+    if settingUp { return "Web profile window open…" }
     if changingChatFolders { return "Updating folder access…" }
     if launchingMaintenance { return "Opening maintenance…" }
-    if previewLoads > 0 { return "Loading preview…" }
     if refreshing { return "Checking status…" }
     return nil
   }
@@ -706,10 +1162,10 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
   private func addTelaControl() {
     guard installedServiceControlsAvailable() else { return }
     let ready = webSetupConfigured
-      ? ["gateway", "chat", "codex"].allSatisfy { serviceStates[$0] == "Ready" }
+      ? ["gateway", "chat"].allSatisfy { serviceStates[$0] == "Ready" }
       : serviceStates["chat"] == "Ready"
     guard !ready || changingServices else { return }
-    let connection = card("Tela")
+    let connection = card(ProductBrand.name)
     if changingServices {
       append(secondary(serviceAction ?? "Updating…"), to: connection)
     } else if serviceStates.isEmpty {
@@ -723,296 +1179,113 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
     }
   }
 
-  private func availability(for service: String, needsProfile: Bool = false) -> String {
+  private func availability(for service: String) -> String {
     if serviceStates[service] == nil { return "Checking…" }
     if service == "chat" { return TelaLocalChatPresentation(serviceState: serviceStates["chat"]!).status }
-    let profileReady = !needsProfile || (workInventory.error == nil && profiles.contains {
-      $0.connected && $0.connectionInProgress != true
-    })
-    return serviceStates[service] == "Ready" && profileReady ? "Available" : "Needs attention"
+    return serviceStates[service] == "Ready" ? "Available" : "Needs attention"
   }
 
   private func renderCurrentPage() {
     guard let stack = detailStack else { return }
-    onConnectionProgressChanged?(activityMessage)
-    // Preserve an unfinished form across on-demand connection refreshes.
-    if let field = endpointField { endpointDraft = field.stringValue }
-    if let field = portField { portDraft = field.stringValue }
+    onConnectionProgressChanged?(activityMessage.map(telaText))
+    // Preserve field editing across the synchronous rebuild.
+    let editor = window?.firstResponder as? NSTextView
+    let editingEndpoint = editor != nil && endpointField?.currentEditor() === editor
+    let editingPort = editor != nil && portField?.currentEditor() === editor
+    // Rebuilding a live field editor ends its input method's marked text.
+    // Keep the view attached while reads continue updating the controller state.
+    if (selectedPage == .work || selectedPage == .remote) && (editingEndpoint || editingPort) && editor?.hasMarkedText() == true {
+      compositionRenderPending = true
+      return
+    }
+    compositionRenderPending = false
+    let selection = editor?.selectedRange()
+    defer {
+      if let window, let field = editingEndpoint ? endpointField : editingPort ? portField : nil,
+         window.makeFirstResponder(field), let selection,
+         let replacement = field.currentEditor() as? NSTextView {
+        replacement.setSelectedRange(selection)
+      }
+    }
+    // Read live field-editor contents before removing the controls.
+    if let field = endpointField { endpointDraft = editingEndpoint ? editor!.string : field.stringValue }
+    if let field = portField { portDraft = editingPort ? editor!.string : field.stringValue }
     if let picker = exposurePicker { exposureDraft = picker.selectedItem?.representedObject as? String ?? exposureDraft }
     if let consent = exposureConsent { consentDraft = consent.state == .on }
     endpointField = nil; portField = nil; exposurePicker = nil; exposureConsent = nil
     clearDetail()
-    // Folder permissions and local Chat setup must remain reachable without HTTPS configuration.
-    if installedServiceControlsAvailable() && bootstrapState != "configured" && selectedPage != .settings {
-      renderFirstUse()
+    // Chat-only installs have no independent Web controls.
+    if selectedPage == .work && chatOnlyEdition {
+      pageHeader("Work is not included in this installation.")
       return
     }
     switch selectedPage {
     case .home:
-      pageHeader("")
-      addTelaControl()
+      pageHeader(availability(for: "chat"))
+      addReachSummary()
+      if installedServiceControlsAvailable() {
+        addFolderList()
+        addLocalChatPluginSetup()
+        addOtherLocalApps()
+      }
       let connections = card()
-      addStatus("Chat · This Mac", value: availability(for: "chat"),
-                subtitle: "Local tools for ChatGPT.", to: connections)
-      divider(in: connections)
-      addStatus("Work / Codex", value: availability(for: "codex", needsProfile: true),
-                subtitle: "Web models in Work.", to: connections)
-      if serviceStates["codex"] == "Ready" && availability(for: "codex", needsProfile: true) == "Needs attention" {
-        let help = card("Finish connecting Work")
-        append(secondary("Open Work to get Web models ready in ChatGPT."), to: help)
-        help.addArrangedSubview(actionButton("Open Work", action: #selector(openWork)))
+      if !installedServiceControlsAvailable() {
+        addStatus("Chat · This Mac", value: availability(for: "chat"),
+                  subtitle: "Local tools for ChatGPT.", to: connections)
+        divider(in: connections)
       }
-      stack.addArrangedSubview(actionButton("Refresh status", action: #selector(refreshPage)))
-    case .work:
-      pageHeader("")
-      addTelaControl()
-      if installedServiceControlsAvailable() && serviceStates["codex"] == "Ready" && (profiles.isEmpty || settingUp || setupMessage != nil) {
-        let setup = card("Sign in and connect ChatGPT")
-        append(secondary("Sign in, then connect Tela in ChatGPT Plugins using the address below. Use an existing connection if available."), to: setup)
-        setup.addArrangedSubview(actionButton("Open ChatGPT Plugins", action: #selector(openChatGPTPlugins)))
-        if let connectorURL {
-          let address = secondary(connectorURL)
-          address.isSelectable = true
-          append(address, to: setup)
-          setup.addArrangedSubview(actionButton("Copy connection address", action: #selector(copyConnectionAddress)))
-        }
-        if profiles.isEmpty {
-          let login = actionButton("Open ChatGPT login", action: #selector(openLoginSetup(_:)))
-          login.tag = 1
-          login.isEnabled = !operationInProgress && serviceStates["codex"] == "Ready"
-          setup.addArrangedSubview(login)
-        }
-        if settingUp { append(secondary("Finish sign-in, then close the login window."), to: setup) }
-        if let setupMessage { append(secondary(setupMessage), to: setup) }
-      }
-      if workInventory.error != nil {
-        let unavailable = card()
-        row("Connection status unavailable", control: actionButton("Refresh", action: #selector(refreshPage)), in: unavailable)
-      } else if profiles.isEmpty {
-        append(secondary("No ChatGPT profiles found."), to: card())
-      }
-      let webTasks = card()
-      append(label("Web tasks", style: .headline), to: webTasks)
-      append(secondary("Start or delegate tasks with a Web model in ChatGPT."), to: webTasks)
-      if serviceStates["codex"] == "Ready", !profiles.isEmpty, workInventory.error == nil {
-        let manage = actionButton("Manage Web tasks…", action: #selector(manageWebTask))
-        manage.isEnabled = !managingWebTask
-        webTasks.addArrangedSubview(manage)
-      }
-      if let message = webTaskMessage { append(secondary(message), to: webTasks) }
-      if let pending = retentionStatus?.overdue, !pending.isEmpty {
-        row(String(format: telaText("Cleanup needs review · %d"), pending.count),
-            control: actionButton("Review…", action: #selector(reviewRetention)), in: webTasks)
-      }
-      for profile in profiles {
-        let profileCard = card()
-        let account = profileAccounts[profile.slot]
-        let open = actionButton("Open app", action: #selector(openProfileButton(_:)))
-        open.tag = profile.slot
-        open.isEnabled = workInventory.error == nil && profile.connectionInProgress != true && (profile.connected || !operationInProgress)
-        row(profile.targetDisplayName, subtitle: account?.native.email, control: open, in: profileCard, emphasized: true)
-        divider(in: profileCard)
-
-        let toggle = NSSwitch()
-        toggle.controlSize = .small
-        let connection = webConnectionPresentation(for: profile)
-        toggle.state = connection.enabled ? .on : .off
-        toggle.target = self
-        toggle.action = #selector(toggleProfile(_:))
-        toggle.tag = profile.slot
-        toggle.isEnabled = workInventory.error == nil && !operationInProgress && profile.connectionInProgress != true
-        toggle.setAccessibilityLabel(String(format: telaText("Connect %@ to Tela"), profile.targetDisplayName))
-        let connectionControls = NSStackView()
-        connectionControls.orientation = .horizontal
-        connectionControls.spacing = 8
-        if let title = connection.buttonTitle {
-          let retry = actionButton(title, action: #selector(retryProfileConnection(_:)))
-          retry.tag = profile.slot
-          retry.isEnabled = toggle.isEnabled
-          connectionControls.addArrangedSubview(retry)
-        }
-        connectionControls.addArrangedSubview(toggle)
-        row("Web models", subtitle: workInventory.error != nil ? "Status unavailable" : connection.status,
-            control: connectionControls, in: profileCard)
-        let web = TelaWebPresentation(profile: profile, account: account)
-        let controls = NSStackView()
-        controls.orientation = .horizontal
-        controls.spacing = 8
-        let localProgress = connectionProfileSlot == profile.slot ? profileProgress : nil
-        let busy = TelaProfilePresentation(profile: profile, inventoryError: workInventory.error, localProgress: localProgress).busy
-        if busy {
-          let progress = NSProgressIndicator()
-          progress.style = .spinning
-          progress.controlSize = .small
-          progress.isIndeterminate = true
-          progress.setAccessibilityLabel(telaText("Checking Web connection"))
-          controls.addArrangedSubview(progress)
-          progress.startAnimation(nil)
-        }
-        if let title = web.buttonTitle, installedServiceControlsAvailable() {
-          let selector: Selector
-          switch web.action {
-          case .account: selector = #selector(openLoginSetup(_:))
-          case .reconnect: selector = #selector(reconnectWebButton(_:))
-          case .finish: selector = #selector(finishWebAccountButton(_:))
-          case .none: selector = #selector(refreshPage)
-          }
-          let button = actionButton(title, action: selector)
-          button.tag = profile.slot
-          button.isEnabled = !operationInProgress && workInventory.error == nil
-          controls.addArrangedSubview(button)
-        }
-        if controls.arrangedSubviews.isEmpty {
-          controls.widthAnchor.constraint(equalToConstant: 0).isActive = true
-        }
-        if connectionProfileSlot == profile.slot, let message = profileFailure {
-          append(secondary(message), to: profileCard)
-        }
-        row("Account", subtitle: workInventory.error == nil ? (localProgress ?? web.status) : "Status unavailable",
-            control: controls, in: profileCard)
-
-      }
-      let preview = card("Web activity")
-      let runningProfiles = profiles.filter { $0.controlState == "running" }
-      let activityLayout = NSStackView()
-      activityLayout.orientation = .horizontal
-      activityLayout.alignment = .top
-      activityLayout.distribution = .fill
-      activityLayout.spacing = 12
-      let sessionList = SessionSidebarStack()
-      sessionList.orientation = .vertical
-      sessionList.alignment = .leading
-      sessionList.distribution = .fill
-      sessionList.spacing = 6
-      let sessionScroll = NSScrollView()
-      sessionScroll.hasVerticalScroller = true
-      sessionScroll.autohidesScrollers = true
-      sessionScroll.drawsBackground = false
-      sessionScroll.borderType = .noBorder
-      sessionScroll.documentView = sessionList
-      sessionList.translatesAutoresizingMaskIntoConstraints = false
-      sessionScroll.translatesAutoresizingMaskIntoConstraints = false
-      activityLayout.addArrangedSubview(sessionScroll)
-      let sessionDivider = NSBox()
-      sessionDivider.boxType = .separator
-      activityLayout.addArrangedSubview(sessionDivider)
-      let previewPane = NSStackView()
-      previewPane.orientation = .vertical
-      previewPane.alignment = .leading
-      previewPane.distribution = .fill
-      previewPane.spacing = 10
-      activityLayout.addArrangedSubview(previewPane)
-      let sessionSidebarWidth: CGFloat = 100
-      sessionScroll.heightAnchor.constraint(equalTo: activityLayout.heightAnchor).isActive = true
-      sessionDivider.heightAnchor.constraint(equalTo: activityLayout.heightAnchor).isActive = true
-      previewPane.heightAnchor.constraint(equalTo: activityLayout.heightAnchor).isActive = true
-      sessionList.widthAnchor.constraint(equalTo: sessionScroll.contentView.widthAnchor).isActive = true
-      sessionDivider.widthAnchor.constraint(equalToConstant: 1).isActive = true
-      previewPane.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
-      activityLayout.heightAnchor.constraint(equalToConstant: 340).isActive = true
-      preview.addArrangedSubview(activityLayout)
-      activityLayout.widthAnchor.constraint(equalTo: preview.widthAnchor).isActive = true
-      for profile in runningProfiles {
-        if profiles.count > 1 {
-          let heading = label(profile.targetDisplayName)
-          heading.font = .systemFont(ofSize: TelaStyle.bodySize, weight: .semibold)
-          sessionList.addArrangedSubview(heading)
-          heading.widthAnchor.constraint(equalTo: sessionScroll.contentView.widthAnchor).isActive = true
-        }
-        let surfaces = bridgeSurfaces[profile.slot] ?? []
-        if let message = surfaceMessages[profile.slot] {
-          let status = secondary(message); sessionList.addArrangedSubview(status)
-          status.widthAnchor.constraint(equalTo: sessionScroll.contentView.widthAnchor).isActive = true
-        } else if bridgeSurfaces[profile.slot] == nil {
-          let status = secondary("Loading…"); sessionList.addArrangedSubview(status)
-          status.widthAnchor.constraint(equalTo: sessionScroll.contentView.widthAnchor).isActive = true
-        } else if surfaces.isEmpty {
-          let status = secondary("No active Web sessions")
-          sessionList.addArrangedSubview(status)
-          status.widthAnchor.constraint(equalTo: sessionScroll.contentView.widthAnchor).isActive = true
-        }
-        for surface in surfaces {
-          let selected = selectedPreviewSlot == profile.slot && selectedBridgeSurface == surface.id
-          let title = displayBridgeTitle(surface.title) ?? surface.label
-          let button = NSButton(title: title, target: self, action: #selector(selectBridgeSurface(_:)))
-          button.setButtonType(.pushOnPushOff)
-          button.bezelStyle = .recessed
-          button.state = selected ? .on : .off
-          button.alignment = .left
-          button.lineBreakMode = .byTruncatingTail
-          button.tag = profile.slot
-          button.identifier = NSUserInterfaceItemIdentifier(surface.id)
-          button.toolTip = surface.title ?? surface.label
-          button.setAccessibilityLabel(surface.title ?? surface.label)
-          sessionList.addArrangedSubview(button)
-          button.widthAnchor.constraint(equalTo: sessionScroll.contentView.widthAnchor).isActive = true
-        }
-        if let last = sessionList.arrangedSubviews.last {
-          sessionList.setCustomSpacing(18, after: last)
-        }
-      }
-      sessionScroll.widthAnchor.constraint(equalToConstant: sessionSidebarWidth).isActive = true
-      if runningProfiles.isEmpty {
-        let status = secondary("No active Web sessions"); sessionList.addArrangedSubview(status)
-        status.widthAnchor.constraint(equalTo: sessionScroll.contentView.widthAnchor).isActive = true
-      }
-      let previewContent = NSView()
-      append(previewContent, to: previewPane)
-      previewContent.setContentHuggingPriority(.defaultLow, for: .vertical)
-      previewContent.heightAnchor.constraint(greaterThanOrEqualToConstant: 170).isActive = true
-      if let bridgeImage {
-        let imageView = NSImageView(image: bridgeImage)
-        imageView.imageScaling = .scaleProportionallyUpOrDown
-        imageView.translatesAutoresizingMaskIntoConstraints = false
-        previewContent.addSubview(imageView)
-        NSLayoutConstraint.activate([
-          imageView.leadingAnchor.constraint(equalTo: previewContent.leadingAnchor),
-          imageView.trailingAnchor.constraint(equalTo: previewContent.trailingAnchor),
-          imageView.topAnchor.constraint(equalTo: previewContent.topAnchor),
-          imageView.bottomAnchor.constraint(equalTo: previewContent.bottomAnchor),
-        ])
-        append(secondary(bridgeMessage), to: previewPane)
+      if chatOnlyEdition {
+        addStatus("Work / Codex", value: "Not included", to: connections)
       } else {
-        let empty = NSStackView()
-        empty.orientation = .vertical
-        empty.alignment = .centerX
-        empty.spacing = 10
-        let icon = NSImageView(image: NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: nil) ?? NSImage())
-        icon.contentTintColor = .tertiaryLabelColor
-        empty.addArrangedSubview(icon)
-        icon.heightAnchor.constraint(equalToConstant: 26).isActive = true
-        let message = secondary(bridgeMessage == "No preview requested yet." ? "No snapshot yet" : bridgeMessage)
-        message.alignment = .center
-        empty.addArrangedSubview(message)
-        empty.translatesAutoresizingMaskIntoConstraints = false
-        previewContent.addSubview(empty)
-        NSLayoutConstraint.activate([
-          empty.centerXAnchor.constraint(equalTo: previewContent.centerXAnchor),
-          empty.centerYAnchor.constraint(equalTo: previewContent.centerYAnchor),
-          empty.leadingAnchor.constraint(greaterThanOrEqualTo: previewContent.leadingAnchor),
-          empty.trailingAnchor.constraint(lessThanOrEqualTo: previewContent.trailingAnchor),
-        ])
+        row("Work / Codex", subtitle: "Independent Web profiles",
+          control: actionButton("Open Work", action: #selector(openWork)), in: connections)
       }
-      let actions = NSStackView()
-      actions.distribution = .fill
-      actions.orientation = .horizontal
-      actions.spacing = 12
-      let snapshot = actionButton("View snapshot", action: #selector(refreshBridgePreview))
-      snapshot.isEnabled = selectedBridgeSurface != nil
-      actions.addArrangedSubview(snapshot)
-      let show = actionButton("Open browser", action: #selector(revealBridgeSurface))
-      show.isEnabled = selectedBridgeSurface != nil
-      actions.addArrangedSubview(show)
-      let interact = actionButton("Interact…", action: #selector(interactBridgeSurface))
-      interact.isEnabled = selectedBridgeSurface != nil
-      actions.addArrangedSubview(interact)
-      interact.toolTip = telaText("Allow input in the browser. Changing chats can interrupt the task.")
-      previewPane.addArrangedSubview(actions)
-      actions.bottomAnchor.constraint(equalTo: previewPane.bottomAnchor).isActive = true
+      if bootstrapState == "configured", let warning = ingressStatus?.warning {
+        divider(in: connections)
+        addStatus("External ChatGPT connector", value: "Unavailable", subtitle: warning, to: connections)
+      }
+#if !TELA_CHAT_GUI
+      addGeminiProfiles()
+#endif
+      stack.addArrangedSubview(actionButton("Refresh status", action: #selector(refreshPage)))
+    case .remote:
+      renderRemotePage()
+    case .work:
+      if installedServiceControlsAvailable() && bootstrapState != "configured" {
+        renderFirstUse()
+      } else {
+        pageHeader("")
+      }
+      addTelaControl()
+      if remoteSnapshot?.desiredAdmission == "blocked" {
+        append(secondary("Remote access is blocked; Web tool requests may be unavailable."), to: stack)
+      }
+      append(secondary("Use tela web ask to delegate work."), to: stack)
+      append(secondary("Sign in or inspect a profile when no delegation is active."), to: stack)
+      if let webProfileMessage { append(secondary(webProfileMessage), to: stack) }
+      for (provider, name) in [("chatgpt", "ChatGPT"), ("gemini", "Gemini"), ("ai-studio", "AI Studio"), ("claude", "Claude")] {
+        let section = card(name)
+        let observed = webCapacity?.profiles.filter { $0.providerId == provider } ?? []
+        let slots = Set(observed.map(\.profileSlot)).union([1]).sorted()
+        for slot in slots {
+          let actions = NSStackView()
+          actions.orientation = .horizontal
+          actions.spacing = 8
+          for (title, action) in [("Sign in…", #selector(openLoginSetup(_:))), ("Inspect…", #selector(openWebInspection(_:)))] {
+            let button = actionButton(title, action: action)
+            button.tag = slot
+            button.identifier = NSUserInterfaceItemIdentifier(provider)
+            button.isEnabled = installedServiceControlsAvailable() && !operationInProgress
+            actions.addArrangedSubview(button)
+          }
+          let status = observed.first(where: { $0.profileSlot == slot })?.status ?? "Not checked"
+          row(String(format: telaText("Profile %d"), slot), subtitle: status, control: actions, in: section)
+        }
+      }
       stack.addArrangedSubview(actionButton("Refresh status", action: #selector(refreshPage)))
     case .settings:
       pageHeader("")
-      let language = card("Appearance")
+      let language = listSection("Appearance")
       let languagePicker = NSPopUpButton()
       for (value, title) in [(TelaUILanguage.english, "English"),
                              (.korean, "한국어"), (.system, "Follow system language")] {
@@ -1026,8 +1299,11 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
       languagePicker.isEnabled = !preferenceError
       row("Language", subtitle: "Changes only the Tela app interface.", control: languagePicker, in: language)
       if let languageMessage { append(secondary(languageMessage), to: language) }
-      addLocalChatPluginSetup()
-      let diagnostics = card("Detailed diagnostics")
+      if chatOnlyEdition { addStatus("Open at login", value: "Off", to: language) }
+      else { planned("Open at login", in: language) }
+      planned("Menu bar preferences", in: language)
+      planned("Notifications", in: language)
+      let diagnostics = listSection("Detailed diagnostics")
       append(secondary("Includes conversation text, file paths, and screenshots. Stored on this Mac for up to 7 days / 64 MB."), to: diagnostics)
       let capturePicker = NSPopUpButton()
       for (value, title) in [("off", "Off"), ("15", "15 minutes"), ("until-disabled", "Until turned off")] {
@@ -1043,86 +1319,60 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
             ? String(format: telaText("Expires in about %d min"), diagnosticCaptureStatus?.minutesRemaining ?? 0) : nil,
           control: capturePicker, in: diagnostics)
       if !diagnosticCaptureMessage.isEmpty { append(secondary(diagnosticCaptureMessage), to: diagnostics) }
-      let folders = card("Chat · Local folders")
-      append(secondary("Allow ChatGPT to read and edit these folders."), to: folders)
-      if !chatFoldersAvailable { append(secondary("Folder settings unavailable. Try refreshing."), to: folders) }
-      else if chatFolders.isEmpty { append(secondary("No folders added."), to: folders) }
-      for (index, path) in chatFolders.enumerated() {
-        let remove = actionButton("Remove access…", action: #selector(removeChatFolder(_:)))
-        remove.tag = index; remove.isEnabled = !operationInProgress
-        row(URL(fileURLWithPath:path).lastPathComponent, subtitle:path, control:remove, in:folders)
+      planned("Delete diagnostic records", in: diagnostics)
+      if installedServiceControlsAvailable() {
+        let background = listSection("Background services")
+        let chatReady = serviceStates["chat"] == "Ready"
+        let chatButton = actionButton(chatReady ? "Stop Tela Chat…" : "Start Tela Chat", action: chatReady ? #selector(stopLocalChat) : #selector(startLocalChat))
+        chatButton.isEnabled = !operationInProgress && serviceStates["chat"] != nil
+        row("Chat", subtitle: serviceStates["chat"] ?? "Checking…", control: chatButton, in: background)
+        addStatus("Gateway", value: serviceStates["gateway"] ?? "Checking…", to: background)
+        if bootstrapState == "configured" {
+          let running = serviceStates.values.contains("Ready")
+          let button = actionButton(running ? "Stop Tela…" : "Start Tela", action: running ? #selector(stopServices) : #selector(startServices))
+          button.isEnabled = !operationInProgress
+          row("Background activity", subtitle: changingServices ? "Updating…" : nil, control: button, in: background)
+        }
       }
-      let choose = actionButton("Choose folder…", action:#selector(chooseChatFolder))
-      choose.isEnabled = chatFoldersAvailable && !operationInProgress
-      folders.addArrangedSubview(choose)
-      if chatFoldersAvailable && !chatFoldersApplied {
-        append(secondary("Restart Tela Chat to apply folder access. Running Chat commands will stop."), to:folders)
-        let apply = actionButton("Apply Chat settings…", action:#selector(applyChatFolders))
-        apply.isEnabled = !operationInProgress; folders.addArrangedSubview(apply)
-      }
-      if !chatFolderMessage.isEmpty { append(secondary(chatFolderMessage), to:folders) }
-      let approvals = card("Approvals")
-      let approval = NSSwitch()
-      approval.controlSize = .small
-      approval.target = self
-      approval.action = #selector(toggleApproval(_:))
-      approval.state = approvalAutomation == "off" ? .off : .on
-      approval.isEnabled = !preferenceError
-      approval.setAccessibilityLabel(telaText("Full access approval"))
-      row("Full access approval", subtitle: "Allow for this conversation when available; otherwise allow once.",
-        control: approval, in: approvals)
-      divider(in: approvals)
-      let delays: [(String, String)] = [
-        ("instant", "Instant"), ("250ms", "0.25 seconds"), ("500ms", "0.5 seconds"),
-        ("1s", "1 second"), ("2s", "2 seconds"), ("5s", "5 seconds"),
-        ("10s", "10 seconds"), ("15s", "15 seconds")
-      ]
-      let delayPicker = NSPopUpButton()
-      for (preset, title) in delays {
-        delayPicker.addItem(withTitle: telaText(title))
-        delayPicker.lastItem?.representedObject = preset
-      }
-      delayPicker.selectItem(at: delays.firstIndex(where: { $0.0 == approvalDelay }) ?? 0)
-      delayPicker.target = self
-      delayPicker.action = #selector(setApprovalDelay(_:))
-      delayPicker.isEnabled = !preferenceError && approvalAutomation != "off"
-      row("Wait before approving", control: delayPicker, in: approvals)
-      append(secondary("Restart the profile to apply changes. Running work will stop."), to: approvals)
-      if preferenceError { append(secondary("Couldn't read approval settings."), to: approvals) }
-      if installedServiceControlsAvailable() && bootstrapState == "configured" {
-        let background = card("Tela")
-        let running = serviceStates.values.contains("Ready")
-        let button = actionButton(running ? "Stop Tela…" : "Start Tela", action: running ? #selector(stopServices) : #selector(startServices))
-        button.isEnabled = !operationInProgress
-        row("Background activity", subtitle: changingServices ? "Updating…" : nil, control: button, in: background)
-      }
-      let support = card()
-      row("ChatGPT plugin", subtitle: "Install or manage plugins in ChatGPT.",
-          control: actionButton("Manage…", action: #selector(openChatGPTPlugins)), in: support)
-      let updates = card("Updates")
+      let edition = listSection("Installation components")
+      addStatus("Edition", value: chatOnlyEdition ? ProductBrand.chat : bootstrapState == "configured" || bootstrapState == "missing" ? ProductBrand.name : "Unverified", to: edition)
+      planned("Add or remove components", in: edition)
+      let updates = listSection("Updates")
       updatesSection = updates
-      let check = actionButton(updater?.recoveredPendingUpdate == true ? "Review Update…" : "Check for Updates…", action: #selector(checkForUpdates))
-      check.isEnabled = updater?.canCheck == true && !operationInProgress
+      if chatOnlyEdition {
+        append(secondary("Use a separately extracted Tela Chat package to upgrade."), to: updates)
+      } else {
+      let recovery = updater?.needsUpdateRecovery == true
+      let check = actionButton(recovery ? "Resume Recovery" : updater?.recoveredPendingUpdate == true ? "Review Update…" : "Check for Updates…",
+        action: recovery ? #selector(resumeUpdateRecovery) : #selector(checkForUpdates))
+      check.isEnabled = (recovery ? updater?.canResumeRecovery == true : updater?.canCheck == true) && !operationInProgress
       let installed = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
-      row(updater?.preparationStatus ?? updater?.availableVersion.map { String(format: telaText("Version %@ available"), $0) } ?? "ChatGPT Tela",
+      row(updater?.preparationStatus ?? updater?.availableVersion.map { String(format: telaText("Version %@ available"), $0) } ?? ProductBrand.name,
           subtitle: updater?.problem ?? String(format: telaText("Installed: %@"), installed), control: check, in: updates)
       let automatic = NSButton(checkboxWithTitle: telaText("Automatically check for updates"), target: self, action: #selector(setAutomaticUpdateChecks(_:)))
       automatic.state = updater?.automaticallyChecksForUpdates == true ? .on : .off
       updates.addArrangedSubview(automatic)
-      if let updater, updater.needsDesktopRestore {
-        let reopen = actionButton("Reopen", action: #selector(retryDesktopRestore))
-        reopen.isEnabled = updater.canRetryDesktopRestore && !operationInProgress
-        row("ChatGPT profiles", subtitle: "Some profiles still need to reopen.", control: reopen, in: updates)
+      planned("Update channel", in: updates)
       }
       let maintain = actionButton("Manage…", action: #selector(openMaintenance))
       maintain.isEnabled = !operationInProgress && installedServiceControlsAvailable()
-      row("Repair or remove Tela", control: maintain, in: card("Maintenance"))
+      let advanced = listSection("Advanced")
+      addLocalMcpPermissionPicker(in: advanced)
+      let config = actionButton("Copy MCP configuration", action: #selector(copyLocalConfiguration))
+      config.isEnabled = installedServiceControlsAvailable() && !operationInProgress
+      row("Local MCP", subtitle: localDoctorMessage, control: config, in: advanced)
+      if let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) {
+        let path = secondary(launcher); path.isSelectable = true; append(path, to: advanced)
+      }
+      row("Development remote connection", control: actionButton("Remote access", action: #selector(openRemotePage)), in: advanced)
+      row("Diagnostic logs", control: actionButton("Open logs", action: #selector(openDiagnosticLogs)), in: advanced)
+      if !chatOnlyEdition { row("Repair or remove Tela", control: maintain, in: advanced) }
       stack.addArrangedSubview(actionButton("Refresh details", action: #selector(refreshPage)))
     }
   }
 
   private func loadDiagnosticCaptureStatus() async {
-    guard let launcher = ProcessInfo.processInfo.environment["CHATGPT_TELA_PACKAGED_LAUNCHER_EXECUTABLE"] else {
+    guard let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else {
       diagnosticCaptureStatus = nil
       return
     }
@@ -1135,7 +1385,7 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
 
   @objc private func changeDiagnosticCapture(_ sender: NSPopUpButton) {
     guard !operationInProgress,
-          let launcher = ProcessInfo.processInfo.environment["CHATGPT_TELA_PACKAGED_LAUNCHER_EXECUTABLE"],
+          let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv),
           let value = sender.selectedItem?.representedObject as? String else { return }
     if value != "off" {
       let alert = NSAlert()
@@ -1164,45 +1414,59 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
   }
 
   private func installedServiceControlsAvailable() -> Bool {
-    guard let launcher = ProcessInfo.processInfo.environment["CHATGPT_TELA_PACKAGED_LAUNCHER_EXECUTABLE"] else { return false }
+    guard let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return false }
     return fileManager.isExecutableFile(atPath: launcher)
   }
 
-  private func addLocalChatPluginSetup() {
+  private func addLocalChatPluginSetup(showFolderShortcut: Bool = false) {
     guard installedServiceControlsAvailable() else { return }
-    let local = card("Chat on This Mac")
+    let local = listSection("Chat on This Mac")
     let chatReady = serviceStates["chat"] == "Ready"
+    if showFolderShortcut {
+      let needsFolder = chatFoldersAvailable && chatFolders.isEmpty
+      let folders = actionButton(needsFolder ? "Choose folder…" : "Manage Folders…",
+        action: needsFolder ? #selector(chooseChatFolder) : #selector(openLocalFolderSettings))
+      folders.isEnabled = !operationInProgress
+      row("Local folders", subtitle: needsFolder ? "Choose a folder to use in ChatGPT." : nil, control: folders, in: local)
+      if chatFoldersAvailable && !chatFoldersApplied && chatReady {
+        let apply = actionButton("Apply Chat settings…", action: #selector(applyChatFolders))
+        apply.isEnabled = !operationInProgress
+        row("Folder access changed", control: apply, in: local)
+      }
+      if !chatFolderMessage.isEmpty { append(secondary(chatFolderMessage), to: local) }
+      divider(in: local)
+    }
     append(secondary(String(format: telaText("Tela Chat: %@"),
       telaText(TelaLocalChatPresentation(serviceState: serviceStates["chat"] ?? "Checking…").status))), to: local)
-    if !chatReady {
-      let start = actionButton("Start Tela Chat", action: #selector(startLocalChat))
-      start.isEnabled = !operationInProgress
-      local.addArrangedSubview(start)
-    } else {
+    if chatReady {
       let stop = actionButton("Stop Tela Chat…", action: #selector(stopLocalChat))
       stop.isEnabled = !operationInProgress
       local.addArrangedSubview(stop)
+    } else if serviceStates["chat"] != nil {
+      let start = actionButton("Start Tela Chat", action: #selector(startLocalChat))
+      start.isEnabled = !operationInProgress
+      local.addArrangedSubview(start)
     }
-    let prepare = actionButton("Prepare Plugin", action: #selector(prepareLocalChatPlugin))
-    prepare.isEnabled = !operationInProgress
-    local.addArrangedSubview(prepare)
+    divider(in: local)
+    if chatOnlyEdition { return }
+    if localPluginStatus?.source == "prepare" {
+      let prepare = actionButton("Prepare Plugin", action: #selector(prepareLocalChatPlugin))
+      prepare.isEnabled = !operationInProgress
+      local.addArrangedSubview(prepare)
+    }
     if preparingLocalPlugin { append(secondary("Preparing plugin…"), to: local) }
     if let localPluginMessage { append(secondary(localPluginMessage), to: local) }
-    let folders = actionButton("Manage Folders…", action: #selector(openLocalFolderSettings))
-    folders.isEnabled = !operationInProgress
-    local.addArrangedSubview(folders)
     if let status = localPluginStatus {
       let rows = status.source == "prepared" ? status.profiles
         : [TelaLocalPluginStatus.Profile(slot: 1, state: status.source)]
       for profile in rows {
         let presentation = TelaLocalPluginPresentation(state: profile.state)
         let title = profile.slot == 1 ? "ChatGPT" : "ChatGPT Profile \(profile.slot)"
-        append(secondary(title + " · " + telaText(presentation.label)), to: local)
+        append(secondary(status.source == "prepared" ? title + " · " + telaText(presentation.label) : telaText(presentation.label)), to: local)
         if let guidance = presentation.guidance { append(secondary(guidance), to: local) }
-        if presentation.openApp {
-          let open = actionButton("Open app", action: #selector(openProfileButton(_:)))
-          open.tag = profile.slot
-          open.isEnabled = !operationInProgress && (profile.slot == 1 || profiles.contains(where: { $0.slot == profile.slot && $0.targetId != nil }))
+        if presentation.openApp && profile.slot == 1 {
+          let open = actionButton("Open app", action: #selector(openOfficialDesktop))
+          open.isEnabled = !operationInProgress
           local.addArrangedSubview(open)
         }
       }
@@ -1210,7 +1474,7 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
   }
 
   @objc private func openLocalFolderSettings() {
-    selectedPage = .settings
+    selectedPage = .home
     updateNavigation()
     renderCurrentPage()
     Task { await refreshCurrentPage() }
@@ -1218,7 +1482,7 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
 
   @objc private func prepareLocalChatPlugin() {
     guard !operationInProgress, installedServiceControlsAvailable(),
-          let launcher = ProcessInfo.processInfo.environment["CHATGPT_TELA_PACKAGED_LAUNCHER_EXECUTABLE"] else { return }
+          let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
     preparingLocalPlugin = true
     localPluginMessage = nil
     renderCurrentPage()
@@ -1232,8 +1496,8 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
   }
 
   private func loadLocalPluginStatus() async {
-    guard installedServiceControlsAvailable(),
-          let launcher = ProcessInfo.processInfo.environment["CHATGPT_TELA_PACKAGED_LAUNCHER_EXECUTABLE"] else { return }
+    guard !chatOnlyEdition, installedServiceControlsAvailable(),
+          let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
     let result = await Task.detached { Self.runLauncher(launcher, arguments: ["local-mcp", "status"], capture: true) }.value
     localPluginStatus = result.0 == 0 ? try? JSONDecoder().decode(TelaLocalPluginStatus.self, from: result.1) : nil
     if localPluginStatus == nil { localPluginStatus = TelaLocalPluginStatus(source: "unavailable", profiles: []) }
@@ -1248,11 +1512,16 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
     } catch { return (1,Data()) }
   }
   private func loadChatFolders() async {
-    guard let launcher = ProcessInfo.processInfo.environment["CHATGPT_TELA_PACKAGED_LAUNCHER_EXECUTABLE"] else { return }
+    guard let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
     let result = await Task.detached { Self.runChatFolderCommand(launcher,["chat","roots"]) }.value
+    if !updateChatFolderStatus(result) { chatFoldersAvailable = false }
+  }
+  private func updateChatFolderStatus(_ result: (Int32, Data)) -> Bool {
     if result.0 == 0, let status = try? JSONDecoder().decode(TelaChatFolderStatus.self,from:result.1) {
       chatFolders = status.roots; chatFoldersApplied = status.applied; chatFoldersAvailable = true
-    } else { chatFoldersAvailable = false }
+      return true
+    }
+    return false
   }
   @objc private func chooseChatFolder() {
     guard !operationInProgress else { return }
@@ -1271,19 +1540,20 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
   }
   @objc private func applyChatFolders() {
     guard !operationInProgress else { return }
-    let alert = NSAlert(); alert.alertStyle = .warning; alert.messageText = telaText("Apply Chat folder access?")
-    alert.informativeText = telaText("Tela Chat will restart. Running Chat commands will stop.")
-    alert.addButton(withTitle:telaText("Apply settings")); alert.addButton(withTitle:telaText("Cancel"))
-    guard alert.runModal() == .alertFirstButtonReturn else { return }
-    changeChatFolders(["services","restart","chat"])
+    changeChatFolders(["chat","apply-roots"])
   }
   private func changeChatFolders(_ args: [String]) {
-    guard let launcher = ProcessInfo.processInfo.environment["CHATGPT_TELA_PACKAGED_LAUNCHER_EXECUTABLE"] else { return }
-    changingChatFolders = true; chatFolderMessage = args.first == "chat" ? "Saving folder access…" : "Applying Chat settings…"; renderCurrentPage()
+    guard let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
+    let applying = args.last == "apply-roots"
+    changingChatFolders = true; chatFolderMessage = applying ? "Applying Chat settings…" : "Saving folder access…"; renderCurrentPage()
     Task {
       let result = await Task.detached { Self.runChatFolderCommand(launcher,args) }.value
-      await loadChatFolders(); changingChatFolders = false
-      chatFolderMessage = result.0 == 0 ? (chatFoldersApplied ? "Chat folder access is active." : "Saved. Apply Chat settings to activate folder access.") : "Couldn't change Chat settings. Refresh details and check logs."
+      let updated = updateChatFolderStatus(result)
+      changingChatFolders = false
+      if !updated { chatFolderMessage = "Couldn't change Chat settings. Refresh details and check logs." }
+      else if applying && !chatFoldersApplied {
+        chatFolderMessage = "Folder access is still pending. Finish any Chat work, then try again."
+      } else { chatFolderMessage = "" }
       renderCurrentPage()
     }
   }
@@ -1301,14 +1571,25 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
 
   func updatePresentationChanged() { if selectedPage == .settings { renderCurrentPage() } }
 
-  @objc private func retryDesktopRestore() { updater?.retryDesktopRestore() }
+  @objc private func resumeUpdateRecovery() {
+    guard !operationInProgress, let updater, updater.canResumeRecovery else { return }
+    Task {
+      await updater.resumeRecovery()
+      await refreshCurrentPage()
+    }
+  }
   @objc private func checkForUpdates() { updater?.checkForUpdates(nil) }
   @objc private func setAutomaticUpdateChecks(_ sender: NSButton) { updater?.automaticallyChecksForUpdates = sender.state == .on }
+
+  @objc private func openDiagnosticLogs() {
+    let logs = home.appendingPathComponent(ProductIdentity.logsPath, isDirectory: true)
+    if fileManager.fileExists(atPath: logs.path) { NSWorkspace.shared.open(logs) }
+  }
 
   @objc private func openMaintenance() { launchMaintenance(arguments: []) }
 
   private func launchMaintenance(arguments: [String]) {
-    guard !operationInProgress, let launcher = ProcessInfo.processInfo.environment["CHATGPT_TELA_PACKAGED_LAUNCHER_EXECUTABLE"] else { return }
+    guard !operationInProgress, let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
     launchingMaintenance = true; renderCurrentPage()
     Task {
       let result = await Task.detached { Self.runLauncher(launcher, arguments: ["maintenance-open"] + arguments) }.value
@@ -1369,19 +1650,23 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
 
   private func loadBootstrapStatus() async {
     guard installedServiceControlsAvailable(), bootstrapState == "checking" || bootstrapState == "failed",
-          let launcher = ProcessInfo.processInfo.environment["CHATGPT_TELA_PACKAGED_LAUNCHER_EXECUTABLE"] else { return }
+          let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
     let result = await Task.detached { Self.runLauncher(launcher, arguments: ["bootstrap-status"], capture: true) }.value
     if result.0 == 0, let status = try? JSONDecoder().decode(TelaBootstrapStatus.self, from: result.1),
-       ["missing", "configured"].contains(status.configuration) {
+       ["missing", "configured"].contains(status.configuration),
+       status.edition == nil || ["full", "chat"].contains(status.edition!) {
+      bootstrapEdition = status.edition ?? "full"
       bootstrapState = status.configuration
       connectorURL = status.publicUrl
+      connectorLocalPort = status.localPort
+      connectorExposureKind = status.exposureKind
     } else { bootstrapState = "failed" }
     renderCurrentPage()
   }
 
   private func renderFirstUse() {
     guard let stack = detailStack else { return }
-    pageHeader("", title: "Set up ChatGPT Tela")
+    pageHeader("", title: "Set up Web models")
     if bootstrapState == "checking" {
       append(secondary("Checking your installation…"), to: stack)
       return
@@ -1392,16 +1677,18 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
       help.addArrangedSubview(actionButton("Check again", action: #selector(refreshPage)))
       return
     }
-    append(secondary("Start with Chat on this Mac. Install the plugin in ChatGPT Desktop."), to: stack)
-    addLocalChatPluginSetup()
-    let connection = card("Optional · Remote Web / Codex development")
+    addRemoteConfigurationForm(to: card("Optional · Remote Web / Codex development"))
+  }
+
+  private func addRemoteConfigurationForm(to connection: NSStackView) {
     let endpoint = NSTextField(string: endpointDraft)
+    endpoint.delegate = self
     endpoint.placeholderString = "https://your-server.example/mcp"
     append(endpoint, to: connection)
     endpointField = endpoint
     let picker = NSPopUpButton()
     for (value, title) in [("existing-https", "I already have an HTTPS route"), ("tailscale-funnel", "Use my Tailscale Funnel") ] {
-      picker.addItem(withTitle: title)
+      picker.addItem(withTitle: telaText(title))
       picker.lastItem?.representedObject = value
     }
     picker.selectItem(at: exposureDraft == "tailscale-funnel" ? 1 : 0)
@@ -1409,14 +1696,15 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
     exposurePicker = picker
     append(secondary("Your HTTPS route must forward to Tela's local port. For Tailscale, install it and sign in first; use your device's HTTPS address with /mcp."), to: connection)
     let port = NSTextField(string: portDraft)
+    port.delegate = self
     port.widthAnchor.constraint(equalToConstant: 90).isActive = true
     row("Local port", control: port, in: connection)
     portField = port
-    let consent = NSButton(checkboxWithTitle: "Allow this development-only public connection", target: nil, action: nil)
+    let consent = NSButton(checkboxWithTitle: telaText("Allow authenticated remote access"), target: nil, action: nil)
     consent.state = consentDraft ? .on : .off
     append(consent, to: connection)
     exposureConsent = consent
-    append(secondary("This preview has no authentication. Anyone with the address can use its tools. For development only."), to: connection)
+    append(secondary("Remote clients must be approved with the owner password. Remote access remains off until enabled."), to: connection)
     let save = actionButton("Save Web connection", action: #selector(saveFirstUseConfiguration))
     save.isEnabled = !operationInProgress
     connection.addArrangedSubview(save)
@@ -1424,19 +1712,37 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
     if let setupMessage { append(secondary(setupMessage), to: connection) }
   }
 
+  func controlTextDidChange(_ notification: Notification) {
+    renderAfterCompositionEdit()
+  }
+
+  func controlTextDidEndEditing(_ notification: Notification) {
+    renderAfterCompositionEdit()
+  }
+
+  private func renderAfterCompositionEdit() {
+    guard compositionRenderPending else { return }
+    // AppKit may send the editing notification before it finishes the commit
+    // or transfers first responder. Recheck at the normal render boundary.
+    Task { @MainActor [weak self] in
+      guard let self, self.compositionRenderPending else { return }
+      self.renderCurrentPage()
+    }
+  }
+
   @objc private func saveFirstUseConfiguration() {
     guard !operationInProgress, bootstrapState == "missing",
           exposureConsent?.state == .on, let endpoint = endpointField?.stringValue,
           let port = Int(portField?.stringValue ?? ""),
-          let launcher = ProcessInfo.processInfo.environment["CHATGPT_TELA_PACKAGED_LAUNCHER_EXECUTABLE"] else {
-      setupMessage = "Enter a connection address and local port, and confirm the development connection limit."
+          let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else {
+      setupMessage = "Enter a connection address and local port, and confirm remote access."
       renderCurrentPage(); return
     }
     let exposure = exposurePicker?.selectedItem?.representedObject as? String ?? "existing-https"
     var settings: [String: Any] = ["kind": exposure, "publicUrl": endpoint.trimmingCharacters(in: .whitespacesAndNewlines),
-                                  "localPort": port, "authentication": "none", "allowUnauthenticatedPublicEndpoint": true]
+                                  "localPort": port, "authentication": "oauth", "allowUnauthenticatedPublicEndpoint": false]
     if exposure == "tailscale-funnel" { settings["tailscaleCli"] = "tailscale" }
-    guard let input = try? JSONSerialization.data(withJSONObject: ["version": 1, "publicMcpAbi": "stable", "exposure": settings]) else { return }
+    guard let input = try? JSONSerialization.data(withJSONObject: ["version": 1, "exposure": settings]) else { return }
     savingConfiguration = true
     setupMessage = nil
     renderCurrentPage()
@@ -1446,9 +1752,7 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
       bootstrapState = "checking"
       await loadBootstrapStatus()
       if result.0 == 0 {
-        selectedPage = .work
-        updateNavigation()
-        setupMessage = "Settings saved. Start Tela, then open the login window."
+        setupMessage = "Settings saved. Start Gateway and explicitly turn on remote access if needed."
       } else { setupMessage = "Couldn't save settings. Check the HTTPS address and port. Existing settings are never replaced by first-use setup." }
       renderCurrentPage()
       await refreshCurrentPage()
@@ -1461,91 +1765,61 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
     NSPasteboard.general.setString(connectorURL, forType: .string)
   }
 
+  @objc private func openOfficialDesktop() {
+    let failed = { [weak self] in
+      self?.localPluginMessage = "Couldn't open ChatGPT. Please try again."
+      self?.renderCurrentPage()
+    }
+    guard let url = telaDefaultDesktopApplicationURL() else { failed(); return }
+    openTelaDesktopApplication(at: url, activates: true) { error in
+      if error != nil { Task { @MainActor in failed() } }
+    }
+  }
+
   @objc private func openLoginSetup(_ sender: NSButton) {
-    openWebAccount(slot: sender.tag)
+    guard let provider = sender.identifier?.rawValue else { return }
+    let slot = String(sender.tag)
+    let arguments = provider == "chatgpt" ? ["setup", "--slot", slot]
+      : ["web", "profile", "setup", "--provider", provider, "--slot", slot]
+    openWebProfile(arguments)
   }
 
-  @objc private func finishWebAccountButton(_ sender: NSButton) {
-    finishWebAccount(slot: sender.tag)
+  @objc private func openWebInspection(_ sender: NSButton) {
+    guard let provider = sender.identifier?.rawValue else { return }
+    openWebProfile(["web", "inspect", "--provider", provider, "--slot", String(sender.tag)])
   }
 
-  func finishWebAccount(slot: Int) {
-    guard !operationInProgress, workInventory.error == nil,
-          let profile = profiles.first(where: { $0.slot == slot && $0.connected && $0.accountManagementActive == true }) else { return }
-    connectionProfileSlot = slot
-    profileFailure = nil
-    changingProfile = true
-    profileProgress = "Finishing account management…"
-    renderCurrentPage()
-    Task {
-      do {
-        guard let descriptor = try readDescriptor("codex") else { throw NSError(domain: "TelaWork", code: 11) }
-        _ = try await request(descriptor, path: "v1/codex/profiles/\(slot)/account-browser-close", method: "POST")
-      } catch {
-        profileFailure = "Couldn’t finish account management. Check Web status and try again."
-        if let targetId = profile.targetId {
-          profileConnectionFailure = TelaProfileConnectionFailure(slot: slot, targetId: targetId, goal: .connected)
-        }
-      }
-      profileProgress = nil
-      changingProfile = false
-      await refreshCurrentPage()
-    }
-  }
-
-  func openWebAccount(slot: Int) {
-    guard !operationInProgress else { return }
-    if let profile = profiles.first(where: { $0.slot == slot }) {
-      if profile.controlState == "orphaned" {
-        connectionProfileSlot = slot
-        profileFailure = "Reconnect this Work profile before changing its Web account."
-        renderCurrentPage()
-        return
-      }
-      if profile.controlState == "running" {
-        connectionProfileSlot = slot
-        profileFailure = nil
-        changingProfile = true
-        profileProgress = "Opening Web account…"
-        renderCurrentPage()
-        Task {
-          do {
-            guard let descriptor = try readDescriptor("codex") else { throw NSError(domain: "TelaWork", code: 11) }
-            _ = try await request(descriptor, path: "v1/codex/profiles/\(slot)/account-browser", method: "POST")
-          } catch {
-            profileFailure = "Couldn’t open the account window. Try again."
-          }
-          profileProgress = nil
-          changingProfile = false
-          await refreshCurrentPage()
-        }
-        return
-      }
-    }
-    guard let launcher = ProcessInfo.processInfo.environment["CHATGPT_TELA_PACKAGED_LAUNCHER_EXECUTABLE"] else { return }
+  private func openWebProfile(_ arguments: [String]) {
+    guard !operationInProgress, let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
     settingUp = true
-    setupMessage = nil
+    webProfileMessage = nil
     renderCurrentPage()
     Task {
-      let result = await Task.detached { Self.runLauncher(launcher, arguments: ["setup", "--slot", String(slot)]) }.value
+      let result = await Task.detached { Self.runLauncher(launcher, arguments: arguments) }.value
       settingUp = false
-      setupMessage = result.0 == 0 ? "Login verified. Turn on this profile's connection to use Web models."
-        : "Setup wasn't completed. Disconnect an active Work profile before opening login, then try again."
-      renderCurrentPage()
+      if result.0 != 0 {
+        webProfileMessage = "Couldn’t open the profile. Finish active work and try again."
+      }
       await refreshCurrentPage()
     }
+  }
+
+  private func loadWebCapacity() async {
+    guard let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
+    let result = await Task.detached { Self.runLauncher(launcher, arguments: ["web", "capacity"], capture: true) }.value
+    webCapacity = result.0 == 0 ? try? JSONDecoder().decode(TelaWebCapacity.self, from: result.1) : nil
   }
 
   // The installed login item owns startup; service registrations remain on demand.
-  // Await the existing lifecycle before reading profiles or deciding launch notices.
   func startServicesAtLaunch() async {
+    guard !chatOnlyEdition else { return }
     guard installedServiceControlsAvailable(),
-          let launcher = ProcessInfo.processInfo.environment["CHATGPT_TELA_PACKAGED_LAUNCHER_EXECUTABLE"] else { return }
+          let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
     // Local Chat is user-started when Web setup is absent; preserve explicit Stop across launches.
     let status = await Task.detached { Self.runLauncher(launcher, arguments: ["bootstrap-status"], capture: true) }.value
     guard status.0 == 0, let bootstrap = try? JSONDecoder().decode(TelaBootstrapStatus.self, from: status.1),
-          bootstrap.configuration == "configured" else { return }
-    _ = await Task.detached { Self.runLauncher(launcher, arguments: ["services", "start"]) }.value
+          bootstrap.configuration == "configured", bootstrap.edition != "chat" else { return }
+    _ = await Task.detached { Self.runLauncher(launcher, arguments: ["services", "start", "--at-login"]) }.value
   }
 
   @objc private func startServices() { changeBackgroundServices(start: true) }
@@ -1555,7 +1829,7 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
     show()
     Task {
       await refreshCurrentPage()
-      changeBackgroundServices(start: true, chatOnly: bootstrapState != "configured")
+      changeBackgroundServices(start: true, chatOnly: !webSetupConfigured)
     }
   }
   @objc private func stopServices() { changeBackgroundServices(start: false) }
@@ -1565,10 +1839,10 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
     if !start {
       let alert = NSAlert()
       alert.alertStyle = .warning
-      alert.messageText = chatOnly ? "Stop Tela Chat?" : "Stop Tela?"
-      alert.informativeText = chatOnly
-        ? "Running Chat commands will stop. Work connections will stay open."
-        : "Chat and Web models will disconnect. Finish any work before continuing."
+      alert.messageText = telaText(chatOnly ? "Stop Tela Chat?" : "Stop Tela?")
+      alert.informativeText = telaText(chatOnly
+        ? "Finish running Chat commands before stopping."
+        : "Finish any work before continuing.")
       alert.addButton(withTitle: telaText("Stop"))
       alert.addButton(withTitle: telaText("Cancel"))
       guard alert.runModal() == .alertFirstButtonReturn else { return }
@@ -1576,7 +1850,7 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
     changingServices = true
     serviceAction = chatOnly ? (start ? "Starting Tela Chat…" : "Stopping Tela Chat…") : start ? "Starting Tela…" : "Stopping Tela…"
     renderCurrentPage()
-    let launcher = ProcessInfo.processInfo.environment["CHATGPT_TELA_PACKAGED_LAUNCHER_EXECUTABLE"]
+    let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv)
     Task {
       let success = await Task.detached {
         guard let launcher else { return false }
@@ -1603,19 +1877,27 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
     }
   }
 
+  func showWorkProfiles() {
+    guard !chatOnlyEdition else { return }
+    selectedPage = .work
+    show()
+    updateNavigation()
+    detailScroll?.contentView.scroll(to: .zero)
+  }
+
   @objc private func openWork() {
+    guard !chatOnlyEdition else { return }
     selectedPage = .work
     updateNavigation()
     renderCurrentPage()
     detailScroll?.contentView.scroll(to: .zero)
+    Task { await refreshCurrentPage() }
   }
 
   @objc private func selectPage(_ sender: NSButton) {
     guard let raw = sender.identifier?.rawValue,
-          let page = ControlCenterPage(rawValue: raw) else { return }
+          let page = ControlCenterPage(rawValue: raw), page != .work || !chatOnlyEdition else { return }
     selectedPage = page
-    updateSurfaceWatches()
-    if page != .work { clearAccountDisplay() }
     updateNavigation()
     renderCurrentPage()
     detailScroll?.contentView.scroll(to: .zero)
@@ -1623,751 +1905,97 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
   }
 
   @objc private func refreshPage() {
-    for task in surfaceWatches.values { task.cancel() }
-    surfaceWatches.removeAll(); surfaceWatchIDs.removeAll()
     Task { await refreshCurrentPage() }
   }
-  @objc private func refreshBridgePreview() { Task { await loadBridgePreview() } }
-
-  @objc private func selectBridgeSurface(_ sender: NSButton) {
-    selectedPreviewSlot = sender.tag
-    selectedBridgeSurface = sender.identifier?.rawValue
-    bridgeImage = nil
-    Task { await refreshBridgeTitles(slot: sender.tag) }
-    Task { await loadBridgePreview() }
-  }
-
-  private func displayBridgeTitle(_ title: String?) -> String? {
-    guard let title else { return nil }
-    let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-    let prefix = "[Tela Agent] "
-    let display = trimmed.hasPrefix(prefix) ? String(trimmed.dropFirst(prefix.count)) : trimmed
-    return display.isEmpty ? nil : display
-  }
-
-  private func refreshBridgeTitles(slot: Int) async {
-    let identity = BridgeTitleReadIdentity(owner: surfaceOwners[slot], watchID: surfaceWatchIDs[slot],
-      inventory: bridgeSurfaces[slot], selectedSlot: selectedPreviewSlot, selectedSurface: selectedBridgeSurface)
-    do {
-      guard let descriptor = try readDescriptor("codex") else { return }
-      let data = try await request(descriptor, path: "v1/codex/profiles/\(slot)/bridge-surfaces")
-      let value = try JSONDecoder().decode(ControlCenterBridgeInventory.self, from: data)
-      guard value.contractVersion == 1, value.slot == slot,
-            identity == BridgeTitleReadIdentity(owner: surfaceOwners[slot], watchID: surfaceWatchIDs[slot],
-              inventory: bridgeSurfaces[slot], selectedSlot: selectedPreviewSlot, selectedSurface: selectedBridgeSurface),
-            profiles.contains(where: { $0.slot == slot && $0.controlState == "running" }) else { return }
-      bridgeSurfaces[slot] = preservingBridgeTitles(value.surfaces, from: bridgeSurfaces[slot] ?? [])
-      renderCurrentPage()
-    } catch {
-      // Keep the existing list. The surface watch owns transport-failure status.
-    }
-  }
-
-  @objc private func revealBridgeSurface() { revealSelectedBridge(interactive: false) }
-  @objc private func interactBridgeSurface() { revealSelectedBridge(interactive: true) }
-  private func revealSelectedBridge(interactive: Bool) {
-    guard let id = selectedBridgeSurface, let slot = selectedPreviewSlot else { return }
-    Task {
-      let message: String
-      do {
-        guard let descriptor = try readDescriptor("codex") else { throw NSError(domain: "TelaWork", code: 5) }
-        _ = try await request(descriptor, path: "v1/codex/profiles/\(slot)/bridge-reveal", method: "POST", body: ["surfaceId": id, "interactive": interactive])
-        message = interactive ? "Browser interaction enabled. Close its window to return to viewing." : "Browser opened for viewing. Choose Interact for approvals or login."
-      } catch {
-        message = "Couldn't open this Web session. Refresh to check its availability."
-      }
-      guard selectedBridgeSurface == id, selectedPreviewSlot == slot else { return }
-      bridgeMessage = message
-      renderCurrentPage()
-    }
-  }
-
-  @objc private func toggleApproval(_ sender: NSSwitch) {
-    do {
-      let selection = sender.state == .on ? "full_access" : "off"
-      try telaWritePreference("approvalAutomation", value: selection, at: preferencesURL)
-      approvalAutomation = selection
-      preferenceError = false
-      onPreferencesChanged?()
-      renderCurrentPage()
-    } catch {
-      sender.state = approvalAutomation == "off" ? .off : .on
-      NSSound.beep()
-    }
-  }
-
-  @objc private func setApprovalDelay(_ sender: NSPopUpButton) {
-    guard let preset = sender.selectedItem?.representedObject as? String,
-          TelaPreferencesStore.delays.contains(preset) else { return }
-    do {
-      try telaWritePreference("approvalDelay", value: preset, at: preferencesURL)
-      approvalDelay = preset
-      preferenceError = false
-      onPreferencesChanged?()
-    } catch {
-      let prior = sender.itemArray.firstIndex(where: { $0.representedObject as? String == approvalDelay }) ?? 0
-      sender.selectItem(at: prior)
-      NSSound.beep()
-    }
-  }
-
-  @objc private func toggleProfile(_ sender: NSSwitch) {
-    sender.state = sender.state == .on ? .off : .on
-    toggleConnection(slot: sender.tag)
-  }
-
-  func webConnectionPresentation(for profile: TelaWorkProfile) -> TelaWebConnectionPresentation {
-    let wanted = (try? TelaPreferencesStore.read(at: preferencesURL))?.workProfileConnections ?? []
-    return TelaWebConnectionPresentation(profile: profile, wantedTargets: wanted,
-      failed: profileConnectionFailure?.slot == profile.slot && profileConnectionFailure?.goal == .connected)
-  }
-
-  private func setConnectionWanted(_ profile: TelaWorkProfile, enabled: Bool) throws {
-    guard let target = profile.targetId else { throw NSError(domain: "TelaConnection", code: 1) }
-    let preferences = try TelaPreferencesStore.read(at: preferencesURL)
-    var wanted = Set(preferences.workProfileConnections ?? [])
-    if enabled { wanted.insert(target) } else { wanted.remove(target) }
-    try telaWritePreference("workProfileConnections", value: wanted.sorted(), at: preferencesURL)
-  }
-
-  private func toggleConnection(slot: Int) {
-    guard !operationInProgress, workInventory.error == nil,
-          let profile = profiles.first(where: { $0.slot == slot }), profile.connectionInProgress != true else { return }
-    // Cancelling saved intent for an unattached app must not close that app or reconnect it.
-    if webConnectionPresentation(for: profile).enabled && !profile.connected {
-      do {
-        try setConnectionWanted(profile, enabled: false)
-        profileConnectionFailure = nil
-        profileFailure = nil
-      } catch { profileFailure = "Couldn't save the Web models setting." }
-      renderCurrentPage()
-      onPreferencesChanged?()
-    } else { changeConnection(slot: slot) }
-  }
-
-  @objc private func retryProfileConnection(_ sender: NSButton) { retryConnection(slot: sender.tag) }
-
-  func retryConnection(slot: Int) {
-    selectedPage = .work
-    show()
-    if profiles.first(where: { $0.slot == slot })?.connected == true { reconnectWeb(slot: slot) }
-    else { changeConnection(slot: slot) }
-  }
-
-  @objc private func openProfileButton(_ sender: NSButton) { openProfile(slot: sender.tag) }
-
-  func openProfile(slot: Int) {
-    let targetId = slot == 1 ? "default" : profiles.first(where: { $0.slot == slot })?.targetId
-    recordMenuDiagnostic("profile_open_requested", fields: ["slot": slot, "targetKnown": targetId != nil])
-    guard let targetId else {
-      profileFailure = "Couldn't find this ChatGPT profile."
-      selectedPage = .work; show(); return
-    }
-    openTelaDesktopProfile(TelaDesktopProfile(slot: slot, targetId: targetId), activates: true) { [weak self] error in
-      Task { @MainActor in
-        guard let self, let error = error as NSError? else { return }
-        self.connectionProfileSlot = slot
-        self.profileFailure = slot == 1 && error.domain == "TelaDesktopOpen" && error.code == 5
-          ? "Couldn't find ChatGPT in Applications."
-          : "Couldn't open ChatGPT. Please try again."
-        self.selectedPage = .work; self.show()
-      }
-    }
-  }
-
-  func reopenForWeb(slot: Int, expectedDesktopPid: Int) {
-    guard !operationInProgress else { show(); return }
-    selectedPage = .work; show()
-    connectionProfileSlot = slot
-    profileFailure = nil
-    changingProfile = true
-    profileProgress = "Checking ChatGPT…"
-    renderCurrentPage()
-    Task {
-      await refreshCurrentPage()
-      profileProgress = nil
-      changingProfile = false
-      renderCurrentPage()
-      guard workInventory.error == nil, let profile = profiles.first(where: { $0.slot == slot }),
-            profile.desktopProcessId == expectedDesktopPid, profile.connectionInProgress == false else {
-        profileFailure = "ChatGPT has changed since the reminder appeared. Check its connection before trying again."
-        renderCurrentPage(); return
-      }
-      if profile.connected { return }
-      changeConnection(slot: slot, confirmedDesktopPid: expectedDesktopPid)
-    }
-  }
-
-  func connectFromMenu(slot: Int) {
-    guard !operationInProgress else { show(); return }
-    selectedPage = .work
-    show()
-    connectionProfileSlot = slot
-    profileFailure = nil
-    changingProfile = true
-    profileFailure = nil
-    profileProgress = "Checking ChatGPT…"
-    renderCurrentPage()
-    Task {
-      await refreshCurrentPage()
-      changingProfile = false
-      profileProgress = nil
-      if let error = workInventory.error { profileFailure = error }
-      renderCurrentPage()
-      toggleConnection(slot: slot)
-    }
-  }
-
-  func changeConnection(slot: Int, confirmedDesktopPid: Int? = nil, requireStopped: Bool = false) {
-    guard !operationInProgress, workInventory.error == nil,
-          let profile = profiles.first(where: { $0.slot == slot }) else { return }
-    let action = profile.action
-    guard profile.connectionInProgress != true else { return }
-    if requireStopped && action != "start" { return }
-    if confirmedDesktopPid != nil && (profile.desktopProcessId != confirmedDesktopPid || action != "restart") { return }
-    if action != "start" && confirmedDesktopPid == nil {
-      let alert = NSAlert()
-      alert.alertStyle = .warning
-      alert.messageText = action == "restart"
-        ? String(format: telaText("Reopen %@?"), profile.targetDisplayName)
-        : String(format: telaText("Turn off Web models in %@?"), profile.targetDisplayName)
-      alert.informativeText = action == "restart"
-        ? telaText("Finish any work before continuing.")
-        : profile.targetSessionState == "independent"
-          ? telaText("Finish any Web work before disconnecting. ChatGPT will stay open.")
-          : telaText("ChatGPT will close. Finish any work before continuing.")
-      let confirmTitle = action == "restart" ? "Reopen with Tela"
-        : profile.targetSessionState == "independent" ? "Turn Off Web Models" : "Turn Off and Close"
-      alert.addButton(withTitle: telaText(confirmTitle))
-      alert.addButton(withTitle: telaText("Cancel"))
-      let decision = action == "restart" ? "web_reopen" : "web_disconnect"
-      let decisionId = UUID().uuidString
-      onDecisionStateChanged?("decision_\(decision)_pending", slot, decisionId)
-      let answer = alert.runModal()
-      onDecisionStateChanged?(answer == .alertFirstButtonReturn
-        ? "decision_\(decision)_accepted" : "decision_\(decision)_deferred", slot, decisionId)
-      guard answer == .alertFirstButtonReturn else { return }
-    }
-    if action != "stop" {
-      do { try setConnectionWanted(profile, enabled: true) }
-      catch { profileFailure = "Couldn't save the Web models setting."; renderCurrentPage(); return }
-    }
-    connectionProfileSlot = slot
-    changingProfile = true
-    profileFailure = nil
-    profileProgress = action == "stop" ? "Disconnecting this profile…" : "Starting the connection…"
-    renderCurrentPage()
-    Task {
-      do {
-        guard let descriptor = try readDescriptor("codex") else {
-          throw NSError(domain: "ChatGPTTelaControlCenter", code: 7)
-        }
-        // An unattached profile is restarted by the service's start lifecycle. Calling stop first
-        // would reject it as another owner's ready session before that lifecycle can inspect it.
-        if action == "restart" && profiles.first(where: { $0.slot == slot })?.controlState == "running" {
-          _ = try await request(descriptor, path: "v1/codex/profiles/\(slot)/stop", method: "POST")
-        }
-        if action == "stop" {
-          _ = try await request(descriptor, path: "v1/codex/profiles/\(slot)/stop", method: "POST")
-        } else {
-          try await connectProfile(descriptor, slot: slot,
-            expectedDesktopPid: action == "restart" ? profile.desktopProcessId : confirmedDesktopPid,
-            requireStopped: requireStopped)
-        }
-      } catch {
-        profileFailure = (error as? TelaConnectionFailure)?.message
-          ?? "Couldn't connect ChatGPT. Check its status in Work before trying again."
-        if let targetId = profile.targetId {
-          profileConnectionFailure = TelaProfileConnectionFailure(slot: slot, targetId: targetId,
-            goal: action == "stop" ? .stopped : .connected)
-        }
-      }
-      profileProgress = nil
-      changingProfile = false
-      renderCurrentPage()
-      await refreshCurrentPage()
-      onPreferencesChanged?()
-    }
-  }
-
-  @objc private func reconnectWebButton(_ sender: NSButton) { reconnectWeb(slot: sender.tag) }
-
-  func reconnectWeb(slot: Int) {
-    guard !operationInProgress, workInventory.error == nil,
-          let profile = profiles.first(where: { $0.slot == slot }), profile.canReconnectWeb else { return }
-    connectionProfileSlot = slot
-    changingProfile = true
-    profileFailure = nil
-    profileProgress = "Connecting Web…"
-    renderCurrentPage()
-    Task {
-      do {
-        guard let descriptor = try readDescriptor("codex") else { throw NSError(domain: "TelaConnection", code: 7) }
-        let data = try await request(descriptor, path: "v1/codex/profiles/\(slot)/web-reconnect", method: "POST")
-        let updated = try JSONDecoder().decode(TelaWorkProfile.self, from: data)
-        workInventory.loaded(profiles.filter { $0.slot != slot } + [updated])
-      } catch {
-        profileFailure = "Couldn’t connect. Try again later."
-      }
-      profileProgress = nil
-      changingProfile = false
-      renderCurrentPage()
-      await refreshCurrentPage()
-      onPreferencesChanged?()
-    }
-  }
-
-  private func connectProfile(_ descriptor: ControlCenterServiceDescriptor, slot: Int, expectedDesktopPid: Int? = nil, requireStopped: Bool = false) async throws {
-    guard let base = URL(string: descriptor.endpoint),
-          let url = URL(string: "v1/codex/profiles/\(slot)/start", relativeTo: base) else {
-      throw NSError(domain: "TelaConnection", code: 1)
-    }
-    var request = URLRequest(url: url)
-    request.httpMethod = "POST"
-    request.setValue("Bearer \(descriptor.bearerToken)", forHTTPHeaderField: "Authorization")
-    request.setValue("application/x-ndjson", forHTTPHeaderField: "Accept")
-    if expectedDesktopPid != nil || requireStopped {
-      var options: [String: Any] = [:]
-      if let expectedDesktopPid { options["expectedDesktopProcessId"] = expectedDesktopPid }
-      if requireStopped { options["requireStopped"] = true }
-      request.httpBody = try JSONSerialization.data(withJSONObject: options)
-      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    }
-    request.timeoutInterval = TelaRequestBudget.seconds(path: "v1/codex/profiles/\(slot)/start", method: "POST")
-    let (bytes, response) = try await URLSession.shared.bytes(for: request)
-    guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-          http.value(forHTTPHeaderField: "Content-Type")?.hasPrefix("application/x-ndjson") == true else {
-      throw TelaConnectionFailure(phase: "checking", message: "Couldn't start the Web connection. Check Tela's status in Settings.")
-    }
-    var completed = false
-    for try await line in bytes.lines {
-      guard line.utf8.count <= 64 * 1024 else { throw NSError(domain: "TelaConnection", code: 2) }
-      let frame = try JSONDecoder().decode(TelaConnectionFrame.self, from: Data(line.utf8))
-      if let failure = frame.error { throw failure }
-      if let phase = frame.phase {
-        profileProgress = telaConnectionProgress(phase)
-        renderCurrentPage()
-      }
-      if let profile = frame.profile {
-        completed = profile.connected
-        workInventory.loaded(profiles.filter { $0.slot != profile.slot } + [profile])
-        profileProgress = profile.connectionLabel
-        renderCurrentPage()
-      }
-    }
-    guard completed else {
-      throw TelaConnectionFailure(phase: "connecting", message: "Couldn't confirm the connection. Check its status before trying again.")
-    }
-  }
-
   private func descriptorURL(_ service: String) -> URL {
     runtimeServicesRoot.appendingPathComponent("\(service)/descriptor.json", isDirectory: false)
   }
 
   private func readDescriptor(_ service: String) throws -> ControlCenterServiceDescriptor? {
+    guard service == "chat" || service == "gateway" else { return nil }
     let url = descriptorURL(service)
     guard fileManager.fileExists(atPath: url.path) else { return nil }
     let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-    guard values.isRegularFile == true, values.isSymbolicLink != true else { throw NSError(domain: "ChatGPTTelaControlCenter", code: 1) }
+    guard values.isRegularFile == true, values.isSymbolicLink != true else { throw NSError(domain: "TelaControlCenter", code: 1) }
     let value = try JSONDecoder().decode(ControlCenterServiceDescriptor.self, from: Data(contentsOf: url))
     guard value.service == service,
           let endpoint = URL(string: value.endpoint),
           endpoint.scheme == "http",
           ["127.0.0.1", "localhost", "::1"].contains(endpoint.host ?? ""),
-          value.bearerToken.count >= 32 else { throw NSError(domain: "ChatGPTTelaControlCenter", code: 2) }
+          value.bearerToken.count >= 32 else { throw NSError(domain: "TelaControlCenter", code: 2) }
     return value
-  }
-
-  private func loadRetentionStatus(includeTracked: Bool = false) async {
-    do {
-      guard let descriptor = try readDescriptor("codex") else { retentionStatus = nil; return }
-      let path = includeTracked ? "v1/codex/delegations?include=tracked" : "v1/codex/delegations"
-      let data = try await request(descriptor, path: path)
-      retentionStatus = try JSONDecoder().decode(TelaRetentionStatus.self, from: data)
-    } catch { retentionStatus = nil }
-  }
-
-  @objc private func manageWebTask() {
-    guard !managingWebTask else { return }
-    managingWebTask = true
-    webTaskMessage = nil
-    renderCurrentPage()
-    Task {
-      defer { managingWebTask = false; renderCurrentPage() }
-      await loadRetentionStatus(includeTracked: true)
-      let tasks = retentionStatus?.tracked ?? []
-      if !tasks.isEmpty {
-        let alert = NSAlert()
-        alert.messageText = telaText("Tracked Web tasks")
-        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 480, height: 166))
-        let picker = NSPopUpButton(frame: NSRect(x: 0, y: 136, width: 480, height: 26))
-        picker.setAccessibilityLabel(telaText("Tracked Web tasks"))
-        for task in tasks {
-          let title = webTaskLabel(slot: task.slot, title: task.title, threadId: task.threadId)
-          picker.addItem(withTitle: String(title.prefix(90)))
-          picker.lastItem?.toolTip = title
-        }
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 480, height: 126))
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .bezelBorder
-        let details = NSTextView(frame: scroll.bounds)
-        details.isEditable = false
-        details.isSelectable = true
-        details.isVerticallyResizable = true
-        details.autoresizingMask = [.width]
-        details.textContainer?.widthTracksTextView = true
-        details.textContainerInset = NSSize(width: 8, height: 8)
-        scroll.documentView = details
-        accessory.addSubview(picker)
-        accessory.addSubview(scroll)
-        selectableWebTasks = tasks
-        selectedWebTaskDetails = details
-        picker.target = self
-        picker.action = #selector(updateSelectedWebTaskDetails(_:))
-        updateSelectedWebTaskDetails(picker)
-        alert.accessoryView = accessory
-        alert.addButton(withTitle: telaText("View answer"))
-        alert.addButton(withTitle: telaText("Copy task link"))
-        alert.addButton(withTitle: telaText("Use a task link…"))
-        alert.addButton(withTitle: telaText("Stop tracking…"))
-        alert.addButton(withTitle: telaText("Cancel")).keyEquivalent = "\u{1b}"
-        let stopTrackingResponse = NSApplication.ModalResponse(rawValue: NSApplication.ModalResponse.alertThirdButtonReturn.rawValue + 1)
-        let selection = alert.runModal()
-        selectedWebTaskDetails = nil
-        selectableWebTasks = []
-        switch selection {
-        case .alertFirstButtonReturn:
-          guard tasks.indices.contains(picker.indexOfSelectedItem) else { return }
-          let task = tasks[picker.indexOfSelectedItem]
-          await performWebTaskAction(slot: task.slot, threadId: task.threadId, readAnswer: true)
-          return
-        case .alertSecondButtonReturn:
-          guard tasks.indices.contains(picker.indexOfSelectedItem),
-                let threadId = telaDelegationThreadId(tasks[picker.indexOfSelectedItem].threadId) else { return }
-          NSPasteboard.general.clearContents()
-          NSPasteboard.general.setString("codex://threads/\(threadId)", forType: .string)
-          webTaskMessage = "Task link copied."
-          return
-        case .alertThirdButtonReturn: break
-        case stopTrackingResponse:
-          guard tasks.indices.contains(picker.indexOfSelectedItem) else { return }
-          let task = tasks[picker.indexOfSelectedItem]
-          await stopTrackingChat(slot: task.slot, threadId: task.threadId,
-            trackingId: task.trackingId, enrolledAt: task.enrolledAt)
-          return
-        default: return
-        }
-      }
-      await manageWebTaskByLink()
-    }
-  }
-
-  @objc private func updateSelectedWebTaskDetails(_ picker: NSPopUpButton) {
-    guard selectableWebTasks.indices.contains(picker.indexOfSelectedItem) else { return }
-    let task = selectableWebTasks[picker.indexOfSelectedItem]
-    let profile = profiles.first(where: { $0.slot == task.slot })?.targetDisplayName
-      ?? String(format: telaText("Profile %d"), task.slot)
-    selectedWebTaskDetails?.string = "\(profile)\n\n\(task.title ?? task.threadId)"
-  }
-
-  private func manageWebTaskByLink() async {
-    guard let onlyProfile = profiles.first else { return }
-    let alert = NSAlert()
-    alert.messageText = telaText("Manage a Web task")
-    alert.informativeText = telaText("Tracked tasks are archived after 7 days, or 12 hours after you confirm the answer.")
-    let multipleProfiles = profiles.count > 1
-    let accessory = NSView(frame: CGRect(x: 0, y: 0, width: 320, height: multipleProfiles ? 60 : 26))
-    let link = NSTextField(frame: CGRect(x: 0, y: 0, width: 320, height: 23))
-    link.placeholderString = telaText("Paste a ChatGPT task link")
-    link.setAccessibilityLabel(telaText("ChatGPT task link"))
-    accessory.addSubview(link)
-    let picker = NSPopUpButton(frame: CGRect(x: 0, y: 32, width: 320, height: 26))
-    if multipleProfiles {
-      picker.addItem(withTitle: telaText("Choose a profile"))
-      picker.setAccessibilityLabel(telaText("Choose a profile"))
-      for profile in profiles {
-        picker.addItem(withTitle: profile.targetDisplayName)
-        picker.lastItem?.tag = profile.slot
-      }
-      accessory.addSubview(picker)
-    }
-    alert.accessoryView = accessory
-    alert.addButton(withTitle: telaText("View answer"))
-    alert.addButton(withTitle: telaText("Track task"))
-    alert.addButton(withTitle: telaText("Cancel")).keyEquivalent = "\u{1b}"
-    alert.window.initialFirstResponder = link
-    let selection = alert.runModal()
-    guard selection == .alertFirstButtonReturn || selection == .alertSecondButtonReturn else { return }
-    let readAnswer = selection == .alertFirstButtonReturn
-    let slot = multipleProfiles ? (picker.selectedItem?.tag ?? 0) : onlyProfile.slot
-    guard slot > 0, let threadId = telaDelegationThreadId(link.stringValue) else {
-      webTaskMessage = "Choose the profile and paste a ChatGPT task link."
-      renderCurrentPage()
-      return
-    }
-    await performWebTaskAction(slot: slot, threadId: threadId, readAnswer: readAnswer)
-  }
-
-  private func performWebTaskAction(slot: Int, threadId: String, readAnswer: Bool) async {
-    do {
-      guard let descriptor = try readDescriptor("codex") else { throw NSError(domain: "ChatGPTTelaControlCenter", code: 2) }
-      if readAnswer {
-        try await showWebTaskAnswer(descriptor, slot: slot, threadId: threadId)
-      } else {
-        _ = try await request(descriptor, path: "v1/codex/delegations", method: "POST",
-          body: ["action": "enroll", "standalone": true, "threadId": threadId, "slot": slot])
-        webTaskMessage = "Web task tracked."
-        await loadRetentionStatus()
-      }
-    } catch {
-      webTaskMessage = readAnswer
-        ? "Couldn’t load the answer. Check that this task is tracked in the selected profile."
-        : "Couldn’t track this task. Check its profile and Web model."
-    }
-  }
-
-  private func showWebTaskAnswer(_ descriptor: ControlCenterServiceDescriptor,
-                                 slot: Int, threadId: String) async throws {
-    let path = "v1/codex/delegations"
-    let target: [String: Any] = ["registered": true, "threadId": threadId, "slot": slot]
-    let data = try await request(descriptor, path: path, method: "POST",
-      body: target.merging(["action": "read-result"]) { _, current in current })
-    var result = try JSONDecoder().decode(TelaWebTaskResult.self, from: data)
-    guard result.threadId == threadId else { throw NSError(domain: "ChatGPTTelaControlCenter", code: 4) }
-    let previous: Bool
-    switch result.outcome {
-    case .pending: webTaskMessage = "The answer isn’t ready yet."; return
-    case .failed, .interrupted:
-      let failure = NSAlert()
-      failure.messageText = telaText(result.outcome == .failed ? "The latest request failed." : "The latest request was stopped.")
-      failure.addButton(withTitle: telaText("Close")).keyEquivalent = "\u{1b}"
-      failure.addButton(withTitle: telaText("View previous answer")).keyEquivalent = ""
-      guard failure.runModal() == .alertSecondButtonReturn, let failedTurnId = result.turnId else { return }
-      do {
-        let earlier = try await request(descriptor, path: path, method: "POST",
-          body: target.merging(["action": "read-result", "previousBefore": failedTurnId]) { _, current in current })
-        result = try JSONDecoder().decode(TelaWebTaskResult.self, from: earlier)
-      } catch {
-        webTaskMessage = "Couldn’t load the previous answer. Reopen the task to check its latest status."
-        return
-      }
-      guard result.threadId == threadId, result.turnId != failedTurnId else {
-        throw NSError(domain: "ChatGPTTelaControlCenter", code: 4)
-      }
-      if result.outcome == .noPreviousAnswer {
-        webTaskMessage = "There’s no previous answer saved for this task."
-        return
-      }
-      previous = true
-    case .answer: previous = false
-    case .noPreviousAnswer: throw NSError(domain: "ChatGPTTelaControlCenter", code: 4)
-    }
-    guard let answer = result.answer(in: threadId) else { throw NSError(domain: "ChatGPTTelaControlCenter", code: 4) }
-    let alert = NSAlert()
-    alert.messageText = telaText(previous ? "Previous Web task answer" : "Web task answer")
-    let scroll = NSScrollView(frame: CGRect(x: 0, y: 0, width: 480, height: 260))
-    scroll.hasVerticalScroller = true
-    scroll.borderType = .bezelBorder
-    let text = NSTextView(frame: scroll.bounds)
-    text.isEditable = false
-    text.isSelectable = true
-    text.isVerticallyResizable = true
-    text.autoresizingMask = [.width]
-    text.string = answer.text
-    scroll.documentView = text
-    alert.accessoryView = scroll
-    alert.addButton(withTitle: telaText("Close")).keyEquivalent = "\u{1b}"
-    if !previous {
-      alert.addButton(withTitle: telaText("Confirm receipt")).keyEquivalent = ""
-    }
-    guard alert.runModal() == .alertSecondButtonReturn, !previous else { return }
-    do {
-      _ = try await request(descriptor, path: path, method: "POST",
-        body: target.merging(["action": "acknowledge", "outcome": "answer", "turnId": answer.turn, "itemId": answer.item]) { _, current in current })
-      webTaskMessage = "Answer receipt confirmed."
-      await loadRetentionStatus()
-    } catch {
-      webTaskMessage = "Couldn’t confirm receipt. View the latest answer and try again."
-    }
-  }
-
-  @objc private func reviewRetention() {
-    guard let pending = retentionStatus?.overdue, !pending.isEmpty else { return }
-    let alert = NSAlert(); alert.messageText = telaText("Review chat cleanup")
-    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 540, height: 250))
-    scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder
-    let text = NSTextView(frame: scroll.bounds); text.isEditable = false; text.isSelectable = true
-    text.isVerticallyResizable = true; text.autoresizingMask = [.width]
-    text.string = pending.enumerated().map { index, item in
-      "\(index + 1). \(retentionItemLabel(item))\n\(item.explanation)\n\(item.threadId)"
-    }.joined(separator: "\n\n")
-    scroll.documentView = text; alert.accessoryView = scroll
-    alert.addButton(withTitle: telaText("Close"))
-    alert.addButton(withTitle: telaText("Check again"))
-    alert.addButton(withTitle: telaText("Stop tracking…"))
-    switch alert.runModal() {
-    case .alertSecondButtonReturn: reconcileDelegationsAfterLifecycleEvent()
-    case .alertThirdButtonReturn: stopTrackingOverdueChat(pending)
-    default: break
-    }
-  }
-
-  private func retentionItemLabel(_ item: TelaRetentionStatus.Item) -> String {
-    webTaskLabel(slot: item.slot, title: item.title, threadId: item.threadId)
-  }
-
-  private func webTaskLabel(slot: Int, title: String?, threadId: String) -> String {
-    let profile = profiles.first(where: { $0.slot == slot })?.targetDisplayName
-      ?? String(format: telaText("Profile %d"), slot)
-    return "\(profile) · \(title ?? threadId)"
-  }
-
-  private func stopTrackingOverdueChat(_ pending: [TelaRetentionStatus.Item]) {
-    let alert = NSAlert()
-    alert.messageText = telaText("Stop tracking a chat")
-    alert.informativeText = telaText("Only Tela tracking is removed. This does not change the chat in ChatGPT.")
-    let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 460, height: 26))
-    for (index, item) in pending.enumerated() {
-      picker.addItem(withTitle: "\(index + 1). \(retentionItemLabel(item))")
-    }
-    alert.accessoryView = picker
-    alert.addButton(withTitle: telaText("Cancel")).keyEquivalent = "\u{1b}"
-    alert.addButton(withTitle: telaText("Stop tracking")).keyEquivalent = ""
-    guard alert.runModal() == .alertSecondButtonReturn, pending.indices.contains(picker.indexOfSelectedItem) else { return }
-    let item = pending[picker.indexOfSelectedItem]
-    Task {
-      await stopTrackingChat(slot: item.slot, threadId: item.threadId,
-        trackingId: item.trackingId, enrolledAt: item.enrolledAt, confirmed: true)
-    }
-  }
-
-  private func stopTrackingChat(slot: Int, threadId: String, trackingId: String,
-                                enrolledAt: Double, confirmed: Bool = false) async {
-    if !confirmed {
-      let alert = NSAlert()
-      alert.messageText = telaText("Stop tracking a chat")
-      alert.informativeText = telaText("Only Tela tracking is removed. This does not change the chat in ChatGPT.")
-      alert.addButton(withTitle: telaText("Cancel")).keyEquivalent = "\u{1b}"
-      alert.addButton(withTitle: telaText("Stop tracking"))
-      guard alert.runModal() == .alertSecondButtonReturn else { return }
-    }
-    do {
-      guard let descriptor = try readDescriptor("codex") else {
-        throw NSError(domain: "ChatGPTTelaControlCenter", code: 2)
-      }
-      _ = try await request(descriptor, path: "v1/codex/delegations", method: "POST",
-        body: ["action": "stop-tracking", "slot": slot, "threadId": threadId,
-          "trackingId": trackingId, "enrolledAt": enrolledAt])
-      webTaskMessage = "Chat tracking stopped."
-    } catch {
-      webTaskMessage = "Couldn’t stop tracking this chat."
-    }
-    await loadRetentionStatus()
-    renderCurrentPage()
-  }
-
-  private var retentionWakeup: Task<Void, Never>?
-  private var retentionWakeupPending = false
-
-  func reconcileDelegationsAfterLifecycleEvent() {
-    // App-owned Web profiles deliberately omit Desktop PIDs. The registry, not
-    // an app/PID guess, scopes eligibility to enrolled chats in this installation.
-    retentionWakeupPending = true
-    guard retentionWakeup == nil else { return }
-    retentionWakeup = Task {
-      defer { retentionWakeup = nil }
-      while retentionWakeupPending {
-        retentionWakeupPending = false
-        do {
-          guard let descriptor = try readDescriptor("codex") else { break }
-          _ = try await request(descriptor, path: "v1/codex/delegations", method: "POST",
-                                body: ["action": "reconcile"])
-          if selectedPage == .work { await loadRetentionStatus(); renderCurrentPage() }
-        } catch {
-          recordMenuDiagnostic("delegation_retention_wakeup_failed", fields: [:], home: home)
-        }
-      }
-    }
   }
 
   private func request(_ descriptor: ControlCenterServiceDescriptor, path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> Data {
     guard let base = URL(string: descriptor.endpoint), let url = URL(string: path, relativeTo: base) else {
-      throw NSError(domain: "ChatGPTTelaControlCenter", code: 3)
+      throw NSError(domain: "TelaControlCenter", code: 3)
     }
     var request = URLRequest(url: url)
     request.httpMethod = method
     if let body { request.httpBody = try JSONSerialization.data(withJSONObject: body); request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
     request.setValue("Bearer \(descriptor.bearerToken)", forHTTPHeaderField: "Authorization")
-    // Metadata waits for a surface lifecycle event; Task cancellation owns its lifetime.
-    request.timeoutInterval = path.contains("/bridge-surfaces?since=") ? TimeInterval(Int32.max)
-      : TelaRequestBudget.seconds(path: path, method: method)
+    request.timeoutInterval = TelaRequestBudget.seconds(path: path, method: method)
     let (data, response) = try await URLSession.shared.data(for: request)
     guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-      throw NSError(domain: "ChatGPTTelaControlCenter", code: 4)
+      throw NSError(domain: "TelaControlCenter", code: 4)
     }
     return data
   }
 
+  private func isRefreshPageSelected(_ page: ControlCenterPage) -> Bool {
+    guard selectedPage == page else {
+      refreshPageReadsSkipped = true
+      return false
+    }
+    return true
+  }
+
+  private func loadRefreshIngressStatus(for page: ControlCenterPage) async -> ControlCenterIngressStatus? {
+    guard page == .home, isRefreshPageSelected(page) else { return ingressStatus }
+    if remoteSnapshot?.desiredAdmission == "blocked" { return nil }
+    return await loadIngressStatus()
+  }
+
   private func refreshCurrentPage() async {
+    updater?.refreshRecoveryState()
     if let page = refreshingPage {
-      await withCheckedContinuation { refreshWaiters.append($0) }
-      if selectedPage != page { await refreshCurrentPage() }
+      let pageReadsComplete = await withCheckedContinuation { refreshWaiters.append($0) }
+      if selectedPage != page || !pageReadsComplete { await refreshCurrentPage() }
       return
     }
-    refreshingPage = selectedPage
+    let page = selectedPage
+    refreshingPage = page
+    refreshPageReadsSkipped = false
     renderCurrentPage()
     defer {
+      updater?.refreshRecoveryState()
       refreshingPage = nil
       renderCurrentPage()
       let waiters = refreshWaiters
       refreshWaiters.removeAll()
-      for waiter in waiters { waiter.resume() }
+      for waiter in waiters { waiter.resume(returning: !refreshPageReadsSkipped) }
     }
     await loadBootstrapStatus()
-    if selectedPage == .settings || bootstrapState == "missing" { await loadLocalPluginStatus() }
-    let previousChatFolders = chatFolders
-    let previousChatFoldersApplied = chatFoldersApplied
-    let previousChatFoldersAvailable = chatFoldersAvailable
-    if selectedPage == .settings {
-      await loadChatFolders()
+#if !TELA_CHAT_GUI
+    if page == .home && isRefreshPageSelected(page) { refreshGeminiProfiles() }
+#endif
+    if isRefreshPageSelected(page) { await loadRemoteStatus() }
+    if page != .work && isRefreshPageSelected(page) { await loadLocalPluginStatus() }
+    if page != .work && isRefreshPageSelected(page) { await loadChatFolders() }
+    if page == .settings && isRefreshPageSelected(page) {
       await loadDiagnosticCaptureStatus()
     }
-    let previousProfileError = workInventory.error
-    let previousServices = serviceStates
-    let previousIngress = ingressStatus
-    let previousProfiles = profiles
-    let previousApproval = approvalAutomation
-    let previousDelay = approvalDelay
-    let previousPreferenceError = preferenceError
     async let gateway = serviceState("gateway")
     async let chat = serviceState("chat")
-    async let codex = serviceState("codex")
-    async let ingress = loadIngressStatus()
-    serviceStates = ["gateway": await gateway, "chat": await chat, "codex": await codex]
+    async let ingress = loadRefreshIngressStatus(for: page)
+    serviceStates = ["gateway": await gateway, "chat": await chat]
     ingressStatus = await ingress
-    await loadProfiles()
-    updateSurfaceWatches()
-    // Refresh Native-only renames on the existing user-initiated/status lifecycle.
-    // Surface revision tracks Web leases and cannot signal a Native thread rename.
-    if selectedPage == .work {
-      await loadRetentionStatus()
-      for profile in profiles where profile.controlState == "running" {
-        await refreshBridgeTitles(slot: profile.slot)
-      }
-    }
-    refreshProfileAccounts()
-    if let preferences = try? TelaPreferencesStore.read(at: preferencesURL) {
-      approvalAutomation = preferences.approvalAutomation
-      approvalDelay = preferences.approvalDelay ?? "instant"
+    if page == .work && !chatOnlyEdition && isRefreshPageSelected(page) { await loadWebCapacity() }
+    if (try? TelaPreferencesStore.read(at: preferencesURL)) != nil {
       telaReloadUILanguage(at: preferencesURL)
       preferenceError = false
     } else {
       preferenceError = true
-    }
-    if previousChatFolders != chatFolders || previousChatFoldersApplied != chatFoldersApplied || previousChatFoldersAvailable != chatFoldersAvailable || previousServices != serviceStates || previousIngress != ingressStatus
-      || previousProfiles != profiles || previousProfileError != workInventory.error || previousApproval != approvalAutomation
-      || previousDelay != approvalDelay || previousPreferenceError != preferenceError {
-      renderCurrentPage()
     }
   }
 
@@ -2379,63 +2007,16 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
     } catch { return "Unavailable" }
   }
 
-  private func loadProfiles() async {
-    let ticket = workState.beginRead()
-    do {
-      guard let descriptor = try readDescriptor("codex") else {
-        throw NSError(domain: "TelaWork", code: 1)
-      }
-      let envelope = try JSONDecoder().decode(ControlCenterProfilesEnvelope.self, from: await request(descriptor, path: "v1/codex/profiles"))
-      workState.finishRead(ticket, profiles: envelope.profiles)
-    } catch { workState.finishRead(ticket, profiles: nil, error: error) }
-  }
-
-  private func clearAccountDisplay() {
-    accountRevision += 1
-    profileAccounts.removeAll()
-    accountRefreshPending = false
-    accountTask?.cancel()
-  }
-
-  // Coalesced work-page requests only; no timer, disk cache, or stopped-profile launch.
-  private func refreshProfileAccounts() {
-    guard selectedPage == .work, window?.isVisible == true else { return }
-    if accountTask != nil { accountRefreshPending = true; return }
-    accountRefreshPending = false
-    let revision = accountRevision
-    let current = profiles.filter { $0.connected && $0.connectionInProgress != true }
-    accountTask = Task {
-      defer {
-        accountTask = nil
-        if accountRefreshPending { refreshProfileAccounts() }
-      }
-      let descriptor = try? readDescriptor("codex")
-      var result: [Int: TelaAccountDisplay] = [:]
-      for profile in current {
-        guard !Task.isCancelled else { return }
-        do {
-          guard let descriptor else { throw NSError(domain: "TelaAccountDisplay", code: 1) }
-          let data = try await request(descriptor, path: "v1/codex/profiles/\(profile.slot)/account-display")
-          let value = try JSONDecoder().decode(TelaAccountDisplay.self, from: data)
-          guard value.valid(for: profile.slot) else { continue }
-          result[profile.slot] = value
-        } catch {
-          result[profile.slot] = TelaAccountDisplay(contractVersion: 1, slot: profile.slot,
-            native: .init(state: "unavailable", email: nil), web: .init(state: "unavailable", email: nil), comparison: "unavailable")
-        }
-      }
-      guard !Task.isCancelled, revision == accountRevision, selectedPage == .work, window?.isVisible == true else { return }
-      profileAccounts = result
-      renderCurrentPage()
-    }
-  }
-
   private func loadIngressStatus() async -> ControlCenterIngressStatus? {
-    // Only Home presents public ingress; other pages must not wait on its network probe.
+    // Only Home presents the public check; other pages don't wait on it.
     guard selectedPage == .home else { return ingressStatus }
+    return await readExternalConnectorStatus(publicTransport: window?.isVisible == true)
+  }
+
+  func readExternalConnectorStatus(publicTransport: Bool) async -> ControlCenterIngressStatus? {
     do {
       guard let descriptor = try readDescriptor("gateway") else { return nil }
-      let value = try JSONDecoder().decode(ControlCenterIngressStatus.self, from: await request(descriptor, path: window?.isVisible == true ? "v1/ingress?public=1" : "v1/ingress"))
+      let value = try JSONDecoder().decode(ControlCenterIngressStatus.self, from: await request(descriptor, path: publicTransport ? "v1/ingress?public=1" : "v1/ingress"))
       guard value.contractVersion == 1,
             ["ready", "unavailable", "unconfigured"].contains(value.availability),
             !value.cause.isEmpty,
@@ -2444,130 +2025,4 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate {
     } catch { return nil }
   }
 
-  private func updateSurfaceWatches() {
-    let visible = selectedPage == .work && window?.isVisible == true
-      && window?.occlusionState.contains(.visible) == true
-    let descriptor = try? readDescriptor("codex")
-    let endpoint = descriptor.map { $0.endpoint + $0.bearerToken }
-    if endpoint != surfaceEndpoint {
-      for task in surfaceWatches.values { task.cancel() }
-      surfaceWatches.removeAll(); surfaceWatchIDs.removeAll()
-      surfaceEndpoint = endpoint
-    }
-    let slots = visible ? Set(profiles.filter { $0.controlState == "running" }.map { $0.slot }) : []
-    let owners = Dictionary(uniqueKeysWithValues: profiles.map {
-      ($0.slot, "\($0.targetId ?? ""):\($0.childProcessId ?? $0.desktopProcessId ?? 0)")
-    })
-    for slot in Array(surfaceWatches.keys) where !slots.contains(slot) || surfaceOwners[slot] != owners[slot] {
-      surfaceWatches.removeValue(forKey: slot)?.cancel()
-      surfaceWatchIDs.removeValue(forKey: slot)
-    }
-    for slot in Array(bridgeSurfaces.keys) where surfaceOwners[slot] != owners[slot]
-      || !profiles.contains(where: { $0.slot == slot && $0.controlState == "running" }) {
-      bridgeSurfaces.removeValue(forKey: slot)
-      if selectedPreviewSlot == slot { clearBridgeSelection() }
-    }
-    surfaceOwners = owners
-    guard let descriptor else { return }
-    for slot in slots where surfaceWatches[slot] == nil {
-      let watchID = UUID()
-      surfaceWatchIDs[slot] = watchID
-      surfaceMessages[slot] = bridgeSurfaces[slot] == nil ? "Loading…" : nil
-      surfaceWatches[slot] = Task { [weak self] in
-        guard let self else { return }
-        defer {
-          if self.surfaceWatchIDs[slot] == watchID {
-            self.surfaceWatches.removeValue(forKey: slot)
-            self.surfaceWatchIDs.removeValue(forKey: slot)
-          }
-        }
-        var revision: Int?
-        do {
-          while !Task.isCancelled {
-            let suffix = revision.map { "?since=\($0)" } ?? ""
-            let data = try await self.request(descriptor, path: "v1/codex/profiles/\(slot)/bridge-surfaces" + suffix)
-            try Task.checkCancellation()
-            let value = try JSONDecoder().decode(ControlCenterBridgeInventory.self, from: data)
-            guard value.contractVersion == 1, value.slot == slot,
-                  self.surfaceWatchIDs[slot] == watchID else { return }
-            revision = value.revision
-            let wasUnavailable = self.surfaceMessages.removeValue(forKey: slot) != nil
-            let surfaces = preservingBridgeTitles(value.surfaces, from: self.bridgeSurfaces[slot] ?? [])
-            if self.bridgeSurfaces[slot] != surfaces {
-              self.bridgeSurfaces[slot] = surfaces
-              if self.selectedPreviewSlot == slot,
-                 !surfaces.contains(where: { $0.id == self.selectedBridgeSurface }) {
-                self.clearBridgeSelection()
-              }
-              self.renderCurrentPage()
-            } else if wasUnavailable { self.renderCurrentPage() }
-          }
-        } catch {
-          if !Task.isCancelled, self.surfaceWatchIDs[slot] == watchID {
-            self.surfaceMessages[slot] = "Sessions unavailable"
-            self.renderCurrentPage()
-          }
-          // Preserve the list on transport failure. Explicit refresh or a new visibility
-          // lifecycle restarts observation; never spin or infer that sessions ended.
-        }
-      }
-    }
-  }
-
-  private func clearBridgeSelection() {
-    previewRevision += 1
-    selectedBridgeSurface = nil
-    selectedPreviewSlot = nil
-    bridgeImage = nil
-    bridgeMessage = "Choose a Web session"
-  }
-
-  private func loadBridgePreview() async {
-    previewLoads += 1
-    renderCurrentPage()
-    defer { previewLoads -= 1; renderCurrentPage() }
-    previewRevision += 1
-    let revision = previewRevision
-    bridgeImage = nil
-    guard let slot = selectedPreviewSlot, let selection = selectedBridgeSurface,
-          profiles.contains(where: { $0.controlState == "running" && $0.slot == slot }) else {
-      bridgeMessage = "Choose a Web session"
-      return
-    }
-    do {
-      guard let descriptor = try readDescriptor("codex") else { throw NSError(domain: "ChatGPTTelaControlCenter", code: 5) }
-      let suffix = "?surfaceId=" + selection
-      let data = try await request(descriptor, path: "v1/codex/profiles/\(slot)/bridge-preview" + suffix)
-      guard revision == previewRevision, selectedPreviewSlot == slot, selectedBridgeSurface == selection else { return }
-      let preview = try JSONDecoder().decode(ControlCenterBridgePreview.self, from: data)
-      guard preview.contractVersion == 1, preview.slot == slot else { throw NSError(domain: "ChatGPTTelaControlCenter", code: 6) }
-      if preview.previewAvailable,
-         preview.imageMimeType == "image/jpeg",
-         let encoded = preview.imageBase64,
-         let imageData = Data(base64Encoded: encoded),
-         let image = NSImage(data: imageData) {
-        bridgeImage = image
-        bridgeMessage = "Snapshot"
-      } else if preview.activeSurfaceCount == 0 {
-        bridgeMessage = "This Web session has ended."
-      } else {
-        bridgeMessage = "No snapshot available for this session."
-      }
-      if let notice = preview.retention?.notice(selectedSurfaceId: selection) { bridgeMessage += "\n" + notice }
-      if preview.selectedSurfaceId != nil, let wait = preview.approvalWait {
-        bridgeMessage += "\n\(wait.statusText)"
-      }
-      if preview.selectedSurfaceId != nil && preview.approvalState == "pending" {
-        bridgeMessage += "\nApproval is waiting in this browser session. Choose Interact to review the card."
-      } else if preview.selectedSurfaceId != nil && preview.approvalState == "unavailable" {
-        bridgeMessage += preview.approvalObservationReason == "automation_unavailable"
-          ? "\nApproval cannot be checked because this session has no page-observation capability."
-          : "\nApproval observation failed; do not assume the card was cleared."
-      }
-    } catch {
-      guard revision == previewRevision, selectedPreviewSlot == slot, selectedBridgeSurface == selection else { return }
-      bridgeMessage = "The Web session is no longer available. Refresh the session list."
-    }
-    renderCurrentPage()
-  }
 }

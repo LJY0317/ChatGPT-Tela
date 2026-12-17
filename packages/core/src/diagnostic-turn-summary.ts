@@ -4,7 +4,7 @@ import { DIAGNOSTIC_LIMITS, structuralDiagnosticEvent, writeDiagnosticIncident, 
 
 const fp = (x: unknown): x is string => typeof x === 'string' && /^[a-f0-9]{24}$/.test(x);
 const number = (x: unknown): x is number => Number.isSafeInteger(x) && Number(x) >= 0;
-const relevant = (stage: string) => /^(native_|web_turn_|web_context_|web_retained_context_|web_send_|web_tool_bridge_|web_public_progress_|web_model_picker_|public_progress_|mcp_rpc_|mcp_native_inventory_|mcp_chat_inventory_|web_preparation_failed|web_execution_exception|web_answer_received|provider_input_response_.*|native_outcome_committed|native_response_body_closed|renderer_surface_bound|context_attachment_|browser_message_prepared|context_checkpoint_|checkpoint_(transfer_|response_|json_|operation_)|http_transport_|inspection_(?:window_action|owner_disposed|ownership_revoked)|tool_started|tool_settled|tool_failed|tool_error|web_media_upload_started|mcp_native_result_projected|approval_turn_resolution)/.test(stage);
+const relevant = (stage: string) => /^(native_|web_host_interruption_|web_stop_|web_owned_stop|web_manual_stop_|web_turn_|web_context_|web_retained_context_|web_send_|web_tool_bridge_|web_public_progress_|web_model_picker_|public_progress_|mcp_rpc_|mcp_native_inventory_|mcp_chat_inventory_|web_preparation_failed|web_execution_exception|web_answer_received|provider_input_response_.*|native_outcome_committed|native_response_body_closed|renderer_surface_bound|context_attachment_|browser_message_prepared|context_checkpoint_|checkpoint_(transfer_|response_|json_|operation_)|http_transport_|inspection_(?:window_action|owner_disposed|ownership_revoked)|tool_started|tool_settled|tool_failed|tool_error|web_media_upload_started|mcp_native_result_projected|approval_turn_resolution)/.test(stage);
 
 /** A Native interrupted status proves the turn ended, but never who pressed Stop.
  * Transport closure proves even less. Later cleanup cannot replace the first
@@ -62,7 +62,16 @@ export function summarizeTurnDiagnostics(events: readonly StructuralDiagnosticEv
   const ordered = events.slice(-512).flatMap(e => { const s=structuralDiagnosticEvent(e);return s?[s]:[]; }).sort((a,b)=>a.ts.localeCompare(b.ts));
   let begin=-1;
   for(let i=ordered.length-1;i>=0;i--)if(ordered[i]!.stage==='native_cycle_observation_started'||ordered[i]!.stage==='native_steering_cycle_started'){begin=i;break;}
-  const rows = begin>=0?ordered.slice(begin):ordered;
+  const cycle = begin>=0?ordered.slice(begin):ordered;
+  const cycleRequest = begin>=0 ? ordered[begin]!.request_fingerprint : undefined;
+  const suppliedCycle = ordered[begin]?.route_kind === 'supplied'
+    || cycle.some(e=>e.stage.startsWith('provider_input_response_') && e.request_fingerprint===cycleRequest);
+  // Supplied steering can reuse a turn and operation id but has a new request.
+  // A late predecessor final is never a final of that new request.
+  const rows = suppliedCycle && fp(cycleRequest)
+    ? cycle.filter(e=>e.request_fingerprint===cycleRequest || !fp(e.request_fingerprint)
+      && !/^(provider_input_response_|native_predecessor_terminal_observed|native_outcome_committed|native_response_body_closed|web_answer_received|web_turn_final_observed|web_turn_completed)/.test(e.stage))
+    : cycle;
   const at = (stage: string) => rows.filter(e=>e.stage===stage);
   const sum = (stage: string, field: string) => {
     const selected=at(stage), values=selected.map(e=>e[field]).filter(number);
@@ -88,7 +97,23 @@ export function summarizeTurnDiagnostics(events: readonly StructuralDiagnosticEv
   const fitRefusal=at('native_context_fit_rejected')[0];
   const last=rows.at(-1), retired=at('native_turn_retired').at(-1);
   const nativeInterrupted=at('native_watch_terminated').some(e=>e.reason_class==='native_interrupted');
-  const state=final?'completed':failure?'failed':nativeInterrupted?'interrupted':retired?'retired_without_final':events.length>512?'unknown':'in_progress';
+  const suppliedCommitted=at('provider_input_response_committed').some(e=>e.outcome==='final');
+  const webCompleted=at('provider_input_response_completed').length>0 || at('web_answer_received').length>0;
+  const observedBrowserFinal=at('web_turn_final_observed').length>0||at('web_turn_completed').length>0;
+  const hostTerminal=at('native_predecessor_terminal_observed').at(-1)?.status;
+  const hostFailed=hostTerminal==='failed'||at('native_watch_terminated').some(e=>e.reason_class==='native_failed');
+  const hostInterrupted=hostTerminal==='interrupted'||nativeInterrupted||at('web_host_interruption_confirmed').length>0;
+  const hostCompleted=hostTerminal==='completed'||at('native_watch_terminated').some(e=>e.reason_class==='native_completed');
+  const hostFinalItem=at('native_public_item_observed').some(e=>e.kind==='agent_message'&&e.phase==='final_answer');
+  const bodyDrained=at('native_response_body_closed').some(e=>e.outcome==='final'&&e.reason_class==='drained');
+  const bodyClosedUndrained=at('native_response_body_closed').some(e=>e.outcome==='final'&&e.reason_class!=='drained');
+  const state=final?'completed'
+    : (webCompleted||observedBrowserFinal) && (hostFailed||hostInterrupted) ? 'web_final_native_ended'
+    : suppliedCommitted ? 'supplied_final_committed'
+    : (webCompleted||observedBrowserFinal) ? 'web_final_delivery_unobserved'
+    : failure?'failed'
+    : (hostFailed||hostInterrupted) && acceptance ? 'native_ended_web_terminal_unobserved'
+    : hostFailed?'failed':hostInterrupted?'interrupted':retired?'retired_without_final':events.length>512?'unknown':'in_progress';
   const bytes=sum('web_send_activation_started','composer_wire_bytes');
   const protocol=sum('web_send_activation_started','protocol_wire_bytes');
   const body=sum('web_send_activation_started','context_wire_bytes');
@@ -102,10 +127,11 @@ export function summarizeTurnDiagnostics(events: readonly StructuralDiagnosticEv
   const taskSends = at('web_send_activation_started').filter(e=>fp(e.operation_fingerprint)&&taskOperations.has(e.operation_fingerprint));
   const taskComposer = {observed:taskSends.length,total:taskSends.reduce((n,e)=>n+(number(e.composer_wire_bytes)?e.composer_wire_bytes:0),0),
     complete:taskSends.length>0&&taskSends.every(e=>number(e.composer_wire_bytes))};
-  const terminal = rows.filter(e=>e.stage==='native_outcome_committed'&&e.outcome==='final').at(-1)??retired;
+  const terminal = rows.filter(e=>(e.stage==='native_outcome_committed'||e.stage==='provider_input_response_committed')&&e.outcome==='final').at(-1)
+    ??at('provider_input_response_completed').at(-1)??retired;
    const browserFinalObserved=at('web_turn_final_observed').length>0||at('web_turn_completed').length>0;
-   const nativeFinalItemObserved=at('native_public_item_observed').some(e=>e.kind==='agent_message'&&e.phase==='final_answer');
-   const nativeResponseDrained=at('native_response_body_closed').some(e=>e.outcome==='final'&&e.reason_class==='drained');
+   const nativeFinalItemObserved=hostFinalItem;
+   const nativeResponseDrained=bodyDrained;
   const end=terminal??last;
   const duration=rows.length&&end?Math.max(0,Date.parse(end.ts)-Date.parse(rows[0]!.ts)):undefined;
   const elapsed=(from:string,to:string)=>{const a=at(from)[0],b=at(to)[0];return a&&b&&b.ts>=a.ts?Date.parse(b.ts)-Date.parse(a.ts):undefined;};
@@ -150,6 +176,12 @@ export function summarizeTurnDiagnostics(events: readonly StructuralDiagnosticEv
       replayDenials:at('native_replay_rejected').length,
       certainty:typeof firstFailureReason==='string'&&!['unknown','unclassified'].includes(firstFailureReason)?'classified_boundary':'insufficient_evidence'},
     contractVersion:1, state, localFinalCommitted:final,nativeFinalCommitted:final,browserFinalReceived:at('web_answer_received').length>0,browserFinalObserved,nativeFinalItemObserved,nativeResponseDrained,durationMs:duration,completedAt:terminal?.ts,observationThrough:last?.ts,warnings,
+    completion:{
+      web: webCompleted?'final_received':observedBrowserFinal?'final_observed':failure?'execution_failed':acceptance?'accepted_terminal_unobserved':'not_observed',
+      native:hostFailed?'failed':hostInterrupted?'interrupted':hostCompleted?'completed':hostFinalItem?'final_item_observed':final?'local_final_committed':'not_observed',
+      delivery:bodyDrained?'body_drained':bodyClosedUndrained?'body_closed_undrained':suppliedCommitted?'supplied_final_committed':final?'local_final_committed':'not_observed',
+      suppliedFinalCommitted:suppliedCommitted, hostDisplay:'not_observed',
+    },
     timing:{preparationToPlanMs:elapsed('native_response_observer_started','web_turn_plan'),
       sendToAcceptanceMs:elapsed('web_send_activation_started','web_turn_identity_accepted'),
       acceptedToFirstToolMs:elapsed('web_turn_identity_accepted','native_tool_queued'),
@@ -188,7 +220,7 @@ export function summarizeTurnDiagnostics(events: readonly StructuralDiagnosticEv
 }
 
 /** Per planner cycle, event-driven and process-local. No history reads, timers or model calls. */
-export function startTurnDiagnosticSummary(scope: string, turn: string, request?: string) {
+export function startTurnDiagnosticSummary(scope: string, turn: string, request?: string, route?: 'supplied') {
   if(!fp(scope)||!fp(turn)||!configuredDiagnosticRoot())return;
   const startedAt=performance.now();
   // A cycle can be closed while admitting a later HTTP request. Its receipt must
@@ -202,10 +234,15 @@ export function startTurnDiagnosticSummary(scope: string, turn: string, request?
   const stop=observeDiagnosticEvents(row=>{
     if(closed&&row.stage==='native_cycle_summary'&&row.scope_fingerprint===scope&&row.turn_fingerprint===turn){receipt=row;return;}
     if(closed||row.stage==='native_cycle_summary'||!relevant(row.stage))return;
+    if(route==='supplied'&&fp(request)&&fp(row.request_fingerprint)&&row.request_fingerprint!==request)return;
     const direct=fp(row.scope_fingerprint)&&fp(row.turn_fingerprint);
     if(direct?(row.scope_fingerprint!==scope||row.turn_fingerprint!==turn):!fp(row.request_fingerprint)||!requests.has(row.request_fingerprint))return;
     if(fp(row.request_fingerprint)&&requests.size<64)requests.add(row.request_fingerprint);
-    if (/^(web_turn_plan|web_turn_identity_(?:accepted|rejected)|web_turn_ownership_observed|web_turn_observation_(?:suspended|resumed)|web_retained_context_.*|web_context_settled|web_send_activation_started|web_execution_exception|web_answer_received|provider_input_response_.*|native_outcome_committed|native_response_body_closed|renderer_surface_bound|context_attachment_.*|native_cycle_proof_rejected|native_cycle_input_evidence|native_replay_rejected|native_steering_cycle_started|native_seed_authority_observed|checkpoint_transfer_planned|checkpoint_operation_observed|checkpoint_response_rejected|native_checkpoint_efficiency_settled|native_checkpoint_model_started|native_checkpoint_model_failed|context_checkpoint_provider_invoked|native_visible_prefix_stage_settled|native_working_checkpoint_(selected|advanced)|web_model_picker_(?:started|failed|owner_observed|timeout|action_failed|completed|observed|step|action)|inspection_(?:window_action|owner_disposed|ownership_revoked)|native_execution_failed|native_tool_request_rejected|web_preparation_failed)$/.test(row.stage)) {
+    if (/^(web_host_interruption_(?:confirmed|not_confirmed)|web_stop_click_dispatched|web_owned_stop|web_manual_stop_observed|web_turn_plan|web_turn_identity_(?:accepted|rejected)|web_turn_final_observed|web_turn_ownership_observed|web_turn_observation_(?:suspended|resumed)|web_retained_context_.*|web_context_settled|web_send_activation_started|web_execution_exception|web_answer_received|provider_input_response_.*|native_outcome_committed|native_predecessor_terminal_observed|native_watch_terminated|native_response_body_closed|renderer_surface_bound|context_attachment_.*|native_cycle_proof_rejected|native_cycle_input_evidence|native_replay_rejected|native_steering_cycle_started|native_seed_authority_observed|checkpoint_transfer_planned|checkpoint_operation_observed|checkpoint_response_rejected|native_checkpoint_efficiency_settled|native_checkpoint_model_started|native_checkpoint_model_failed|context_checkpoint_provider_invoked|native_visible_prefix_stage_settled|native_working_checkpoint_(selected|advanced)|web_model_picker_(?:started|failed|owner_observed|timeout|action_failed|completed|observed|step|action)|inspection_(?:window_action|owner_disposed|ownership_revoked)|native_execution_failed|native_tool_request_rejected|web_preparation_failed)$/.test(row.stage)
+      || row.stage==='public_progress_stream_closed'
+      || row.stage==='http_transport_closed' || row.stage==='http_transport_error'
+      || row.stage==='native_public_item_observed'&&row.kind==='agent_message'&&row.phase==='final_answer'
+      || route==='supplied'&&row.stage==='native_cycle_observation_started') {
       const key=JSON.stringify([row.stage,row.request_fingerprint,row.operation_fingerprint,row.phase,row.surface_fingerprint,row.lease_fingerprint,
         row.action,row.document_generation,row.input_revision,row.observation_revision,row.observation_pending,row.reason_class,
          row.boundary,row.observation_state,row.observation_evidence_class,row.observation_evidence_count,row.receipt_present,row.parent_matches,
@@ -217,13 +254,15 @@ export function startTurnDiagnosticSummary(scope: string, turn: string, request?
   });
   if(!stop)return;
   withDiagnosticContext(cycleOrigin,()=>
-    emitDiagnosticEvent('chatgpt_tela_work','native_cycle_observation_started'),false);
+    emitDiagnosticEvent('chatgpt_tela_work','native_cycle_observation_started',route?{route_kind:route}:{}),false);
   return {finish(){
     if(closed)return;closed=true;
     try{
       const s=summarizeTurnDiagnostics(rows);
       const fields = {
         contract_version:1,state:s.state,local_final_committed:s.localFinalCommitted,native_final_committed:s.nativeFinalCommitted,
+        supplied_final_committed:s.completion.suppliedFinalCommitted,
+        web_completion_state:s.completion.web,native_completion_state:s.completion.native,delivery_state:s.completion.delivery,
          browser_final_received:s.browserFinalReceived,browser_final_observed:s.browserFinalObserved,
          native_final_item_observed:s.nativeFinalItemObserved,native_response_drained:s.nativeResponseDrained,summary_complete:!clipped,process_local_only:true,
         observed_event_count:rows.length,web_send_count:s.submission.activations,web_accept_count:s.submission.accepted,

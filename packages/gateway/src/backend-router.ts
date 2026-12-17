@@ -1,5 +1,5 @@
-import { diagnosticDurationMs, diagnosticFailureFields, emitDiagnosticEvent } from "@chatgpt-tela/core";
-import type { BackendServiceId, ServiceStatus } from "@chatgpt-tela/service-protocol";
+import { diagnosticDurationMs, diagnosticFailureFields, emitDiagnosticEvent } from "@tela/core";
+import type { BackendServiceId, ServiceStatus } from "@tela/service-protocol";
 
 export interface GatewayBackendClient {
   readonly service: BackendServiceId;
@@ -103,7 +103,6 @@ export class IndependentBackendRouter {
   async statuses(signal?: AbortSignal): Promise<readonly GatewayBackendStatus[]> {
     return Object.freeze(await Promise.all([
       this.status("chat", signal),
-      this.status("codex", signal),
     ]));
   }
 

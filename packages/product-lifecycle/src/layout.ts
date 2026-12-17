@@ -1,7 +1,8 @@
+import { PRODUCT_IDENTIFIERS } from "@tela/core";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
-export type TelaServiceId = "gateway" | "chat" | "codex";
+export type TelaServiceId = "gateway" | "chat";
 
 export interface ProductPaths {
   readonly binaryRoot: string;
@@ -11,6 +12,7 @@ export interface ProductPaths {
   readonly logsRoot: string;
   readonly runtimeRoot: string;
   readonly installManifest: string;
+  readonly macAppLibrary?: string;
   serviceState(service: TelaServiceId): string;
   serviceRuntime(service: TelaServiceId): string;
 }
@@ -27,6 +29,7 @@ function envPath(env: Readonly<Record<string, string | undefined>>, key: string)
 }
 
 export function resolveProductPaths(options: ProductPathOptions = {}): ProductPaths {
+  const identifiers = PRODUCT_IDENTIFIERS;
   const platform = options.platform ?? process.platform;
   const home = resolve(options.home ?? homedir());
   const env = options.environment ?? process.env;
@@ -38,41 +41,42 @@ export function resolveProductPaths(options: ProductPathOptions = {}): ProductPa
   let runtimeRoot: string;
 
   if (platform === "darwin") {
-    const support = join(home, "Library", "Application Support", "ChatGPT Tela");
+    const support = join(home, "Library", "Application Support", identifiers.dataDirectory);
     binaryRoot = join(support, "bin");
     configRoot = join(support, "config");
     stateRoot = join(support, "state");
     runtimeRoot = join(support, "runtime");
-    cacheRoot = join(home, "Library", "Caches", "ChatGPT Tela");
-    logsRoot = join(home, "Library", "Logs", "ChatGPT Tela");
+    cacheRoot = join(home, "Library", "Caches", identifiers.dataDirectory);
+    logsRoot = join(home, "Library", "Logs", identifiers.dataDirectory);
   } else if (platform === "win32") {
     const roaming = envPath(env, "APPDATA") ?? join(home, "AppData", "Roaming");
     const local = envPath(env, "LOCALAPPDATA") ?? join(home, "AppData", "Local");
-    configRoot = join(roaming, "ChatGPT Tela");
-    const localRoot = join(local, "ChatGPT Tela");
+    configRoot = join(roaming, identifiers.dataDirectory);
+    const localRoot = join(local, identifiers.dataDirectory);
     binaryRoot = join(localRoot, "bin");
     stateRoot = join(localRoot, "state");
     runtimeRoot = join(localRoot, "runtime");
     cacheRoot = join(localRoot, "cache");
     logsRoot = join(localRoot, "logs");
   } else {
-    binaryRoot = join(envPath(env, "XDG_DATA_HOME") ?? join(home, ".local", "share"), "chatgpt-tela", "bin");
-    configRoot = join(envPath(env, "XDG_CONFIG_HOME") ?? join(home, ".config"), "chatgpt-tela");
-    stateRoot = join(envPath(env, "XDG_STATE_HOME") ?? join(home, ".local", "state"), "chatgpt-tela");
-    cacheRoot = join(envPath(env, "XDG_CACHE_HOME") ?? join(home, ".cache"), "chatgpt-tela");
+    binaryRoot = join(envPath(env, "XDG_DATA_HOME") ?? join(home, ".local", "share"), identifiers.xdgDirectory, "bin");
+    configRoot = join(envPath(env, "XDG_CONFIG_HOME") ?? join(home, ".config"), identifiers.xdgDirectory);
+    stateRoot = join(envPath(env, "XDG_STATE_HOME") ?? join(home, ".local", "state"), identifiers.xdgDirectory);
+    cacheRoot = join(envPath(env, "XDG_CACHE_HOME") ?? join(home, ".cache"), identifiers.xdgDirectory);
     logsRoot = join(stateRoot, "logs");
     const xdgRuntime = envPath(env, "XDG_RUNTIME_DIR");
-    runtimeRoot = xdgRuntime ? join(xdgRuntime, "chatgpt-tela") : join(stateRoot, "runtime");
+    runtimeRoot = xdgRuntime ? join(xdgRuntime, identifiers.xdgDirectory) : join(stateRoot, "runtime");
   }
 
   return Object.freeze({
+    ...(platform === "darwin" ? { macAppLibrary: join(home, "Library") } : {}),
     binaryRoot,
     configRoot,
     stateRoot,
     cacheRoot,
     logsRoot,
     runtimeRoot,
-    installManifest: join(stateRoot, "install", "ownership-v1.json"),
+    installManifest: join(stateRoot, "install", identifiers.ownershipManifest),
     serviceState: (service: TelaServiceId) => join(stateRoot, "services", service),
     serviceRuntime: (service: TelaServiceId) => join(runtimeRoot, "services", service),
   });

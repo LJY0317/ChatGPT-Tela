@@ -1,4 +1,23 @@
 export const PROCESS_OUTPUT_LIMIT = 512 * 1024;
+export function validateOutputBudget(tokens: number | undefined): void {
+  if (tokens !== undefined && (!Number.isSafeInteger(tokens) || tokens < 1 || tokens > 100_000)) {
+    throw new Error("max_output_tokens must be an integer from 1 to 100000");
+  }
+}
+
+/** Approximate the requested token budget with a UTF-8 byte budget. Only the
+ * returned observation is shortened; the authenticated retained tail and its
+ * receipt are unchanged. Preserve a valid character boundary. */
+export function limitProcessOutput<T extends { readonly output: string; readonly outputTruncated: boolean }>(
+  result: T, tokens?: number,
+): T {
+  if (tokens === undefined || Buffer.byteLength(result.output) <= tokens * 4) return result;
+  const bytes = Buffer.from(result.output);
+  let offset = bytes.length - tokens * 4;
+  while (offset < bytes.length && (bytes[offset]! & 0xc0) === 0x80) offset++;
+  return Object.freeze({ ...result, output: bytes.subarray(offset).toString("utf8"), outputTruncated: true });
+}
+
 export interface ProcessOutputState {
   chunks: Buffer[]; outputBytes: number; baseOffset: number; readOffset: number; truncated: boolean;
 }

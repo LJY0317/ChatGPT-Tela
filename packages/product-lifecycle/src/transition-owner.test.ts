@@ -8,7 +8,8 @@ import { ensureOwnershipManifest } from "./ownership-store";
 import { readOwnershipManifest } from "./ownership";
 import { resolveProductPaths } from "./layout";
 import { withPackagedTransitionOwner } from "./transition-owner";
-import { macApplicationUpdatePath } from "./packaged-transition";
+import { acquireProductActivity, productActivityPath, releaseProductActivity } from "./activity";
+import { macApplicationUpdatePath, packagedRepairJournalPath, packagedUninstallJournalPath, packagedUpgradeJournalPath } from "./packaged-transition";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -99,7 +100,7 @@ test("a killed initializer is recovered at the same inode and only scratch is dr
     expect(readFileSync(journal, "utf8")).toBe("last committed checkpoint");
     expect(readdirSync(join(input.paths.stateRoot, "install"))).not.toContain("application-update-v1.json.pending");
   });
-  expect(readdirSync(directory).sort()).toEqual([".chatgpt-tela-owner.json", "writer.sqlite"]);
+  expect(readdirSync(directory).sort()).toEqual([".tela-owner.json", "writer.sqlite"]);
 });
 
 test("an unowned database is preserved and never treated as an expired owner", async () => {
@@ -125,4 +126,108 @@ test("well-formed coordinator database with a foreign owner cannot enter a trans
     .rejects.toThrow("database ownership is invalid");
   expect(entered).toBe(false);
   expect(readFileSync(path).byteLength).toBeGreaterThan(0);
+});
+
+test("concurrent admissions for different scopes serialize and both succeed, while same scope still refuses duplicates", async () => {
+  const input = await fixture();
+  await withPackagedTransitionOwner(input, async () => {});
+  const admitScope = (scope: string, holdMs = 60) => withPackagedTransitionOwner(
+    { ...input, admission: { requested: "Web delegation" } },
+    async () => {
+      await new Promise(resolve => setTimeout(resolve, holdMs));
+      const path = productActivityPath(input.paths.runtimeRoot, "web-broker", scope);
+      const record = acquireProductActivity({ path, installId: input.installId, kind: "web-broker", scope });
+      return { path, record };
+    },
+  );
+  const [first, second] = await Promise.all([admitScope("gemini-1"), admitScope("chatgpt-1")]);
+  try {
+    expect(first.record.scope).toBe("gemini-1");
+    expect(second.record.scope).toBe("chatgpt-1");
+    await expect(admitScope("chatgpt-1", 0)).rejects.toThrow("already active");
+  } finally {
+    releaseProductActivity({ path: first.path, expected: first.record });
+    releaseProductActivity({ path: second.path, expected: second.record });
+  }
+});
+
+test("concurrent admissions across separate OS processes both pass without installer lock collisions", async () => {
+  const input = await fixture();
+  await withPackagedTransitionOwner(input, async () => {});
+  const home = roots.at(-1)!;
+  const ownerModule = pathToFileURL(join(import.meta.dir, "transition-owner.ts")).href;
+  const layoutModule = pathToFileURL(join(import.meta.dir, "layout.ts")).href;
+  const activityModule = pathToFileURL(join(import.meta.dir, "activity.ts")).href;
+  const spawnAdmission = (scope: string) => {
+    const script = `
+      import { withPackagedTransitionOwner } from ${JSON.stringify(ownerModule)};
+      import { resolveProductPaths } from ${JSON.stringify(layoutModule)};
+      import { acquireProductActivity, productActivityPath, releaseProductActivity } from ${JSON.stringify(activityModule)};
+      const paths = resolveProductPaths({ platform: "linux", home: ${JSON.stringify(home)}, environment: {} });
+      const path = productActivityPath(paths.runtimeRoot, "web-broker", ${JSON.stringify(scope)});
+      const record = await withPackagedTransitionOwner(
+        { paths, installId: ${JSON.stringify(input.installId)}, admission: { requested: "Web delegation" } },
+        async () => {
+          await Bun.sleep(60);
+          return acquireProductActivity({ path, installId: ${JSON.stringify(input.installId)}, kind: "web-broker", scope: ${JSON.stringify(scope)} });
+        },
+      );
+      releaseProductActivity({ path, expected: record });
+      console.log("admitted:" + record.scope);
+    `;
+    return Bun.spawn([process.execPath, "--eval", script], { stdout: "pipe", stderr: "pipe" });
+  };
+  const children = ["gemini-1", "chatgpt-1", "chatgpt-2"].map(spawnAdmission);
+  const results = await Promise.all(children.map(async child => ({
+    code: await child.exited,
+    stdout: await new Response(child.stdout).text(),
+    stderr: await new Response(child.stderr).text(),
+  })));
+  for (const [index, scope] of ["gemini-1", "chatgpt-1", "chatgpt-2"].entries()) {
+    expect(results[index]!.stderr).toBe("");
+    expect(results[index]!.code).toBe(0);
+    expect(results[index]!.stdout.trim()).toBe(`admitted:${scope}`);
+  }
+});
+
+test("admission is refused immediately when an active transition journal exists or a real transition holds the lock", async () => {
+  const input = await fixture();
+  await withPackagedTransitionOwner(input, async () => {});
+  for (const journal of [
+    macApplicationUpdatePath(input.paths),
+    packagedUpgradeJournalPath(input.paths),
+    packagedRepairJournalPath(input.paths),
+    packagedUninstallJournalPath(input.paths),
+  ]) {
+    writeFileSync(journal, "active fixture");
+    let entered = false;
+    const started = performance.now();
+    try {
+      await expect(withPackagedTransitionOwner(
+        { ...input, admission: { requested: "Web delegation", timeoutMs: 2_000 } },
+        async () => { entered = true; },
+      )).rejects.toThrow();
+    } finally {
+      rmSync(journal, { force: true });
+    }
+    expect(entered).toBe(false);
+    expect(performance.now() - started).toBeLessThan(500);
+  }
+
+  let finish!: () => void, enteredOwner!: () => void;
+  const ownerReady = new Promise<void>(resolve => { enteredOwner = resolve; });
+  const ownerGate = new Promise<void>(resolve => { finish = resolve; });
+  const owner = withPackagedTransitionOwner(input, async () => { enteredOwner(); await ownerGate; });
+  await ownerReady;
+  try {
+    let admitted = false;
+    await expect(withPackagedTransitionOwner(
+      { ...input, admission: { requested: "Web delegation", timeoutMs: 120 } },
+      async () => { admitted = true; },
+    )).rejects.toThrow("another installer owns");
+    expect(admitted).toBe(false);
+  } finally {
+    finish();
+    await owner;
+  }
 });

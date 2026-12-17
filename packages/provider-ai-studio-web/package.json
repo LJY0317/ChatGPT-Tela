@@ -1,0 +1,12 @@
+{
+  "name": "@tela/provider-ai-studio-web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@tela/browser-host": "workspace:*",
+    "@tela/core": "workspace:*",
+    "@tela/web-delegation-core": "workspace:*"
+  }
+}

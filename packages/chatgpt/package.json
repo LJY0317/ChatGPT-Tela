@@ -1,11 +1,12 @@
 {
-  "name": "@chatgpt-tela/chatgpt",
+  "name": "@tela/chatgpt",
   "version": "0.0.0",
   "private": true,
   "type": "module",
   "exports": "./src/index.ts",
   "dependencies": {
-    "@chatgpt-tela/browser-host": "workspace:*",
-    "@chatgpt-tela/core": "workspace:*"
+    "@tela/browser-host": "workspace:*",
+    "@tela/core": "workspace:*",
+    "@tela/web-delegation-core": "workspace:*"
   }
 }

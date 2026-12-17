@@ -23,6 +23,7 @@ interface AddAction {
 
 interface UpdateHunk {
   readonly lines: readonly { readonly kind: "context" | "add" | "remove"; readonly text: string }[];
+  readonly endOfFile: boolean;
 }
 
 interface UpdateAction {
@@ -100,21 +101,23 @@ export function parseChatPatch(patch: string): readonly PatchAction[] {
       }
       index += 1;
       const hunkLines: Array<{ kind: "context" | "add" | "remove"; text: string }> = [];
+      let endOfFile = false;
       while (index < end && !actionHeader(lines[index]!) && !lines[index]!.startsWith("@@")) {
         const line = lines[index]!;
         if (line === "*** End of File") {
+          endOfFile = true;
           index += 1;
           break;
         }
         const prefix = line[0];
-        if (prefix === " ") hunkLines.push({ kind: "context", text: line.slice(1) });
+        if (line === "" || prefix === " ") hunkLines.push({ kind: "context", text: line.slice(1) });
         else if (prefix === "+") hunkLines.push({ kind: "add", text: line.slice(1) });
         else if (prefix === "-") hunkLines.push({ kind: "remove", text: line.slice(1) });
         else throw new Error(`invalid patch hunk line for ${header.path}`);
         index += 1;
       }
       if (hunkLines.length === 0) throw new Error(`empty patch hunk: ${header.path}`);
-      hunks.push(Object.freeze({ lines: Object.freeze(hunkLines) }));
+      hunks.push(Object.freeze({ lines: Object.freeze(hunkLines), endOfFile }));
     }
     if (hunks.length === 0 && !moveTo) throw new Error(`updated file contains no changes: ${header.path}`);
     actions.push(Object.freeze({ kind: "update", path: header.path,
@@ -135,28 +138,53 @@ function splitText(content: Buffer): { readonly lines: string[]; readonly eol: s
   return { lines, eol, finalNewline };
 }
 
+// Two matches suffice to detect ambiguity and give a bounded diagnostic.
+function matchingStarts(lines: readonly string[], expected: readonly string[], from: number, to: number): number[] {
+  const matches: number[] = [];
+  outer: for (let start = from; start <= to; start += 1) {
+    for (let offset = 0; offset < expected.length; offset += 1) {
+      if (lines[start + offset] !== expected[offset]) continue outer;
+    }
+    matches.push(start);
+    if (matches.length === 2) break;
+  }
+  return matches;
+}
+
 function applyHunks(content: Buffer, action: UpdateAction): { readonly bytes: Buffer; readonly additions: number; readonly removals: number } {
   const original = splitText(content);
   const lines = [...original.lines];
   let cursor = 0;
   let additions = 0;
   let removals = 0;
-  for (const hunk of action.hunks) {
+  for (const [hunkIndex, hunk] of action.hunks.entries()) {
     const expected = hunk.lines.filter(line => line.kind !== "add").map(line => line.text);
     const replacement = hunk.lines.filter(line => line.kind !== "remove").map(line => line.text);
-    let found = -1;
-    if (expected.length === 0) {
-      found = cursor;
-    } else {
-      outer: for (let start = cursor; start <= lines.length - expected.length; start += 1) {
-        for (let offset = 0; offset < expected.length; offset += 1) {
-          if (lines[start + offset] !== expected[offset]) continue outer;
-        }
-        found = start;
-        break;
-      }
+    const lastStart = lines.length - expected.length;
+    const firstStart = hunk.endOfFile ? Math.max(cursor, lastStart) : cursor;
+    const matches = expected.length === 0 ? [firstStart] : matchingStarts(lines, expected, firstStart, lastStart);
+    // Earlier hunks only changed lines before the cursor. Report positions in the original file.
+    const lineNumber = (start: number) => start - (lines.length - original.lines.length) + 1;
+    const failure = `could not find hunk context: ${action.path} (hunk ${hunkIndex + 1})`;
+    if (matches.length > 1) {
+      throw new Error(`${failure}: ambiguous exact matches at lines ${matches.map(lineNumber).join(" and ")}; include more context`);
     }
-    if (found < 0) throw new Error(`could not find hunk context: ${action.path}`);
+    const found = matches[0];
+    if (found === undefined) {
+      const eofHint = hunk.endOfFile ? "; expected at end of file" : "";
+      if (hunk.endOfFile) {
+        const earlier = matchingStarts(lines, expected, cursor, lastStart - 1);
+        if (earlier.length > 0) throw new Error(`${failure}: exact context at line ${lineNumber(earlier[0]!)}${eofHint}`);
+      }
+      // Normalization is used only to locate diagnostic candidates, never to apply a patch.
+      const nearby = matchingStarts(lines.map(line => line.trim()), expected.map(line => line.trim()), cursor, lastStart);
+      if (nearby.length > 0) {
+        const locations = nearby.map(lineNumber).join(" and ");
+        const hint = nearby.length === 1 ? `line ${locations}` : `lines ${locations} (multiple candidates)`;
+        throw new Error(`${failure}: indentation/whitespace mismatch near ${hint}${eofHint}`);
+      }
+      throw new Error(`${failure}: no exact context at or after line ${lineNumber(cursor)}${eofHint}`);
+    }
     lines.splice(found, expected.length, ...replacement);
     cursor = found + replacement.length;
     additions += hunk.lines.filter(line => line.kind === "add").length;

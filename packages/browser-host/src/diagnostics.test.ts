@@ -3,11 +3,11 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
-import { diagnosticFingerprint, emitDiagnosticEvent, listDiagnosticIncidents, readDiagnosticIncident, readDiagnosticTail, setPrivateDiagnosticCapture, withDiagnosticContext } from "@chatgpt-tela/core";
+import { diagnosticFingerprint, emitDiagnosticEvent, listDiagnosticIncidents, readDiagnosticIncident, readDiagnosticTail, setPrivateDiagnosticCapture, withDiagnosticContext } from "@tela/core";
 import { captureBrowserDiagnosticEvidence, captureBrowserDiagnosticCheckpoint, DIAGNOSTIC_DOM_CAPTURE } from "./diagnostics";
 import { BROWSER_PAGE_AUTOMATION } from "./page-automation";
 import { BROWSER_READ_ONLY_PREVIEW, type BrowserSurfaceLease } from "./index";
-const original=process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
+const original=process.env.TELA_DIAGNOSTIC_FILE;
 const roots:string[]=[];
 test("failure census distinguishes user markers outside, inside and on keyed groups without reading content", () => {
   const keyed = { matches(selector: string) { return selector === '[data-message-author-role="user"]'; },
@@ -30,7 +30,7 @@ test("failure census distinguishes user markers outside, inside and on keyed gro
   expect(result.focus_turn_key).toBe('synthetic-turn');
   expect(result.html).toBeUndefined();
 });
-afterEach(()=>{ if(original)process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=original;else delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;for(const root of roots.splice(0))rmSync(root,{recursive:true,force:true}); });
+afterEach(()=>{ if(original)process.env.TELA_DIAGNOSTIC_FILE=original;else delete process.env.TELA_DIAGNOSTIC_FILE;for(const root of roots.splice(0))rmSync(root,{recursive:true,force:true}); });
 test("failure viewport evidence reads bounded geometry without scrolling or raw content", () => {
   const viewport={parentElement:null,scrollHeight:2000,clientHeight:600,get scrollTop(){return 1300;},set scrollTop(_value:number){throw Error('Capture must not scroll');}};
   const group={parentElement:viewport,matches(){return false;}};
@@ -43,7 +43,7 @@ test("failure viewport evidence reads bounded geometry without scrolling or raw 
   expect(result.html).toBeUndefined();
 });
 test.each(["turn_failure", "approval_anomaly", "approval_preparation_failed", "progress_description_missing", "progress_prose_unmapped", "completion_deferred"] as const)("%s DOM/screenshot require opt-in and auth-safe surface; duplicate failure is coalesced",async reason=>{
-  const root=mkdtempSync(join(tmpdir(),"tela-browser-diagnostics-"));roots.push(root);process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=join(root,"events.jsonl");
+  const root=mkdtempSync(join(tmpdir(),"tela-browser-diagnostics-"));roots.push(root);process.env.TELA_DIAGNOSTIC_FILE=join(root,"events.jsonl");
   let evaluations=0, previews=0;const privateFlags:unknown[]=[];let safe=true;
   const surface={taskId:"task",epochId:"epoch",leaseId:"lease",async navigate(){},async reveal(){},async hide(){},capability(cap:unknown){
     if(cap===BROWSER_PAGE_AUTOMATION)return {async evaluate(_source:string,privateCapture:unknown){evaluations++;privateFlags.push(privateCapture);return{element_count:10,capture_safe:safe,html:"<div>private conversation</div>"};}};
@@ -67,7 +67,7 @@ test("broken diagnostic capability cannot replace the primary outcome",async()=>
 
 test("opt-in browser capture passes exact retained artifact refs into its incident receipt", async () => {
   const root=mkdtempSync(join(tmpdir(),"tela-browser-incident-receipt-"));roots.push(root);
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=join(root,"events.jsonl");
+  process.env.TELA_DIAGNOSTIC_FILE=join(root,"events.jsonl");
   const operation=diagnosticFingerprint("browser-incident-receipt");
   const surface={taskId:"receipt-task",epochId:"receipt-epoch",leaseId:"receipt-lease",async navigate(){},async reveal(){},async hide(){},
     capability(cap:unknown){
@@ -98,7 +98,7 @@ test("opt-in browser capture passes exact retained artifact refs into its incide
 
 test("normal checkpoint capture does not register artifacts for a later failure incident", async () => {
   const root=mkdtempSync(join(tmpdir(),"tela-checkpoint-registry-isolation-"));roots.push(root);
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=join(root,"events.jsonl");
+  process.env.TELA_DIAGNOSTIC_FILE=join(root,"events.jsonl");
   const operation=diagnosticFingerprint("checkpoint-registry-isolation");
   const surface={taskId:"checkpoint-task",epochId:"checkpoint-epoch",leaseId:"checkpoint-lease",async navigate(){},async reveal(){},async hide(){},
     capability(cap:unknown){
@@ -119,7 +119,7 @@ test("normal checkpoint capture does not register artifacts for a later failure 
 
 test("approval checkpoints stay opt-in and pending/resolution each capture at most once per operation window", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-approval-capture-")); roots.push(root);
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = join(root, "events.jsonl");
+  process.env.TELA_DIAGNOSTIC_FILE = join(root, "events.jsonl");
   let evaluations = 0;
   const surface = { taskId: "approval-checkpoint-test", epochId: "epoch", capability(cap: unknown) {
     if (cap === BROWSER_PAGE_AUTOMATION) return { async evaluate() { evaluations++; return { capture_safe: true, html: "<div>synthetic approval</div>" }; } };
@@ -177,7 +177,7 @@ test("progress branch census locates visible sibling paragraphs without reading 
 
 test("delivery-boundary census preserves independent composer and answer facts in structural logs", async () => {
   const root=mkdtempSync(join(tmpdir(),"tela-delivery-census-"));roots.push(root);
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=join(root,"events.jsonl");
+  process.env.TELA_DIAGNOSTIC_FILE=join(root,"events.jsonl");
   const shown={disabled:false,getClientRects:()=>[{}]}, hidden={disabled:false,getClientRects:()=>[]};
   const result=runInNewContext(`(${DIAGNOSTIC_DOM_CAPTURE})(false)`,{
     document:{forms:[{}],querySelectorAll(selector:string){

@@ -9,7 +9,6 @@ import {
   writeOwnershipManifest,
 } from "./ownership";
 import {
-  recordServiceRegistrationOwnership,
   reserveServiceRegistrationOwnership,
   ServiceRegistrationInstaller,
   ServiceRegistrationManager,
@@ -59,9 +58,9 @@ class WindowsFixtureRunner implements ServiceRegistrationCommandRunner {
   currentUser = true;
   hasTrigger = false;
   readonly calls: Array<readonly [string, readonly string[]]> = [];
-  executable = "C:\\Program Files\\ChatGPT Tela\\tela.exe";
-  arguments = "service codex";
-  workingDirectory = "C:\\Program Files\\ChatGPT Tela";
+  executable = "C:\\Program Files\\Tela\\tela.exe";
+  arguments = "service chat";
+  workingDirectory = "C:\\Program Files\\Tela";
 
   async run(command: string, arguments_: readonly string[]): Promise<ServiceRegistrationCommandResult> {
     this.calls.push([command, [...arguments_]]);
@@ -84,7 +83,7 @@ class WindowsFixtureRunner implements ServiceRegistrationCommandRunner {
         if (!this.exists) return { exitCode: 3, stdout: "", stderr: "" };
         return {
           exitCode: 0,
-          stdout: JSON.stringify({ name: "ChatGPTTelaCodex", taskPath: "\\", executable: this.executable,
+          stdout: JSON.stringify({ name: "TelaChat", taskPath: "\\", executable: this.executable,
             arguments: this.arguments, workingDirectory: this.workingDirectory,
             logonType: "Interactive", runLevel: "Limited", enabled: true,
             currentUser: this.currentUser, hasTrigger: this.hasTrigger }),
@@ -137,7 +136,7 @@ describe("service registration ownership", () => {
     const definition = { platform: "darwin" as const, content: "fixture-definition" };
     const manifest = createOwnershipManifest("1.2.3");
     const resource = serviceRegistrationResourceForDefinition({
-      resourceId: "codex-service", owner: "codex", registrationId: "fixture.same-label",
+      resourceId: "chat-service", owner: "chat", registrationId: "fixture.same-label",
       markerPath, definitionPath, definition,
     });
     let loadedPath = foreignPath;
@@ -178,7 +177,7 @@ describe("service registration ownership", () => {
   test("packaged Linux install reserves ownership before writing and enables without starting", async () => {
     const root = mkdtempSync(join(tmpdir(), "tela-service-install-linux-"));
     const manifestPath = join(root, "ownership-v1.json");
-    const definitionPath = join(root, "systemd", "chatgpt-tela-chat.service");
+    const definitionPath = join(root, "systemd", "tela-chat.service");
     const markerPath = join(root, "markers", "chat.json");
     const definition = { platform: "linux" as const,
       content: "[Unit]\nDescription=ChatGPT Tela Chat\n[Service]\nExecStart=/fixture/tela chat\n[Install]\nWantedBy=default.target\n" };
@@ -188,7 +187,7 @@ describe("service registration ownership", () => {
     const resource = serviceRegistrationResourceForDefinition({
       resourceId: "chat-service",
       owner: "chat",
-      registrationId: "chatgpt-tela-chat.service",
+      registrationId: "tela-chat.service",
       markerPath,
       definitionPath,
       definition,
@@ -212,7 +211,7 @@ describe("service registration ownership", () => {
   test("interrupted service ownership intent resumes instead of orphaning the registration", async () => {
     const root = mkdtempSync(join(tmpdir(), "tela-service-install-resume-"));
     const manifestPath = join(root, "ownership-v1.json");
-    const definitionPath = join(root, "systemd", "chatgpt-tela-codex.service");
+    const definitionPath = join(root, "systemd", "tela-chat.service");
     const markerPath = join(root, "markers", "codex.json");
     const definition = { platform: "linux" as const,
       content: "[Service]\nExecStart=/fixture/tela codex\n[Install]\nWantedBy=default.target\n" };
@@ -220,7 +219,7 @@ describe("service registration ownership", () => {
     const manifest = createOwnershipManifest("1.2.3");
     writeOwnershipManifest(manifestPath, manifest);
     const resource = serviceRegistrationResourceForDefinition({
-      resourceId: "codex-service", owner: "codex", registrationId: "chatgpt-tela-codex.service",
+      resourceId: "chat-service", owner: "chat", registrationId: "tela-chat.service",
       markerPath, definitionPath, definition,
     });
     try {
@@ -239,7 +238,7 @@ describe("service registration ownership", () => {
   test("Linux install retries an exact loaded-but-disabled unit without starting it", async () => {
     const root = mkdtempSync(join(tmpdir(), "tela-service-install-enable-retry-"));
     const manifestPath = join(root, "ownership-v1.json");
-    const definitionPath = join(root, "systemd", "chatgpt-tela-gateway.service");
+    const definitionPath = join(root, "systemd", "tela-gateway.service");
     const markerPath = join(root, "markers", "gateway.json");
     const definition = { platform: "linux" as const,
       content: "[Service]\nExecStart=/fixture/tela gateway\n[Install]\nWantedBy=default.target\n" };
@@ -247,7 +246,7 @@ describe("service registration ownership", () => {
     const manifest = createOwnershipManifest("1.2.3");
     writeOwnershipManifest(manifestPath, manifest);
     const resource = serviceRegistrationResourceForDefinition({
-      resourceId: "gateway-service", owner: "gateway", registrationId: "chatgpt-tela-gateway.service",
+      resourceId: "gateway-service", owner: "gateway", registrationId: "tela-gateway.service",
       markerPath, definitionPath, definition,
     });
     try {
@@ -272,7 +271,7 @@ describe("service registration ownership", () => {
   test("an orphaned service marker never recreates manifest authority implicitly", async () => {
     const root = mkdtempSync(join(tmpdir(), "tela-service-orphan-marker-"));
     const manifestPath = join(root, "ownership-v1.json");
-    const definitionPath = join(root, "systemd", "chatgpt-tela-chat.service");
+    const definitionPath = join(root, "systemd", "tela-chat.service");
     const markerPath = join(root, "markers", "chat.json");
     const definition = { platform: "linux" as const,
       content: "[Service]\nExecStart=/fixture/tela chat\n[Install]\nWantedBy=default.target\n" };
@@ -280,7 +279,7 @@ describe("service registration ownership", () => {
     const manifest = createOwnershipManifest("1.2.3");
     writeOwnershipManifest(manifestPath, manifest);
     const resource = serviceRegistrationResourceForDefinition({
-      resourceId: "chat-service", owner: "chat", registrationId: "chatgpt-tela-chat.service",
+      resourceId: "chat-service", owner: "chat", registrationId: "tela-chat.service",
       markerPath, definitionPath, definition,
     });
     try {
@@ -301,14 +300,14 @@ describe("service registration ownership", () => {
   test("packaged service install preserves a foreign file occupying the definition path", async () => {
     const root = mkdtempSync(join(tmpdir(), "tela-service-install-foreign-"));
     const manifestPath = join(root, "ownership-v1.json");
-    const definitionPath = join(root, "chatgpt-tela-gateway.service");
+    const definitionPath = join(root, "tela-gateway.service");
     const markerPath = join(root, "marker.json");
     const definition = { platform: "linux" as const, content: "desired\n" };
     const manifest = createOwnershipManifest("1.2.3");
     writeOwnershipManifest(manifestPath, manifest);
     writeFileSync(definitionPath, "foreign\n");
     const resource = serviceRegistrationResourceForDefinition({
-      resourceId: "gateway-service", owner: "gateway", registrationId: "chatgpt-tela-gateway.service",
+      resourceId: "gateway-service", owner: "gateway", registrationId: "tela-gateway.service",
       markerPath, definitionPath, definition,
     });
     const runner = new LinuxInstallFixtureRunner(definitionPath);
@@ -333,10 +332,10 @@ describe("service registration ownership", () => {
     runner.exists = false;
     runner.running = false;
     const definition = { platform: "win32" as const,
-      executable: "C:\\Program Files\\ChatGPT Tela\\tela.exe", arguments: "service codex",
-      workingDirectory: "C:\\Program Files\\ChatGPT Tela" };
+      executable: "C:\\Program Files\\Tela\\tela.exe", arguments: "service chat",
+      workingDirectory: "C:\\Program Files\\Tela" };
     const resource = serviceRegistrationResourceForDefinition({
-      resourceId: "codex-service", owner: "codex", registrationId: "ChatGPTTelaCodex", markerPath, definition,
+      resourceId: "chat-service", owner: "chat", registrationId: "TelaChat", markerPath, definition,
     });
     try {
       const installer = new ServiceRegistrationInstaller({ platform: "win32", runner });
@@ -364,32 +363,29 @@ describe("service registration ownership", () => {
       kind: "service-registration",
       id: "legacy-chat",
       owner: "chat",
-      registrationId: "chatgpt-tela-chat.service",
+      registrationId: "tela-chat.service",
     }, manifest)).toBe("unknown");
   });
 
   test("records and removes one exact Linux user service without touching another registration", async () => {
     const root = mkdtempSync(join(tmpdir(), "tela-service-linux-"));
     const manifestPath = join(root, "ownership-v1.json");
-    const definitionPath = join(root, "chatgpt-tela-chat.service");
+    const definitionPath = join(root, "tela-chat.service");
     const markerPath = join(root, "markers", "chat.json");
     const runner = new LinuxFixtureRunner(definitionPath);
     const manifest = createOwnershipManifest("0.0.0");
     writeOwnershipManifest(manifestPath, manifest);
     writeFileSync(definitionPath, "[Service]\nExecStart=/fixture/tela chat\n");
     try {
-      const resource = await recordServiceRegistrationOwnership({
-        manifestPath,
-        installId: manifest.installId,
-        productVersion: manifest.productVersion,
+      const resource = serviceRegistrationResourceForDefinition({
         resourceId: "chat-service",
         owner: "chat",
-        registrationId: "chatgpt-tela-chat.service",
-        platform: "linux",
+        registrationId: "tela-chat.service",
         markerPath,
         definitionPath,
-        runner,
+        definition: { platform: "linux", content: readFileSync(definitionPath, "utf8") },
       });
+      await reserveServiceRegistrationOwnership({ manifestPath, installId: manifest.installId, productVersion: manifest.productVersion, resource });
       const manager = new ServiceRegistrationManager({ platform: "linux", runner });
       const installed = readOwnershipManifest(manifestPath)!;
       const installer = new ServiceRegistrationInstaller({ platform: "linux", runner });
@@ -409,7 +405,7 @@ describe("service registration ownership", () => {
       expect(runner.calls.some(([, args]) => args.includes("disable"))).toBe(false);
       delete runner.removedDefinition;
       expect((await manager.release(resource, installed)).removed).toBe(true);
-      expect(runner.calls.some(([, args]) => args.includes("disable") && args.includes("chatgpt-tela-chat.service"))).toBe(true);
+      expect(runner.calls.some(([, args]) => args.includes("disable") && args.includes("tela-chat.service"))).toBe(true);
       expect(runner.calls.some(([, args]) => args.includes("daemon-reload"))).toBe(true);
       expect(() => readFileSync(definitionPath)).toThrow();
       expect(() => readFileSync(markerPath)).toThrow();
@@ -421,18 +417,18 @@ describe("service registration ownership", () => {
   test("Linux removal resumes after deleting the unit file without repeating a stop", async () => {
     const root = mkdtempSync(join(tmpdir(), "tela-service-linux-remove-resume-"));
     const manifestPath = join(root, "ownership-v1.json");
-    const definitionPath = join(root, "chatgpt-tela-chat.service");
+    const definitionPath = join(root, "tela-chat.service");
     const markerPath = join(root, "marker.json");
     const runner = new LinuxFixtureRunner(definitionPath);
     const manifest = createOwnershipManifest("0.0.0");
     writeOwnershipManifest(manifestPath, manifest);
     writeFileSync(definitionPath, "[Service]\nExecStart=/fixture/tela chat\n");
     try {
-      const resource = await recordServiceRegistrationOwnership({
-        manifestPath, installId: manifest.installId, productVersion: manifest.productVersion,
-        resourceId: "chat-service", owner: "chat", registrationId: "chatgpt-tela-chat.service",
-        platform: "linux", markerPath, definitionPath, runner,
+      const resource = serviceRegistrationResourceForDefinition({
+        resourceId: "chat-service", owner: "chat", registrationId: "tela-chat.service", markerPath, definitionPath,
+        definition: { platform: "linux", content: readFileSync(definitionPath, "utf8") },
       });
+      await reserveServiceRegistrationOwnership({ manifestPath, installId: manifest.installId, productVersion: manifest.productVersion, resource });
       const installed = readOwnershipManifest(manifestPath)!;
       const manager = new ServiceRegistrationManager({ platform: "linux", runner });
       runner.reloadFails = true;
@@ -471,25 +467,22 @@ describe("service registration ownership", () => {
   test("definition drift is preserved and never reaches the service manager removal command", async () => {
     const root = mkdtempSync(join(tmpdir(), "tela-service-drift-"));
     const manifestPath = join(root, "ownership-v1.json");
-    const definitionPath = join(root, "chatgpt-tela-gateway.service");
+    const definitionPath = join(root, "tela-gateway.service");
     const markerPath = join(root, "marker.json");
     const runner = new LinuxFixtureRunner(definitionPath);
     const manifest = createOwnershipManifest("0.0.0");
     writeOwnershipManifest(manifestPath, manifest);
     writeFileSync(definitionPath, "original\n");
     try {
-      const resource = await recordServiceRegistrationOwnership({
-        manifestPath,
-        installId: manifest.installId,
-        productVersion: manifest.productVersion,
+      const resource = serviceRegistrationResourceForDefinition({
         resourceId: "gateway-service",
         owner: "gateway",
-        registrationId: "chatgpt-tela-gateway.service",
-        platform: "linux",
+        registrationId: "tela-gateway.service",
         markerPath,
         definitionPath,
-        runner,
+        definition: { platform: "linux", content: readFileSync(definitionPath, "utf8") },
       });
+      await reserveServiceRegistrationOwnership({ manifestPath, installId: manifest.installId, productVersion: manifest.productVersion, resource });
       writeFileSync(definitionPath, "foreign replacement\n");
       runner.calls.length = 0;
       const manager = new ServiceRegistrationManager({ platform: "linux", runner });
@@ -504,25 +497,22 @@ describe("service registration ownership", () => {
   test("ownership marker drift blocks removal even when the service definition is unchanged", async () => {
     const root = mkdtempSync(join(tmpdir(), "tela-service-marker-drift-"));
     const manifestPath = join(root, "ownership-v1.json");
-    const definitionPath = join(root, "chatgpt-tela-chat.service");
+    const definitionPath = join(root, "tela-chat.service");
     const markerPath = join(root, "marker.json");
     const runner = new LinuxFixtureRunner(definitionPath);
     const manifest = createOwnershipManifest("0.0.0");
     writeOwnershipManifest(manifestPath, manifest);
     writeFileSync(definitionPath, "[Service]\nExecStart=/fixture/tela chat\n");
     try {
-      const resource = await recordServiceRegistrationOwnership({
-        manifestPath,
-        installId: manifest.installId,
-        productVersion: manifest.productVersion,
+      const resource = serviceRegistrationResourceForDefinition({
         resourceId: "chat-service",
         owner: "chat",
-        registrationId: "chatgpt-tela-chat.service",
-        platform: "linux",
+        registrationId: "tela-chat.service",
         markerPath,
         definitionPath,
-        runner,
+        definition: { platform: "linux", content: readFileSync(definitionPath, "utf8") },
       });
+      await reserveServiceRegistrationOwnership({ manifestPath, installId: manifest.installId, productVersion: manifest.productVersion, resource });
       const marker = JSON.parse(readFileSync(markerPath, "utf8")) as Record<string, unknown>;
       writeFileSync(markerPath, `${JSON.stringify({ ...marker, installId: "foreign-install" })}\n`);
       runner.calls.length = 0;
@@ -538,7 +528,7 @@ describe("service registration ownership", () => {
   test("install recording never overwrites a foreign marker path", async () => {
     const root = mkdtempSync(join(tmpdir(), "tela-service-marker-collision-"));
     const manifestPath = join(root, "ownership-v1.json");
-    const definitionPath = join(root, "chatgpt-tela-chat.service");
+    const definitionPath = join(root, "tela-chat.service");
     const markerPath = join(root, "marker.json");
     const manifest = createOwnershipManifest("0.0.0");
     writeOwnershipManifest(manifestPath, manifest);
@@ -546,18 +536,11 @@ describe("service registration ownership", () => {
     writeFileSync(markerPath, `${JSON.stringify({ version: 1, installId: "foreign", resourceId: "foreign",
       registrationId: "foreign.service", platform: "linux", definitionFingerprint: "a".repeat(64) })}\n`);
     try {
-      await expect(recordServiceRegistrationOwnership({
-        manifestPath,
-        installId: manifest.installId,
-        productVersion: manifest.productVersion,
-        resourceId: "chat-service",
-        owner: "chat",
-        registrationId: "chatgpt-tela-chat.service",
-        platform: "linux",
-        markerPath,
-        definitionPath,
-        runner: new LinuxFixtureRunner(),
-      })).rejects.toThrow("occupied");
+      const resource = serviceRegistrationResourceForDefinition({ resourceId: "chat-service", owner: "chat",
+        registrationId: "tela-chat.service", markerPath, definitionPath,
+        definition: { platform: "linux", content: readFileSync(definitionPath, "utf8") } });
+      await expect(reserveServiceRegistrationOwnership({ manifestPath, installId: manifest.installId,
+        productVersion: manifest.productVersion, resource })).rejects.toThrow("occupied");
       expect((JSON.parse(readFileSync(markerPath, "utf8")) as { installId: string }).installId).toBe("foreign");
       expect(readOwnershipManifest(manifestPath)?.resources).toEqual([]);
     } finally {
@@ -568,22 +551,19 @@ describe("service registration ownership", () => {
   test("Windows registration fingerprint is captured from the live per-user task and re-proven before deletion", async () => {
     const root = mkdtempSync(join(tmpdir(), "tela-service-windows-"));
     const manifestPath = join(root, "ownership-v1.json");
-    const markerPath = join(root, "codex-marker.json");
+    const markerPath = join(root, "chat-marker.json");
     const runner = new WindowsFixtureRunner();
     const manifest = createOwnershipManifest("0.0.0");
     writeOwnershipManifest(manifestPath, manifest);
     try {
-      const resource = await recordServiceRegistrationOwnership({
-        manifestPath,
-        installId: manifest.installId,
-        productVersion: manifest.productVersion,
-        resourceId: "codex-service",
-        owner: "codex",
-        registrationId: "ChatGPTTelaCodex",
-        platform: "win32",
+      const resource = serviceRegistrationResourceForDefinition({
+        resourceId: "chat-service",
+        owner: "chat",
+        registrationId: "TelaChat",
         markerPath,
-        runner,
+        definition: { platform: "win32", executable: runner.executable, arguments: runner.arguments, workingDirectory: runner.workingDirectory },
       });
+      await reserveServiceRegistrationOwnership({ manifestPath, installId: manifest.installId, productVersion: manifest.productVersion, resource });
       const manager = new ServiceRegistrationManager({ platform: "win32", runner });
       expect(await manager.observe(resource, readOwnershipManifest(manifestPath)!)).toBe("owned");
       expect((await manager.release(resource, readOwnershipManifest(manifestPath)!)).removed).toBe(true);
@@ -598,22 +578,19 @@ describe("service registration ownership", () => {
   test("Windows scheduled-task drift blocks stop and deletion", async () => {
     const root = mkdtempSync(join(tmpdir(), "tela-service-windows-drift-"));
     const manifestPath = join(root, "ownership-v1.json");
-    const markerPath = join(root, "codex-marker.json");
+    const markerPath = join(root, "chat-marker.json");
     const runner = new WindowsFixtureRunner();
     const manifest = createOwnershipManifest("0.0.0");
     writeOwnershipManifest(manifestPath, manifest);
     try {
-      const resource = await recordServiceRegistrationOwnership({
-        manifestPath,
-        installId: manifest.installId,
-        productVersion: manifest.productVersion,
-        resourceId: "codex-service",
-        owner: "codex",
-        registrationId: "ChatGPTTelaCodex",
-        platform: "win32",
+      const resource = serviceRegistrationResourceForDefinition({
+        resourceId: "chat-service",
+        owner: "chat",
+        registrationId: "TelaChat",
         markerPath,
-        runner,
+        definition: { platform: "win32", executable: runner.executable, arguments: runner.arguments, workingDirectory: runner.workingDirectory },
       });
+      await reserveServiceRegistrationOwnership({ manifestPath, installId: manifest.installId, productVersion: manifest.productVersion, resource });
       const installed = readOwnershipManifest(manifestPath)!;
       runner.calls.length = 0;
       const manager = new ServiceRegistrationManager({ platform: "win32", runner });

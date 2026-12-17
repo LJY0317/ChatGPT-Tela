@@ -10,13 +10,32 @@ describe("bounded diagnostic failure classifications", () => {
       ["process operation request does not match its reserved command and directory", "request_conflict"],
       ["unresolved execution", "owner_unavailable"],
       ["command is empty or too large", "input_rejected"],
+      ["unknown Tela Chat workspace: chatws_fixture_secret", "not_found"],
+      ["workspace root is no longer available", "not_found"],
+      ["workspace path is outside locally approved roots", "permission_rejected"],
+      ["managed workspace path is outside Tela-owned roots", "permission_rejected"],
+      ["workspace root is no longer inside locally approved roots", "permission_rejected"],
+      ["managed workspace root is no longer inside Tela-owned roots", "permission_rejected"],
+      ["workspace root identity changed", "request_conflict"],
+      ["workspace root was replaced since it was opened", "request_conflict"],
+      ["workspace removal is in progress", "request_conflict"],
+      ["workspace path is invalid", "input_rejected"],
+      ["workspace root must be a real directory, not a symlink: /private/secret", "input_rejected"],
+      ["working directory is not a directory", "input_rejected"],
+      ["directory limit must be an integer from 1 to 400", "input_rejected"],
+      ["search query is invalid", "input_rejected"],
+      ["max_results must be an integer from 1 to 200", "input_rejected"],
+      ["search path is not a regular file or directory", "input_rejected"],
     ] as const;
     for (const [message, expected] of cases) {
       expect(diagnosticFailureClass(new Error(message))).toBe(expected);
     }
+    expect(JSON.stringify(diagnosticFailureFields(new Error("unknown Tela Chat workspace: chatws_secret_id")))).not.toContain("chatws_secret_id");
+    expect(diagnosticFailureClass(new Error("custom message mentioning workspace /Users/secret/path"))).toBe("unknown");
     expect(diagnosticFailureClass(Object.assign(new Error("private"), { code: "ETIMEDOUT" }))).toBe("timeout");
     expect(diagnosticFailureClass(Object.assign(new Error("private"), { code: "EPIPE" }))).toBe("transport_failure");
     expect(diagnosticFailureClass(Object.assign(new Error("private"), { code: "ENOSPC" }))).toBe("storage_capacity");
+    expect(diagnosticFailureClass(Object.assign(new Error("private"), { code: "tela_web_surface_capacity" }))).toBe("capacity_exhausted");
     expect(diagnosticFailureClass(Object.assign(new Error("private"), { code: "EACCES" }))).toBe("permission_rejected");
     expect(diagnosticFailureClass(Object.assign(new Error("private"), {
       code: "native_auto_handoff_unavailable",

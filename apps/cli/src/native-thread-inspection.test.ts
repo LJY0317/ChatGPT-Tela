@@ -2,40 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { diagnosticFingerprint, writeDiagnosticIncident } from "@chatgpt-tela/core";
-import { inspectNativeThread, inspectNativeThreadHistoricalEvidence } from "./native-thread-inspection";
+import { diagnosticFingerprint, writeDiagnosticIncident } from "@tela/core";
+import { inspectNativeThreadHistoricalEvidence } from "@tela/core";
 
 const THREAD = "11111111-2222-7333-8444-555555555555";
 const TURN = "66666666-7777-7888-9999-aaaaaaaaaaaa";
 const NOW = Date.parse("2026-10-17T08:20:00Z");
-
-function fixtureReader(overrides: {
-  readonly mismatchedOwner?: boolean;
-  readonly legacy?: boolean;
-  readonly malformedTurn?: boolean;
-  readonly stringStatus?: boolean;
-  readonly invalidStatus?: boolean;
-} = {}) {
-  const calls: { method: string; params: any }[] = [];
-  return {
-    calls,
-    async request(method: string, params: any) {
-      calls.push({ method, params });
-      if (method === "thread/read") return {
-        thread: { id: overrides.mismatchedOwner ? "foreign" : THREAD,
-          status: overrides.invalidStatus ? "not-a-native-state"
-            : overrides.stringStatus ? "active" : { type: "active" },
-          historyMode: overrides.legacy ? "legacy" : "paginated",
-          updatedAt: 1792224222, title: "PRIVATE TASK NAME", cwd: "/PRIVATE/WORKSPACE" },
-      };
-      if (method === "thread/turns/list") return { data: [
-        { id: TURN, status: "inProgress", itemsView: "notLoaded",
-          items: overrides.malformedTurn ? [{ text: "PRIVATE TOOL OUTPUT" }] : [] },
-      ], nextCursor: "opaque" };
-      throw Error("unexpected method");
-    },
-  };
-}
 
 describe("one read-only conversation inspection by exact Native ID", () => {
   test("exact-turn cost evidence exposes existing structured fields without leaking bodies or other turns", () => {
@@ -149,35 +121,6 @@ describe("one read-only conversation inspection by exact Native ID", () => {
       expect(result.coverage.eventsMatched).toBe(65);
       expect(result.toolDeliveryEvidence?.coverage.limited).toBe(false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-  test("latest request keeps old approval and another operation out of its delivery boundary", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "tela-current-boundary-"));
-    const path = join(dir, "events.jsonl");
-    const scope_fingerprint = diagnosticFingerprint(THREAD);
-    const turn_fingerprint = diagnosticFingerprint(TURN);
-    const old = diagnosticFingerprint("old-operation");
-    const current = diagnosticFingerprint("current-operation");
-    writeFileSync(path, [
-      {ts:"2026-10-17T08:10:00Z",event:"chatgpt_tela_work",stage:"approval_wait_transition",scope_fingerprint,
-        turn_fingerprint:diagnosticFingerprint("old-turn"),phase:"pending"},
-      {ts:"2026-10-17T08:11:00Z",event:"chatgpt_tela_work",stage:"web_turn_plan",scope_fingerprint,
-        turn_fingerprint,operation_fingerprint:old},
-      {ts:"2026-10-17T08:12:00Z",event:"chatgpt_tela_work",stage:"web_answer_received",scope_fingerprint,
-        turn_fingerprint,operation_fingerprint:old},
-      {ts:"2026-10-17T08:13:00Z",event:"chatgpt_tela_work",stage:"web_turn_plan",scope_fingerprint,
-        turn_fingerprint,operation_fingerprint:current},
-      {ts:"2026-10-17T08:13:01Z",event:"chatgpt_tela_work",stage:"web_answer_received",scope_fingerprint,
-        turn_fingerprint,operation_fingerprint:current},
-      {ts:"2026-10-17T08:13:02Z",event:"chatgpt_tela_codex",stage:"native_public_item_observed",scope_fingerprint,
-        turn_fingerprint,operation_fingerprint:current,kind:"agent_message",phase:"final_answer",ui_observed:false},
-    ].map(row=>JSON.stringify(row)).join("\n"));
-    try {
-      const result = await inspectNativeThread({rpc:fixtureReader(),threadId:THREAD,slot:2,diagnosticPaths:[path],nowMs:NOW});
-      expect(result.diagnostics.approvalWaitEvidence).toBeNull();
-      expect(result.diagnostics.activeRequestBoundary).toMatchObject({operationFingerprint:current,
-        webAnswerReceived:true,nativeFinalItemObserved:true,nativeFinalCommitted:false});
-      expect(result.continuation.classification).toBe("in_progress_without_verified_approval");
-    } finally { rmSync(dir,{recursive:true,force:true}); }
   });
   test("Goal returns remain visible across progress noise without merging turns or trusting prose", () => {
     const dir = mkdtempSync(join(tmpdir(), "tela-goal-return-evidence-"));
@@ -367,7 +310,7 @@ describe("one read-only conversation inspection by exact Native ID", () => {
       expect(result.mcpCalls).toMatchObject([{ callback: "settled", transport: "send_returned", chatHttp: {
         correlation: "unique_parent_request", capabilityCall: { state: "completed", result: { kind: "object", bytes: 32 } },
         httpResponse: { state: "closed_before_finish", status: 200, reasonClass: "remote_cancel_or_disconnect" },
-      }, modelReceipt: "not_observed", nativeTurnAttribution: "not_proven" }]);
+      }, modelReceipt: "not_observed", taskAttribution: "not_proven" }]);
       expect(result.deliveryBoundary).toMatchObject({ nativeFinalCommitted: true, nativeResponseDrained: false,
         nativeResponseCancelled: true, proof: "turn_scoped_local_events_only" });
       expect(JSON.stringify(result)).not.toMatch(/parent-request|child-request/);
@@ -486,94 +429,5 @@ describe("one read-only conversation inspection by exact Native ID", () => {
       expect(result.approval.lastTransition).toBe("card_cleared");
       expect(result.browserCardCurrentlyVisible).toBe("not_verified");
     } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-  test("joins private Native metadata and bounded public diagnostics without copying text or granting approval", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "tela-thread-inspection-"));
-    const path = join(dir, "events.jsonl");
-    const scope = diagnosticFingerprint(THREAD);
-    writeFileSync(path, [
-      { ts: "2026-10-17T08:02:58Z", event: "chatgpt_tela_work", stage: "web_turn_plan",
-        scope_fingerprint: scope, transfer_estimate: 109966, retained_surface: false,
-        content: "SECRET SHOULD NOT APPEAR" },
-      { ts: "2026-10-17T08:05:23Z", event: "chatgpt_tela_work", stage: "approval_wait_transition",
-        scope_fingerprint: scope, turn_fingerprint: diagnosticFingerprint(TURN), phase: "pending", card_fingerprint: "aaaaaaaabbbbbbbbcccccccc" },
-    ].map(row => JSON.stringify(row)).join("\n") + "\n");
-    const rpc = fixtureReader();
-    try {
-      const result = await inspectNativeThread({
-        rpc, threadId: THREAD, slot: 2, diagnosticPaths: [path], minutes: 30, nowMs: NOW,
-      });
-      expect(result).toMatchObject({
-        contractVersion: 1, threadId: THREAD, slot: 2, identityVerified: true,
-        native: { state: "active", historyMode: "paginated", recentTurns: [{ id: TURN, status: "inProgress" }] },
-        diagnostics: {
-          coverage: { eventsMatched: 2 },
-          lastWebPlan: { transferEstimate: 109966, retainedSurface: false },
-          approvalWaitEvidence: { currentlyVisible: "not_verified", stillPendingInAvailableEvents: true },
-        },
-        continuation: { classification: "approval_wait_observed",
-          nextAction: "inspect_current_owned_approval", canAutomaticallyReplayAcceptedTurn: false },
-      });
-      expect(rpc.calls.map(c => c.method)).toEqual(["thread/read", "thread/turns/list"]);
-      expect(rpc.calls[0]!.params.includeTurns).toBe(false);
-      expect(rpc.calls[1]!.params).toMatchObject({ limit: 4, itemsView: "notLoaded" });
-      const printed = JSON.stringify(result);
-      expect(printed).not.toContain("SECRET");
-      expect(printed).not.toContain("PRIVATE");
-      expect(printed).not.toContain("aaaaaaaabbbbbbbbcccccccc");
-      expect(printed).not.toContain("/PRIVATE/WORKSPACE");
-      expect(printed).not.toContain("unrelated");
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  test("a later observed clearance closes the previously pending review without approving anything", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "tela-thread-clear-"));
-    const path = join(dir, "events.jsonl");
-    writeFileSync(path, [
-      { ts: "2026-10-17T08:05:23Z", event: "chatgpt_tela_work", stage: "approval_wait_transition",
-        scope_fingerprint: diagnosticFingerprint(THREAD), turn_fingerprint: diagnosticFingerprint(TURN), phase: "pending" },
-      { ts: "2026-10-17T08:06:00Z", event: "chatgpt_tela_work", stage: "approval_wait_transition",
-        scope_fingerprint: diagnosticFingerprint(THREAD), turn_fingerprint: diagnosticFingerprint(TURN), phase: "cleared" },
-    ].map(row => JSON.stringify(row)).join("\n") + "\n");
-    try {
-      const result = await inspectNativeThread({
-        rpc: fixtureReader(), threadId: THREAD, slot: 2,
-        diagnosticPaths: [path], nowMs: NOW, minutes: 30,
-      });
-      expect(result.diagnostics.approvalWaitEvidence).toBeNull();
-      expect(result.continuation.classification).toBe("in_progress_without_verified_approval");
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-  test("exact owner status supports both documented Native status wire shapes but rejects unknown values", async () => {
-    const stringStatus = fixtureReader({ stringStatus: true });
-    const report = await inspectNativeThread({
-      rpc: stringStatus, threadId: THREAD, slot: 2, diagnosticPaths: [],
-    });
-    expect(report).toMatchObject({
-      identityVerified: true,
-      native: { state: "active", historyMode: "paginated",
-        recentTurns: [{ id: TURN, status: "inProgress" }] },
-    });
-    expect(stringStatus.calls.map(call => call.method)).toEqual(["thread/read", "thread/turns/list"]);
-    await expect(inspectNativeThread({
-      rpc: fixtureReader({ invalidStatus: true }), threadId: THREAD, slot: 2, diagnosticPaths: [],
-    })).rejects.toThrow("status is not proven");
-  });
-
-  test("rejects incorrect identity and content-bearing page, allows Legacy metadata only", async () => {
-    const badId = fixtureReader();
-    await expect(inspectNativeThread({ rpc: badId, threadId: "invalid", slot: 2, diagnosticPaths: [] }))
-      .rejects.toThrow("exact Native UUID");
-    expect(badId.calls).toHaveLength(0);
-    await expect(inspectNativeThread({ rpc: fixtureReader({ mismatchedOwner: true }),
-      threadId: THREAD, slot: 2, diagnosticPaths: [] })).rejects.toThrow("not owned");
-    await expect(inspectNativeThread({ rpc: fixtureReader({ malformedTurn: true }),
-      threadId: THREAD, slot: 2, diagnosticPaths: [] })).rejects.toThrow("metadata does not match");
-    const legacy = fixtureReader({ legacy: true });
-    const result = await inspectNativeThread({
-      rpc: legacy, threadId: THREAD, slot: 2, diagnosticPaths: [],
-    });
-    expect(result.native.recentTurns).toEqual([]);
-    expect(legacy.calls.map(c => c.method)).toEqual(["thread/read"]);
   });
 });

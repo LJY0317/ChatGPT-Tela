@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
 import { resolve, join } from "node:path";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { observeDiagnosticEvents, type StructuralDiagnosticEvent } from "@chatgpt-tela/core";
-import { BROWSER_DOCUMENT_LIFETIME, BROWSER_INPUT_OWNERSHIP, BROWSER_INSPECTION_INPUT, BROWSER_PAGE_AUTOMATION, BROWSER_READ_ONLY_PREVIEW } from "@chatgpt-tela/browser-host";
+import { observeDiagnosticEvents, type StructuralDiagnosticEvent } from "@tela/core";
+import { BROWSER_DOCUMENT_LIFETIME, BROWSER_INPUT_OWNERSHIP, BROWSER_INSPECTION_INPUT, BROWSER_MAIN_FRAME_HTTP_STATUS, BROWSER_PAGE_AUTOMATION, BROWSER_READ_ONLY_PREVIEW } from "@tela/browser-host";
 import type { BrowserWindowConstructorOptions } from "electron";
 import { createElectronBrowserHost, type ElectronBrowserWindowLike } from "./host";
 import { createElectronMainProcessBrowserHost } from "./host";
@@ -17,7 +18,7 @@ class FakeWebContents implements ElectronWebContentsLike {
   emit(event: string, ...args: unknown[]) { for (const listener of this.listeners.get(event) ?? []) listener(...args); }
   executeJavaScript(): Promise<unknown> { return Promise.resolve(0); }
   sendInputEvent(): void {}
-  async capturePage() {
+  async capturePage(_rect?: undefined, _options?: { stayHidden?: boolean }) {
     return { toJPEG: () => new Uint8Array([1, 2, 3, 4]) };
   }
   isDestroyed(): boolean { return this.destroyed; }
@@ -48,6 +49,137 @@ class FailingLoadWindow extends FakeWindow {
 }
 
 describe("Electron browser host", () => {
+  test("main-frame HTTP evidence is route-specific and cleared before a fresh navigation", async () => {
+    const window = new FakeWindow();
+    const host = createElectronBrowserHost({ profileId: "http-status-fixture", timing: { wait: async () => {} }, createWindow: () => window });
+    try {
+      const surface = await host.acquire({ taskId: "task", epochId: "epoch" });
+      const receipt = surface.capability(BROWSER_MAIN_FRAME_HTTP_STATUS)!;
+      const url = "https://chatgpt.com/c/00000000-1111-2222-3333-444444444444";
+      await surface.navigate(url);
+      expect(receipt.current()).toBeUndefined();
+      window.webContents.emit("did-navigate", {}, url, 404);
+      expect(receipt.current()).toEqual({ url, status: 404 });
+      window.webContents.emit("did-start-navigation", { isMainFrame: false });
+      expect(receipt.current()?.status).toBe(404);
+      await surface.navigate(url);
+      expect(receipt.current()).toBeUndefined();
+      window.webContents.emit("did-navigate", {}, url, 200);
+      expect(receipt.current()).toEqual({ url, status: 200 });
+      window.webContents.emit("did-start-navigation", { isMainFrame: true });
+      expect(receipt.current()).toBeUndefined();
+    } finally { await host.close(); }
+  });
+
+  test("one physical renderer cannot be leased to two different tasks", async () => {
+    const window = new FakeWindow();
+    const host = createElectronBrowserHost({ profileId: "renderer-owner-fixture", createWindow: () => window });
+    try {
+      const first = await host.acquire({ taskId: "first", epochId: "one" });
+      await expect(host.acquire({ taskId: "second", epochId: "two" }))
+        .rejects.toThrow("already bound to another browser surface");
+      expect(window.isDestroyed()).toBe(false);
+      expect(await first.capability(BROWSER_PAGE_AUTOMATION)!.evaluate<null, number>("() => 0", null)).toBe(0);
+      await host.release(first.leaseId);
+      expect(window.isDestroyed()).toBe(true);
+    } finally { await host.close(); }
+  });
+
+  test("latest exchange crop requires stable visible geometry and the original document", async () => {
+    const window = new FakeWindow();
+    let captures = 0, crops = 0;
+    let replaceDocument = false;
+    window.webContents.capturePage = async (_rect, options) => {
+      captures++;
+      expect(options).toEqual({ stayHidden: true });
+      if (replaceDocument) window.webContents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+      return { getSize: () => ({ width: 800, height: 600 }), crop: (rectangle: unknown) => {
+        crops++;
+        expect(rectangle).toEqual({ x: 100, y: 80, width: 400, height: 320 });
+        return { toJPEG: () => Uint8Array.of(7, 8) };
+      }, toJPEG: () => { throw Error("unexpected full JPEG"); } };
+    };
+    const host = createElectronBrowserHost({ profileId: "exchange-preview-fixture", createWindow: () => window });
+    try {
+      const surface = await host.acquire({ taskId: "task", epochId: "epoch" });
+      const preview = surface.capability(BROWSER_READ_ONLY_PREVIEW)!;
+      const region = { x: 100, y: 80, width: 400, height: 320, viewportWidth: 800, viewportHeight: 600, identity: "original" };
+      await expect(preview.captureJpeg(true, undefined, async () => undefined)).rejects.toThrow("unavailable");
+      expect(captures).toBe(0);
+      expect(await preview.captureJpeg(true, undefined, async () => region)).toEqual(Uint8Array.of(7, 8));
+      let reads = 0;
+      await expect(preview.captureJpeg(true, undefined, async () => ({ ...region, identity: String(++reads) }))).rejects.toThrow("could not be confirmed");
+      replaceDocument = true;
+      await expect(preview.captureJpeg(true, undefined, async () => region)).rejects.toThrow("owned browser document was replaced or lost");
+      expect(captures).toBe(3);
+      expect(crops).toBe(1);
+      expect(window.events).not.toContain("show");
+    } finally { await host.close(); }
+  });
+  test("cropped preview reads only the lower viewport and keeps the window hidden", async () => {
+    const window = new FakeWindow();
+    let cropped: unknown;
+    window.webContents.capturePage = async (_rect, options) => ({
+      getSize: () => ({ width: 900, height: 1400 }),
+      crop: (rectangle: unknown) => {
+        expect(options).toEqual({ stayHidden: true });
+        cropped = rectangle;
+        return { toJPEG: () => new Uint8Array([5, 6]) };
+      },
+      toJPEG: () => { throw Error("unexpected full JPEG"); },
+    });
+    const host = createElectronBrowserHost({ profileId: "preview-fixture", createWindow: () => window });
+    try {
+      const surface = await host.acquire({ taskId: "task", epochId: "epoch" });
+      expect(await surface.capability(BROWSER_READ_ONLY_PREVIEW)?.captureJpeg(true)).toEqual(new Uint8Array([5, 6]));
+      expect(cropped).toEqual({ x: 0, y: 800, width: 900, height: 600 });
+      expect(window.events).not.toContain("show");
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("the first hidden cropped capture waits for initial paint and drops cancelled or replaced requests", async () => {
+    const events = new EventEmitter();
+    const window = Object.assign(new FakeWindow(), {
+      isVisible: () => false,
+      once: (event: "ready-to-show", listener: () => void) => { events.once(event, listener); },
+      off: (event: "ready-to-show", listener: () => void) => { events.off(event, listener); },
+    });
+    let captures = 0;
+    window.webContents.capturePage = async (_rect, options) => {
+      captures++;
+      expect(options).toEqual({ stayHidden: true });
+      return { getSize: () => ({ width: 800, height: 600 }),
+        crop: () => ({ toJPEG: () => Uint8Array.of(5, 6) }),
+        toJPEG: () => { throw Error("unexpected full JPEG"); } };
+    };
+    const host = createElectronBrowserHost({ profileId: "first-paint-fixture", createWindow: () => window });
+    try {
+      const surface = await host.acquire({ taskId: "task", epochId: "epoch" });
+      const preview = surface.capability(BROWSER_READ_ONLY_PREVIEW)!;
+      const controller = new AbortController();
+      const cancelled = preview.captureJpeg(true, controller.signal);
+      expect(captures).toBe(0);
+      controller.abort(new Error("request cancelled"));
+      await expect(cancelled).rejects.toThrow("request cancelled");
+      expect(events.listenerCount("ready-to-show")).toBe(1);
+      const replaced = preview.captureJpeg(true);
+      window.webContents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+      await expect(replaced).rejects.toThrow("owned browser document was replaced or lost");
+      expect(events.listenerCount("ready-to-show")).toBe(1);
+      const pending = preview.captureJpeg(true);
+      expect(captures).toBe(0);
+      events.emit("ready-to-show");
+      expect(await pending).toEqual(Uint8Array.of(5, 6));
+      expect(captures).toBe(1);
+      expect(await preview.captureJpeg(true)).toEqual(Uint8Array.of(5, 6));
+      expect(captures).toBe(2);
+      expect(events.listenerCount("ready-to-show")).toBe(0);
+      expect(window.events).not.toContain("show");
+    } finally { await host.close(); }
+  });
+
   test("shared auth observation never reads credential values and releases its single listener", async () => {
     const listeners = new Set<(...args: any[]) => void>();
     const session = { storagePath: null, cookies: {
@@ -102,11 +234,33 @@ describe("Electron browser host", () => {
     } finally { await host.close(); }
   });
 
+  test("navigation observation records the main-frame transition without logging its route", async () => {
+    const window = new FakeWindow();
+    const events: StructuralDiagnosticEvent[] = [];
+    const stop = observeDiagnosticEvents(row => events.push(row));
+    const host = createElectronBrowserHost({ profileId: "document-wait-fixture", createWindow: () => window });
+    try {
+      const surface = await host.acquire({ taskId: "task", epochId: "epoch" });
+      const url = "https://private.example/secret";
+      window.webContents.emit("did-start-navigation", { url, isMainFrame: true, isSameDocument: false });
+      expect(events.find(row => row.stage === "renderer_document_invalidated")).toMatchObject({
+        document_generation: 0, reason_class: "main_frame_navigation",
+      });
+      window.webContents.emit("did-navigate", {}, url, 200);
+      window.webContents.emit("dom-ready");
+      expect(events.filter(row => row.stage === "renderer_navigation_observation").map(row => row.phase))
+        .toEqual(["pending", "ready"]);
+      expect(JSON.stringify(events)).not.toContain(url);
+      await host.release(surface.leaseId);
+    } finally { await host.close(); stop?.(); }
+  });
+
   test("uses one persistent partition and hardened renderer preferences per profile", async () => {
     const options: BrowserWindowConstructorOptions[] = [];
     const windows: FakeWindow[] = [];
     const host = createElectronBrowserHost({
       profileId: "profile-1",
+      timing: { wait: async () => {} },
       initialUrl: "https://chatgpt.com/",
       createWindow(input) {
         options.push(input);
@@ -176,6 +330,7 @@ describe("Electron browser host", () => {
     let created = 0;
     expect(() => createElectronBrowserHost({
       profileId: "profile-1",
+      timing: { wait: async () => {} },
       initialUrl: "javascript:alert(1)",
       createWindow() {
         created += 1;
@@ -242,6 +397,43 @@ describe("Electron browser host", () => {
     expect(createdOptions[0]?.webPreferences?.partition).toMatch(/^persist:chatgpt-tela-/);
     await host.release(lease.leaseId);
     await host.close();
+  });
+
+  test("hidden automation keeps its requested minimum; manual reveal fits the current display and hide restores it", async () => {
+    let bounds = { x: -140, y: 30, width: 1280, height: 900 };
+    let area = { x: 0, y: 40, width: 720, height: 500 };
+    const minimums: number[][] = [];
+    let options: BrowserWindowConstructorOptions | undefined;
+    class SizingWindow extends FakeWindow {
+      constructor(request: BrowserWindowConstructorOptions) { super(); options = request; }
+      getBounds() { return bounds; }
+      setBounds(next: Partial<typeof bounds>) { bounds = { ...bounds, ...next }; }
+      setMinimumSize(width: number, height: number) { minimums.push([width, height]); }
+    }
+    const host = await createElectronMainProcessBrowserHost({
+      profileId: "sizing-fixture",
+      window: { width: 1280, height: 900, minWidth: 800, minHeight: 600 },
+      loadRuntime: async () => ({
+        app: { async whenReady() {} },
+        BrowserWindow: SizingWindow,
+        screen: { getDisplayMatching: () => ({ workArea: area }) },
+      }),
+    });
+    try {
+      const lease = await host.acquire({ taskId: "task", epochId: "epoch" });
+      expect(options).toMatchObject({ show: false, width: 1280, height: 900, minWidth: 1280, minHeight: 900 });
+      await lease.reveal();
+      expect(bounds).toEqual(area);
+      expect(minimums.at(-1)).toEqual([720, 500]);
+      await lease.hide();
+      expect(bounds).toMatchObject({ width: 1280, height: 900 });
+      expect(minimums.at(-1)).toEqual([1280, 900]);
+      area = { x: -1600, y: 20, width: 1440, height: 1000 };
+      bounds = { ...bounds, x: -300, y: -60 };
+      await lease.reveal();
+      expect(bounds).toEqual({ x: -1440, y: 20, width: 1280, height: 900 });
+      expect(minimums.at(-1)).toEqual([800, 600]);
+    } finally { await host.close(); }
   });
 
   test("isolated userData requires a runtime that can set it", async () => {
@@ -319,7 +511,7 @@ test("closing manual inspection resets viewing and keeps the owned lease alive",
     on(_event: "close", fn: typeof listener) {listener=fn;}, removeListener() {listener=undefined;},
   })});
   const surface=await host.acquire({taskId:"task",epochId:"epoch"});
-  const { BROWSER_INSPECTION_INPUT } = await import("@chatgpt-tela/browser-host");
+  const { BROWSER_INSPECTION_INPUT } = await import("@tela/browser-host");
   const controls=surface.capability(BROWSER_INSPECTION_INPUT)!; controls.setInteractive(true);
   const ownership=surface.capability(BROWSER_INPUT_OWNERSHIP)!;
   const before=ownership.current(); expect(before.available).toBe(true);
@@ -341,7 +533,7 @@ test("Interact reveal and pointer revocation retire only the submission fence, n
   const host=createElectronBrowserHost({profileId:"interact-lifecycle",createWindow:()=>window});
   const surface=await host.acquire({taskId:"task",epochId:"epoch"});
   try {
-    const { BROWSER_INSPECTION_INPUT }=await import("@chatgpt-tela/browser-host");
+    const { BROWSER_INSPECTION_INPUT }=await import("@tela/browser-host");
     const controls=surface.capability(BROWSER_INSPECTION_INPUT)!;
     const submission=surface.capability(BROWSER_INPUT_OWNERSHIP)!.current();
     const document=surface.capability(BROWSER_DOCUMENT_LIFETIME)!.current();
@@ -366,7 +558,7 @@ test("user-hide observation is tied to one browser lease and never fires on ordi
     }),
   });
   const surface = await host.acquire({ taskId: "account", epochId: "reveal" });
-  const { BROWSER_USER_HIDE } = await import("@chatgpt-tela/browser-host");
+  const { BROWSER_USER_HIDE } = await import("@tela/browser-host");
   let hides = 0;
   const unsubscribe = surface.capability(BROWSER_USER_HIDE)!.onUserHide(() => { hides++; });
   await surface.reveal();
@@ -385,7 +577,7 @@ test("user-hide observation requires a removable exact-window close listener", a
   const window = Object.assign(new FakeWindow(), { on(_event: "close", _listener: (event: { preventDefault(): void }) => void) {} });
   const host = createElectronBrowserHost({ profileId: "close-observer-unavailable", createWindow: () => window });
   const surface = await host.acquire({ taskId: "task", epochId: "epoch" });
-  const { BROWSER_USER_HIDE } = await import("@chatgpt-tela/browser-host");
+  const { BROWSER_USER_HIDE } = await import("@tela/browser-host");
   expect(surface.capability(BROWSER_USER_HIDE)).toBeUndefined();
   await host.release(surface.leaseId);
   await host.close();
@@ -393,8 +585,8 @@ test("user-hide observation requires a removable exact-window close listener", a
 
 test("browser lifecycle and input events retain one private surface identity across request reuse", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "tela-surface-evidence-")), file = join(scratch, "events.jsonl");
-  const prior = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = file;
+  const prior = process.env.TELA_DIAGNOSTIC_FILE;
+  process.env.TELA_DIAGNOSTIC_FILE = file;
   const host = createElectronBrowserHost({ profileId: "PRIVATE_PROFILE", createWindow: () => new FakeWindow() });
   try {
     for (const taskId of ["PRIVATE_FIRST_TASK", "PRIVATE_SECOND_TASK"]) {
@@ -416,16 +608,16 @@ test("browser lifecycle and input events retain one private surface identity acr
     expect(raw).not.toContain("PRIVATE_");
   } finally {
     await host.close();
-    if (prior === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-    else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = prior;
+    if (prior === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+    else process.env.TELA_DIAGNOSTIC_FILE = prior;
     rmSync(scratch, { recursive: true, force: true });
   }
 });
 
 test("renderer stall records whether a human hit-test was pending, without any private event data", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "tela-renderer-stall-")), file = join(scratch, "events.jsonl");
-  const prior = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = file;
+  const prior = process.env.TELA_DIAGNOSTIC_FILE;
+  process.env.TELA_DIAGNOSTIC_FILE = file;
   const window = new FakeWindow();
   window.webContents.executeJavaScript = async () => new Promise<unknown>(() => {});
   const host = createElectronBrowserHost({ profileId: "SECRET_PROFILE", createWindow: () => window });
@@ -449,8 +641,8 @@ test("renderer stall records whether a human hit-test was pending, without any p
     await host.release(surface.leaseId);
   } finally {
     await host.close();
-    if (prior === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-    else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = prior;
+    if (prior === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+    else process.env.TELA_DIAGNOSTIC_FILE = prior;
     rmSync(scratch, { recursive: true, force: true });
   }
 });

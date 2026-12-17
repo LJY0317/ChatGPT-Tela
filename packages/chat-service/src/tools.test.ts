@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { observeDiagnosticEvents } from "@chatgpt-tela/core";
+import { observeDiagnosticEvents } from "@tela/core";
 import { createChatToolRuntime } from "./tools";
 import { registerTemporaryFixtureCleanup } from "../../../tests/support/temporary-fixtures";
 
@@ -215,44 +215,6 @@ describe("Tela Chat first vertical slice", () => {
     }
   });
 
-  test("filename search finds bounded workspace paths without inspecting file contents or following links", async () => {
-    const f = fixture();
-    try {
-      mkdirSync(join(f.root, "src"));
-      mkdirSync(join(f.root, "node_modules", "ignored"), { recursive: true });
-      writeFileSync(join(f.root, "src", "Account.ts"), Buffer.from([0, 1, 2]));
-      writeFileSync(join(f.root, "src", "account.test.ts"), "plain");
-      writeFileSync(join(f.root, "node_modules", "ignored", "account.ts"), "ignored");
-      const workspace = await f.runtime.call("open_workspace", { path: f.root }) as { id: string };
-      const found = await f.runtime.call("search_files", { workspace_id: workspace.id, query: "account" }) as {
-        matches: readonly string[]; scanComplete: boolean; entriesScanned: number;
-      };
-      expect(found.matches).toEqual(["src/account.test.ts", "src/Account.ts"]);
-      expect(found.scanComplete).toBe(true);
-      expect(found.entriesScanned).toBeGreaterThanOrEqual(3);
-      const exact = await f.runtime.call("search_files", { workspace_id: workspace.id,
-        query: "Account", case_sensitive: true, max_results: 1 }) as {
-          matches: readonly string[]; hasMore: boolean; scanComplete: boolean;
-        };
-      expect(exact.matches).toEqual(["src/Account.ts"]);
-      expect(exact.hasMore).toBe(false);
-      expect(exact.scanComplete).toBe(true);
-      expect((await f.runtime.call("search_files", { workspace_id: workspace.id,
-        query: "Account", case_sensitive: true, path: "src" }) as { matches: readonly string[] }).matches)
-        .toEqual(["src/Account.ts"]);
-      const bounded = await f.runtime.call("search_files", { workspace_id: workspace.id,
-        query: "account", max_results: 1 }) as { matches: readonly string[]; hasMore: boolean; scanComplete: boolean };
-      expect(bounded.matches).toEqual(["src/account.test.ts"]);
-      expect(bounded.hasMore).toBe(true);
-      expect(bounded.scanComplete).toBe(false);
-      await expect(f.runtime.call("search_files", { workspace_id: "other", query: "Account" })).rejects.toThrow();
-      await expect(f.runtime.call("search_files", { workspace_id: workspace.id, query: "Account", path: "../" })).rejects.toThrow();
-    } finally {
-      await f.runtime.close();
-      removeFixture(f.base);
-    }
-  });
-
   test("read_many reports each path separately without erasing a valid neighbor or exposing host paths",async()=>{
     const f=fixture();
     try{
@@ -308,32 +270,18 @@ describe("Tela Chat first vertical slice", () => {
       expect(results[4]?.status).toBe("ok");
       expect(results[5]?.status).toBe("skipped");
       expect(results[5]?.error?.code).toBe("batch_budget_exhausted");
+      const bounded = await f.runtime.call("read_many", {
+        workspace_id: workspace.id, max_total_lines: 2,
+        reads: [{ path: "README.md", limit: 1 }, { path: "many.txt" }, { path: "README.md" }],
+      }) as ReadonlyArray<{ status: string; content: string; hasMore: boolean }>;
+      expect(bounded.map(row => row.status)).toEqual(["ok", "ok", "skipped"]);
+      expect(bounded[1]).toMatchObject({ content: "1: line 0", hasMore: true });
+      for (const max_total_lines of [0, 1201]) {
+        await expect(f.runtime.call("read_many", {
+          workspace_id: workspace.id, max_total_lines, reads: [{ path: "README.md" }],
+        })).rejects.toThrow("max_total_lines");
+      }
     }finally{
-      await f.runtime.close();
-      removeFixture(f.base);
-    }
-  });
-
-  test("workspace-scoped failures create bounded privacy-safe incident references without changing the original error", async () => {
-    const f = fixture();
-    try {
-      const workspace = await f.runtime.call("open_workspace", { path: f.root }) as { id: string };
-      await expect(f.runtime.call("read", {
-        workspace_id: workspace.id,
-        path: "private-do-not-persist.txt",
-      })).rejects.toThrow();
-      const incidents = await f.runtime.call("list_incidents", {
-        workspace_id: workspace.id,
-      }) as ReadonlyArray<{ incidentRef: string; capability: string; category: string; workspaceFingerprint?: string }>;
-      expect(incidents).toHaveLength(1);
-      expect(incidents[0]).toMatchObject({ capability: "read", category: "failed" });
-      expect(incidents[0]?.workspaceFingerprint).toBeUndefined();
-      const shown = await f.runtime.call("show_incident", {
-        workspace_id: workspace.id,
-        incident_ref: incidents[0]!.incidentRef,
-      });
-      expect(shown).toEqual(incidents[0]);
-    } finally {
       await f.runtime.close();
       removeFixture(f.base);
     }
@@ -359,78 +307,4 @@ describe("Tela Chat first vertical slice", () => {
       removeFixture(base);
     }
   });
-
-  test("managed worktree capabilities create only Tela-owned roots and refuse to delete dirty work", async () => {
-    const base = mkdtempSync(join(tmpdir(), "tela-chat-managed-tools-"));
-    const source = join(base, "source");
-    const stateRoot = join(base, "state");
-    mkdirSync(source);
-    git(source, ["init"]);
-    git(source, ["config", "user.email", "tela@example.invalid"]);
-    git(source, ["config", "user.name", "Tela Test"]);
-    writeFileSync(join(source, "README.md"), "base\n");
-    git(source, ["add", "README.md"]);
-    git(source, ["commit", "-m", "Initial"]);
-    const runtime = createChatToolRuntime({
-      allowedRoots: [source],
-      stateRoot,
-      ownership: {
-        installId: "tools-managed-install",
-        productVersion: "0.0.0",
-        manifestPath: join(base, "ownership-v1.json"),
-      },
-    });
-    try {
-      await runtime.initialize();
-      expect(runtime.capabilities).toContain("create_worktree");
-      const sourceWorkspace = await runtime.call("open_workspace", { path: source }) as { id: string };
-      const created = await runtime.call("create_worktree", {
-        source_workspace_id: sourceWorkspace.id,
-      }) as { worktree: { id: string; path: string }; workspace: { id: string; kind: string } };
-      expect(created.workspace.kind).toBe("managed");
-      expect((await runtime.call("list_worktrees", {}) as readonly unknown[]).length).toBe(1);
-      expect(await runtime.call("inspect_worktree", { worktree_id: created.worktree.id }))
-        .toMatchObject({ state: "owned-clean", removable: true });
-      writeFileSync(join(created.worktree.path, "keep-me.txt"), "dirty\n");
-      expect(await runtime.call("remove_worktree", { worktree_id: created.worktree.id }))
-        .toMatchObject({ removed: false, preserved: true });
-      expect(existsSync(created.worktree.path)).toBe(true);
-    } finally {
-      await runtime.close();
-      removeFixture(base);
-    }
-  });
-});
-
-
-test("view_image returns actual workspace image bytes and refuses a mislabeled file", async () => {
-  const f = fixture();
-  try {
-    const workspace = await f.runtime.call("open_workspace", { path: f.root }) as { id: string };
-    const png = Buffer.from("89504e470d0a1a0a0000000049454e44ae426082", "hex");
-    writeFileSync(join(f.root, "sample.png"), png);
-    const image = await f.runtime.call("view_image", { workspace_id: workspace.id, path: "sample.png" }) as { mimeType: string; dataBase64: string };
-    expect(image.mimeType).toBe("image/png");
-    expect(Buffer.from(image.dataBase64, "base64")).toEqual(png);
-    writeFileSync(join(f.root, "capture"), png);
-    expect(await f.runtime.call("view_image", { workspace_id: workspace.id, path: "capture" }))
-      .toMatchObject({ mimeType: "image/png", dataBase64: png.toString("base64") });
-    writeFileSync(join(f.root, "image.jpg"), png);
-    expect(await f.runtime.call("view_image", { workspace_id: workspace.id, path: "image.jpg" }))
-      .toMatchObject({ mimeType: "image/png" });
-    for (const [filename, bytes, mimeType] of [
-      ["picture", Buffer.from("ffd8ffe000", "hex"), "image/jpeg"],
-      ["animation", Buffer.from("GIF89a000000", "ascii"), "image/gif"],
-      ["web-capture", Buffer.from("RIFF0000WEBP", "ascii"), "image/webp"],
-    ] as const) {
-      writeFileSync(join(f.root, filename), bytes);
-      expect(await f.runtime.call("view_image", { workspace_id: workspace.id, path: filename }))
-        .toMatchObject({ mimeType });
-    }
-    writeFileSync(join(f.root, "wrong.png"), "not an image");
-    await expect(f.runtime.call("view_image", { workspace_id: workspace.id, path: "wrong.png" })).rejects.toThrow("unsupported");
-  } finally {
-    await f.runtime.close();
-    removeFixture(f.base);
-  }
 });

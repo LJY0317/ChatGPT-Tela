@@ -1,10 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { parseChatCapabilityContract } from "@chatgpt-tela/service-protocol";
+import { parseChatCapabilityContract } from "@tela/service-protocol";
+import { assertLocalChatPermission } from "./capability-semantics";
 import {
   TELA_CHAT_CAPABILITIES,
-  TELA_CHAT_BASE_CAPABILITIES,
-  TELA_CHAT_MANAGED_WORKTREE_CAPABILITIES,
-  TELA_CHAT_AGENT_CAPABILITIES,
 } from "./tools";
 import {
   TELA_CHAT_CAPABILITY_CONTRACTS,
@@ -18,17 +16,9 @@ describe("Tela Chat capability contracts", () => {
     expect([...names].sort()).toEqual([...TELA_CHAT_CAPABILITIES].sort());
   });
 
-  test("catalog filters by actual runtime availability before query matching", () => {
-    const base = chatCapabilityCatalog(TELA_CHAT_BASE_CAPABILITIES, "agent");
-    expect(base.map(item => item.capability)).not.toContain("start_agent");
-    expect(base.map(item => item.capability)).not.toContain("list_agent_targets");
-    const full = chatCapabilityCatalog([
-      ...TELA_CHAT_BASE_CAPABILITIES,
-      ...TELA_CHAT_MANAGED_WORKTREE_CAPABILITIES,
-      ...TELA_CHAT_AGENT_CAPABILITIES,
-    ], "agent");
-    expect(full.map(item => item.capability)).toContain("start_agent");
-    expect(full.map(item => item.capability)).toContain("list_agent_targets");
+  test("catalog filters the supported capability set by actual availability", () => {
+    expect(chatCapabilityCatalog([])).toEqual([]);
+    expect(chatCapabilityCatalog(["read"]).map(item => item.capability)).toEqual(["read"]);
   });
 
   test("every contract is a closed object schema", () => {
@@ -55,11 +45,8 @@ describe("Tela Chat capability contracts", () => {
     }
     const semantics = (name: string) => catalog.find(item => item.capability === name)?.semantics;
     expect(semantics("exec_command")).toMatchObject({ effect: "arbitrary_execution", replay: "same_operation_id", verification: "process_status" });
-    expect(semantics("inspect_native_evidence")).toMatchObject({ effect: "read", scope: "service",
-      replay: "observe_again", verification: "bounded_result" });
     expect(semantics("write_stdin")).toMatchObject({ effect: "arbitrary_execution", replay: "inspect_before_repeat" });
     expect(semantics("show_changes")).toMatchObject({ effect: "service_state", replay: "inspect_before_repeat" });
-    expect(semantics("start_agent")).toMatchObject({ effect: "arbitrary_execution", replay: "inspect_before_repeat" });
   });
 
   test("legacy discovery remains valid; invalid semantics cannot create authority", () => {
@@ -72,6 +59,24 @@ describe("Tela Chat capability contracts", () => {
     }
     const parsed = parseChatCapabilityContract({ ...legacy, semantics: { ...semantics, credential: "discard-me" } });
     expect(JSON.stringify(parsed)).not.toContain("discard-me");
+  });
+
+  test("local restricted modes admit only bounded observation or scoped file publication", () => {
+    const readable = new Set([
+      "open_workspace", "list_directory", "search_text", "read", "read_many",
+      "list_processes", "process_status",
+    ]);
+    const writable = new Set(["apply_patch"]);
+    for (const capability of TELA_CHAT_CAPABILITIES) {
+      expect(() => assertLocalChatPermission("full", capability)).not.toThrow();
+      for (const mode of ["read-only", "files"] as const) {
+        if (readable.has(capability) || mode === "files" && writable.has(capability)) {
+          expect(() => assertLocalChatPermission(mode, capability)).not.toThrow();
+        } else {
+          expect(() => assertLocalChatPermission(mode, capability)).toThrow("unavailable in local " + mode + " mode");
+        }
+      }
+    }
   });
 });
 

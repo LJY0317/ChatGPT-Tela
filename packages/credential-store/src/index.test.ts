@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CredentialOwnershipManager,
+  credentialOwnedResource,
   LinuxSecretServiceCredentialStore,
   MacOsKeychainCredentialStore,
-  OPENAI_AGENT_API_KEY_CREDENTIAL_ID,
   TELA_CREDENTIAL_SERVICE,
   WindowsDpapiCredentialStore,
   createPlatformCredentialStore,
@@ -18,7 +18,10 @@ import {
   createOwnershipManifest,
   readOwnershipManifest,
   writeOwnershipManifest,
-} from "@chatgpt-tela/product-lifecycle";
+} from "@tela/product-lifecycle";
+
+// A historical manifest credential ID exercises generic owned-credential recovery.
+const OPENAI_AGENT_API_KEY_CREDENTIAL_ID = "agent.openai-responses.api-key";
 
 class FixtureRunner implements CredentialCommandRunner {
   readonly calls: Array<{ command: string; arguments_: readonly string[]; input?: string }> = [];

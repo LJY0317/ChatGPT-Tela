@@ -1,12 +1,12 @@
 {
-  "name": "@chatgpt-tela/tailscale-ingress",
+  "name": "@tela/tailscale-ingress",
   "version": "0.0.0",
   "private": true,
   "type": "module",
   "exports": "./src/index.ts",
   "dependencies": {
-    "@chatgpt-tela/core": "workspace:*",
-    "@chatgpt-tela/mcp": "workspace:*",
-    "@chatgpt-tela/product-lifecycle": "workspace:*"
+    "@tela/core": "workspace:*",
+    "@tela/mcp": "workspace:*",
+    "@tela/product-lifecycle": "workspace:*"
   }
 }

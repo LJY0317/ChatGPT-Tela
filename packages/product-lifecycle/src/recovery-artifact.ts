@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { prepareOwnedDirectory } from "./directory-registration";
-import { OWNERSHIP_MARKER, readOwnershipManifest, readOwnershipMarker } from "./ownership";
+import { OWNERSHIP_MARKERS, readOwnershipManifest, readOwnershipMarker } from "./ownership";
 import { copyOwnedPackagedPayloadSnapshot, copyVerifiedPackagedPayload, packagedPayloadFingerprint } from "./packaged-payload";
 import { readPackagedProductManifest } from "./packaged-manifest";
 import { readPackagedTransitionValue } from "./packaged-transition";
@@ -26,7 +26,8 @@ function assertRoot(plan: PackagedUpgradePlan): void {
     || resource?.kind !== "directory" || resource.path !== path || resource.owner !== "product" || resource.dataClass !== "state") {
     throw new Error("recovery artifact ownership is not proven");
   }
-  if (readdirSync(path).some(name => ![OWNERSHIP_MARKER, ...SLOTS].includes(name))) throw new Error("recovery cache contains unrecognized state");
+  const allowedEntries: readonly string[] = [...OWNERSHIP_MARKERS, ...SLOTS];
+  if (readdirSync(path).some(name => !allowedEntries.includes(name))) throw new Error("recovery cache contains unrecognized state");
 }
 function assertSource(plan: PackagedUpgradePlan, artifact: PackagedUpgradeRecoveryArtifact, installed = false): void {
   const manifest = readOwnershipManifest(plan.targetBlueprint.paths.installManifest);

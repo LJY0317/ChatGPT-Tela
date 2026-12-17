@@ -1,24 +1,32 @@
+import { PRODUCT_BRAND } from "@tela/core";
 import { spawn, type ChildProcess } from "node:child_process";
 import {
   existsSync,
   lstatSync,
+  mkdirSync,
   realpathSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { readProductConfig, type ProductConfig } from "@chatgpt-tela/product-config";
+import { readProductConfig, readProductConfigIfPresent, type ProductConfig } from "@tela/product-config";
 import {
   observeInstalledPackagedPayload,
   ownedPackagedBinaryResource,
+  prepareProductServiceDirectories,
   readOwnershipManifest,
   readPackagedProductManifest,
   resolveProductPaths,
   assertChatProcessStoreCompatible,
   assertPackagedLaunchAdmission,
   packagedMenuBarReadyPath,
+  chatControlCenterPids,
+  stopPackagedChatControlCenter,
+  waitForPackagedMenuBar,
+  withPackagedTransitionOwner,
+  PACKAGED_TRANSITION_TIMEOUT_MS,
   type PackagedProductManifest,
   type ProductPathOptions,
   type TelaServiceId,
-} from "@chatgpt-tela/product-lifecycle";
+} from "@tela/product-lifecycle";
 
 export interface ResolvedPackagedServiceLaunch {
   readonly service: TelaServiceId;
@@ -40,7 +48,7 @@ function inside(root: string, candidate: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
-function regularPayloadFile(root: string, relativePath: string, field: string): string {
+export function regularPayloadFile(root: string, relativePath: string, field: string): string {
   const absolute = resolve(root, ...relativePath.split("/"));
   if (!inside(root, absolute) || absolute === root) throw new Error(`${field} escapes the packaged payload root`);
   if (!existsSync(absolute)) throw new Error(`${field} is missing: ${absolute}`);
@@ -57,42 +65,30 @@ function derivedEnvironment(input: {
   readonly productConfig?: ProductConfig;
 }): Readonly<Record<string, string>> {
   const result: Record<string, string> = {
-    CHATGPT_TELA_INSTALL_ID: input.installId,
-    CHATGPT_TELA_PRODUCT_VERSION: input.manifest.productVersion,
+    TELA_INSTALL_ID: input.installId,
+    TELA_PRODUCT_VERSION: input.manifest.productVersion,
+    TELA_PRODUCT_EDITION: input.manifest.edition ?? "full",
   };
   if (input.service === "chat") {
-    // Local Chat needs its installed helpers and ownership, not a public MCP endpoint.
-    result.CHATGPT_TELA_WORKSPACE_FILES_EXECUTABLE = input.manifest.workspaceFiles
-      ? regularPayloadFile(input.payloadRoot, input.manifest.workspaceFiles.executable, "file publisher executable") : "";
+    // Local Chat needs its installed ownership, not a public MCP endpoint.
     return Object.freeze(result);
   }
   const config = input.productConfig;
+  if (!config && input.service === "gateway" && input.manifest.edition === "chat") {
+    // Explicit empty values also clear inherited development exposure variables.
+    for (const key of ["PUBLIC_MCP_URL", "LOCAL_MCP_PORT", "ALLOW_UNAUTHENTICATED_PUBLIC_MCP", "PUBLIC_MCP_AUTHENTICATION", "MANAGE_TAILSCALE_FUNNEL"]) result["TELA_GATEWAY_" + key] = "";
+    return Object.freeze(result);
+  }
   if (!config) throw new Error("packaged public services require product configuration");
   if (input.service === "gateway") {
-    result.CHATGPT_TELA_GATEWAY_PUBLIC_MCP_URL = config.exposure.publicUrl;
-    result.CHATGPT_TELA_GATEWAY_LOCAL_MCP_PORT = String(config.exposure.localPort);
-    result.CHATGPT_TELA_GATEWAY_ALLOW_UNAUTHENTICATED_PUBLIC_MCP = "1";
-    result.CHATGPT_TELA_GATEWAY_PUBLIC_MCP_ABI = config.publicMcpAbi;
+    result.TELA_GATEWAY_MANAGE_TAILSCALE_FUNNEL = "";
+    result.TELA_GATEWAY_PUBLIC_MCP_URL = config.exposure.publicUrl;
+    result.TELA_GATEWAY_LOCAL_MCP_PORT = String(config.exposure.localPort);
+    result.TELA_GATEWAY_ALLOW_UNAUTHENTICATED_PUBLIC_MCP = config.exposure.allowUnauthenticatedPublicEndpoint ? "1" : "0";
+    result.TELA_GATEWAY_PUBLIC_MCP_AUTHENTICATION = config.exposure.authentication;
     if (config.exposure.kind === "tailscale-funnel") {
-      result.CHATGPT_TELA_GATEWAY_MANAGE_TAILSCALE_FUNNEL = "1";
-      result.CHATGPT_TELA_TAILSCALE_CLI = config.exposure.tailscaleCli;
-    }
-  }
-  if (input.service === "codex") {
-    result.CHATGPT_TELA_PRODUCT_PUBLIC_MCP_ABI = config.publicMcpAbi;
-    if (!input.manifest.profileRuntime) throw new Error("packaged Codex service requires profile runtime metadata");
-    result.CHATGPT_TELA_PRODUCT_PROFILE_RUNTIME_EXECUTABLE = regularPayloadFile(
-      input.payloadRoot,
-      input.manifest.profileRuntime.executable,
-      "packaged profile runtime executable",
-    );
-    result.CHATGPT_TELA_PRODUCT_PROFILE_RUNTIME_ENTRYPOINT = regularPayloadFile(
-      input.payloadRoot,
-      input.manifest.profileRuntime.entrypoint,
-      "packaged profile runtime entrypoint",
-    );
-    if (config.multiProfile) {
-      result.CHATGPT_TELA_CODEX_MULTI_PROFILE_LAUNCHER_CLI = config.multiProfile.launcherCli;
+      result.TELA_GATEWAY_MANAGE_TAILSCALE_FUNNEL = "1";
+      result.TELA_TAILSCALE_CLI = config.exposure.tailscaleCli;
     }
   }
   return Object.freeze(result);
@@ -107,9 +103,10 @@ export function verifyInstalledPackage(input: {
 }) {
   const payloadRoot = realpathSync(resolve(input.payloadRoot));
   const manifest = readPackagedProductManifest(payloadRoot);
-  if (!manifest.launcher || !manifest.profileRuntime) {
+  if (!manifest.launcher || (!manifest.profileRuntime && manifest.edition !== "chat")) {
     throw new Error("installed package does not declare the launcher layout");
   }
+  if (input.service && !manifest.services[input.service]) throw Error("service is not included in this package edition");
   const expectedLauncher = regularPayloadFile(payloadRoot, manifest.launcher.executable, "packaged launcher executable");
   if (input.launcherExecutablePath && realpathSync(resolve(input.launcherExecutablePath)) !== expectedLauncher) {
     throw new Error("running launcher executable does not match the installed package manifest");
@@ -125,8 +122,40 @@ export function verifyInstalledPackage(input: {
   if (observed.state !== "owned" || observed.receipt.productVersion !== manifest.productVersion) {
     throw new Error("packaged launcher payload ownership/receipt could not be re-proven");
   }
-  assertPackagedLaunchAdmission({ paths, ownership, receipt: observed.receipt, ...(input.service ? { service: input.service } : {}), ...(input.menuBar ? { menuBar: true } : {}) });
+  assertPackagedLaunchAdmission({ paths, ownership, receipt: observed.receipt, declaredServices: Object.keys(manifest.services) as TelaServiceId[], ...(input.service ? { service: input.service } : {}), ...(input.menuBar ? { menuBar: true } : {}) });
   return { payloadRoot, manifest, paths, ownership, receipt: observed.receipt };
+}
+
+function buildPackagedServiceLaunch(
+  service: TelaServiceId,
+  verified: ReturnType<typeof verifyInstalledPackage>,
+  productConfigOverride?: ProductConfig,
+): ResolvedPackagedServiceLaunch {
+  const { payloadRoot, manifest, paths, ownership } = verified;
+  if (service === "chat") assertChatProcessStoreCompatible(paths, manifest.chatProcessStore);
+  const productConfig = service === "chat"
+    ? undefined : productConfigOverride ?? (service === "gateway" && manifest.edition === "chat"
+      ? readProductConfigIfPresent(join(paths.configRoot, "product-v1.json")) : readProductConfig(join(paths.configRoot, "product-v1.json")));
+  const entry = manifest.services[service]!;
+  const executable = regularPayloadFile(payloadRoot, entry.executable, `packaged ${service} executable`);
+  const environment = Object.freeze({
+    ...(entry.environment ?? {}),
+    TELA_DIAGNOSTIC_FILE: join(paths.logsRoot, `${service}.diagnostics.jsonl`),
+    ...derivedEnvironment({
+      service,
+      manifest,
+      installId: ownership.installId,
+      payloadRoot,
+      ...(productConfig ? { productConfig } : {}),
+    }),
+  });
+  return Object.freeze({
+    service,
+    payloadRoot,
+    executable,
+    arguments: entry.arguments,
+    environment,
+  });
 }
 
 export function resolvePackagedServiceLaunch(input: {
@@ -136,30 +165,21 @@ export function resolvePackagedServiceLaunch(input: {
   readonly productConfig?: ProductConfig;
   readonly pathOptions?: ProductPathOptions;
 }): ResolvedPackagedServiceLaunch {
-  const { payloadRoot, manifest, paths, ownership } = verifyInstalledPackage(input);
-  if (input.service === "chat") assertChatProcessStoreCompatible(paths, manifest.chatProcessStore);
-  const productConfig = input.service === "chat"
-    ? undefined : input.productConfig ?? readProductConfig(join(paths.configRoot, "product-v1.json"));
-  const entry = manifest.services[input.service];
-  const executable = regularPayloadFile(payloadRoot, entry.executable, `packaged ${input.service} executable`);
-  const environment = Object.freeze({
-    ...(entry.environment ?? {}),
-    CHATGPT_TELA_DIAGNOSTIC_FILE: join(paths.logsRoot, `${input.service}.diagnostics.jsonl`),
-    ...derivedEnvironment({
-      service: input.service,
-      manifest,
-      installId: ownership.installId,
-      payloadRoot,
-      ...(productConfig ? { productConfig } : {}),
-    }),
+  return buildPackagedServiceLaunch(input.service, verifyInstalledPackage(input), input.productConfig);
+}
+
+export async function preparePackagedServiceLaunch(
+  input: Parameters<typeof resolvePackagedServiceLaunch>[0],
+): Promise<ResolvedPackagedServiceLaunch> {
+  const verified = verifyInstalledPackage(input);
+  const launch = buildPackagedServiceLaunch(input.service, verified, input.productConfig);
+  await prepareProductServiceDirectories({
+    paths: verified.paths,
+    installId: verified.ownership.installId,
+    productVersion: verified.ownership.productVersion,
+    services: [input.service],
   });
-  return Object.freeze({
-    service: input.service,
-    payloadRoot,
-    executable,
-    arguments: entry.arguments,
-    environment,
-  });
+  return launch;
 }
 
 export function resolvePackagedMenuBarLaunch(input: {
@@ -168,19 +188,66 @@ export function resolvePackagedMenuBarLaunch(input: {
   readonly pathOptions?: ProductPathOptions;
 }): ResolvedPackagedMenuBarLaunch {
   if (process.platform !== "darwin" && input.pathOptions?.platform !== "darwin") {
-    throw new Error("packaged ChatGPT Tela menu bar is available only on macOS");
+    throw new Error(`packaged ${PRODUCT_BRAND.name} menu bar is available only on macOS`);
   }
   const { payloadRoot, manifest, paths } = verifyInstalledPackage({ ...input, menuBar: true });
   if (!manifest.menuBar) throw new Error("installed package does not declare the macOS menu bar layout");
   return Object.freeze({
     payloadRoot,
     executable: regularPayloadFile(payloadRoot, manifest.menuBar.executable, "packaged menu bar executable"),
-    arguments: Object.freeze([]),
+    arguments: Object.freeze(manifest.edition === "chat" ? ["--tela-chat-control-center"] : []),
     environment: Object.freeze({
-      CHATGPT_TELA_PACKAGED_LAUNCHER_EXECUTABLE: regularPayloadFile(payloadRoot, manifest.launcher!.executable, "packaged launcher executable"),
-      CHATGPT_TELA_MENU_BAR_READY_FILE: packagedMenuBarReadyPath(paths),
-      CHATGPT_TELA_PRODUCT_VERSION: manifest.productVersion,
+      TELA_PACKAGED_LAUNCHER_EXECUTABLE: regularPayloadFile(payloadRoot, manifest.launcher!.executable, "packaged launcher executable"),
+      TELA_MENU_BAR_READY_FILE: packagedMenuBarReadyPath(paths, manifest.edition === "chat"),
+      TELA_PRODUCT_VERSION: manifest.productVersion,
+      TELA_PRODUCT_EDITION: manifest.edition ?? "full",
     }),
+  });
+}
+
+/** Manual Chat GUI admission ends after the exact child acknowledges startup. */
+export async function runPackagedChatControlCenter(args: readonly string[], input: Parameters<typeof resolvePackagedMenuBarLaunch>[0]): Promise<void> {
+  if (process.platform !== "darwin") throw Error("Tela Chat Control Center is available only on macOS");
+  if (args.length > 1 || args.length === 1 && args[0] !== "quit") throw Error("usage: tela control-center [quit]");
+  const initial = verifyInstalledPackage({ ...input, menuBar: true });
+  await withPackagedTransitionOwner({ paths: initial.paths, installId: initial.ownership.installId }, async () => {
+    const current = verifyInstalledPackage({ ...input, menuBar: true });
+    if (current.manifest.edition !== "chat") throw Error("command is for standalone Tela Chat");
+    const launch = resolvePackagedMenuBarLaunch(input);
+    if (args[0] === "quit") {
+      stopPackagedChatControlCenter(current.paths, current.ownership);
+      return;
+    }
+    const existing = chatControlCenterPids(launch.executable);
+    if (existing.length) {
+      const helper = Bun.spawnSync([launch.executable, "--tela-chat-reopen", String(existing[0])], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+      if (helper.exitCode !== 0) throw Error("Tela Chat Control Center could not be reopened");
+      return;
+    }
+    mkdirSync(current.paths.runtimeRoot, { recursive: true, mode: 0o700 });
+    const child = spawn(launch.executable, [...launch.arguments], {
+      cwd: launch.payloadRoot, env: { ...process.env, ...launch.environment },
+      detached: true, stdio: "ignore",
+    });
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), PACKAGED_TRANSITION_TIMEOUT_MS);
+    const exited = new Promise<void>(resolve => {
+      const failed = () => { abort.abort(); resolve(); };
+      child.once("error", failed);
+      child.once("exit", failed);
+    });
+    try {
+      if (!child.pid) throw Error("Tela Chat Control Center could not start");
+      await waitForPackagedMenuBar({ paths: current.paths, productVersion: current.manifest.productVersion,
+        signal: abort.signal, chatPid: child.pid });
+      child.unref();
+    } catch (error) {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      await exited;
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
   });
 }
 

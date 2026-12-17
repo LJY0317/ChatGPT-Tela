@@ -1,5 +1,5 @@
-import { windowsPowerShellArguments } from "@chatgpt-tela/core";
-import { assertLaunchdJobDefinition, launchdJobField } from "./launchd-inspection";
+import { PRODUCT_IDENTIFIERS, PRODUCT_BRAND, emitDiagnosticEvent, windowsPowerShellArguments } from "@tela/core";
+import { assertLaunchdJobDefinition, describeLaunchdEvidence, launchdJobFailureEvidence, launchdJobField } from "./launchd-inspection";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
@@ -13,7 +13,9 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { macAgentRoot, MAC_REGISTRATION_HELPER, MAC_LAUNCHER } from "./mac-background-registration";
+import { observeInstalledPackagedPayload } from "./packaged-payload";
 import {
   parseOwnedResource,
   readOwnershipManifest,
@@ -25,7 +27,13 @@ import {
 import { registerOwnedResource } from "./ownership-store";
 import type { OwnershipObservation, UninstallObserver } from "./uninstall";
 
-const COMMAND_TIMEOUT_MS = 10_000;
+export const COMMAND_TIMEOUT_MS = 10_000;
+const MAC_LWCR_SETTLE_TIMEOUT_MS = 1_000;
+const MAC_LWCR_SETTLE_POLL_MS = 50;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolvePromise => setTimeout(resolvePromise, ms));
+}
 
 export interface ServiceRegistrationCommandResult {
   readonly exitCode: number;
@@ -34,14 +42,14 @@ export interface ServiceRegistrationCommandResult {
 }
 
 export interface ServiceRegistrationCommandRunner {
-  run(command: string, arguments_: readonly string[]): Promise<ServiceRegistrationCommandResult>;
+  run(command: string, arguments_: readonly string[], timeoutMs?: number): Promise<ServiceRegistrationCommandResult>;
 }
 
 export class SystemServiceRegistrationCommandRunner implements ServiceRegistrationCommandRunner {
-  async run(command: string, arguments_: readonly string[]): Promise<ServiceRegistrationCommandResult> {
+  async run(command: string, arguments_: readonly string[], timeoutMs = COMMAND_TIMEOUT_MS): Promise<ServiceRegistrationCommandResult> {
     const result = spawnSync(command, [...arguments_], {
       encoding: "utf8",
-      timeout: COMMAND_TIMEOUT_MS,
+      timeout: timeoutMs,
       windowsHide: true,
       maxBuffer: 2 * 1024 * 1024,
     });
@@ -69,6 +77,7 @@ export type ServiceRegistrationDefinition =
   | {
       readonly platform: "darwin" | "linux";
       readonly content: string;
+      readonly macBundleProgram?: typeof MAC_LAUNCHER;
     }
   | {
       readonly platform: "win32";
@@ -223,17 +232,17 @@ async function windowsFingerprint(
 async function serviceLoaded(
   resource: ServiceRegistrationResource,
   runner: ServiceRegistrationCommandRunner,
+  userId = typeof process.getuid === "function" ? process.getuid() : undefined,
 ): Promise<boolean> {
   const identity = resource.identity;
   if (!identity) return false;
   if (identity.platform === "darwin") {
-    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
-    if (uid === undefined) throw new Error("macOS service inspection requires a user id");
-    const result = await runner.run("/bin/launchctl", ["print", `gui/${uid}/${resource.registrationId}`]);
+    if (userId === undefined) throw new Error("macOS service inspection requires a user id");
+    const result = await runner.run("/bin/launchctl", ["print", `gui/${userId}/${resource.registrationId}`]);
     if (result.exitCode !== 0) return false;
     // Registration labels belong to the user session, not HOME. A fixture or
     // second installation can have the same label but a different loaded job.
-    assertLaunchdJobDefinition(result.stdout, identity.definitionPath);
+    assertLaunchdJobDefinition(result.stdout, identity.definitionPath, identity.macBundleProgram);
     return true;
   }
   if (identity.platform === "linux") {
@@ -315,6 +324,61 @@ function exactMarker(
   return current;
 }
 
+// The helper runs in the containing app, not a copied helper/login-item bundle.
+const macStatuses = ["enabled", "requiresApproval", "notRegistered", "notFound", "unknown"];
+function macRegistrationFailure(resource: ServiceRegistrationResource, action: string, fields: Record<string, string | number>) {
+  emitDiagnosticEvent("chatgpt_tela_service", "mac_background_registration_failed", {
+    service: resource.registrationId.split(".").at(-1) ?? "unknown", action, ...fields,
+  });
+}
+
+async function macBundleAction(resource: ServiceRegistrationResource, manifest: OwnershipManifest,
+  runner: ServiceRegistrationCommandRunner, action: "status" | "register" | "unregister" | "refresh-unregister" | "unload",
+  preserveApproval = false, allowRemovedDefinition = false): Promise<string> {
+  const identity = resource.identity!;
+  const root = macAgentRoot(identity, resource.registrationId, allowRemovedDefinition);
+  const payload = manifest.resources.find(item => item.id === "product-binaries");
+  if (payload?.kind !== "directory" || payload.path !== root || !payload.metadataRoot
+      || observeInstalledPackagedPayload(payload, manifest).state !== "owned"
+      || (!allowRemovedDefinition && fileFingerprint(identity.definitionPath!) !== identity.definitionFingerprint)) {
+    throw Error("bundled agent requires its exact owned application");
+  }
+  const result = await runner.run(join(root, MAC_REGISTRATION_HELPER),
+    ["--tela-background-registration", action, basename(identity.definitionPath!)]);
+  const status = result.stdout.trim();
+  if (result.exitCode !== 0) {
+    let details: Record<string, unknown> | undefined;
+    try { details = JSON.parse(result.stderr.trim()); } catch { /* Older helper or process failure. */ }
+    if (details && typeof details.error_domain === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(details.error_domain)
+      && typeof details.error_code === "number" && Number.isSafeInteger(details.error_code)
+      && (details.phase === "launch_services" || details.phase === "service_management")
+      && typeof details.status_before === "string" && macStatuses.includes(details.status_before)
+      && typeof details.status_after === "string" && macStatuses.includes(details.status_after)) {
+      macRegistrationFailure(resource, action, { error_domain: details.error_domain, error_code: details.error_code,
+        phase: details.phase, status_before: details.status_before, status_after: details.status_after, exit_code: result.exitCode });
+      throw Error(`macOS background registration failed: ${details.error_domain}/${details.error_code}`);
+    }
+    macRegistrationFailure(resource, action, { reason_class: "helper_exit", exit_code: result.exitCode });
+    throw Error("macOS background registration failed: " + result.stderr.trim().slice(0, 240));
+  }
+  if (action === "status") {
+    if (!["enabled", "requiresApproval", "notRegistered", "notFound"].includes(status)) throw Error("macOS background registration status unavailable");
+    return status;
+  }
+  if (action === "refresh-unregister" && status === "requiresApproval") return status;
+  if (status === "requiresApproval") {
+    if (preserveApproval && action === "register") return status;
+    macRegistrationFailure(resource, action, { reason_class: "approval_required", status_after: status });
+    throw Error(`Allow ${PRODUCT_BRAND.name} in System Settings > Login Items & Extensions`);
+  }
+  const expectedUnregistered = status === "notRegistered" || (allowRemovedDefinition && action === "unregister" && status === "notFound");
+  if (action === "register" ? status !== "enabled" : !expectedUnregistered) {
+    macRegistrationFailure(resource, action, { reason_class: "status_unconfirmed", status_after: macStatuses.includes(status) ? status : "unknown" });
+    throw Error("macOS background registration is not confirmed: " + status.slice(0, 80));
+  }
+  return status;
+}
+
 function expectedMarker(resource: ServiceRegistrationResource, installId: string): ServiceRegistrationMarker {
   const identity = resource.identity;
   if (!identity) throw new Error("service registration resource has no ownership identity");
@@ -330,7 +394,7 @@ function expectedMarker(resource: ServiceRegistrationResource, installId: string
 
 export function serviceRegistrationResourceForDefinition(input: {
   readonly resourceId: string;
-  readonly owner: "product" | "gateway" | "chat" | "codex";
+  readonly owner: "product" | "gateway" | "chat";
   readonly registrationId: string;
   readonly markerPath: string;
   readonly definitionPath?: string;
@@ -354,6 +418,7 @@ export function serviceRegistrationResourceForDefinition(input: {
       markerPath: input.markerPath,
       definitionFingerprint,
       ...(input.definitionPath ? { definitionPath: input.definitionPath } : {}),
+      ...(input.definition.platform === "darwin" && input.definition.macBundleProgram ? { macBundleProgram: input.definition.macBundleProgram } : {}),
     },
   }) as ServiceRegistrationResource;
 }
@@ -435,6 +500,12 @@ export class ServiceRegistrationInstaller {
     } catch {
       return "unknown";
     }
+    if (identity.macBundleProgram) {
+      if (currentFingerprint !== undefined && currentFingerprint !== identity.definitionFingerprint) return "ownership-drift";
+      if (!marker) return !loaded ? "missing" : "ownership-drift";
+      if (currentFingerprint === undefined) return loaded ? "ownership-drift" : "missing";
+      return loaded ? "owned" : "missing";
+    }
     if (!marker) return currentFingerprint === undefined && !loaded ? "missing" : "ownership-drift";
     if (currentFingerprint === undefined) return loaded ? "ownership-drift" : "missing";
     if (currentFingerprint !== identity.definitionFingerprint) return "ownership-drift";
@@ -463,6 +534,13 @@ export class ServiceRegistrationInstaller {
     if (before === "owned") return Object.freeze({ created: false, detail: "exact service registration already installed" });
     if (before !== "missing") throw new Error(`service registration cannot be installed from ${before} state`);
 
+    if (identity.macBundleProgram && !exactMarker(input.resource, input.manifest)) {
+      const status = await macBundleAction(input.resource, input.manifest, this.#runner, "status");
+      if (status !== "notFound" && status !== "notRegistered") {
+        macRegistrationFailure(input.resource, "status", { reason_class: "unowned_registration", status_before: status, status_after: status });
+        throw Error("existing macOS background registration has no Tela ownership marker");
+      }
+    }
     await reserveServiceRegistrationOwnership({
       manifestPath: input.manifestPath,
       installId: input.manifest.installId,
@@ -475,7 +553,11 @@ export class ServiceRegistrationInstaller {
     }
 
     let mutated = false;
-    if (identity.platform === "win32") {
+    let macStatus: string | undefined;
+    if (identity.macBundleProgram) {
+      macStatus = await macBundleAction(input.resource, reservedManifest, this.#runner, "register");
+      mutated = true;
+    } else if (identity.platform === "win32") {
       const definition = input.definition as Extract<ServiceRegistrationDefinition, { readonly platform: "win32" }>;
       const current = await windowsFingerprint(this.#runner, input.resource.registrationId);
       if (current.exists && current.fingerprint !== identity.definitionFingerprint) {
@@ -528,6 +610,7 @@ export class ServiceRegistrationInstaller {
     }
 
     if (await this.observeReady(input.resource, reservedManifest) !== "owned") {
+      if (macStatus) macRegistrationFailure(input.resource, "register", { reason_class: "registration_unverified", status_after: macStatus });
       throw new Error("service registration verification failed after install");
     }
     return Object.freeze({ created: mutated, detail: mutated
@@ -555,13 +638,19 @@ export class ServiceRegistrationInstaller {
     const target = `gui/${uid}/${input.resource.registrationId}`;
     const loaded = await this.#runner.run("/bin/launchctl", ["print", target]);
     if (loaded.exitCode === 0) {
-      assertLaunchdJobDefinition(loaded.stdout, identity.definitionPath);
+      assertLaunchdJobDefinition(loaded.stdout, identity.definitionPath, identity.macBundleProgram);
       const state = launchdJobField(loaded.stdout, "state").toLowerCase();
-      if (state !== "not running" && state !== "exited") {
+      if (state !== "not running" && state !== "exited" && state !== "spawn failed") {
         throw new Error(`cannot refresh a launchd service that is not quiesced: ${state}`);
       }
-      const stopped = await this.#runner.run("/bin/launchctl", ["bootout", target]);
-      if (stopped.exitCode !== 0) throw new Error(`launchd registration unload failed: ${stopped.stderr.trim().slice(0, 240)}`);
+      if (!identity.macBundleProgram) {
+        const stopped = await this.#runner.run("/bin/launchctl", ["bootout", target]);
+        if (stopped.exitCode !== 0) throw Error("launchd registration unload failed: " + stopped.stderr.trim().slice(0, 240));
+      }
+    }
+    if (identity.macBundleProgram) {
+      await macBundleAction(input.resource, input.manifest, this.#runner, "unload");
+      if (await serviceLoaded(input.resource, this.#runner)) throw Error("bundled agent remains loaded");
     }
   }
 }
@@ -569,13 +658,16 @@ export class ServiceRegistrationInstaller {
 export class ServiceRegistrationManager {
   readonly #runner: ServiceRegistrationCommandRunner;
   readonly #platform: NodeJS.Platform;
+  readonly #userId: number | undefined;
 
   constructor(input: {
     readonly runner?: ServiceRegistrationCommandRunner;
     readonly platform?: NodeJS.Platform;
+    readonly userId?: number;
   } = {}) {
     this.#runner = input.runner ?? new SystemServiceRegistrationCommandRunner();
     this.#platform = input.platform ?? process.platform;
+    this.#userId = input.userId ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
   }
 
   async observe(resource: ServiceRegistrationResource, manifest: OwnershipManifest,
@@ -595,20 +687,132 @@ export class ServiceRegistrationManager {
         const state = await linuxRemovedDefinitionState(resource, this.#runner);
         return state === "unproven" ? "unknown" : "owned";
       }
-      loaded = await serviceLoaded(resource, this.#runner);
+      loaded = await serviceLoaded(resource, this.#runner, this.#userId);
     } catch {
       return "unknown";
+    }
+    if (identity.macBundleProgram) {
+      if (currentFingerprint !== undefined && currentFingerprint !== identity.definitionFingerprint) return "ownership-drift";
+      if (!ownedMarker) {
+        if (loaded) return "ownership-drift";
+        // A disabled BTM registration need not appear in launchctl print.
+        if (currentFingerprint !== undefined) {
+          try {
+            const status = await macBundleAction(resource, manifest, this.#runner, "status");
+            return status === "notRegistered" || status === "notFound" ? "missing" : "ownership-drift";
+          } catch { return "unknown"; }
+        }
+        return "missing";
+      }
+      if (currentFingerprint === undefined) return "ownership-drift"; // cannot prove deregistration without the containing app
+      return operation === "remove" || loaded ? "owned" : "missing";
     }
     if (!ownedMarker) return currentFingerprint === undefined && !loaded ? "missing" : "ownership-drift";
     if (currentFingerprint === undefined) return loaded ? "ownership-drift" : "owned";
     return currentFingerprint === identity.definitionFingerprint ? "owned" : "ownership-drift";
   }
 
-  async release(resource: ServiceRegistrationResource, manifest: OwnershipManifest): Promise<{ readonly removed: boolean; readonly detail: string }> {
-    if (await this.observe(resource, manifest, "remove") !== "owned") {
+  /** Refresh one exact owned bundled agent after a confirmed stale-LWCR launch failure. */
+  async refreshBundledAgent(resource: ServiceRegistrationResource, manifest: OwnershipManifest): Promise<"refreshed" | "requiresApproval"> {
+    const identity = resource.identity;
+    if (this.#platform !== "darwin" || identity?.platform !== "darwin" || !identity.macBundleProgram) {
+      throw Error("LWCR refresh requires an owned bundled macOS agent");
+    }
+    if (this.#userId === undefined) throw Error("LWCR refresh requires a macOS user id");
+    if (await this.observe(resource, manifest) !== "owned") {
+      throw Error("LWCR refresh refused because bundled agent installation ownership could not be re-proven");
+    }
+
+    const before = await macBundleAction(resource, manifest, this.#runner, "status");
+    if (before === "requiresApproval") return "requiresApproval";
+    if (before !== "enabled") throw Error(`LWCR refresh requires an enabled owned agent, current status is ${before}`);
+
+    const target = `gui/${this.#userId}/${resource.registrationId}`;
+    const service = resource.registrationId.split(".").at(-1) ?? "unknown";
+    const unloadStarted = Date.now();
+    const unregistered = await macBundleAction(resource, manifest, this.#runner, "refresh-unregister");
+    if (unregistered === "requiresApproval") return "requiresApproval";
+    if (unregistered !== "notRegistered") throw Error(`LWCR refresh could not confirm unregistration, current status is ${unregistered}`);
+
+    // Give launchd a bounded opportunity to remove the old job before re-registering.
+    const unloadDeadline = Date.now() + MAC_LWCR_SETTLE_TIMEOUT_MS;
+    let unloaded = false;
+    while (Date.now() < unloadDeadline) {
+      const result = await this.#runner.run("/bin/launchctl", ["print", target], Math.max(1, unloadDeadline - Date.now()));
+      if (result.exitCode === 113) { unloaded = true; break; }
+      if (result.exitCode !== 0) throw Error(`LWCR refresh could not inspect launchd unload (exit code ${result.exitCode})`);
+      assertLaunchdJobDefinition(result.stdout, identity.definitionPath, identity.macBundleProgram);
+      await sleep(MAC_LWCR_SETTLE_POLL_MS);
+    }
+    emitDiagnosticEvent("chatgpt_tela_update", "lwcr_refresh_step", {
+      service, step: "post_unload", lwcr_stage: "stage2", unloaded, duration_ms: Date.now() - unloadStarted,
+    });
+    if (!unloaded) throw Error("LWCR refresh could not confirm launchd unload before re-registration");
+
+    const registerStarted = Date.now();
+    const registered = await macBundleAction(resource, manifest, this.#runner, "register", true);
+    if (registered === "requiresApproval") return "requiresApproval";
+    if (registered !== "enabled") throw Error(`LWCR refresh could not confirm registration, current status is ${registered}`);
+
+    const deadline = Date.now() + MAC_LWCR_SETTLE_TIMEOUT_MS;
+    let lastRegisterEvidence = "unavailable";
+    while (Date.now() < deadline) {
+      const result = await this.#runner.run("/bin/launchctl", ["print", target], Math.max(1, deadline - Date.now()));
+      if (result.exitCode === 0) {
+        assertLaunchdJobDefinition(result.stdout, identity.definitionPath, identity.macBundleProgram);
+        const evidence = launchdJobFailureEvidence(result.stdout);
+        lastRegisterEvidence = describeLaunchdEvidence(evidence);
+        if (evidence.needsLWCRUpdate === "no") {
+          emitDiagnosticEvent("chatgpt_tela_update", "lwcr_refresh_step", {
+            service, step: "post_register", lwcr_stage: "refreshed", from_stage: "stage2", settled: true,
+            duration_ms: Date.now() - registerStarted, launchd: lastRegisterEvidence.slice(0, 160),
+          });
+          return "refreshed";
+        }
+      }
+      await sleep(MAC_LWCR_SETTLE_POLL_MS);
+    }
+    emitDiagnosticEvent("chatgpt_tela_update", "lwcr_refresh_step", {
+      service, step: "post_register", lwcr_stage: "stage2", settled: false,
+      duration_ms: Date.now() - registerStarted, launchd: lastRegisterEvidence.slice(0, 160),
+    });
+    throw Error("Launch Constraint / LWCR refresh did not settle within 1 second after re-registration");
+  }
+
+  async release(resource: ServiceRegistrationResource, manifest: OwnershipManifest,
+    requireStopped?: () => Promise<void>,
+    options?: { readonly allowRemovedBundleDefinition?: boolean },
+  ): Promise<{ readonly removed: boolean; readonly detail: string }> {
+    const identity = resource.identity;
+    if (identity?.macBundleProgram && options?.allowRemovedBundleDefinition && !existsSync(identity.definitionPath!)) {
+      let marker: ServiceRegistrationMarker | undefined;
+      try { marker = exactMarker(resource, manifest); }
+      catch { return Object.freeze({ removed: false, detail: "retired bundled agent ownership marker drifted" }); }
+      if (await serviceLoaded(resource, this.#runner, this.#userId)) {
+        // The new bundle no longer carries this plist, so ServiceManagement may
+        // refuse to resolve it. Whether the job is gone decides, not its answer.
+        await macBundleAction(resource, manifest, this.#runner, "unregister", false, true).catch(() => undefined);
+        if (await serviceLoaded(resource, this.#runner, this.#userId)) {
+          if (this.#userId === undefined) throw new Error("macOS service removal requires a user id");
+          const bootout = await this.#runner.run("/bin/launchctl", ["bootout", `gui/${this.#userId}/${resource.registrationId}`]);
+          if (bootout.exitCode !== 0 || await serviceLoaded(resource, this.#runner, this.#userId)) {
+            throw Error("retired bundled agent remains loaded after payload replacement");
+          }
+        }
+      }
+      if (marker) rmSync(identity.markerPath);
+      return Object.freeze({ removed: true, detail: "exact owned retired bundled agent removed" });
+    }
+    if (!identity || await this.observe(resource, manifest, "remove") !== "owned") {
       return Object.freeze({ removed: false, detail: "service registration ownership could not be re-proven" });
     }
-    const identity = resource.identity!;
+    if (identity.macBundleProgram) {
+      await macBundleAction(resource, manifest, this.#runner, "unregister");
+      if (await serviceLoaded(resource, this.#runner, this.#userId)) throw Error("bundled agent remains loaded after removal");
+      // The sealed plist is removed only along with the owned app payload.
+      rmSync(identity.markerPath);
+      return Object.freeze({ removed: true, detail: "exact owned bundled agent unregistered" });
+    }
     const currentFingerprint = await currentDefinitionFingerprint(resource, this.#runner);
     if (identity.platform === "linux" && currentFingerprint === undefined) {
       const state = await linuxRemovedDefinitionState(resource, this.#runner);
@@ -627,10 +831,11 @@ export class ServiceRegistrationManager {
       rmSync(identity.markerPath, { force: true });
       return Object.freeze({ removed: true, detail: "exact owned service registration removed" });
     }
-    const loaded = await serviceLoaded(resource, this.#runner);
+    const loaded = await serviceLoaded(resource, this.#runner, this.#userId);
     if (currentFingerprint !== undefined && currentFingerprint !== identity.definitionFingerprint) {
       return Object.freeze({ removed: false, detail: "service registration definition changed before removal" });
     }
+    if (currentFingerprint !== undefined || loaded) await requireStopped?.();
     if (identity.platform === "linux") {
       const result = await this.#runner.run("systemctl", ["--user", "disable", "--now", resource.registrationId]);
       if (result.exitCode !== 0) throw new Error(`service registration normal stop failed: ${result.stderr.trim().slice(0, 240)}`);
@@ -648,6 +853,7 @@ export class ServiceRegistrationManager {
         return Object.freeze({ removed: false, detail: "Windows scheduled-task definition changed before removal; deletion was preserved" });
       }
       if (beforeDelete.exists) {
+        await requireStopped?.();
         const script = [
           "$t=Get-ScheduledTask -TaskName $telaArguments[0] -TaskPath '\\' -ErrorAction Stop;",
           "if($t.State.ToString() -eq 'Running'){ Stop-ScheduledTask -InputObject $t -ErrorAction Stop };",
@@ -684,49 +890,4 @@ export class ServiceRegistrationOwnershipObserver implements UninstallObserver {
   observe(resource: OwnedResource, manifest: OwnershipManifest): Promise<OwnershipObservation> | OwnershipObservation {
     return resource.kind === "service-registration" ? this.#manager.observe(resource, manifest, "remove") : "unknown";
   }
-}
-
-export async function recordServiceRegistrationOwnership(input: {
-  readonly manifestPath: string;
-  readonly installId: string;
-  readonly productVersion: string;
-  readonly resourceId: string;
-  readonly owner: "gateway" | "chat" | "codex";
-  readonly registrationId: string;
-  readonly platform: ServiceRegistrationPlatform;
-  readonly markerPath: string;
-  readonly definitionPath?: string;
-  readonly runner?: ServiceRegistrationCommandRunner;
-}): Promise<ServiceRegistrationResource> {
-  const base = parseOwnedResource({
-    kind: "service-registration",
-    id: input.resourceId,
-    owner: input.owner,
-    registrationId: input.registrationId,
-  }) as ServiceRegistrationResource;
-  const runner = input.runner ?? new SystemServiceRegistrationCommandRunner();
-  let definitionFingerprint: string | undefined;
-  if (input.platform === "win32") {
-    const evidence = await windowsFingerprint(runner, input.registrationId);
-    if (!evidence.exists || !evidence.fingerprint) throw new Error("Windows scheduled-task registration is absent after install");
-    definitionFingerprint = evidence.fingerprint;
-  } else {
-    if (!input.definitionPath) throw new Error(`${input.platform} service registration requires a definition path`);
-    definitionFingerprint = fileFingerprint(input.definitionPath);
-    if (!definitionFingerprint) throw new Error("service registration definition is absent after install");
-  }
-  const identity: ServiceRegistrationIdentity = Object.freeze({
-    platform: input.platform,
-    markerPath: input.markerPath,
-    definitionFingerprint,
-    ...(input.definitionPath ? { definitionPath: input.definitionPath } : {}),
-  });
-  const resource = parseOwnedResource({ ...base, identity }) as ServiceRegistrationResource;
-  await reserveServiceRegistrationOwnership({
-    manifestPath: input.manifestPath,
-    installId: input.installId,
-    productVersion: input.productVersion,
-    resource,
-  });
-  return resource;
 }

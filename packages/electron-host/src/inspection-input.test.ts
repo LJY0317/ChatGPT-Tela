@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { structuralDiagnosticEvent } from "@chatgpt-tela/core";
+import { structuralDiagnosticEvent } from "@tela/core";
 import { InspectionInput } from "./inspection-input";
 import { runInNewContext } from "node:vm";
 function fixture(classificationDeadlineMs?: number) {
@@ -25,6 +25,41 @@ function fixture(classificationDeadlineMs?: number) {
 const down = { type: "mouseDown" as const, x: 20, y: 20, button: "left" as const };
 const up = { ...down, type: "mouseUp" as const };
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+test.each(["English", "Korean", "testid", "disabled", "duplicate", "outside", "replaced", "drag", "navigation"] as const)(
+  "protected viewer permits only the human's current composer Stop: %s", async scenario => {
+    const f = fixture();
+    let hitStop = true;
+    const attrs: Record<string,string> = scenario === "testid" ? {"data-testid":"stop-button"}
+      : {"aria-label":scenario === "Korean" ? "중지" : "Stop"};
+    if (scenario === "disabled") attrs.disabled = "";
+    const form = { contains: (node:unknown)=>node===button,
+      querySelectorAll:()=>scenario==="duplicate"?[button,other]:[button] };
+    const composer = { getClientRects:()=>[{}],closest:()=>form };
+    const button = { getAttribute:(name:string)=>attrs[name]??null,hasAttribute:(name:string)=>name in attrs,
+      getClientRects:()=>[{}],closest:(selector:string)=>selector.includes("stop-button")?button
+        : selector.startsWith("form")&&scenario!=="outside"?form:null,
+      matches:()=>true,textContent:"Stop" };
+    const other = { ...button, getAttribute:()=>null, closest:()=>null, textContent:"Other", matches:()=>true };
+    f.contents.executeJavaScript=async (code?:string)=>runInNewContext(code!,{
+      document:{elementFromPoint:()=>hitStop?button:other,querySelectorAll:()=>[composer],dispatchEvent(){}},
+      Event:class {},getComputedStyle:()=>({display:"block",visibility:"visible",opacity:"1",userSelect:"none"}),
+    });
+    const stop=f.gate.manualStopCurrent(), owner=f.gate.current();
+    f.contents.sendInputEvent(down); await flush();
+    expect(f.sent).toHaveLength(0);
+    expect(stop.aborted).toBe(false);
+    if (scenario==="replaced") hitStop=false;
+    if (scenario==="navigation") f.listeners.get("did-start-navigation")!();
+    if (scenario==="drag") f.contents.sendInputEvent({...down,type:"mouseMove",x:60});
+    f.contents.sendInputEvent(scenario==="drag"?{...up,x:60}:up); await flush();
+    const allowed=["English","Korean","testid"].includes(scenario);
+    expect(f.sent).toEqual(allowed?[down,up]:[]);
+    expect(stop.aborted).toBe(allowed);
+    expect(f.gate.manualStopCurrent().aborted).toBe(false);
+    expect(f.gate.current()).toEqual(owner);
+    expect(f.gate.observationCurrent().pending).toBe(false);
+    f.gate.dispose();
+  });
 test("viewing proof is pending until classified, survives selection and copy, and never survives unknown or editing input", async () => {
   const f = fixture(); f.gate.setInteractive(true); f.allow();
   const observation = f.gate.observationCurrent(), strict = f.gate.current();
@@ -49,8 +84,8 @@ test("unknown interactive clicks revoke observation before their input is releas
   expect(f.gate.observationCurrent().revision).toBe(before.revision+1);
   expect(f.sent).toEqual([down,up]); f.gate.dispose();
 });
-test.each(['disclosure','popup','missing-region','duplicate-region','editable-region'])("actual hit-test only preserves a locally linked viewing control: %s", async mode => {
-  const f=fixture(); f.gate.setInteractive(true);
+test.each(['disclosure','popup','missing-region','duplicate-region','editable-region'])("protected view delivers only a locally linked disclosure: %s", async mode => {
+  const f=fixture();
   const region={id:'region',querySelector:()=>mode==='editable-region'?{}:null};
   const parent={querySelectorAll:()=>[],contains:(value:unknown)=>value===region};
   const button={parentElement:parent, textContent:'public disclosure',
@@ -62,13 +97,15 @@ test.each(['disclosure','popup','missing-region','duplicate-region','editable-re
     Event:class {},getComputedStyle:()=>({userSelect:'text'}),
   });
   const before=f.gate.observationCurrent();
+  const owner=f.gate.current();
   f.contents.sendInputEvent(down); f.contents.sendInputEvent(up); await flush();
-  expect(f.sent).toEqual([down,up]);
-  expect(f.gate.observationCurrent().revision).toBe(before.revision+(mode==='disclosure'?0:1));
+  expect(f.sent).toEqual(mode==='disclosure'?[down,up]:[]);
+  expect(f.gate.current()).toEqual(owner);
+  expect(f.gate.observationCurrent()).toEqual(before);
   expect(f.gate.observationCurrent().pending).toBe(false); f.gate.dispose();
 });
-test.each(['authored', 'unmarked', 'outside'])("unlinked author disclosure preserves viewing ownership only inside its published message: %s", async mode => {
-  const f = fixture(); f.gate.setInteractive(true);
+test.each(['authored', 'unmarked', 'outside'])("protected view permits an unlinked author disclosure only inside its published message: %s", async mode => {
+  const f = fixture();
   const author = { querySelector: () => null };
   const parent = {
     querySelectorAll: (selector: string) => selector === '[data-search-result-target]' ? [author] : [],
@@ -87,9 +124,11 @@ test.each(['authored', 'unmarked', 'outside'])("unlinked author disclosure prese
     Event: class {}, getComputedStyle: () => ({ userSelect: 'none' }),
   });
   const before = f.gate.observationCurrent();
+  const owner = f.gate.current();
   f.contents.sendInputEvent(down); f.contents.sendInputEvent(up); await flush();
-  expect(f.sent).toEqual([down, up]);
-  expect(f.gate.observationCurrent().revision).toBe(before.revision + (mode === 'authored' ? 0 : 1));
+  expect(f.sent).toEqual(mode === 'authored' ? [down, up] : []);
+  expect(f.gate.current()).toEqual(owner);
+  expect(f.gate.observationCurrent()).toEqual(before);
   expect(f.gate.observationCurrent().pending).toBe(false);
   f.gate.dispose();
 });
@@ -107,13 +146,33 @@ test("viewing keyboard scrolls the main overflow pane when body has no scroll ra
   f.contents.sendInputEvent({type:'keyDown',key:'PageDown'});await flush();
   expect(pane.scrollTop).toBe(600);expect(body.scrollTop).toBe(0); f.gate.dispose();
 });
-test("viewing blocks controls and keys while owned automation still passes", async () => {
-  const f = fixture(); f.gate.setInteractive(false);
+test("work viewing defaults to protected input; blocked gestures preserve accepted evidence and owned automation passes", async () => {
+  const f = fixture();
+  const strict = f.gate.current(), observation = f.gate.observationCurrent();
   f.contents.sendInputEvent(down); f.contents.sendInputEvent(up); await flush();
   expect(f.sent).toHaveLength(0);
-  f.contents.sendInputEvent({ type: "keyDown", key: "Enter" }); expect(f.sent).toHaveLength(0);
+  for (const input of [
+    { type: "keyDown", key: "x" }, { type: "keyDown", key: " " },
+    { type: "keyDown", key: "Backspace" }, { type: "keyDown", key: "Enter" },
+    { type: "keyDown", key: "v", meta: true }, { type: "keyDown", key: "r", meta: true },
+    { type: "keyDown", key: "ArrowLeft", meta: true },
+    { type: "keyUp", key: "Enter" }, { type: "char", key: "x" },
+  ]) f.contents.sendInputEvent(input);
+  expect(f.sent).toHaveLength(0);
+  expect(f.gate.current()).toEqual(strict);
+  expect(strict.signal.aborted).toBe(false);
+  expect(f.gate.observationCurrent()).toEqual(observation);
+  f.contents.sendInputEvent({ type: "mouseWheel", x: 20, y: 20, deltaY: 200 });
+  expect(f.sent).toHaveLength(1);
+  f.allow();
+  const drag = { type: "mouseMove", x: 45, y: 40 };
+  f.contents.sendInputEvent(down); f.contents.sendInputEvent(drag); f.contents.sendInputEvent(up);
+  await flush();
+  expect(f.sent.slice(1)).toEqual([down, drag, up]);
+  expect(f.gate.current()).toEqual(strict);
+  expect(f.gate.observationCurrent()).toEqual(observation);
   f.gate.send(down); f.gate.send(up); f.gate.send({ type: "keyDown", keyCode: "Enter" });
-  expect(f.sent).toHaveLength(3);
+  expect(f.sent).toHaveLength(7);
   f.listeners.get("before-input-event")!({ preventDefault() {} }, { type: "keyDown", key: "c", meta: true });
   expect(f.copied).toBe(1);
   f.gate.dispose(); expect(f.listeners.size).toBe(0);
@@ -155,8 +214,8 @@ test("host input evidence survives owned input and viewing but fences external i
 
 test("external input diagnostics classify keys without changing authority or recording private input", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "tela-input-kind-")), file = join(scratch, "events.jsonl");
-  const prior = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = file;
+  const prior = process.env.TELA_DIAGNOSTIC_FILE;
+  process.env.TELA_DIAGNOSTIC_FILE = file;
   try {
     const f = fixture(), original = f.gate.current();
     f.gate.setInteractive(true);
@@ -177,8 +236,8 @@ test("external input diagnostics classify keys without changing authority or rec
       .toMatchObject({ reason_class: "surface_release", external_input_observed: true, input_revision: 4 });
     expect(raw).not.toMatch(/PRIVATE_KEY|ArrowDown|Shift|Enter/);
   } finally {
-    if (prior === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-    else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = prior;
+    if (prior === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+    else process.env.TELA_DIAGNOSTIC_FILE = prior;
     rmSync(scratch, { recursive: true, force: true });
   }
 });
@@ -331,8 +390,8 @@ test("unproven card controls stay blocked in viewing mode",async()=>{
 
 test("pointer classification, target geometry and delivered input share a content-free sequence", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-inspection-evidence-"));
-  const file = join(root, "events.jsonl"), previous = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = file;
+  const file = join(root, "events.jsonl"), previous = process.env.TELA_DIAGNOSTIC_FILE;
+  process.env.TELA_DIAGNOSTIC_FILE = file;
   const f = fixture();
   try {
     const node = { tagName: "BUTTON", parentElement: null, textContent: "PRIVATE_LABEL", id: "PRIVATE_ID",
@@ -359,8 +418,8 @@ test("pointer classification, target geometry and delivered input share a conten
     expect(f.sent).toEqual([down, up]);
   } finally {
     f.gate.dispose();
-    if (previous === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-    else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = previous;
+    if (previous === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+    else process.env.TELA_DIAGNOSTIC_FILE = previous;
     rmSync(root, { recursive: true, force: true });
   }
 });

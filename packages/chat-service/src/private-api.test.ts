@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ChatAgentDriver } from "./agents";
+import { STANDARD_CHAT_TOOL_CAPABILITIES } from "@tela/service-protocol";
 import { createChatToolRuntime } from "./tools";
 import { startChatService } from "./index";
 
@@ -13,7 +13,12 @@ describe("Tela Chat private capability API", () => {
     mkdirSync(root);
     writeFileSync(join(root, "a.txt"), "A\n");
     const token = "p".repeat(48);
-    const tools = createChatToolRuntime({ allowedRoots: [root], stateRoot: join(base, "state") });
+    const state = join(base, "state");
+    mkdirSync(state);
+    const historical = join(state, "agents-v1.json");
+    const retained = JSON.stringify({ version: 1, agents: [{ id: "historical", status: "unknown" }] });
+    writeFileSync(historical, retained);
+    const tools = createChatToolRuntime({ allowedRoots: [root], stateRoot: state });
     const service = await startChatService({ bearerToken: token, tools });
     try {
       const request = (path: string, init: RequestInit = {}) => fetch(new URL(path, service.endpoint), {
@@ -26,7 +31,11 @@ describe("Tela Chat private capability API", () => {
       };
       expect(capabilities.capabilities).toContain("open_workspace");
       expect(capabilities.capabilities).toContain("process_status");
-      expect(capabilities.capabilities).not.toContain("start_agent");
+      expect([...capabilities.capabilities].sort()).toEqual([...STANDARD_CHAT_TOOL_CAPABILITIES, "cancel_process"].sort());
+      for (const retired of ["start_agent", "continue_agent", "list_agents", "stop_agent", "get_agent", "wait_agents", "list_agent_targets", "import_file", "export_file", "open_file_import", "read_skill", "list_skills"]) {
+        const response = await request("v1/call", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ capability: retired, arguments: {} }) });
+        expect(response.ok).toBe(false);
+      }
       expect(capabilities.catalog.map(item => item.capability).sort()).toEqual([...capabilities.capabilities].sort());
       expect(capabilities.catalog.find(item => item.capability === "read")?.inputSchema).toMatchObject({
         type: "object",
@@ -50,70 +59,9 @@ describe("Tela Chat private capability API", () => {
       expect((await readResponse.json() as { result: { content: string } }).result.content).toBe("1: A");
     } finally {
       await service.close();
+      expect(readFileSync(historical, "utf8")).toBe(retained);
       rmSync(base, { recursive: true, force: true });
     }
   });
 
-  test("agent lifecycle capabilities appear only when a provider driver is explicitly configured", async () => {
-    const base = mkdtempSync(join(tmpdir(), "tela-chat-private-agent-"));
-    const root = join(base, "project");
-    mkdirSync(root);
-    const token = "a".repeat(48);
-    const driver: ChatAgentDriver = {
-      id: "fixture-agent",
-      description: "Private API fixture agent",
-      async run(_input, callbacks) {
-        await callbacks.onSessionId("fixture-private-session");
-        return { response: "agent-private-ok", providerSessionId: "fixture-private-session" };
-      },
-    };
-    const tools = createChatToolRuntime({
-      allowedRoots: [root],
-      stateRoot: join(base, "state"),
-      agentDrivers: [driver],
-    });
-    const service = await startChatService({ bearerToken: token, tools });
-    try {
-      const request = (path: string, init: RequestInit = {}) => fetch(new URL(path, service.endpoint), {
-        ...init,
-        headers: { authorization: `Bearer ${token}`, ...(init.headers ?? {}) },
-      });
-      const capabilities = await (await request("v1/capabilities")).json() as {
-        capabilities: string[];
-        catalog: Array<{ capability: string }>;
-      };
-      for (const capability of ["list_agent_targets", "start_agent", "continue_agent", "get_agent", "list_agents", "wait_agents", "stop_agent"]) {
-        expect(capabilities.capabilities).toContain(capability);
-        expect(capabilities.catalog.map(item => item.capability)).toContain(capability);
-      }
-      const call = async (capability: string, arguments_: unknown) => {
-        const response = await request("v1/call", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ capability, arguments: arguments_ }),
-        });
-        expect(response.status).toBe(200);
-        return (await response.json() as { result: unknown }).result;
-      };
-      expect(await call("list_agent_targets", {})).toEqual([{
-        id: "fixture-agent",
-        description: "Private API fixture agent",
-      }]);
-      const workspace = await call("open_workspace", { path: root }) as { id: string };
-      const started = await call("start_agent", {
-        workspace_id: workspace.id,
-        target: "fixture-agent",
-        prompt: "delegate this bounded task",
-      }) as { id: string };
-      const waited = await call("wait_agents", {
-        workspace_id: workspace.id,
-        agent_ids: [started.id],
-        timeout_ms: 1000,
-      }) as Array<{ status: string; response?: string }>;
-      expect(waited[0]).toMatchObject({ status: "idle", response: "agent-private-ok" });
-    } finally {
-      await service.close();
-      rmSync(base, { recursive: true, force: true });
-    }
-  });
 });

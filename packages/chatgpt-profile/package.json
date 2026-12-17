@@ -1,0 +1,16 @@
+{
+  "name": "@tela/chatgpt-profile",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./browser-profile": "./src/browser-profile.ts"
+  },
+  "dependencies": {
+    "@tela/browser-host": "workspace:*",
+    "@tela/chatgpt": "workspace:*",
+    "@tela/core": "workspace:*",
+    "@tela/electron-host": "workspace:*"
+  }
+}

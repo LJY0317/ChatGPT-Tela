@@ -1,104 +1,87 @@
-import { DELEGATION_COMMANDS, runDelegationCommand } from "../../cli/src/delegation-command";
-import { runDesktopAppCommand } from "./desktop-app";
-import { restoreMissingApplicationSource, reviewMissingApplicationSource, runApplicationUpdate } from "./application-update";
-import { diagnosePublicIngress, SystemTailscaleCommandRunner } from "@chatgpt-tela/tailscale-ingress";
-import { probePublicMcp, probeUnifiedDevelopmentMcp } from "@chatgpt-tela/gateway";
-import { readProductConfig } from "@chatgpt-tela/product-config";
-import { resolveProductPaths, PackagedServiceShutdownNotStartedError } from "@chatgpt-tela/product-lifecycle";
-import { ServiceShutdownNotStartedError } from "@chatgpt-tela/service-protocol/client";
-import { writeDiagnosticIncident, type StructuralDiagnosticEvent } from "@chatgpt-tela/core";
+import { CliRefusalError, readTelaEnv } from "@tela/core";
+import { reportCliError } from "./cli-error";
+import { ApplicationUpdateRecoveryError, restoreMissingApplicationSource, reviewMissingApplicationSource, runApplicationUpdate } from "./application-update";
+import { diagnosePublicIngress, SystemTailscaleCommandRunner } from "@tela/tailscale-ingress";
+import { probePublicMcp } from "@tela/gateway";
+import { readProductConfig } from "@tela/product-config";
+import { resolveProductPaths, PackagedServiceShutdownNotStartedError, readPackagedProductManifest, packagedProductManifestPath } from "@tela/product-lifecycle";
+import { existsSync } from "node:fs";
+import { readServiceRuntimeDescriptor } from "@tela/service-protocol";
+import { runWorkBootstrapCommand } from "./work-bootstrap";
+import { runWorkMaintenanceCommand } from "./work-maintenance";
+import { LocalServiceClient, ServiceShutdownNotStartedError } from "@tela/service-protocol/client";
+import { PRODUCT_BRAND, writeDiagnosticIncident, type StructuralDiagnosticEvent } from "@tela/core";
 import { join } from "node:path";
 import {
+  verifyInstalledPackage,
   payloadRootForLauncherExecutable,
   resolvePackagedMenuBarLaunch,
-  resolvePackagedServiceLaunch,
   runPackagedServiceLauncher,
 } from "./runtime";
-import { parsePackagedLifecycleCommand, runPackagedLifecycleCommand } from "./lifecycle";
-import { LIFECYCLE_WORKER_ENV, runIndependentLifecycleProcess } from "./lifecycle-process";
-import { runProductUninstall } from "@chatgpt-tela/product-uninstall";
-import { readConfigurationInput, runPackagedBootstrapCommand } from "./bootstrap";
-import { runPackagedDesktopProviderCommand } from "./desktop-provider";
-import { runPackagedChatCommand } from "./chat";
-import { runPackagedServicesCommand } from "./services";
-import { runPackagedDiagnosticsCommand } from "./diagnostics";
-import { runMaintenanceCommand, openMaintenanceWindow, cleanupMaintenanceWindow } from "./maintenance";
+import { runIndependentLifecycleProcess } from "./lifecycle-process";
 
-const USAGE = `ChatGPT Tela packaged runtime
+import { openMaintenanceWindow, cleanupMaintenanceWindow } from "./maintenance";
+import { runSharedPackagedCommand } from "./shared-cli";
+import { runPackagedWebCommand } from "./web";
+import { WEB_USAGE } from "../../cli/src/web-command";
+
+const USAGE = `${PRODUCT_BRAND.name} packaged runtime
 
 Usage:
-  chatgpt-tela configure --file <product-config.json> [--enable-app-owned-desktop [--slot <profile>]]
-  chatgpt-tela configure --stdin [--if-missing] [--enable-app-owned-desktop [--slot <profile>]]
-  chatgpt-tela setup [--slot <profile>]
-  chatgpt-tela desktop-app snapshot | desktop-app open --slot N --target ID
-  chatgpt-tela desktop-provider <register|restore> <--dry-run|--apply> [--slot N] [--config-file /path/to/config.toml]
-  chatgpt-tela ingress status --public [--public-dns-url <DNS-JSON-URL>]
-  chatgpt-tela services <start|stop>
-  chatgpt-tela services start chat
-  chatgpt-tela services stop chat
-  chatgpt-tela services restart chat
-  chatgpt-tela chat roots
-  chatgpt-tela local-mcp [package <destination>|register|status]
-  chatgpt-tela start-web-delegation --slot N --title <title> [--model <id>] < assignment.txt
-  chatgpt-tela retain-delegation --thread <child-id> [--slot N]
-  chatgpt-tela retain-delegation --standalone --thread <web-chat-id> --slot N
-  chatgpt-tela list-delegations [--slot N]
-  chatgpt-tela read-delegation-result --thread <id> [--slot N] [--previous-before <turn-id>]
-  chatgpt-tela read-delegation-result --standalone --thread <web-chat-id> --slot N
-  chatgpt-tela acknowledge-result --thread <id> --turn <id> (--item <id> | --outcome failed|interrupted) [--slot N]
-  chatgpt-tela reconcile-delegations [--slot N|--all]
-  chatgpt-tela chat <allow-root|disallow-root> --path <folder>
-  chatgpt-tela install (--dry-run | --apply) [--payload <package-directory>]
-  chatgpt-tela repair  (--dry-run | --apply) [--payload <package-directory>]
-  chatgpt-tela upgrade (--dry-run | --apply) [--payload <package-directory>]
-  chatgpt-tela cancel-upgrade (--dry-run | --apply) --payload <source-package-directory>
-  chatgpt-tela uninstall (--dry-run | --apply) [--remove-data]
-  chatgpt-tela work [--slot <profile>] [--thread <id>] [--model <id>] [--cwd <folder>]
-  chatgpt-tela diagnostics [list|decisions|inspect|record|activity|capture]
+  tela configure --file <product-config.json>
+  tela configure --stdin [--if-missing]
+  tela setup [--slot <profile>]
+  tela ingress status --public [--public-dns-url <DNS-JSON-URL>]
+  tela remote-mcp <status|disable>
+  tela remote-mcp enable [--allow-unauthenticated-development]
+  tela services <start|stop>
+  tela services start chat
+  tela services stop chat
+  tela services restart chat
+  tela services <start|stop|restart> gateway
+  tela chat <roots|apply-roots>
+  tela local-mcp [config|doctor|probe] [--permission full|files|read-only]
+  tela local-mcp [config] --auto-start [--permission full|files|read-only]
+  tela local-mcp [package <destination>|register|status]
+  tela mcp-names [device <auto|none|name>|local-suffix <true|false>]
+${WEB_USAGE.map(usage => `  tela ${usage}`).join("\n")}
+  tela chat <allow-root|disallow-root> --path <folder>
+  tela install (--dry-run | --apply) [--payload <package-directory>]
+  tela repair  (--dry-run | --apply) [--payload <package-directory>]
+  tela upgrade (--dry-run | --apply) [--payload <package-directory>]
+  tela cancel-upgrade (--dry-run | --apply) --payload <source-package-directory>
+  tela uninstall (--dry-run | --apply) [--remove-data]
+  tela diagnostics [list|decisions|inspect|record|activity|capture]
 
 The package directory defaults to the directory containing this launcher. Use --dry-run before --apply.
 
 Internal runtime commands:
-  chatgpt-tela service <gateway|chat|codex>
-  chatgpt-tela menu-bar
-  chatgpt-tela maintenance-open [--payload <repair-package>]
-  chatgpt-tela application-update review-source --payload <previous-app>
+  tela service <gateway|chat>
+  tela menu-bar
+  tela maintenance-open [--payload <repair-package>]
+  tela application-update review-source --payload <previous-app>
 `;
-
-function serviceFromArguments(arguments_: readonly string[]): "gateway" | "chat" | "codex" {
-  if (arguments_.length !== 2 || arguments_[0] !== "service") {
-    throw new Error("usage: chatgpt-tela service <gateway|chat|codex>");
-  }
-  const service = arguments_[1];
-  if (!(service === "gateway" || service === "chat" || service === "codex")) {
-    throw new Error("packaged launcher service must be gateway, chat, or codex");
-  }
-  return service;
-}
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  if (args[0] && DELEGATION_COMMANDS.includes(args[0])) {
-    process.stdout.write(JSON.stringify(await runDelegationCommand(args)) + "\n");
+  const launcherRoot = payloadRootForLauncherExecutable();
+  if (existsSync(packagedProductManifestPath(launcherRoot)) && readPackagedProductManifest(launcherRoot).edition === "chat") {
+    await runSharedPackagedCommand(args, "chat");
     return;
   }
   if (args[0] === "application-update" && args[1] === "review-source") {
     if (args.length !== 4 || args[2] !== "--payload" || !args[3]) {
-      throw Error("usage: application-update review-source --payload <previous-app>");
+      throw new CliRefusalError("usage: application-update review-source --payload <previous-app>");
     }
     process.stdout.write(JSON.stringify(reviewMissingApplicationSource({ payloadRoot: args[3] })) + "\n");
     return;
   }
-  if (args[0] === "application-update" || args[0] === "desktop-app") {
-    process.env.CHATGPT_TELA_DIAGNOSTIC_FILE ??= join(resolveProductPaths().logsRoot, "update.diagnostics.jsonl");
+  if (args[0] === "application-update") {
+    if (readTelaEnv(process.env, "DIAGNOSTIC_FILE") === undefined) process.env.TELA_DIAGNOSTIC_FILE = join(resolveProductPaths().logsRoot, "update.diagnostics.jsonl");
   }
-  const lifecycleApply = ["install", "repair", "upgrade", "cancel-upgrade"].includes(args[0] ?? "")
-    && parsePackagedLifecycleCommand(args).mode === "apply";
-  if ((lifecycleApply || args[0] === "application-update" && args[1] !== "wait" || args[0] === "maintenance" && args[1] === "apply")
-    && process.env[LIFECYCLE_WORKER_ENV] !== "1") {
+  if (args[0] === "application-update" && args[1] !== "wait" && readTelaEnv(process.env, "LIFECYCLE_WORKER") !== "1") {
     const result = await runIndependentLifecycleProcess({ executable: process.execPath,
-      arguments: (lifecycleApply || args[0] === "application-update") && !args.includes("--payload")
-        ? [...args, "--payload", payloadRootForLauncherExecutable()] : args,
+      arguments: !args.includes("--payload") ? [...args, "--payload", payloadRootForLauncherExecutable()] : args,
     });
     process.stdout.write(result.stdout);
     process.stderr.write(result.stderr);
@@ -107,20 +90,19 @@ async function main(): Promise<void> {
   }
   if (args[0] === "application-update" && args[1] === "restore-source") {
     if (args.length !== 4 || args[2] !== "--payload" || !args[3]) {
-      throw Error("usage: application-update restore-source --payload <previous-app>");
+      throw new CliRefusalError("usage: application-update restore-source --payload <previous-app>");
     }
     process.stdout.write(JSON.stringify(await restoreMissingApplicationSource({ payloadRoot: args[3] })) + "\n");
     return;
   }
   if (args[0] === "application-update") {
-    const workAction = args.includes("--interrupt-work") ? "interrupt-work"
-      : args.includes("--close-chatgpt") ? "close-chatgpt" : undefined;
-    if (workAction) args.splice(args.indexOf(`--${workAction}`), 1);
+    const workAction = args.includes("--interrupt-work") ? "interrupt-work" : undefined;
+    if (workAction) args.splice(args.indexOf("--interrupt-work"), 1);
     const action = args[1], payloadIndex = args.indexOf("--payload"), targetIndex = args.indexOf("--target-build");
     if (!(action === "wait" || action === "prepare" || action === "finish" || action === "cancel") || payloadIndex < 0 || !args[payloadIndex + 1]
       || args.length !== (action === "prepare" ? 6 : 4) || (action === "prepare" && (targetIndex < 0 || !args[targetIndex + 1]))
       || workAction && action !== "prepare") {
-      throw Error("usage: application-update <wait|prepare --target-build N [--close-chatgpt|--interrupt-work]|finish|cancel> --payload app");
+      throw new CliRefusalError("usage: application-update <wait|prepare --target-build N [--interrupt-work]|finish|cancel> --payload app");
     }
     // Unlike the independently owned prepare/finish/cancel worker, wait is
     // purely observational and has no purpose after its UI owner's stdin
@@ -139,6 +121,10 @@ async function main(): Promise<void> {
       process.stdout.write(JSON.stringify(result) + "\n");
     } catch (error) {
       if (observation?.signal.aborted) return; // UI departed; no update action or fatal diagnostic.
+      if (error instanceof ApplicationUpdateRecoveryError) {
+        process.stdout.write(JSON.stringify({ ready: false, recoveryPending: true }) + "\n");
+        throw error; // Preserve nonzero exit and the original failure for CLI callers.
+      }
       if (!(error instanceof PackagedServiceShutdownNotStartedError)) throw error;
       process.stdout.write(JSON.stringify({ prepared: false, blockedService: error.service,
         ...(error.cause instanceof ServiceShutdownNotStartedError && error.cause.reason ? { blockedReason: error.cause.reason } : {}) }) + "\n");
@@ -153,13 +139,25 @@ async function main(): Promise<void> {
   if (args[0] === "ingress") {
     if (args[1] !== "status" || args[2] !== "--public"
       || !(args.length === 3 || args.length === 5 && args[3] === "--public-dns-url")) {
-      throw new Error("usage: ingress status --public [--public-dns-url <DNS-JSON-URL>]");
+      throw new CliRefusalError("usage: ingress status --public [--public-dns-url <DNS-JSON-URL>]");
     }
     const paths = resolveProductPaths();
     const config = readProductConfig(join(paths.configRoot, "product-v1.json"));
+    if (config.exposure.authentication === "oauth") {
+      if (args[4] && args[4] !== "https://dns.google/resolve") throw Error("OAuth diagnostics use the owning Gateway's public DNS probe");
+      const { ownership } = verifyInstalledPackage({ payloadRoot: launcherRoot });
+      const descriptor = readServiceRuntimeDescriptor(join(paths.serviceRuntime("gateway"), "descriptor.json"));
+      if (!descriptor || descriptor.service !== "gateway" || descriptor.installId !== ownership.installId) {
+        process.stdout.write(JSON.stringify({ state: "unavailable", cause: "gateway-owner-unavailable", authentication: "oauth" }) + "\n");
+        return;
+      }
+      const observed = await new LocalServiceClient(descriptor).ingressStatus(AbortSignal.timeout(30_000), { publicTransport: true });
+      process.stdout.write(JSON.stringify({ state: observed.availability, cause: observed.cause, detail: observed.detail, authentication: "oauth" }) + "\n");
+      return;
+    }
     const result = await diagnosePublicIngress(new URL(config.exposure.publicUrl), args[4] ?? "https://dns.google/resolve",
       config.exposure.kind === "tailscale-funnel" ? new SystemTailscaleCommandRunner(config.exposure.tailscaleCli) : undefined, {
-        verify: (fetch, signal) => (config.publicMcpAbi === "stable" ? probePublicMcp : probeUnifiedDevelopmentMcp)(new URL(config.exposure.publicUrl), signal, fetch),
+        verify: (fetch, signal) => probePublicMcp(new URL(config.exposure.publicUrl), signal, fetch, true),
       });
     const observedAt = new Date().toISOString();
     const relays = Array.isArray(result.relays) ? result.relays : [];
@@ -186,15 +184,8 @@ async function main(): Promise<void> {
     process.stdout.write(`${JSON.stringify({ ...result, ref }, null, 2)}\n`);
     return;
   }
-  if (args[0] === "diagnostics") {
-    process.stdout.write(`${JSON.stringify(runPackagedDiagnosticsCommand(args), null, 2)}\n`);
-    return;
-  }
-  if (args[0] === "chat") {
-    const result = await runPackagedChatCommand(args, {payloadRoot:payloadRootForLauncherExecutable(),launcherExecutablePath:process.execPath});
-    process.stdout.write(`${JSON.stringify(result)}\n`);
-    return;
-  }
+  if (await runSharedPackagedCommand(args, "full", { bootstrap: runWorkBootstrapCommand, maintenance: runWorkMaintenanceCommand,
+    web: webArgs => runPackagedWebCommand(webArgs, launcherRoot) })) return;
   if (args[0] === "maintenance-open") {
     process.stdout.write(`${JSON.stringify(await openMaintenanceWindow(payloadRootForLauncherExecutable(), process.execPath, args.slice(1)))}\n`);
     return;
@@ -203,79 +194,16 @@ async function main(): Promise<void> {
     cleanupMaintenanceWindow(args[2]!);
     return;
   }
-  if (args[0] === "maintenance") {
-    const result = await runMaintenanceCommand(args, { executingBinaryPath: process.execPath });
-    process.stdout.write(`${JSON.stringify(result)}\n`);
-    return;
-  }
   if (args.length === 0 || (args.length === 1 && (args[0] === "--help" || args[0] === "-h"))) {
     process.stdout.write(USAGE);
     return;
   }
-  if (args[0] === "install" || args[0] === "repair" || args[0] === "upgrade" || args[0] === "cancel-upgrade") {
-    const result = await runPackagedLifecycleCommand(args, {
-      defaultPayloadRoot: payloadRootForLauncherExecutable(),
-    });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    return;
-  }
-  if (args[0] === "desktop-app") {
-    process.stdout.write(`${JSON.stringify(await runDesktopAppCommand(args))}\n`);
-    return;
-  }
-  if (args[0] === "desktop-provider") {
-    const result = await runPackagedDesktopProviderCommand(args, {
-      payloadRoot: payloadRootForLauncherExecutable(), launcherExecutablePath: process.execPath,
-    });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    return;
-  }
-  if (args[0] === "configure" || args[0] === "setup" || args[0] === "bootstrap-status") {
-    const result = await runPackagedBootstrapCommand(args, {
-      payloadRoot: payloadRootForLauncherExecutable(), launcherExecutablePath: process.execPath,
-      ...(args[0] === "configure" && args[1] === "--stdin"
-        ? { configurationInput: await readConfigurationInput(process.stdin) } : {}),
-    });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    return;
-  }
-  if (args[0] === "services") {
-    const result = await runPackagedServicesCommand(args, {
-      payloadRoot: payloadRootForLauncherExecutable(), launcherExecutablePath: process.execPath,
-    });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    if (!result.success) process.exitCode = 1;
-    return;
-  }
-  if (args[0] === "uninstall") {
-    const allowed = new Set(["uninstall", "--dry-run", "--apply", "--remove-data"]);
-    const unknown = args.find(argument => !allowed.has(argument));
-    if (unknown) throw new Error(`unknown packaged uninstall argument: ${unknown}`);
-    const dryRun = args.includes("--dry-run");
-    const apply = args.includes("--apply");
-    if (dryRun === apply) throw new Error("uninstall requires exactly one of --dry-run or --apply");
-    const result = await runProductUninstall({
-      mode: apply ? "apply" : "dry-run",
-      removeData: args.includes("--remove-data"),
-      ...(apply ? { executingBinaryPath: process.execPath } : {}),
-    });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    return;
-  }
-  const launch = args.length === 1 && args[0] === "menu-bar"
-    ? resolvePackagedMenuBarLaunch({
-        payloadRoot: payloadRootForLauncherExecutable(),
-        launcherExecutablePath: process.execPath,
-      })
-    : resolvePackagedServiceLaunch({
-        service: serviceFromArguments(args),
-        payloadRoot: payloadRootForLauncherExecutable(),
-        launcherExecutablePath: process.execPath,
-      });
-  process.exitCode = await runPackagedServiceLauncher({ launch });
+  if (args.length !== 1 || args[0] !== "menu-bar") throw new CliRefusalError("usage: tela --help");
+  process.exitCode = await runPackagedServiceLauncher({ launch: resolvePackagedMenuBarLaunch({
+    payloadRoot: payloadRootForLauncherExecutable(), launcherExecutablePath: process.execPath,
+  }) });
 }
 
 void main().catch(error => {
-  console.error(error);
-  process.exitCode = 1;
+  process.exitCode = reportCliError(error);
 });

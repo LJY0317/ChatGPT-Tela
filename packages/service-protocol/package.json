@@ -1,5 +1,5 @@
 {
-  "name": "@chatgpt-tela/service-protocol",
+  "name": "@tela/service-protocol",
   "version": "0.0.0",
   "private": true,
   "type": "module",
@@ -8,6 +8,6 @@
     "./client": "./src/client.ts"
   },
   "dependencies": {
-    "@chatgpt-tela/core": "workspace:*"
+    "@tela/core": "workspace:*"
   }
 }

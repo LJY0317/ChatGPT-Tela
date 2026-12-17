@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { ProcessCompletionArchive } from "./process-completion-archive";
 import { registerTemporaryFixtureCleanup } from "../../../tests/support/temporary-fixtures";
 
@@ -68,4 +69,55 @@ describe("separate authenticated completion archive", () => {
     } finally { f.archive.close(); removeFixture(f.root); }
   });
 
+  test("retains old signed rows and nullable columns without indexing or writing Native identifiers", () => {
+    const root = mkdtempSync(join(tmpdir(), "tela-completion-archive-legacy-"));
+    const path = join(root, "archive.sqlite"), key = "b".repeat(64);
+    const legacy = new DatabaseSync(path);
+    legacy.exec(`create table completed_operations (
+      operation_id text primary key, session_id integer not null unique,
+      workspace_id text not null, updated_at text not null,
+      scope_fingerprint text, turn_fingerprint text, payload text not null, signature text not null
+    );
+    create index completed_operations_by_turn on completed_operations(workspace_id, scope_fingerprint, turn_fingerprint, session_id)`);
+    const operation = { operationId: randomUUID(), workspaceId: "synthetic-workspace", sessionId: 7,
+      state: "exited", updatedAt: "2026-01-01T00:00:00.000Z" };
+    const scope = "a".repeat(24), turn = "c".repeat(24);
+    const payload = JSON.stringify({ ...operation, scopeFingerprint: scope, turnFingerprint: turn });
+    const signature = createHmac("sha256", Buffer.from(key, "hex")).update("tela-chat-completed-v1\0").update(payload).digest("hex");
+    legacy.prepare("insert into completed_operations values (?, ?, ?, ?, ?, ?, ?, ?)").run(operation.operationId,
+      operation.sessionId, operation.workspaceId, operation.updatedAt, scope, turn, payload, signature);
+    legacy.close();
+    const archive = new ProcessCompletionArchive(path, key, 3);
+    try {
+      expect(archive.get(operation.operationId)).toEqual(operation);
+      expect(archive.getBySessionId(7)).toEqual(operation);
+      expect(archive.page(operation.workspaceId, 0, 10)).toEqual([operation]);
+      archive.save(operation); // interrupted hot-to-archive publication: no rewrite
+      const next = { ...operation, operationId: randomUUID(), sessionId: 8 };
+      const legacyHotRecord = { ...next, scopeFingerprint: scope, turnFingerprint: turn };
+      archive.save(legacyHotRecord);
+      const db = new DatabaseSync(path);
+      try {
+        expect(db.prepare("select scope_fingerprint, turn_fingerprint, payload, signature from completed_operations where session_id = 7").get())
+          .toMatchObject({ scope_fingerprint: scope, turn_fingerprint: turn, payload, signature });
+        expect(db.prepare("select scope_fingerprint, turn_fingerprint, payload from completed_operations where session_id = 8").get())
+          .toMatchObject({ scope_fingerprint: null, turn_fingerprint: null, payload: JSON.stringify(next) });
+        expect(db.prepare("select name from sqlite_master where name = 'completed_operations_by_turn'").get()).toBeUndefined();
+      } finally { db.close(); }
+      archive.remove(operation);
+      expect(archive.count()).toBe(1);
+    } finally { archive.close(); removeFixture(root); }
+  });
+
+  test("new archives do not create retired columns", () => {
+    const f = setup();
+    try {
+      const db = new DatabaseSync(f.path);
+      try {
+        const names = (db.prepare("pragma table_info(completed_operations)").all() as { name: string }[]).map(row => row.name);
+        expect(names).not.toContain("scope_fingerprint");
+        expect(names).not.toContain("turn_fingerprint");
+      } finally { db.close(); }
+    } finally { f.archive.close(); removeFixture(f.root); }
+  });
 });

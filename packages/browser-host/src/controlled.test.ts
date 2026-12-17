@@ -3,6 +3,45 @@ import { createBrowserSurfaceCapability } from "./index";
 import { ControlledBrowserHost, safeSurfaceLabel, type BrowserSurfaceController } from "./controlled";
 
 describe("controlled browser host", () => {
+  test("six reservations include concurrent creation and failed or pending closes, independently per host", async () => {
+    const creation = Promise.withResolvers<void>(), closing = Promise.withResolvers<void>();
+    let created = 0, closeAttempts = 0;
+    const host = new ControlledBrowserHost(async ({ taskId }) => {
+      created++;
+      if (taskId === "sixth") await creation.promise;
+      return { async navigate() {}, async reveal() {}, async hide() {}, async close() {
+        if (taskId === "task-0") {
+          if (++closeAttempts === 1) throw Error("close failed");
+          await closing.promise;
+        }
+      } };
+    });
+    const other = new ControlledBrowserHost(async () => ({ async navigate() {}, async reveal() {}, async hide() {}, async close() {} }));
+    try {
+      const first = await Promise.all(Array.from({ length: 5 }, (_, i) => host.acquire({ taskId: `task-${i}`, epochId: "epoch" })));
+      const sixth = host.acquire({ taskId: "sixth", epochId: "epoch" });
+      expect(host.activeSurfaceCount).toBe(6);
+      expect(host.listSurfaces()).toHaveLength(5);
+      await expect(host.acquire({ taskId: "seventh", epochId: "epoch" })).rejects.toThrow("surface capacity reached");
+      expect(created).toBe(6);
+      await other.acquire({ taskId: "task-0", epochId: "epoch" });
+      expect(other.activeSurfaceCount).toBe(1);
+      creation.resolve(); await sixth;
+      await expect(host.release(first[0]!.leaseId)).rejects.toThrow("close failed");
+      expect(host.activeSurfaceCount).toBe(6);
+      await expect(host.acquire({ taskId: "seventh", epochId: "epoch" })).rejects.toThrow("surface capacity reached");
+      const retry = host.release(first[0]!.leaseId);
+      expect(host.activeSurfaceCount).toBe(6);
+      await expect(host.acquire({ taskId: "seventh", epochId: "epoch" })).rejects.toThrow("surface capacity reached");
+      closing.resolve(); await retry;
+      expect(host.activeSurfaceCount).toBe(5);
+      await host.acquire({ taskId: "seventh", epochId: "epoch" });
+      expect(host.activeSurfaceCount).toBe(6);
+      expect(created).toBe(7);
+      expect(closeAttempts).toBe(2);
+    } finally { creation.resolve(); closing.resolve(); await Promise.all([host.close(), other.close()]); }
+  });
+
   test("reserves ownership before asynchronous controller creation", async () => {
     let release!: () => void;
     const ready = new Promise<void>(resolve => { release = resolve; });

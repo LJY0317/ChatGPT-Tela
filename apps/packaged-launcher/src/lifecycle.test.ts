@@ -8,8 +8,9 @@ import {
   resolveProductPaths, readPackagedProductManifest,
   type ServiceRegistrationCommandResult,
   type ServiceRegistrationCommandRunner,
-} from "@chatgpt-tela/product-lifecycle";
+} from "@tela/product-lifecycle";
 import { registerDeviceLocalChatPlugin } from "../../local-mcp/src/main";
+import { LOCAL_CHAT_PLUGIN_VERSION } from "../../local-mcp/src/plugin-package";
 import { parsePackagedLifecycleCommand, runPackagedLifecycleCommand } from "./lifecycle";
 import { registerTemporaryFixtureCleanup } from "../../../tests/support/temporary-fixtures";
 
@@ -47,10 +48,10 @@ function fixture(root: string) {
 
   mkdirSync(join(input, "electron", "bin"), { recursive: true });
   writeFileSync(join(input, "launcher"), "launcher\n", { mode: 0o755 });
-  for (const service of ["gateway", "chat", "codex"] as const) {
+  for (const service of ["gateway", "chat"] as const) {
     writeFileSync(join(input, service), `${service}\n`, { mode: 0o755 });
   }
-  writeFileSync(join(input, "profile-runtime.cjs"), "module.exports = {};\n");
+  writeFileSync(join(input, "setup.cjs"), "module.exports = {};\n");
   writeFileSync(join(input, "electron", "bin", "electron"), "electron\n", { mode: 0o755 });
 
   buildPackagedPayload({
@@ -60,12 +61,11 @@ function fixture(root: string) {
     services: {
       gateway: { executableSourcePath: join(input, "gateway") },
       chat: { executableSourcePath: join(input, "chat") },
-      codex: { executableSourcePath: join(input, "codex") },
     },
     profileRuntime: {
       electronBundleSourcePath: join(input, "electron"),
       electronExecutableRelativePath: "bin/electron",
-      entrypointSourcePath: join(input, "profile-runtime.cjs"),
+      setupEntrypointSourcePath: join(input, "setup.cjs"),
     },
   });
   return { payload };
@@ -112,12 +112,13 @@ describe("packaged lifecycle CLI", () => {
       await registerDeviceLocalChatPlugin({ paths, launcherExecutablePath: join(paths.binaryRoot, readPackagedProductManifest(paths.binaryRoot).launcher!.executable),
         marketplacePath: join(home, ".agents/plugins/marketplace.json") });
       const pluginManifest = join(paths.stateRoot, "install/local-chat-plugin/plugins/tela-local-chat/.codex-plugin/plugin.json");
-      const old = JSON.parse(readFileSync(pluginManifest, "utf8")); old.version = "0.0.2";
+      const old = { $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+        name: "tela-local-chat", version: "0.0.2", description: "Device-local Tela Chat MCP" };
       writeFileSync(pluginManifest, JSON.stringify(old));
       await runPackagedLifecycleCommand(["repair", "--dry-run"], options);
       expect(JSON.parse(readFileSync(pluginManifest, "utf8")).version).toBe("0.0.2");
       await runPackagedLifecycleCommand(["repair", "--apply"], options);
-      expect(JSON.parse(readFileSync(pluginManifest, "utf8")).version).toBe("0.0.3");
+      expect(JSON.parse(readFileSync(pluginManifest, "utf8")).version).toBe(LOCAL_CHAT_PLUGIN_VERSION);
     } finally {
       removeFixture(root);
     }

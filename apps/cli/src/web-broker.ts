@@ -1,0 +1,780 @@
+import { WebAskRefusal } from "@tela/web-delegation-core";
+import { spawn, spawnSync } from "node:child_process";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { createServer, request as httpRequest } from "node:http";
+import type { AddressInfo } from "node:net";
+import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
+import { createRequire } from "node:module";
+import { CliRefusalError, diagnosticFingerprint, emitDiagnosticEvent, isCliRefusalError, ProfileBrowserInUseError, withDiagnosticContext } from "@tela/core";
+import { isRemoteCleanupSupportedProvider, REMOTE_CLEANUP_LIMIT, resolveWebDelegationTarget, webConcurrency, type WebProviderId, type WebDelegationConfig } from "@tela/web-delegation-core";
+import type { WebAskRequest, WebCleanupRequest, WebInspectRequest, WebModelsRequest } from "./web-command";
+import { findSavedWebTask, isWebExistingDraftResult, resolveWebProfile, runWebAsk, runWebCleanup, runWebModels, runWebTaskControl, type WebExecutionOptions, type WebTaskControlRequest } from "./web-runtime";
+import type { LiveControlOperation, LiveTurnSteerOperation } from "./web-runtime";
+import { withWebInspectionHint } from "./web-inspect";
+import { webInspectionUrl, type WebInspectionWindow } from "./web-inspection-window";
+import type { App } from "electron";
+
+export type ProfileScope = { providerId: WebProviderId; profileSlot: number };
+export type BrokerRequest = { kind: "ask"; request: WebAskRequest }
+  | { kind: "models"; request: WebModelsRequest }
+  | { kind: "control"; request: WebTaskControlRequest }
+  | { kind: "inspect"; request: WebInspectRequest }
+  | { kind: "cleanup"; request: WebCleanupRequest }
+  | { kind: "status"; owner?: string };
+type Installation = { installId: string; version: string };
+type Descriptor = ProfileScope & { installation?: Installation; version: 1; pid: number; port: number; token: string; generation: string };
+type Capacity = ProfileScope & {
+  active: number | null;
+  ownerActive?: number | null;
+  limit: number;
+  free: number | null;
+  brokerState: "running" | "stopped" | "unavailable";
+  inspectActive?: boolean;
+  cleanupActive?: boolean;
+};
+
+const WEB_OWNER_MAX_LENGTH = 128;
+
+/** Validate an explicit caller/task owner scope used solely to distinguish an
+ * owner's active delegated jobs from total shared profile activity. */
+export function normalizeWebOwner(raw: string | undefined, source: "--owner" | "TELA_WEB_OWNER" = "--owner"): string | undefined {
+  if (raw === undefined) return undefined;
+  const value = raw.trim();
+  if (!value) {
+    if (source === "TELA_WEB_OWNER") return undefined;
+    throw new CliRefusalError("--owner requires a non-empty value");
+  }
+  if (value.length > WEB_OWNER_MAX_LENGTH || /[\p{Cc}]/u.test(value)) {
+    throw new CliRefusalError(`${source} must be a single printable line of at most ${WEB_OWNER_MAX_LENGTH} characters`);
+  }
+  return value;
+}
+type ActiveControl = NonNullable<WebExecutionOptions["onActiveTask"]> extends
+  (identity: infer I, control: infer C) => () => void ? { identity: I; control: C } : never;
+type ActiveTurnControl = NonNullable<WebExecutionOptions["onActiveTurn"]> extends
+  (identity: infer I, control: infer C) => () => void ? { identity: I; control: C } : never;
+
+function isLiveOnlyControl(message: BrokerRequest): boolean {
+  return message.kind === "control"
+    && !((message.request.providerId ?? "gemini") === "gemini" && (message.request.mode ?? "task") === "task");
+}
+type AskJob = {
+  mode: WebAskRequest["mode"];
+  controller: AbortController;
+  listeners: Set<(line: string) => void>;
+  receipt?: { sessionId: string; runtimeSessionId?: string; taskId?: string; turnId: string; status: string };
+  result?: Promise<unknown>;
+  detachedTimer?: ReturnType<typeof setTimeout>;
+};
+
+const providers: readonly WebProviderId[] = ["chatgpt", "gemini", "claude", "ai-studio"];
+const descriptorName = "tela-web-broker-v1.json";
+const idleMs = 3000;
+// Generation and human approval have no general provider deadline. Bound only
+// unattended observation, not the lifetime of a connected caller's turn.
+const detachedObservationMs = 60 * 60 * 1000;
+function descriptorPath(scope: ProfileScope): string {
+  return join(resolveWebProfile(scope.providerId, scope.profileSlot).userDataDir, descriptorName);
+}
+function readDescriptor(scope: ProfileScope): Descriptor | undefined {
+  const path = descriptorPath(scope);
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return undefined;
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096
+    || (process.platform !== "win32" && (stat.mode & 0o077) !== 0)) throw Error("Unsafe Web broker endpoint");
+  let raw: string;
+  try { raw = readFileSync(path, "utf8"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  const d = JSON.parse(raw) as Descriptor;
+  if (d.version !== 1 || d.providerId !== scope.providerId || d.profileSlot !== scope.profileSlot
+    || !Number.isSafeInteger(d.pid) || d.pid < 1 || !Number.isSafeInteger(d.port) || d.port < 1 || d.port > 65535
+    || !/^[a-f0-9]{64}$/.test(d.token) || typeof d.generation !== "string"
+    || (d.installation !== undefined && (typeof d.installation.installId !== "string" || typeof d.installation.version !== "string"))) throw Error("Invalid Web broker endpoint");
+  try { process.kill(d.pid, 0); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return undefined;
+    throw error;
+  }
+  return d;
+}
+
+function send(d: Descriptor, message: BrokerRequest, progress?: (message: string) => void): Promise<{ result: unknown } | undefined> {
+  const body = JSON.stringify(message);
+  return new Promise((resolve, reject) => {
+    let connected = false;
+    const uncertain = (detail?: string) => {
+      const description = "Web broker request outcome is unknown; no request was resent. Inspect saved sessions and Tasks.";
+      const text = detail ? detail + ". " + description : description;
+      return message.kind === "ask" ? new WebAskRefusal("submission_unconfirmed", text, "broker_transport", "unconfirmed") : Error(text);
+    };
+    const req = httpRequest({ host: "127.0.0.1", port: d.port, method: "POST", path: "/web",
+      agent: false, headers: { Authorization: "Bearer " + d.token, "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) } }, res => {
+      connected = true;
+      let pending = "", final = false;
+      res.setEncoding("utf8");
+      res.on("data", (chunk: string) => {
+        pending += chunk;
+        for (;;) {
+          const end = pending.indexOf("\n");
+          if (end < 0) break;
+          const line = pending.slice(0, end); pending = pending.slice(end + 1);
+          try {
+            const value = JSON.parse(line);
+            if (typeof value.progress === "string") progress?.(value.progress);
+            else if ("result" in value) { final = true; resolve({ result: value.result }); }
+            else if (typeof value.error === "string") {
+              final = true;
+              reject(value.askRefusal ? new WebAskRefusal(value.askRefusal.code, value.error, value.askRefusal.stage, value.askRefusal.submissionState)
+                : message.kind === "ask" ? uncertain(value.error)
+                  : value.refusal === true ? new CliRefusalError(value.error) : Error(value.error));
+            }
+          } catch (error) { reject(uncertain(error instanceof Error ? error.message : String(error))); }
+        }
+      });
+      res.on("end", () => { if (!final) reject(uncertain()); });
+      res.on("error", error => reject(uncertain(error.message)));
+      res.on("aborted", () => reject(uncertain()));
+    });
+    req.on("socket", socket => {
+      if (socket.connecting) socket.once("connect", () => { connected = true; });
+      else connected = true;
+    });
+    req.on("error", (error: NodeJS.ErrnoException) => {
+      if (!connected && error.code === "ECONNREFUSED") resolve(undefined);
+      else reject(connected ? uncertain(error.message) : error);
+    });
+    // Status is a read-only query; do not wait indefinitely on a hung owner.
+    if (message.kind === "status") req.setTimeout(1500, () => req.destroy());
+    req.end(body);
+  });
+}
+
+function capacityScopes(config: WebDelegationConfig, provider?: WebProviderId): ProfileScope[] {
+  return (provider ? [provider] : providers).flatMap(providerId =>
+    Array.from({ length: 99 }, (_, i) => ({ providerId, profileSlot: i + 1 }))
+      .filter(scope => existsSync(resolveWebProfile(scope.providerId, scope.profileSlot).userDataDir)
+        || Object.hasOwn(config.providers[providerId].profileConcurrency ?? {}, String(scope.profileSlot))));
+}
+
+export async function webCapacity(config: WebDelegationConfig, provider?: WebProviderId, owner?: string): Promise<Capacity[]> {
+  const requestedOwner = normalizeWebOwner(owner);
+  const scopes = capacityScopes(config, provider);
+  return Promise.all(scopes.map(async scope => {
+    const limit = webConcurrency(config, scope.providerId, scope.profileSlot);
+    try {
+      const d = readDescriptor(scope);
+      if (d) {
+        const reply = await send(d, { kind: "status", ...(requestedOwner !== undefined ? { owner: requestedOwner } : {}) });
+        if (reply && typeof reply.result === "object" && reply.result !== null && "active" in reply.result
+          && typeof reply.result.active === "number") {
+          const active = reply.result.active;
+          const ownerActive: number | null = "ownerActive" in reply.result && typeof reply.result.ownerActive === "number"
+            ? reply.result.ownerActive : null;
+          const inspectActive = "inspectActive" in reply.result && reply.result.inspectActive === true;
+          const cleanupActive = "cleanupActive" in reply.result && reply.result.cleanupActive === true;
+          return { ...scope, active, ...(requestedOwner !== undefined ? { ownerActive } : {}),
+            limit, free: inspectActive || cleanupActive ? 0 : Math.max(0, limit - active),
+            ...(inspectActive ? { inspectActive } : {}), ...(cleanupActive ? { cleanupActive } : {}), brokerState: "running" as const };
+        }
+        return { ...scope, active: null, ...(requestedOwner !== undefined ? { ownerActive: null } : {}), limit, free: null, brokerState: "unavailable" as const };
+      }
+      return { ...scope, active: 0, ...(requestedOwner !== undefined ? { ownerActive: 0 } : {}), limit, free: limit, brokerState: "stopped" as const };
+    } catch { return { ...scope, active: null, ...(requestedOwner !== undefined ? { ownerActive: null } : {}), limit, free: null, brokerState: "unavailable" as const }; }
+  }));
+}
+
+/** Event-driven wait until every broker in the webCapacity scope has exited.
+ * Watches descriptor removal/replacement without starting brokers or polling. */
+export async function waitForWebCapacityIdle(
+  config: WebDelegationConfig,
+  provider?: WebProviderId,
+  signal?: AbortSignal,
+): Promise<Capacity[]> {
+  const abortError = () => isCliRefusalError(signal?.reason)
+    ? signal.reason
+    : new CliRefusalError("Cancelled while waiting for Web brokers to become idle");
+  const checkAborted = () => { if (signal?.aborted) throw abortError(); };
+  checkAborted();
+  const watchers = new Map<string, FSWatcher>();
+  let changeEpoch = 0;
+  let watchError: Error | undefined;
+  let notifyChange: (() => void) | undefined;
+  const wake = () => {
+    changeEpoch++;
+    const resolve = notifyChange;
+    notifyChange = undefined;
+    resolve?.();
+  };
+  const ensureWatch = (dir: string, filter?: (name: string | null) => boolean) => {
+    if (watchers.has(dir) || !existsSync(dir)) return;
+    let watcher: FSWatcher;
+    try {
+      watcher = watch(dir, (_event, filename) => {
+        const name = typeof filename === "string" ? filename : null;
+        if (!filter || filter(name)) wake();
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") { wake(); return; }
+      throw error;
+    }
+    watcher.on("error", error => {
+      watchError ??= error instanceof Error ? error : Error(String(error));
+      wake();
+    });
+    watchers.set(dir, watcher);
+  };
+  try {
+    for (;;) {
+      checkAborted();
+      if (watchError) throw watchError;
+      const beforeEpoch = changeEpoch;
+      for (const providerId of provider ? [provider] : providers) {
+        ensureWatch(dirname(resolveWebProfile(providerId, 1).userDataDir));
+      }
+      for (const scope of capacityScopes(config, provider)) {
+        ensureWatch(resolveWebProfile(scope.providerId, scope.profileSlot).userDataDir,
+          name => !name || name === descriptorName);
+      }
+      const profiles = await webCapacity(config, provider);
+      checkAborted();
+      if (watchError) throw watchError;
+      if (changeEpoch !== beforeEpoch) continue;
+      if (profiles.some(row => {
+        const dir = resolveWebProfile(row.providerId, row.profileSlot).userDataDir;
+        return !watchers.has(dir) && existsSync(dir);
+      })) continue;
+      const unavailable = profiles.filter(row => row.brokerState === "unavailable");
+      if (unavailable.length > 0) {
+        const list = unavailable.map(row => `${row.providerId} profile ${row.profileSlot}`).join(", ");
+        throw new CliRefusalError(`Cannot verify idle state: Web broker status is unavailable (${list})`);
+      }
+      if (profiles.every(row => row.brokerState === "stopped")) return profiles;
+      await new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) { reject(abortError()); return; }
+        if (watchError) { reject(watchError); return; }
+        if (changeEpoch !== beforeEpoch) { resolve(); return; }
+        const onAbort = () => { notifyChange = undefined; reject(abortError()); };
+        notifyChange = () => { signal?.removeEventListener("abort", onAbort); if (watchError) reject(watchError); else resolve(); };
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+  } finally {
+    for (const watcher of watchers.values()) watcher.close();
+    watchers.clear();
+  }
+}
+
+export async function invokeProfileBroker(scope: ProfileScope, message: BrokerRequest,
+  start: (scope: ProfileScope) => Promise<void>, progress = (line: string) => console.error(line), installation?: Installation): Promise<unknown> {
+  const compatible = (d: Descriptor) => {
+    if (d.installation?.installId !== installation?.installId || d.installation?.version !== installation?.version)
+      throw new WebAskRefusal("broker_unavailable", "Web profile is owned by a different runtime build; finish its work before connecting", "broker_start");
+  };
+  const current = readDescriptor(scope);
+  if (current) {
+    compatible(current);
+    const reply = await send(current, message, progress);
+    if (reply) return reply.result;
+  }
+  // Closing an absent inspection is a successful no-op, never a startup.
+  if (message.kind === "inspect" && message.request.close) return { status: "inspect_not_open", providerId: scope.providerId, profileSlot: scope.profileSlot };
+  // Live conversation steering never opens a new browser or falls back to another Task.
+  if (isLiveOnlyControl(message)) {
+    throw new CliRefusalError("No active live turn is running for this session; steering requires an active browser session and will not open a new browser");
+  }
+  // Only a missing endpoint or proven pre-connect refusal authorizes startup.
+  await start(scope);
+  const d = readDescriptor(scope);
+  if (!d) throw new ProfileBrowserInUseError(`${scope.providerId} profile ${scope.profileSlot} is busy with a running delegation or login setup; try again when it finishes.`);
+  compatible(d);
+  const reply = await send(d, message, progress);
+  if (!reply) throw Error("Web broker closed before accepting this request");
+  return reply.result;
+}
+
+function waitForEndpoint(scope: ProfileScope, previousGeneration?: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const path = descriptorPath(scope);
+    const finish = (error?: Error) => { clearTimeout(timer); watcher.close(); error ? reject(error) : resolve(); };
+    const check = () => { try { const current = readDescriptor(scope); if (current && current.generation !== previousGeneration) finish(); } catch (error) { finish(error as Error); } };
+    const watcher = watch(dirname(path), check);
+    const timer = setTimeout(() => finish(new ProfileBrowserInUseError(`${scope.providerId} profile ${scope.profileSlot} is busy with a running delegation or login setup; try again when it finishes.`)), 4000);
+    check();
+  });
+}
+
+/** The detached process is owned by the profile, not the first CLI. The startup
+ * pipe only reports readiness; no prompts or job results pass through it. */
+export async function startProfileBroker(executable: string, entrypoint: string, scope: ProfileScope, installed?: Installation, cwd?: string) {
+  mkdirSync(dirname(descriptorPath(scope)), { recursive: true, mode: 0o700 });
+  const prior = readDescriptor(scope);
+  if (prior && await send(prior, { kind: "status" })) return;
+  const child = spawn(executable, [entrypoint, "broker", scope.providerId, String(scope.profileSlot),
+    ...(installed ? [installed.installId, installed.version] : [])], {
+    ...(cwd ? { cwd } : {}), detached: true, stdio: ["ignore", "pipe", "ignore"],
+  });
+  let output = "";
+  try {
+    const ready = await new Promise<boolean>((resolve, reject) => {
+      const timer = setTimeout(() => reject(Error("Web broker startup timed out")), 20000);
+      const finish = (result: boolean, error?: Error) => { clearTimeout(timer); error ? reject(error) : resolve(result); };
+      child.once("error", error => finish(false, error));
+      // "close" follows stdout, so any status line above is read first. A broker
+      // that dies without one crashed during startup: it is not a busy profile.
+      child.once("close", (code, signal) => finish(false,
+        Error(`Web browser runtime exited during startup (${signal ?? "exit code " + code})`)));
+      child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
+        output += chunk;
+        const end = output.indexOf("\n");
+        if (end < 0) return;
+        const line = output.slice(0, end);
+        if (line === "ready") finish(true);
+        else if (line === "busy") finish(false);
+        else if (line.startsWith("refusal:")) finish(false, new CliRefusalError(line.slice("refusal:".length)));
+        else finish(false, Error(line));
+      });
+    });
+    if (!ready) await waitForEndpoint(scope, prior?.generation);
+  } finally { child.stdout?.destroy(); child.unref(); }
+}
+
+export async function startSourceProfileBroker(repoRoot: string, scope: ProfileScope) {
+  const cli = join(repoRoot, "apps", "cli");
+  const electron = createRequire(join(cli, "package.json"))("electron") as string;
+  const temporary = mkdtempSync(join(tmpdir(), "tela-web-broker-"));
+  try {
+    const output = join(temporary, "main.cjs");
+    const build = spawnSync(process.execPath, ["build", join(cli, "src", "web-runtime-main.ts"), "--target=node", "--format=cjs",
+      "--external", "electron", "--outfile=" + output], { cwd: repoRoot, encoding: "utf8" });
+    if (build.error || build.status !== 0) throw Error("Web broker build failed: " + (build.stderr || build.error?.message));
+    await startProfileBroker(electron, output, scope, undefined, repoRoot);
+  } finally { rmSync(temporary, { recursive: true, force: true }); }
+}
+
+function authorized(header: string | undefined, token: string): boolean {
+  const expected = Buffer.from("Bearer " + token), actual = Buffer.from(header ?? "");
+  return actual.length === expected.length && timingSafeEqual(expected, actual);
+}
+
+export interface ProfileBrokerOptions {
+  scope: ProfileScope;
+  installation?: Installation;
+  config: () => WebDelegationConfig;
+  archive: WebExecutionOptions["archive"];
+  runtime: (signal: AbortSignal, progress: (line: string) => void) => NonNullable<WebExecutionOptions["createRuntime"]>;
+  /** A separate, human-only visible window; not a BrowserHost delegation lease. */
+  inspect?: (url: string) => Pick<WebInspectionWindow, "ready" | "closed" | "close">;
+  close: () => Promise<void>;
+  idleMilliseconds?: number;
+  /** In-process test clock override; not a user configuration setting. */
+  detachedObservationMilliseconds?: number;
+}
+
+/** Called only by the owner of the existing Electron profile singleton lock. */
+export async function serveProfileBroker(options: ProfileBrokerOptions): Promise<{ closed: Promise<void>; close: () => Promise<void>; requestShutdown: () => Promise<boolean> }> {
+  const { scope, archive } = options;
+  const token = randomBytes(32).toString("hex");
+  const generation = randomUUID();
+  const jobs = new Map<string, { keys: Set<string>; owner?: string; ask?: AskJob }>();
+  const countOwnerActive = (owner: string) => [...jobs.values()].filter(job => job.owner === owner).length;
+  const liveOwners = new Map<string, { sessionId?: string; taskId?: string }>();
+  const controls = new Map<string, ActiveControl>();
+  const turnControls = new Map<string, ActiveTurnControl>();
+  let inspecting = false;
+  let cleaning = false;
+  let autoCleanupPending = false;
+  let automaticCleanup: { controller: AbortController; done: Promise<void> } | undefined;
+  let inspection: ReturnType<NonNullable<ProfileBrokerOptions["inspect"]>> | undefined;
+  const closeInspection = async () => {
+    const window = inspection;
+    if (!window) return false;
+    window.close();
+    await window.closed;
+    return true;
+  };
+  let idle: ReturnType<typeof setTimeout> | undefined, closing = false;
+  let done!: () => void, failed!: (error: unknown) => void;
+  const closed = new Promise<void>((resolve, reject) => { done = resolve; failed = reject; });
+  let descriptor: Descriptor;
+  const path = descriptorPath(scope);
+  const stopDetached = (ask: AskJob, reason: "deadline" | "shutdown") => {
+    if (ask.controller.signal.aborted) return;
+    emitDiagnosticEvent("chatgpt_tela_work", "web_detached_observation_stopped", {
+      reason_class: reason, ...(ask.receipt ? { turn_fingerprint: diagnosticFingerprint(ask.receipt.turnId) } : {}),
+    });
+    ask.controller.abort();
+  };
+  const clearDetachedTimer = (ask: AskJob) => { clearTimeout(ask.detachedTimer); delete ask.detachedTimer; };
+  const subscribe = (ask: AskJob, listener: (line: string) => void) => {
+    clearDetachedTimer(ask);
+    ask.listeners.add(listener);
+    return () => {
+      if (!ask.listeners.delete(listener) || ask.listeners.size || ask.controller.signal.aborted) return;
+      if (!ask.receipt) { ask.controller.abort(); return; }
+      emitDiagnosticEvent("chatgpt_tela_work", "web_observer_detached", {
+        turn_fingerprint: diagnosticFingerprint(ask.receipt.turnId), status: ask.receipt.status,
+      });
+      ask.detachedTimer = setTimeout(() => stopDetached(ask, "deadline"), options.detachedObservationMilliseconds ?? detachedObservationMs);
+    };
+  };
+  const close = async () => {
+    if (closing) return closed;
+    closing = true; clearTimeout(idle);
+    try {
+      if (automaticCleanup) {
+        automaticCleanup.controller.abort();
+        await automaticCleanup.done;
+      }
+      const detached = [...jobs.values()].flatMap(job => job.ask && !job.ask.listeners.size ? [job.ask] : []);
+      for (const ask of detached) stopDetached(ask, "shutdown");
+      await Promise.allSettled(detached.map(ask => ask.result));
+      // Close first so even an in-flight inspection navigation can settle.
+      await closeInspection();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      await options.close();
+      if (readDescriptor(scope)?.generation === generation) rmSync(path, { force: true });
+      done();
+    } catch (error) { failed(error); throw error; }
+  };
+  const retire = async () => {
+    if (jobs.size || inspecting || cleaning || closing) return;
+    if (autoCleanupPending && isRemoteCleanupSupportedProvider(scope.providerId)) {
+      autoCleanupPending = false;
+      try {
+        // Read the live setting at retirement, not the earlier ask's snapshot.
+        const config = options.config();
+        if (config.conversationPolicy.cleanup === "auto" && config.providers[scope.providerId].enabled) {
+          cleaning = true;
+          const controller = new AbortController();
+          const done = (async () => {
+            try {
+              await withDiagnosticContext({ scope_fingerprint: diagnosticFingerprint(scope.providerId + ":" + scope.profileSlot) }, async () => {
+                const result = await runWebCleanup({ providerId: scope.providerId, profileSlot: scope.profileSlot }, {
+                  config, archive, signal: controller.signal, createRuntime: options.runtime(controller.signal, () => {}),
+                });
+                emitDiagnosticEvent("chatgpt_tela_work", "web_automatic_cleanup_finished", {
+                  attempted: result.results.length, verified_missing: result.results.filter(item => item.status === "deleted" || item.status === "already_missing").length,
+                  released: result.results.filter(item => item.status === "user_continued").length,
+                });
+              });
+            } catch { emitDiagnosticEvent("chatgpt_tela_work", "web_automatic_cleanup_failed", {}); }
+          })();
+          automaticCleanup = { controller, done };
+          await done;
+        }
+      } catch { emitDiagnosticEvent("chatgpt_tela_work", "web_automatic_cleanup_failed", {}); }
+      finally { automaticCleanup = undefined; cleaning = false; }
+    }
+    if (!jobs.size && !inspecting && !closing) await close();
+  };
+  const scheduleIdle = () => {
+    clearTimeout(idle);
+    if (!jobs.size && !inspecting && !cleaning && !closing) idle = setTimeout(() => { void retire().catch(() => {}); }, options.idleMilliseconds ?? idleMs);
+  };
+  const aliases = (sessionId: string | undefined): Set<string> => {
+    const keys = new Set<string>();
+    if (sessionId === undefined) return keys;
+    keys.add(sessionId);
+    const record = archive.read(sessionId);
+    if (record) {
+      if (record.session.providerId !== scope.providerId || record.session.profileSlot !== scope.profileSlot) throw new WebAskRefusal("target_mismatch", "Session belongs to another profile", "broker_admission");
+      if (record.session.conversationId) keys.add("conversation:" + record.session.conversationId);
+      if (record.session.conversationUrl) keys.add("url:" + record.session.conversationUrl);
+    }
+    if (scope.providerId === "gemini") {
+      const task = findSavedWebTask(scope.profileSlot, sessionId, record);
+      if (task) for (const key of [task.taskId, task.archiveSessionId, task.sessionId,
+        task.conversationId && "conversation:" + task.conversationId, task.conversationUrl && "url:" + task.conversationUrl]) if (key) keys.add(key);
+    }
+    return keys;
+  };
+  const server = createServer(async (incoming, response) => {
+    response.setHeader("Content-Type", "application/x-ndjson");
+    const write = (value: unknown) => { if (!response.destroyed && !response.writableEnded) response.write(JSON.stringify(value) + "\n"); };
+    const end = (value: unknown) => { write(value); if (!response.destroyed) response.end(); };
+    if (incoming.method !== "POST" || incoming.url !== "/web" || !authorized(incoming.headers.authorization, token)) {
+      incoming.resume(); response.statusCode = 403; end({ error: "Web broker authentication failed" }); return;
+    }
+    let jobId: string | undefined;
+    const controller = new AbortController();
+    let disconnect = () => controller.abort();
+    response.once("close", () => { if (!response.writableEnded) disconnect(); });
+    try {
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      for await (const chunk of incoming) {
+        const buffer = Buffer.from(chunk); bytes += buffer.length;
+        if (bytes > 16 * 1024 * 1024) throw Error("Web request exceeds local IPC capacity");
+        chunks.push(buffer);
+      }
+      const message = JSON.parse(Buffer.concat(chunks).toString("utf8")) as BrokerRequest;
+      const config = options.config();
+      const limit = webConcurrency(config, scope.providerId, scope.profileSlot);
+      if (message.kind === "status") {
+        const requestedOwner = normalizeWebOwner(message.owner);
+        end({ result: { ...scope, active: jobs.size,
+          ...(requestedOwner !== undefined ? { ownerActive: countOwnerActive(requestedOwner) } : {}),
+          inspectActive: inspecting, ...(cleaning ? { cleanupActive: true } : {}), limit } });
+        return;
+      }
+      if (closing) throw new WebAskRefusal("broker_unavailable", "Web broker is closing; request was not submitted", "broker_admission");
+      controller.signal.throwIfAborted();
+      if (inspecting && !(message.kind === "inspect" && message.request.close)) { end({ result: { error: "inspect_active", ...scope, submissionState: "not_submitted" } }); return; }
+      if (cleaning) { end({ result: { error: "cleanup_active", ...scope, submissionState: "not_submitted" } }); return; }
+      if (!["ask", "models", "control", "inspect", "cleanup"].includes(message.kind)) throw Error("Unknown Web broker operation");
+      const request = message.request;
+      const controlProvider = message.kind === "control" ? (message.request.providerId ?? "gemini") : undefined;
+      const controlMode = message.kind === "control" ? (message.request.mode ?? "task") : undefined;
+      if (request.profileSlot !== scope.profileSlot
+        || ("providerId" in request && request.providerId !== undefined && request.providerId !== scope.providerId)
+        || (controlProvider !== undefined && controlProvider !== scope.providerId)
+        || (message.kind === "control" && message.request.command === "cancel" && (scope.providerId !== "gemini" || controlMode !== "task"))) {
+        throw new WebAskRefusal("target_mismatch", "Web broker profile does not match", "broker_admission");
+      }
+      let askOwner: string | undefined;
+      if (message.kind === "ask") {
+        if (message.request.owner !== undefined) {
+          try { askOwner = normalizeWebOwner(message.request.owner); }
+          catch (error) { throw new WebAskRefusal("invalid_request", error instanceof Error ? error.message : String(error), "broker_admission"); }
+        }
+        if (message.request.connector !== undefined && !message.request.connector.trim()) {
+          throw new WebAskRefusal("invalid_request", "--connector requires a value", "broker_admission");
+        }
+        if (message.request.connector !== undefined && message.request.noConnector === true) {
+          throw new WebAskRefusal("invalid_request", "--connector and --no-connector are mutually exclusive", "broker_admission");
+        }
+        if (scope.providerId === "ai-studio"
+          && (message.request.connector !== undefined || message.request.noConnector === true || message.request.effort !== undefined)) {
+          throw new WebAskRefusal("invalid_request", "AI Studio Playground does not support --effort or --connector", "broker_admission");
+        }
+      }
+      if (message.kind === "cleanup") {
+        if (!isRemoteCleanupSupportedProvider(scope.providerId)) {
+          end({ result: { ...message.request, limit: REMOTE_CLEANUP_LIMIT, supported: false, results: [] } });
+          return;
+        }
+        resolveWebDelegationTarget(config, { providerId: scope.providerId, mode: "chat" });
+        if (jobs.size) { end({ result: { error: "delegation_active", ...scope, active: jobs.size, submissionState: "not_submitted" } }); return; }
+        // Reserve the whole profile synchronously until the last verification
+        // and archive update. No ask or inspection can overlap maintenance.
+        clearTimeout(idle);
+        autoCleanupPending = false; // Explicit pass satisfies any pending idle pass.
+        cleaning = true;
+        jobId = randomUUID(); jobs.set(jobId, { keys: new Set() });
+        try {
+          const result = await runWebCleanup(message.request, { config, archive, signal: controller.signal,
+            createRuntime: options.runtime(controller.signal, line => write({ progress: line })) });
+          end({ result });
+        } finally { cleaning = false; }
+        return;
+      }
+      if (message.kind === "inspect") {
+        const activeJobId = jobs.keys().next().value;
+        const owner = liveOwners.values().next().value;
+        if (jobs.size) {
+          const turnId = owner?.sessionId && archive.read(owner.sessionId)?.turns.at(-1)?.id;
+          end({ result: { error: "delegation_active", ...scope, submissionState: "not_submitted", active: jobs.size,
+            ...(activeJobId ? { activeJobId } : {}),
+            ...(owner?.sessionId ? { activeSessionId: owner.sessionId } : {}),
+            ...(turnId ? { activeTurnId: turnId } : {}),
+            ...(owner?.taskId ? { activeTaskId: owner.taskId } : {}) } }); return;
+        }
+        if (message.request.close) {
+          if (message.request.sessionId !== undefined) throw new CliRefusalError("web inspect --close cannot be combined with --session");
+          const didClose = await closeInspection();
+          end({ result: { status: didClose ? "inspect_closed" : "inspect_not_open", ...scope } });
+          return;
+        }
+        // An unresolved (e.g. unconfirmed) turn has no live observer; inspecting it is
+        // the point. Its result is still adopted only through read-only reconcile.
+        const selection = message.request;
+        const record = selection.sessionId ? archive.read(selection.sessionId) : undefined;
+        const savedTask = selection.sessionId && scope.providerId === "gemini" && !record?.session.conversationUrl
+          ? findSavedWebTask(scope.profileSlot, selection.sessionId) : undefined;
+        if (selection.sessionId && !record && !savedTask) throw new CliRefusalError("Unknown delegation session: " + selection.sessionId);
+        if (record && (record.session.providerId !== scope.providerId || record.session.profileSlot !== scope.profileSlot))
+          throw new CliRefusalError("Inspection session belongs to another profile");
+        const observedUrl = record?.session.conversationUrl ?? savedTask?.conversationUrl;
+        if (selection.sessionId && !observedUrl) throw new CliRefusalError("Inspection session has no provider-observed URL");
+        const url = webInspectionUrl(resolveWebProfile(scope.providerId, scope.profileSlot), observedUrl);
+        if (!options.inspect) throw new CliRefusalError("Web inspection window is unavailable");
+        inspecting = true; clearTimeout(idle);
+        try {
+          const window = options.inspect(url);
+          inspection = window;
+          const release = () => {
+            if (inspection !== window) return;
+            inspecting = false; inspection = undefined; scheduleIdle();
+          };
+          void window.closed.then(release, error => {
+            release();
+            failed(error);
+            void close().catch(() => {});
+          });
+          await window.ready;
+          if (inspection !== window || closing) throw Error("Inspection window was closed before navigation completed");
+          end({ result: { status: "inspect_open", ...scope, url,
+            ...(selection.sessionId ? { sessionId: selection.sessionId } : {}) } });
+        } catch (error) {
+          if (!inspection) { inspecting = false; scheduleIdle(); }
+          throw error;
+        }
+        return;
+      }
+      resolveWebDelegationTarget(config, { providerId: scope.providerId, mode: message.kind === "control" ? controlMode! : message.request.mode });
+      const keys = aliases("sessionId" in request ? request.sessionId : undefined);
+      if (message.kind === "control") {
+        if (scope.providerId === "gemini" && controlMode === "task") {
+          const active = [...controls.values()].find(item => keys.has(item.identity.taskId) || keys.has(item.identity.sessionId));
+          if (active) {
+            const operation: LiveControlOperation = message.request.command === "steer"
+              ? { command: "steer", instruction: message.request.instruction, steeringId: randomUUID() } : { command: "cancel" };
+            end({ result: await active.control(operation) }); return;
+          }
+        } else {
+          if (message.request.command !== "steer") {
+            throw new CliRefusalError("web cancel is supported only for Gemini Task");
+          }
+          const matches = [...turnControls.values()].filter(item =>
+            item.identity.mode === controlMode
+            && (item.identity.sessionId === message.request.sessionId || item.identity.runtimeSessionId === message.request.sessionId));
+          if (matches.length === 0) {
+            throw new CliRefusalError("No active live turn is running for session " + message.request.sessionId + "; steering was not submitted");
+          }
+          if (matches.length > 1) {
+            throw new CliRefusalError("Multiple active live turns match session " + message.request.sessionId);
+          }
+          const operation: LiveTurnSteerOperation = {
+            command: "steer",
+            instruction: message.request.instruction,
+            operationId: randomUUID(),
+          };
+          end({ result: await matches[0]!.control(operation) }); return;
+        }
+      }
+      if (message.kind === "ask" && message.request.sessionId !== undefined && !message.request.prompt.trim()
+        && !message.request.followUp && !message.request.rotate) {
+        const { sessionId, mode } = message.request;
+        // A saved Task ID selects that exact attempt, not a newer follow-up
+        // sharing its conversation. Join only the live receipt's identities.
+        const active = [...jobs.values()].map(job => job.ask).find(ask => ask?.mode === mode && !ask.controller.signal.aborted && ask.receipt
+          && [ask.receipt.sessionId, ask.receipt.taskId, ask.receipt.runtimeSessionId].includes(sessionId));
+        if (active?.result) {
+          disconnect = subscribe(active, line => write({ progress: line }));
+          try { end({ result: await active.result }); }
+          finally { disconnect(); }
+          return;
+        }
+      }
+      if (jobs.size >= limit) {
+        const active = jobs.size;
+        const ownerActive = askOwner !== undefined ? countOwnerActive(askOwner) : undefined;
+        const alternatives = (await webCapacity(config, scope.providerId, askOwner)).filter(row => row.profileSlot !== scope.profileSlot && (row.free ?? 0) > 0);
+        end({ result: { error: "profile_capacity", ...scope, active,
+          ...(askOwner !== undefined ? { owner: askOwner, ownerActive } : {}),
+          limit, submissionState: "not_submitted", alternatives } });
+        return;
+      }
+      if ([...jobs.values()].some(owned => [...keys].some(key => owned.keys.has(key)))) {
+        end({ result: { error: "session_busy", ...scope, submissionState: "not_submitted" } }); return;
+      }
+      // Reserve synchronously before any browser preparation.
+      clearTimeout(idle);
+      jobId = randomUUID();
+      const ask: AskJob | undefined = message.kind === "ask"
+        ? { mode: message.request.mode, controller, listeners: new Set() } : undefined;
+      jobs.set(jobId, { keys, ...(askOwner !== undefined ? { owner: askOwner } : {}), ...(ask ? { ask } : {}) });
+      if (ask) disconnect = subscribe(ask, line => write({ progress: line }));
+      liveOwners.set(jobId, {});
+      const claim = (aliasesToAdd: (string | undefined)[]) => {
+        for (const key of aliasesToAdd) {
+          if (!key) continue;
+          if ([...jobs.entries()].some(([id, owned]) => id !== jobId && owned.keys.has(key))) throw new WebAskRefusal("session_busy", "Conversation is already owned by another Web job", "broker_admission");
+          keys.add(key);
+        }
+      };
+      const execution: WebExecutionOptions = { config, archive, eventDriven: true, signal: controller.signal,
+        createRuntime: options.runtime(controller.signal, line => {
+          if (ask) for (const listener of ask.listeners) listener(line);
+          else write({ progress: line });
+        }),
+        onSubmittedTurn(result) {
+          if (!ask) return;
+          ask.receipt = { sessionId: result.session.id, turnId: result.turn.id, status: result.turn.status,
+            ...(result.runtimeSessionId ? { runtimeSessionId: result.runtimeSessionId } : {}),
+            ...(result.taskId ? { taskId: result.taskId } : {}) };
+        },
+        onSessionOwner(session) { liveOwners.get(jobId!)!.sessionId = session.id;
+          claim([session.id, session.conversationId && "conversation:" + session.conversationId,
+          session.conversationUrl && "url:" + session.conversationUrl]); },
+        claimTask(identity) { claim([identity.taskId, identity.sessionId]); },
+        onActiveTask(identity, control) {
+          liveOwners.get(jobId!)!.taskId = identity.taskId;
+          claim([...aliases(identity.taskId), identity.taskId, identity.sessionId]);
+          controls.set(identity.taskId, { identity, control });
+          return () => { controls.delete(identity.taskId); };
+        },
+        onActiveTurn(identity, control) {
+          const key = jobId! + ":" + identity.turnId;
+          turnControls.set(key, { identity, control });
+          return () => { turnControls.delete(key); };
+        } };
+      const resultPromise = withDiagnosticContext({ request_fingerprint: diagnosticFingerprint(jobId),
+        scope_fingerprint: diagnosticFingerprint(scope.providerId + ":" + scope.profileSlot) }, async () => {
+        if (message.kind === "ask") {
+          if (isRemoteCleanupSupportedProvider(scope.providerId)) autoCleanupPending = true;
+          const askResult = await runWebAsk(message.request, execution);
+          if (isWebExistingDraftResult(askResult)) return askResult;
+          const { transcript, ...ask } = askResult;
+          return { ...withWebInspectionHint(ask), ...(transcript ? { transcript: {
+            sessionId: transcript.session.id, providerId: transcript.session.providerId, mode: transcript.session.mode,
+            profileSlot: transcript.session.profileSlot, conversationId: transcript.session.conversationId, conversationUrl: transcript.session.conversationUrl,
+            status: transcript.session.status, updatedAt: transcript.session.updatedAt, turnCount: transcript.turns.length,
+            model: transcript.model, reasoningEffort: transcript.reasoningEffort, ...(transcript.session.callerReason !== undefined ? { callerReason: transcript.session.callerReason } : {}),
+            archivedAt: transcript.archivedAt,
+          } } : {}) };
+        }
+        if (message.kind === "models") return runWebModels(message.request, execution);
+        return runWebTaskControl(message.request, execution.createRuntime, { config, archive });
+      });
+      if (ask) ask.result = resultPromise;
+      end({ result: await resultPromise });
+    } catch (error) { end({ error: error instanceof Error ? error.message : String(error), ...(isCliRefusalError(error) ? { refusal: true } : {}), ...(error instanceof WebAskRefusal ? { askRefusal: { code: error.code, stage: error.stage, submissionState: error.submissionState } } : {}) }); }
+    finally {
+      if (jobId) {
+        const ask = jobs.get(jobId)?.ask;
+        if (ask) { clearDetachedTimer(ask); ask.listeners.clear(); }
+        jobs.delete(jobId); liveOwners.delete(jobId); scheduleIdle();
+      }
+    }
+  });
+  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  descriptor = { version: 1, ...scope, ...(options.installation ? { installation: options.installation } : {}), pid: process.pid, token, generation, port: (server.address() as AddressInfo).port };
+  const temporary = path + ".tmp-" + generation;
+  try {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    writeFileSync(temporary, JSON.stringify(descriptor), { mode: 0o600, flag: "wx" }); renameSync(temporary, path);
+  } catch (error) { server.close(); await options.close(); throw error; }
+  finally { rmSync(temporary, { force: true }); }
+  scheduleIdle();
+  return { closed, close, async requestShutdown() {
+    if (cleaning || [...jobs.values()].some(job => !job.ask || job.ask.listeners.size)) return false;
+    await close();
+    return true;
+  } };
+}
+
+/** Electron converts SIGTERM into before-quit on macOS. Keep the veto only
+ * while the broker owns work, then leave through normal Electron shutdown. */
+export function bindProfileBrokerShutdown(app: Pick<App, "on" | "removeListener">,
+  broker: Pick<Awaited<ReturnType<typeof serveProfileBroker>>, "requestShutdown">): () => void {
+  const request = () => { void broker.requestShutdown().catch(() => { /* broker.closed reports the failure */ }); };
+  const beforeQuit = (event: Electron.Event) => { event.preventDefault(); request(); };
+  app.on("before-quit", beforeQuit);
+  process.on("SIGTERM", request);
+  return () => { app.removeListener("before-quit", beforeQuit); process.removeListener("SIGTERM", request); };
+}

@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { diagnosticFingerprint, observeDiagnosticEvents, readDiagnosticTail, type StructuralDiagnosticEvent } from "@chatgpt-tela/core";
+import { diagnosticFingerprint, observeDiagnosticEvents, readDiagnosticTail, type StructuralDiagnosticEvent } from "@tela/core";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { authorFingerprint, resolveAssistantLineage, type TurnOwnership } from "./turn-ownership";
+import { authorFingerprint, matchChatGptAuthor, resolveAssistantLineage, type TurnOwnership } from "./turn-ownership";
 import type { ChatGptSurfaceSnapshot, ChatGptTurnObservation } from "./surface";
 
 const user: ChatGptTurnObservation = { role: "user", key: "user:owned", contentFingerprint: "author-payload", lineageAnchor: "document/owned" };
@@ -16,8 +16,8 @@ const snapshot = (turns: readonly ChatGptTurnObservation[], url = "https://chatg
 
 test("ownership rejection persists before/after input-state evidence without request text", () => {
   const root = mkdtempSync(join(tmpdir(), "tela-request-changed-proof-"));
-  const file = join(root, "events.jsonl"), previous = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = file;
+  const file = join(root, "events.jsonl"), previous = process.env.TELA_DIAGNOSTIC_FILE;
+  process.env.TELA_DIAGNOSTIC_FILE = file;
   let state: "unchanged" | "changed" = "unchanged";
   const tracked: TurnOwnership = { ...owner(), causalReceipt: true, inputUnchanged: () => state === "unchanged",
     observationInputState: () => state, diagnosticLineage: {
@@ -48,8 +48,8 @@ test("ownership rejection persists before/after input-state evidence without req
     expect(readFileSync(file, "utf8")).not.toContain("changed-private-body");
   } finally {
     stop?.();
-    if (previous === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-    else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = previous;
+    if (previous === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+    else process.env.TELA_DIAGNOSTIC_FILE = previous;
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -160,6 +160,26 @@ test("alternatives never grant proof without exact expected content and logical 
     .toMatchObject({ identityPending: true, assistants: [] });
 });
 
+test("comparison admits one full whitespace or rendered Markdown proof, not a foreign plain or ambiguous author", () => {
+  const proof = { questionFingerprint: "literal-original", spacedFingerprint: "same-words-and-punctuation",
+    presentationFingerprint: "same-rich-Markdown-content" };
+  const rendered = { ...user, contentFingerprint: "different-renderer-hash", userPayloadReason: "author_payload",
+    userPayloadStructure: { rootCount: 1 }, spacedFingerprints: ["other-spaces"],
+    presentationFingerprints: ["same-rich-Markdown-content"], richPresentation: true as const };
+  expect(matchChatGptAuthor(rendered, proof)).toBe("presentation");
+  expect(matchChatGptAuthor({ ...rendered, spacedFingerprints: ["same-words-and-punctuation"] }, proof)).toBe("whitespace");
+  const { richPresentation: _rich, ...plain } = rendered;
+  expect(matchChatGptAuthor(plain, proof)).toBeUndefined();
+  expect(matchChatGptAuthor({ ...plain, spacedFingerprints: ["same-words-and-punctuation"] }, proof))
+    .toBe("whitespace");
+  expect(matchChatGptAuthor({ ...rendered, presentationFingerprints: [proof.presentationFingerprint, proof.presentationFingerprint] }, proof))
+    .toBeUndefined();
+  const { lineageAnchor: _anchor, ...noAnchor } = rendered;
+  expect(matchChatGptAuthor(noAnchor, proof)).toBeUndefined();
+  expect(matchChatGptAuthor({ ...rendered, contentFingerprint: "other", presentationFingerprints: ["different content"] }, proof))
+    .toBeUndefined();
+});
+
 test("unavailable author projection blocks delivery and recovers without retiring ownership", () => {
   const tracked = owner();
   expect(resolveAssistantLineage(snapshot([unavailableUser, answer]), tracked)).toMatchObject({ identityPending: true, assistants: [] });
@@ -201,27 +221,21 @@ test("canonical hydration cannot promote unavailable payload, and commits only a
   expect(tracked.conversationRoute).toBe("https://chatgpt.com/c/owned");
 });
 
-test("a folded canonical author can rebind only the exact causal send to its single assistant lineage", () => {
-  const tracked: TurnOwnership = { ...owner(), conversationRoute: "https://chatgpt.com/c/local-chatgpt:00000000-0000-4000-8000-000000000000",
-    causalReceipt: true, observationInputState: () => "unchanged", acceptedRequestDigest: "accepted-wire" };
-  const canonical = { ...user, key: "user:canonical", lineageAnchor: "document/canonical",
-    contentFingerprint: "truncated-rendered-author", foldedRequestDigest: "accepted-wire" };
-  const complete = { ...answer, key: "assistant:canonical", parentUserTurnKey: canonical.key,
-    lineageAnchor: canonical.lineageAnchor };
-  const rendered = snapshot([canonical, complete]);
-  for (const incompatible of [
-    { ...tracked, observationInputState: () => "changed" as const },
-    { ...tracked, causalReceipt: false },
-    { ...tracked, acceptedRequestDigest: "other-wire" },
-  ]) expect(() => resolveAssistantLineage(rendered, incompatible)).toThrow("conversation changed");
-  expect(() => resolveAssistantLineage(snapshot([canonical, complete, { ...canonical, key: "user:competing" }]), { ...tracked }))
+test("a displayed accepted user and one matching complete assistant still require canonical author proof", () => {
+  const tracked = { ...owner(), conversationRoute: "https://chatgpt.com/" };
+  expect(resolveAssistantLineage(snapshot([]), tracked)).toMatchObject({ identityPending: true, assistants: [] });
+  expect(tracked.pendingConversationRoute).toBe("https://chatgpt.com/c/owned");
+  const displayed = snapshot([unavailableUser, answer]);
+  expect(resolveAssistantLineage(displayed, tracked)).toMatchObject({ identityPending: true, assistants: [] });
+  expect(tracked.conversationRoute).toBe("https://chatgpt.com/");
+  expect(tracked.pendingConversationRoute).toBe("https://chatgpt.com/c/owned");
+  // A later exact author proof must belong to the pinned canonical conversation.
+  expect(() => resolveAssistantLineage(snapshot([user, answer], "https://chatgpt.com/c/foreign"), { ...tracked }))
     .toThrow("conversation changed");
-  expect(resolveAssistantLineage(snapshot([canonical]), tracked)).toMatchObject({ identityPending: true, assistants: [] });
-  expect(resolveAssistantLineage(rendered, tracked).assistants).toEqual([complete]);
-  expect(resolveAssistantLineage(snapshot([complete]), tracked).assistants).toEqual([complete]);
-  const hydrated = { ...canonical, key: "user:hydrated", lineageAnchor: "document/hydrated" };
-  const hydratedAnswer = { ...complete, parentUserTurnKey: hydrated.key, lineageAnchor: hydrated.lineageAnchor };
-  expect(resolveAssistantLineage(snapshot([hydrated, hydratedAnswer]), tracked).assistants).toEqual([hydratedAnswer]);
+  expect(resolveAssistantLineage(snapshot([user, answer]), tracked)).toMatchObject({ assistants: [answer], ambiguous: false });
+  expect(tracked.conversationRoute).toBe("https://chatgpt.com/c/owned");
+  expect(tracked.pendingConversationRoute).toBeUndefined();
+  expect(tracked.identityPending).toBe(false);
 });
 
 test.each(["canonical transition", "already canonical"])("exact author rekeys its parent and anchor together after %s", mode => {

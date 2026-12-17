@@ -1,22 +1,27 @@
+import { PRODUCT_IDENTIFIERS, PRODUCT_BRAND } from "@tela/core";
 import { withPackagedTransitionOwner } from "./transition-owner";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { readFileSync, lstatSync } from "node:fs";
+import { MAC_LAUNCHER, macAgentPath, renderMacBundleAgent } from "./mac-background-registration";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createOwnershipManifest, readOwnershipManifest, type OwnedResource, type OwnershipManifest } from "./ownership";
 import { mutateOwnershipManifest, registerOwnedResource } from "./ownership-store";
 import { applyInstallPlan, planInstall, verifyInstall, type InstallApplyResult, type InstallPlan } from "./install";
 import { PackagedPayloadManager, packagedPayloadFingerprint, type PackagedPayloadSpec } from "./packaged-payload";
 import {
   ServiceRegistrationInstaller,
+  ServiceRegistrationManager,
   serviceRegistrationResourceForDefinition,
   SystemServiceRegistrationCommandRunner,
   type ServiceRegistrationCommandRunner,
   type ServiceRegistrationDefinition,
 } from "./service-registration";
 import { resolveProductPaths, type ProductPathOptions, type ProductPaths, type TelaServiceId } from "./layout";
-import type { OwnershipObservation } from "./uninstall";
+import { type OwnershipObservation } from "./uninstall";
 import { packagedInstallSpecFromPayload, readPackagedProductManifest } from "./packaged-manifest";
 import { assertChatProcessStoreCompatible } from "./chat-process-storage";
 import { assertNoActivePackagedTransition } from "./packaged-transition";
+import { ensureMacBundledMenuBarAgentReady } from "./mac-lwcr-recovery";
 
 export interface PackagedServiceLaunchSpec {
   readonly service: TelaServiceId;
@@ -28,6 +33,8 @@ export interface PackagedServiceLaunchSpec {
 export interface PackagedProductInstallSpec {
   readonly productVersion: string;
   readonly payloadSourcePath: string;
+  readonly edition?: "chat";
+  readonly macBundledAgents?: 1;
   readonly services: readonly PackagedServiceLaunchSpec[];
   readonly menuBar?: {
     readonly executableRelativePath: string;
@@ -48,6 +55,7 @@ export interface PackagedMenuBarBlueprint {
 
 export interface PackagedInstallBlueprint {
   readonly platform: "darwin" | "win32" | "linux";
+  readonly edition?: "chat";
   readonly paths: ProductPaths;
   readonly payload: PackagedPayloadSpec;
   readonly payloadFingerprint: string;
@@ -104,9 +112,9 @@ export function windowsCommandLineArgument(value: string): string {
 }
 
 function serviceRegistrationId(platform: "darwin" | "win32" | "linux", service: TelaServiceId): string {
-  if (platform === "darwin") return `com.openai.chatgpt-tela.${service}`;
-  if (platform === "linux") return `chatgpt-tela-${service}.service`;
-  return `ChatGPTTela${service[0]!.toUpperCase()}${service.slice(1)}`;
+  if (platform === "darwin") return `${PRODUCT_IDENTIFIERS.macLaunchAgentPrefix}${service}`;
+  if (platform === "linux") return `${PRODUCT_IDENTIFIERS.linuxServicePrefix}${service}.service`;
+  return `${PRODUCT_IDENTIFIERS.windowsServicePrefix}${service[0]!.toUpperCase()}${service.slice(1)}`;
 }
 
 function serviceDefinitionPath(input: {
@@ -190,7 +198,7 @@ function renderLinuxService(input: {
   // WorkingDirectory is one literal path. Only the command and environment
   // assignments below use systemd's quoted word syntax.
   const workingDirectory = oneLine(input.workingDirectory, "systemd working directory").replaceAll("%", "%%");
-  return `[Unit]\nDescription=ChatGPT Tela ${input.service}\n\n[Service]\nType=simple\nWorkingDirectory=${workingDirectory}\nExecStart=${[input.executable, ...input.arguments_].map(systemdQuote).join(" ")}\n${environmentLines ? `${environmentLines}\n` : ""}\n[Install]\nWantedBy=default.target\n`;
+  return `[Unit]\nDescription=${PRODUCT_BRAND.name} ${input.service}\n\n[Service]\nType=simple\nWorkingDirectory=${workingDirectory}\nExecStart=${[input.executable, ...input.arguments_].map(systemdQuote).join(" ")}\n${environmentLines ? `${environmentLines}\n` : ""}\n[Install]\nWantedBy=default.target\n`;
 }
 
 function renderServiceDefinition(input: {
@@ -245,7 +253,9 @@ export function createPackagedInstallBlueprint(input: {
   const environment = input.environment ?? process.env;
   const basePaths = resolveProductPaths({ platform, home, environment });
   const application = platform === "darwin" && input.spec.menuBar?.executableRelativePath.startsWith("Contents/MacOS/");
-  const paths = application ? Object.freeze({ ...basePaths, binaryRoot: join(home, "Applications", "ChatGPT Tela.app") }) : basePaths;
+  if (input.spec.macBundledAgents && !application) throw Error("bundled agents require a macOS app");
+  const bundled = input.spec.macBundledAgents === 1;
+  const paths = application ? Object.freeze({ ...basePaths, binaryRoot: join(home, "Applications", PRODUCT_IDENTIFIERS.appBundle) }) : basePaths;
   const payloadResource = Object.freeze({
     kind: "directory" as const,
     id: "product-binaries",
@@ -260,6 +270,13 @@ export function createPackagedInstallBlueprint(input: {
     productVersion: oneLine(input.spec.productVersion, "product version"),
   });
 
+  const bundleDefinition = (label: string, args: readonly string[], menu = false): ServiceRegistrationDefinition => {
+    const path = macAgentPath(payload.sourcePath, label);
+    const expected = renderMacBundleAgent(label, MAC_LAUNCHER, args, menu);
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.isSymbolicLink() || readFileSync(path, "utf8") !== expected) throw Error("sealed macOS agent definition does not match package");
+    return { platform: "darwin", content: expected, macBundleProgram: MAC_LAUNCHER };
+  };
   const seen = new Set<TelaServiceId>();
   const services: PackagedServiceBlueprint[] = [];
   for (const service of input.spec.services) {
@@ -267,8 +284,9 @@ export function createPackagedInstallBlueprint(input: {
     seen.add(service.service);
     const registrationId = serviceRegistrationId(platform, service.service);
     const executable = installedExecutable(paths.binaryRoot, service.executableRelativePath);
-    const definition = renderServiceDefinition({ platform, service, registrationId, executable, binaryRoot: paths.binaryRoot });
-    const definitionPath = serviceDefinitionPath({ platform, home, environment, registrationId });
+    const definition = bundled ? bundleDefinition(registrationId, ["service", service.service])
+      : renderServiceDefinition({ platform, service, registrationId, executable, binaryRoot: paths.binaryRoot });
+    const definitionPath = bundled ? macAgentPath(paths.binaryRoot, registrationId) : serviceDefinitionPath({ platform, home, environment, registrationId });
     const markerPath = join(paths.stateRoot, "install", "service-markers", `${service.service}.json`);
     const resource = serviceRegistrationResourceForDefinition({
       resourceId: `${service.service}-service`,
@@ -280,21 +298,24 @@ export function createPackagedInstallBlueprint(input: {
     });
     services.push(Object.freeze({ service: service.service, resource, definition }));
   }
-  for (const required of ["gateway", "chat", "codex"] as const) {
+  const chatOnly = input.spec.edition === "chat";
+  if (chatOnly && (seen.size !== 2 || !seen.has("chat") || !seen.has("gateway") || bundled || application
+    || input.spec.menuBar && platform !== "darwin")) throw Error("Tela Chat install requires only Chat and Gateway, with no bundled login agents");
+  for (const required of ["gateway", "chat"] as const) {
     if (!seen.has(required)) throw new Error(`packaged install requires a ${required} service spec`);
   }
   let menuBar: PackagedMenuBarBlueprint | undefined;
-  if (platform === "darwin" && input.spec.menuBar) {
-    const registrationId = "com.openai.chatgpt-tela.menu-bar";
+  if (platform === "darwin" && input.spec.menuBar && !chatOnly) {
+    const registrationId = PRODUCT_IDENTIFIERS.macMenuBarBundleId;
     // LaunchServices owns the GUI lifetime, including Sparkle relaunches.
     // launchd tracks the stable OS opener rather than cached identity of replaced app bytes.
     const executable = "/usr/bin/open";
     const arguments_ = Object.freeze(["-g", "-a", paths.binaryRoot]);
-    const definition = Object.freeze({
+    const definition = bundled ? bundleDefinition(registrationId, ["--tela-open-at-login"], true) : Object.freeze({
       platform: "darwin" as const,
       content: renderDarwinMenuBar({ registrationId, executable, arguments_, workingDirectory: paths.binaryRoot }),
     });
-    const definitionPath = serviceDefinitionPath({ platform, home, environment, registrationId })!;
+    const definitionPath = bundled ? macAgentPath(paths.binaryRoot, registrationId) : serviceDefinitionPath({ platform, home, environment, registrationId })!;
     const markerPath = join(paths.stateRoot, "install", "service-markers", "menu-bar.json");
     const resource = serviceRegistrationResourceForDefinition({
       resourceId: "menu-bar-registration",
@@ -308,6 +329,7 @@ export function createPackagedInstallBlueprint(input: {
   }
   return Object.freeze({
     platform,
+    ...(input.spec.edition ? { edition: input.spec.edition } : {}),
     paths,
     payload,
     payloadFingerprint: packagedPayloadFingerprint(payload.sourcePath),
@@ -319,6 +341,98 @@ export function createPackagedInstallBlueprint(input: {
       ...(menuBar ? [menuBar.resource] : []),
     ]),
   });
+}
+
+/**
+ * Called only inside the prepared application-update transition, after
+ * validating the replacement app. Preserve registration IDs and markers;
+ * legacy external definitions are released before reserving bundled agents.
+ */
+export async function convergeMacBundleRegistrations(input: {
+  blueprint: PackagedInstallBlueprint;
+  manifest: OwnershipManifest;
+  runner?: ServiceRegistrationCommandRunner;
+}): Promise<OwnershipManifest> {
+  const { blueprint, manifest } = input;
+  if (!blueprint.menuBar?.resource.identity?.macBundleProgram) return manifest;
+  const desired = [...blueprint.services.map(entry => entry.resource), blueprint.menuBar.resource];
+  const manager = new ServiceRegistrationManager({ platform: "darwin", ...(input.runner ? { runner: input.runner } : {}) });
+  const changes = [];
+  // Preflight the complete set before releasing any legacy definition.
+  for (const resource of desired) {
+    const old = manifest.resources.find(item => item.id === resource.id);
+    if (JSON.stringify(old) === JSON.stringify(resource)) continue;
+    if (old?.kind !== "service-registration" || old.owner !== resource.owner || old.registrationId !== resource.registrationId
+      || old.identity?.platform !== "darwin" || old.identity.macBundleProgram
+      || old.identity.markerPath !== resource.identity!.markerPath) {
+      throw Error("registration identity changed outside supported legacy migration");
+    }
+    const expected = join(dirname(dirname(blueprint.paths.binaryRoot)), "Library", "LaunchAgents", old.registrationId + ".plist");
+    if (old.identity.definitionPath !== expected) throw Error("legacy registration path is not the owned LaunchAgents location");
+    const observation = await manager.observe(old, manifest, "remove");
+    if (observation !== "owned" && observation !== "missing") throw Error("legacy registration was modified; preserve it");
+    changes.push({ old, resource, observation });
+  }
+  let current = manifest;
+  for (const change of changes) {
+    if (change.observation === "owned" && !(await manager.release(change.old, current)).removed) {
+      throw Error("legacy registration release could not be confirmed");
+    }
+    current = await mutateOwnershipManifest({ path: blueprint.paths.installManifest,
+      installId: current.installId, productVersion: current.productVersion,
+      mutate(value) {
+        if (JSON.stringify(value.resources.find(item => item.id === change.old.id)) !== JSON.stringify(change.old)) throw Error("registration ownership changed during migration");
+        return { ...value, resources: value.resources.map(item => item.id === change.old.id ? change.resource : item) };
+      } });
+  }
+  return current;
+}
+
+/**
+ * Retire resources explicitly withdrawn by the new package. Runtime-created
+ * user state is not inferred to be obsolete merely because it is not in the
+ * install blueprint.
+ */
+export async function retireRemovedPackagedResources(input: {
+  readonly blueprint: PackagedInstallBlueprint;
+  readonly manifest: OwnershipManifest;
+  readonly runner?: ServiceRegistrationCommandRunner;
+  readonly userId?: number;
+}): Promise<OwnershipManifest> {
+  const { blueprint, manifest } = input;
+  const desiredIds = new Set(blueprint.desiredResources.map(resource => resource.id));
+  const removed = manifest.resources.filter(resource => !desiredIds.has(resource.id)
+    && resource.kind === "service-registration");
+  if (removed.length === 0) return manifest;
+  const manager = new ServiceRegistrationManager({
+    platform: blueprint.platform,
+    ...(input.runner ? { runner: input.runner } : {}),
+    ...(input.userId === undefined ? {} : { userId: input.userId }),
+  });
+  let current = manifest;
+  for (const old of removed) {
+    if (old.kind === "service-registration") {
+      const observation = await manager.observe(old, current, "remove");
+      const retiredBundled = Boolean(old.identity?.macBundleProgram && observation === "ownership-drift");
+      if (observation !== "owned" && observation !== "missing" && !retiredBundled) {
+        throw Error(`removed service registration ${old.id} could not be verified for retirement (${observation})`);
+      }
+      if (observation === "owned" || retiredBundled) {
+        const released = await manager.release(old, current, undefined, { allowRemovedBundleDefinition: true });
+        if (!released.removed) throw Error(`removed service registration ${old.id} release could not be confirmed: ${released.detail}`);
+      }
+    }
+    current = await mutateOwnershipManifest({
+      path: blueprint.paths.installManifest,
+      installId: current.installId,
+      productVersion: current.productVersion,
+      mutate(value) {
+        if (JSON.stringify(value.resources.find(item => item.id === old.id)) !== JSON.stringify(old)) throw Error("resource ownership changed during retirement");
+        return { ...value, resources: value.resources.filter(item => item.id !== old.id) };
+      },
+    });
+  }
+  return current;
 }
 
 class PackagedInstallOperator {
@@ -377,6 +491,13 @@ class PackagedInstallOperator {
       resource: registration.resource,
       definition: registration.definition,
     });
+    if (registration.resource.id === "menu-bar-registration" && registration.resource.identity?.macBundleProgram) {
+      await ensureMacBundledMenuBarAgentReady({
+        manifestPath: this.#manifestPath,
+        resource: registration.resource,
+        runner: this.#runner,
+      });
+    }
     return installed;
   };
 }
@@ -386,9 +507,28 @@ function hasProductInstallation(manifest: OwnershipManifest): boolean {
     || (resource.kind === "directory" && resource.dataClass === "binary"));
 }
 
+/** Component migration is intentionally not an ordinary install/repair/update. */
+export function assertCompatiblePackagedEdition(manifest: OwnershipManifest, blueprint: PackagedInstallBlueprint): void {
+  const binary = manifest.resources.find(resource => resource.id === "product-binaries");
+  if (binary?.kind !== "directory") return;
+  if (binary.path !== blueprint.payload.resource.path) throw Error("package edition or installed binary location changed; existing installation preserved");
+  let installed;
+  try { installed = readPackagedProductManifest(binary.path); } catch {
+    // Chat and Gateway registrations alone cannot distinguish a damaged full
+    // installation from Tela Chat during a partially completed transition.
+    // The full macOS app has its own installation location and external receipt.
+    if (!(blueprint.platform === "darwin" && !blueprint.edition && binary.metadataRoot === blueprint.payload.resource.metadataRoot && binary.metadataRoot)
+      && (blueprint.edition === "chat" || manifest.resources.some(resource => resource.id === "chat-service"))) {
+      throw Error("installed package edition could not be proved; existing installation preserved");
+    }
+  }
+  if (installed && installed.edition !== blueprint.edition) throw Error("package edition change requires explicit migration");
+}
+
 function existingOrProposedManifest(blueprint: PackagedInstallBlueprint, productVersion: string): OwnershipManifest {
   const existing = readOwnershipManifest(blueprint.paths.installManifest);
   if (!existing) return createOwnershipManifest(productVersion);
+  assertCompatiblePackagedEdition(existing, blueprint);
   if (existing.productVersion !== productVersion && hasProductInstallation(existing)) {
     throw new Error(`installed product version ${existing.productVersion} requires an explicit upgrade plan before ${productVersion}`);
   }
@@ -403,6 +543,7 @@ export async function planPackagedInstall(input: {
   readonly runner?: ServiceRegistrationCommandRunner;
 }): Promise<PlannedPackagedInstall> {
   const blueprint = createPackagedInstallBlueprint(input);
+  readOwnershipManifest(blueprint.paths.installManifest);
   assertNoActivePackagedTransition(blueprint.paths, "install");
   const manifest = existingOrProposedManifest(blueprint, input.spec.productVersion);
   const operator = new PackagedInstallOperator({ blueprint, manifest, ...(input.runner ? { runner: input.runner } : {}) });
@@ -438,6 +579,7 @@ async function applyPackagedInstallOwned(input: {
   readonly manifest: OwnershipManifest;
 }> {
   const blueprint = createPackagedInstallBlueprint(input);
+  readOwnershipManifest(blueprint.paths.installManifest);
   assertNoActivePackagedTransition(blueprint.paths, "install");
   if (blueprint.payloadFingerprint !== input.planned.blueprint.payloadFingerprint) {
     throw new Error("packaged payload bytes changed after planning");
@@ -447,6 +589,7 @@ async function applyPackagedInstallOwned(input: {
     installId: input.planned.manifest.installId,
     productVersion: input.planned.manifest.productVersion,
     mutate(current) {
+      assertCompatiblePackagedEdition(current, blueprint);
       return admittedInstallManifest(current, input.planned, input.spec.productVersion);
     },
   });
@@ -515,10 +658,12 @@ export async function applyPackagedInstallFromPayload(input: {
 /** Persist only the reviewed identity before acquiring the shared initial-install lock. */
 export async function applyPackagedInstall(input: Parameters<typeof applyPackagedInstallOwned>[0]): ReturnType<typeof applyPackagedInstallOwned> {
   const blueprint = createPackagedInstallBlueprint(input);
+  readOwnershipManifest(blueprint.paths.installManifest);
   assertNoActivePackagedTransition(blueprint.paths, "install");
   if (blueprint.payloadFingerprint !== input.planned.blueprint.payloadFingerprint) throw new Error("packaged payload bytes changed after planning");
   await mutateOwnershipManifest({ path: blueprint.paths.installManifest, installId: input.planned.manifest.installId,
     productVersion: input.planned.manifest.productVersion, mutate(current) {
+      assertCompatiblePackagedEdition(current, blueprint);
       admittedInstallManifest(current, input.planned, input.spec.productVersion);
       return current;
     } });

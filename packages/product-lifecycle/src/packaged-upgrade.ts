@@ -1,5 +1,6 @@
 import { retainPackagedRecoveryArtifact, reviewPackagedRecoveryArtifact } from "./recovery-artifact";
 import { withPackagedTransitionOwner } from "./transition-owner";
+import { stopPackagedChatControlCenter } from "./packaged-menu-bar";
 import { PackagedServiceShutdownNotStartedError } from "./service-shutdown";
 import {
   chmodSync,
@@ -11,8 +12,8 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
-import { createPackagedInstallBlueprint, type PackagedInstallBlueprint } from "./packaged-install";
+import { dirname } from "node:path";
+import { assertCompatiblePackagedEdition, createPackagedInstallBlueprint, retireRemovedPackagedResources, type PackagedInstallBlueprint } from "./packaged-install";
 import { packagedInstallSpecFromPayload, readPackagedProductManifest } from "./packaged-manifest";
 import { assertChatProcessStoreCompatible } from "./chat-process-storage";
 import {
@@ -28,8 +29,8 @@ import { ServiceRegistrationInstaller, SystemServiceRegistrationCommandRunner, t
 import { resolveProductPaths, type TelaServiceId } from "./layout";
 import { assertNoConflictingPackagedTransition, packagedUpgradeJournalPath, readPackagedTransitionValue } from "./packaged-transition";
 
-const QUIESCE_ORDER = Object.freeze(["gateway", "codex", "chat"] as const);
-const RESUME_ORDER = Object.freeze(["chat", "codex", "gateway"] as const);
+const QUIESCE_ORDER = Object.freeze(["gateway", "chat"] as const);
+const RESUME_ORDER = Object.freeze(["chat", "gateway"] as const);
 
 export interface PackagedUpgradeServiceController {
   prepare?(services: readonly TelaServiceId[]): Promise<void>;
@@ -75,7 +76,7 @@ export interface PackagedUpgradeJournal {
 }
 
 function serviceId(value: unknown, field: string): TelaServiceId {
-  if (!(value === "gateway" || value === "chat" || value === "codex")) throw new Error(`${field} is invalid`);
+  if (!(value === "gateway" || value === "chat")) throw new Error(`${field} is invalid`);
   return value;
 }
 
@@ -164,6 +165,7 @@ function exactResource(manifest: OwnershipManifest, resourceId: string, expected
 }
 
 function assertStableServiceDefinitions(manifest: OwnershipManifest, blueprint: PackagedInstallBlueprint): void {
+  assertCompatiblePackagedEdition(manifest, blueprint);
   for (const service of blueprint.services) {
     if (!exactResource(manifest, service.resource.id, service.resource)) {
       throw new Error(`packaged upgrade requires stable service registration identity for ${service.service}`);
@@ -193,7 +195,12 @@ export async function planPackagedUpgradeFromPayload(input: {
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly runner?: ServiceRegistrationCommandRunner;
 }): Promise<PackagedUpgradePlan> {
-  if ((input.platform ?? process.platform) === "darwin") throw Error("macOS updates use Sparkle; choose Check for Updates in Tela");
+  readOwnershipManifest(resolveProductPaths(input).installManifest);
+  if ((input.platform ?? process.platform) === "darwin") {
+    let chatOnly = false;
+    try { chatOnly = readPackagedProductManifest(input.payloadSourcePath).edition === "chat"; } catch { /* Full application path stays on Sparkle. */ }
+    if (!chatOnly) throw Error("macOS updates use Sparkle; choose Check for Updates in Tela");
+  }
   const spec = packagedInstallSpecFromPayload(input.payloadSourcePath);
   const blueprint = createPackagedInstallBlueprint({
     spec,
@@ -216,13 +223,7 @@ export async function planPackagedUpgradeFromPayload(input: {
     if (manifest.productVersion !== journal.fromVersion && manifest.productVersion !== journal.toVersion) {
       throw new Error("packaged upgrade manifest version changed outside the active transition");
     }
-    assertStableServiceDefinitions(manifest, blueprint);
-    await assertStableServiceRegistrations({
-      manifest,
-      blueprint,
-      ...(input.runner ? { runner: input.runner } : {}),
-    });
-    return Object.freeze({
+    const plan: PackagedUpgradePlan = {
       installId: journal.installId,
       fromVersion: journal.fromVersion,
       toVersion: journal.toVersion,
@@ -235,9 +236,12 @@ export async function planPackagedUpgradeFromPayload(input: {
       }),
       targetPayloadFingerprint: journal.targetPayloadFingerprint,
       targetBlueprint: blueprint,
-    });
+    };
+    assertStableServiceDefinitions(manifest, blueprint);
+    await assertStableServiceRegistrations({ manifest, blueprint, ...(input.runner ? { runner: input.runner } : {}) });
+    return Object.freeze(plan);
   }
-  if (manifest.productVersion === spec.productVersion) throw new Error("target package version already matches the installed version; use repair instead of upgrade");
+  assertCompatiblePackagedEdition(manifest, blueprint);
   if (!exactResource(manifest, blueprint.payload.resource.id, blueprint.payload.resource)) {
     throw new Error("packaged upgrade binary resource identity does not match the installed manifest");
   }
@@ -245,6 +249,7 @@ export async function planPackagedUpgradeFromPayload(input: {
   if (installed.state !== "owned" || installed.receipt.productVersion !== manifest.productVersion) {
     throw new Error("installed packaged payload cannot be proven exact for the current product version");
   }
+  if (manifest.productVersion === spec.productVersion) throw new Error("target package version already matches the installed version; use repair instead of upgrade");
   assertStableServiceDefinitions(manifest, blueprint);
   await assertStableServiceRegistrations({ manifest, blueprint, ...(input.runner ? { runner: input.runner } : {}) });
   return Object.freeze({
@@ -306,6 +311,11 @@ async function applyPackagedUpgradeOwned(input: {
   }
   assertStableServiceDefinitions(manifest, blueprint);
 
+  const ownedServices = new Set<TelaServiceId>(blueprint.services.map(entry => entry.service));
+  for (const resource of manifest.resources) {
+    if (resource.kind === "service-registration" && resource.owner !== "product") ownedServices.add(resource.owner);
+  }
+  const quiesceOrder = QUIESCE_ORDER.filter(service => ownedServices.has(service));
   const targetStorage = readPackagedProductManifest(input.payloadSourcePath).chatProcessStore;
   assertChatProcessStoreCompatible(blueprint.paths, targetStorage);
 
@@ -313,16 +323,18 @@ async function applyPackagedUpgradeOwned(input: {
   let journal = readPackagedUpgradeJournal(journalPath);
   if (journal && !sameUpgrade(journal, input.plan)) throw new Error("a different packaged upgrade journal already owns this install");
   if (journal?.phase === "restoring-source") throw new Error("packaged upgrade cancellation must finish before another upgrade");
+  if (journal && blueprint.edition === "chat") stopPackagedChatControlCenter(blueprint.paths, manifest);
   if (!journal) {
     if (manifest.productVersion !== input.plan.fromVersion) throw new Error("upgrade journal is missing after product version already changed");
-    await input.services.prepare?.(QUIESCE_ORDER);
+    await input.services.prepare?.(quiesceOrder);
+    if (blueprint.edition === "chat") stopPackagedChatControlCenter(blueprint.paths, manifest);
     journal = initialJournal(input.plan);
     writeJournal(journalPath, journal);
   }
 
   if (journal.phase === "prepared") {
     const resume: TelaServiceId[] = [];
-    for (const service of QUIESCE_ORDER) {
+    for (const service of quiesceOrder) {
       if (await input.services.inspect(service) === "running") resume.push(service);
     }
     journal = updateJournal(journalPath, journal, { phase: "quiescing", resumeServices: Object.freeze(resume) });
@@ -330,7 +342,7 @@ async function applyPackagedUpgradeOwned(input: {
 
   if (journal.phase === "quiescing") {
     const quiesced = [...journal.quiescedServices];
-    for (const service of QUIESCE_ORDER) {
+    for (const service of quiesceOrder) {
       if (quiesced.includes(service)) continue;
       if (journal.stopEvidenceVersion === 1) journal = updateJournal(journalPath, journal, { pendingStop: service });
       try { await input.services.quiesce(service); }
@@ -350,7 +362,7 @@ async function applyPackagedUpgradeOwned(input: {
   }
 
   if (journal.phase === "quiesced" || journal.phase === "payload-replacing") {
-    for (const service of QUIESCE_ORDER) {
+    for (const service of quiesceOrder) {
       if (await input.services.inspect(service) !== "stopped") {
         throw new Error(`packaged upgrade lost quiescence before binary replacement: ${service}`);
       }
@@ -390,6 +402,11 @@ async function applyPackagedUpgradeOwned(input: {
         throw new Error(`service registration drifted during packaged upgrade: ${service.service}`);
       }
     }
+    manifest = await retireRemovedPackagedResources({
+      blueprint,
+      manifest,
+      ...(input.runner ? { runner: input.runner } : {}),
+    });
     manifest = await mutateOwnershipManifest({
       path: manifestPath,
       installId: manifest.installId,
@@ -421,7 +438,7 @@ async function applyPackagedUpgradeOwned(input: {
     }
     const resumed = [...journal.resumedServices];
     for (const service of RESUME_ORDER) {
-      if (!journal.resumeServices.includes(service) || resumed.includes(service)) continue;
+      if (!journal.resumeServices.includes(service) || resumed.includes(service) || !blueprint.services.some(row => row.service === service)) continue;
       await input.services.resume(service);
       resumed.push(service);
       journal = updateJournal(journalPath, journal, { resumedServices: Object.freeze([...resumed]) });
@@ -445,6 +462,7 @@ export async function planPackagedUpgradeCancellation(input: {
 }): Promise<{ readonly journal: PackagedUpgradeJournal; readonly blueprint: PackagedInstallBlueprint }> {
   // Resolve the installed source, independently of the abandoned target package.
   const paths = resolveProductPaths(input);
+  readOwnershipManifest(paths.installManifest);
   assertNoConflictingPackagedTransition(paths, "upgrade");
   const journalPath = packagedUpgradeJournalPath(paths);
   const journal = readPackagedUpgradeJournal(journalPath);

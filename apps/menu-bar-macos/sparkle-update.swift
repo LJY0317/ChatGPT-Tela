@@ -2,7 +2,28 @@
 import TelaLocalization
 #endif
 import AppKit
+#if !TELA_CHAT_GUI
 import Sparkle
+#endif
+
+@MainActor
+protocol TelaUpdateController: AnyObject {
+  var availableVersion: String? { get }
+  var problem: String? { get }
+  var recoveredPendingUpdate: Bool { get }
+  var needsUpdateRecovery: Bool { get }
+  var canResumeRecovery: Bool { get }
+  var canCheck: Bool { get }
+  var preparationStatus: String? { get }
+  var automaticallyChecksForUpdates: Bool { get set }
+  var changed: (() -> Void)? { get set }
+  var recoveryCompleted: (() -> Void)? { get set }
+  func start() async -> Bool
+  func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply
+  func resumeRecovery() async
+  func refreshRecoveryState()
+  func checkForUpdates(_ sender: Any?)
+}
 
 /// A profile clone can share the official bundle ID. Prefer the standard installation for slot 1.
 func telaDefaultDesktopApplicationURL(applicationDirectories: [URL] = FileManager.default.urls(for: .applicationDirectory, in: .localDomainMask)
@@ -41,192 +62,82 @@ func openTelaDesktopApplication(at url: URL, activates: Bool, completion: @escap
   }
 }
 
-struct TelaDesktopProfile: Codable, Equatable {
-  let slot: Int
-  let targetId: String
-}
-
-private struct TelaDesktopSnapshot: Decodable { let profiles: [TelaDesktopProfile] }
-private struct TelaDesktopLaunch: Decodable { let state: String; let desktopProcessId: Int32? }
-
-private func runTelaDesktopCommand(_ arguments: [String]) throws -> Data {
-  guard let launcher = Bundle.main.url(forAuxiliaryExecutable: "chatgpt-tela") else {
-    throw NSError(domain: "TelaDesktopOpen", code: 4)
-  }
-  let process = Process(), output = Pipe()
-  process.executableURL = launcher; process.arguments = ["desktop-app"] + arguments
-  process.standardInput = FileHandle.nullDevice; process.standardOutput = output; process.standardError = FileHandle.nullDevice
-  try process.run()
-  let data = output.fileHandleForReading.readDataToEndOfFile(); process.waitUntilExit()
-  guard process.terminationStatus == 0 else { throw NSError(domain: "TelaDesktopOpen", code: Int(process.terminationStatus)) }
-  return data
-}
-
-func openTelaDesktopProfile(_ profile: TelaDesktopProfile, activates: Bool, completion: @escaping (Error?) -> Void) {
-  if profile.slot == 1 {
-    guard let url = telaDefaultDesktopApplicationURL() else {
-      completion(NSError(domain: "TelaDesktopOpen", code: 5)); return
-    }
-    openTelaDesktopApplication(at: url, activates: activates, completion: completion)
-    return
-  }
-  Task.detached {
-    do {
-      let data = try runTelaDesktopCommand(["open", "--slot", String(profile.slot), "--target", profile.targetId])
-      let result = try JSONDecoder().decode(TelaDesktopLaunch.self, from: data)
-      DispatchQueue.main.async {
-        let accepted = !activates || (result.desktopProcessId.map {
-          NSRunningApplication(processIdentifier: $0)?.activate(options: [.activateAllWindows]) == true
-        } ?? (result.state == "launch-requested"))
-        recordMenuDiagnostic("profile_owner_open", fields: ["slot": profile.slot, "state": result.state, "accepted": accepted,
-          "activationPolicy": result.desktopProcessId.flatMap { NSRunningApplication(processIdentifier: $0)?.activationPolicy.rawValue } ?? -1])
-        completion(accepted ? nil : NSError(domain: "TelaDesktopOpen", code: 6))
-      }
-    } catch {
-      DispatchQueue.main.async {
-        recordMenuDiagnostic("profile_owner_open_failed", fields: ["slot": profile.slot, "errorCode": (error as NSError).code])
-        completion(error)
-      }
-    }
-  }
-}
-
-enum TelaUpdateBlocked: LocalizedError {
-  case nativeActivityUnobservable, workNotReady
+enum TelaUpdateBlocked: LocalizedError, Equatable {
+  case workNotReady
 
   var errorDescription: String? {
-    switch self {
-    case .nativeActivityUnobservable:
-      return telaText("Tela can’t check for running work while ChatGPT is open.")
-    case .workNotReady:
-      return telaText("Running work may be interrupted. ChatGPT may close.")
-    }
+    telaText("Tela could not prepare its services for updating. Check service status and try again. Your conversations are kept.")
+  }
+}
+
+#if !TELA_CHAT_GUI
+@MainActor
+final class TelaSparkleUserDriver: SPUStandardUserDriver {
+  private var cancelInstaller: (() -> Void)?
+
+  override func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
+    cancelInstaller = { reply(.skip) }
+    super.showReady(toInstallAndRelaunch: reply)
+  }
+
+  override func showUpdateFound(with appcastItem: SUAppcastItem, state: SPUUserUpdateState,
+                                reply: @escaping (SPUUserUpdateChoice) -> Void) {
+    if state.stage == .installing { cancelInstaller = { reply(.skip) } }
+    super.showUpdateFound(with: appcastItem, state: state, reply: reply)
+  }
+
+  override func dismissUpdateInstallation() {
+    cancelInstaller = nil
+    super.dismissUpdateInstallation()
+  }
+
+  func cancelStagedInstallation() {
+    let cancel = cancelInstaller
+    cancelInstaller = nil
+    cancel?()
   }
 }
 
 /// Sparkle owns all update transport, verification, replacement and standard presentation.
 @MainActor
-final class TelaSparkleUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDelegate {
+final class TelaSparkleUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDelegate, TelaUpdateController {
   private(set) var availableVersion: String?
   private(set) var problem: String?
   private(set) var recoveredPendingUpdate = false
+  private(set) var needsUpdateRecovery = false
+  private var finishingStartup = false
+  private var startupRecoveryFailed = false
   var changed: (() -> Void)?
-  var runningDesktopProfiles: () throws -> [TelaDesktopProfile] = {
-    try JSONDecoder().decode(TelaDesktopSnapshot.self, from: runTelaDesktopCommand(["snapshot"])).profiles
-  }
-  var reopenDesktop: (TelaDesktopProfile, @escaping (Error?) -> Void) -> Void = { profile, completion in
-    openTelaDesktopProfile(profile, activates: false, completion: completion)
-  }
-  private static let desktopRestoreKey = "TelaUpdateDesktopProfiles"
-  private var restoringDesktopApps = false
-  var needsDesktopRestore: Bool {
-    UserDefaults.standard.dictionary(forKey: Self.desktopRestoreKey)?["manual"] as? Bool == true
-  }
-  var canRetryDesktopRestore: Bool { needsDesktopRestore && !restoringDesktopApps && !preparingTermination }
-
-  func preserveDesktopApps(targetBuild: String) {
-    // Retire the URL-only snapshot: a derived app URL cannot restore profile isolation.
-    UserDefaults.standard.removeObject(forKey: "TelaUpdateDesktopRestore")
-    do {
-      let profiles = try runningDesktopProfiles()
-      UserDefaults.standard.set(["targetBuild": targetBuild,
-        "profiles": profiles.map { ["slot": $0.slot, "targetId": $0.targetId] as [String: Any] }], forKey: Self.desktopRestoreKey)
-      recordMenuDiagnostic("desktop_restore_captured", fields: ["count": profiles.count, "targetBuild": targetBuild])
-    } catch {
-      UserDefaults.standard.removeObject(forKey: Self.desktopRestoreKey)
-      recordMenuDiagnostic("desktop_restore_capture_failed", fields: ["errorCode": (error as NSError).code])
-    }
-  }
-
-  func restoreDesktopApps(forBuild expectedBuild: String? = nil) {
-    restoreDesktopApps(forBuild: expectedBuild, manual: false)
-  }
-
-  func retryDesktopRestore() {
-    guard canRetryDesktopRestore else { return }
-    restoreDesktopApps(forBuild: nil, manual: true)
-  }
-
-  private func restoreDesktopApps(forBuild expectedBuild: String?, manual: Bool) {
-    guard !restoringDesktopApps else { return }
-    let defaults = UserDefaults.standard
-    let retiredSnapshot = defaults.object(forKey: "TelaUpdateDesktopRestore") != nil
-    defaults.removeObject(forKey: "TelaUpdateDesktopRestore")
-    guard var saved = defaults.dictionary(forKey: Self.desktopRestoreKey),
-      let build = saved["targetBuild"] as? String,
-      manual ? needsDesktopRestore : !needsDesktopRestore
-        && build == (expectedBuild ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String),
-      let rows = saved["profiles"], let data = try? JSONSerialization.data(withJSONObject: rows),
-      let profiles = try? JSONDecoder().decode([TelaDesktopProfile].self, from: data) else {
-      recordMenuDiagnostic("desktop_restore_skipped", fields: ["snapshotPresent": defaults.object(forKey: Self.desktopRestoreKey) != nil, "retiredSnapshot": retiredSnapshot])
-      return
-    }
-
-    // Keep the original set if status cannot be read. An unknown profile may already be running.
-    saved["manual"] = true
-    let running: [TelaDesktopProfile]
-    do { running = try runningDesktopProfiles() }
-    catch {
-      defaults.set(saved, forKey: Self.desktopRestoreKey)
-      recordMenuDiagnostic("desktop_restore_inventory_failed", fields: ["errorCode": (error as NSError).code])
-      changed?()
-      return
-    }
-    var remaining = profiles.filter { !running.contains($0) }
-    func saveRemaining() {
-      if remaining.isEmpty {
-        defaults.removeObject(forKey: Self.desktopRestoreKey)
-      } else {
-        saved["profiles"] = remaining.map { ["slot": $0.slot, "targetId": $0.targetId] }
-        defaults.set(saved, forKey: Self.desktopRestoreKey)
-      }
-    }
-    saveRemaining()
-    var outstanding = remaining.count
-    recordMenuDiagnostic("desktop_restore_started", fields: ["count": outstanding, "alreadyRunning": profiles.count - outstanding])
-    restoringDesktopApps = outstanding > 0
-    changed?()
-    for profile in remaining {
-      recordMenuDiagnostic("desktop_restore_open_requested", fields: ["slot": profile.slot, "targetBuild": build])
-      reopenDesktop(profile) { [weak self] error in
-        Task { @MainActor in
-          guard let self else { return }
-          if error == nil {
-            remaining.removeAll { $0 == profile }
-            // A new update may have captured its own profile list while this app was opening.
-            if self.needsDesktopRestore { saveRemaining() }
-          } else if let error = error as NSError? {
-            recordMenuDiagnostic("desktop_restore_open_failed", fields: ["slot": profile.slot, "errorCode": error.code])
-          }
-          outstanding -= 1
-          if outstanding == 0 {
-            self.restoringDesktopApps = false
-            self.changed?()
-          }
-        }
-      }
-    }
-  }
+  var recoveryCompleted: (() -> Void)?
   private var pendingBuild: String?
   private var preparedBuild: String?
   private var preparingTermination = false
   private var idleObservation: UpdateIdleObservation?
   private var preparationWindow: NSPanel?
-  private var controller: SPUStandardUpdaterController!
+  private var sparkle: SPUUpdater!
+  private var userDriver: TelaSparkleUserDriver!
+  private let updateJournalURL: URL
 
-  override init() {
+  init(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) {
+    updateJournalURL = homeDirectory.appendingPathComponent(ProductIdentity.applicationSupportPath)
+      .appendingPathComponent("state/install/application-update-v1.json")
     super.init()
-    controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: self)
+    userDriver = TelaSparkleUserDriver(hostBundle: .main, delegate: self)
+    sparkle = SPUUpdater(hostBundle: .main, applicationBundle: .main, userDriver: userDriver, delegate: self)
   }
 
   var automaticallyChecksForUpdates: Bool {
-    get { controller.updater.automaticallyChecksForUpdates }
-    set { controller.updater.automaticallyChecksForUpdates = newValue }
+    get { sparkle.automaticallyChecksForUpdates }
+    set { sparkle.automaticallyChecksForUpdates = newValue }
   }
 
-  var preparationStatus: String? { idleObservation != nil ? telaText("Waiting to update…") : preparingTermination ? telaText("Preparing update…") : nil }
-  var canCheck: Bool { !preparingTermination && idleObservation == nil && (controller.updater.canCheckForUpdates || controller.updater.sessionInProgress) }
-  func checkForUpdates(_ sender: Any?) { controller.checkForUpdates(sender) }
+  var preparationStatus: String? {
+    if finishingStartup && needsUpdateRecovery { return telaText("Recovering Tela…") }
+    return idleObservation != nil ? telaText("Waiting to update…") : preparingTermination ? telaText("Preparing update…") : nil
+  }
+  var canResumeRecovery: Bool { needsUpdateRecovery && !finishingStartup }
+  var canCheck: Bool { !finishingStartup && !startupRecoveryFailed && !preparingTermination && idleObservation == nil && (sparkle.canCheckForUpdates || sparkle.sessionInProgress) }
+  func checkForUpdates(_ sender: Any?) { if canCheck { sparkle.checkForUpdates() } }
 
   private static func makePreparationWindow(waiting: Bool = false) -> NSPanel {
     let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 110),
@@ -260,26 +171,61 @@ final class TelaSparkleUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDri
 
   /// Resume ordinary startup only when no update restoration already chose the running services.
   func start() async -> Bool {
+    guard !finishingStartup else { return false }
+    finishingStartup = true
+    changed?()
+    defer { finishingStartup = false; changed?() }
     let result: (ready: Bool, restored: Bool, prepared: Bool, sourceRestoredFor: String?)
     do {
       result = try await lifecycle(["finish"])
     } catch {
-      problem = telaText("Tela recovery needs attention before updating.")
-      changed?()
+      startupRecoveryFailed = true
+      if error is TelaUpdateRecoveryPending { needsUpdateRecovery = true }
+      problem = needsUpdateRecovery ? telaText("Resume recovery to restore Tela services.") : telaText("Tela recovery needs attention before updating.")
       return false
     }
-    if result.ready { restoreDesktopApps(forBuild: result.sourceRestoredFor) }
+    startupRecoveryFailed = false
+    needsUpdateRecovery = false
     recoveredPendingUpdate = !result.ready && result.prepared
+    startSparkle()
+    return result.ready && !result.restored
+  }
+
+  private func startSparkle() {
     problem = recoveredPendingUpdate ? telaText("An update is pending.") : nil
     do {
-      try controller.updater.start()
+      try sparkle.start()
     } catch {
       let reason = error as NSError
-      NSLog("Tela updater startup failed: %@ (%ld)", reason.domain, reason.code)
+      NSLog("\(ProductBrand.name) updater startup failed: %@ (%ld)", reason.domain, reason.code)
       problem = recoveredPendingUpdate ? telaText("Can’t open the pending update.") : telaText("Updates are unavailable.")
     }
+  }
+
+  func refreshRecoveryState() {
+    // Only a failed finish with a confirmed recovery journal can be settled
+    // by its disappearance. A generic startup error needs its own resolution.
+    guard needsUpdateRecovery, !finishingStartup else { return }
+    do {
+      _ = try FileManager.default.attributesOfItem(atPath: updateJournalURL.path)
+      return
+    } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+      // The launcher removes this journal after restoring the owned services.
+    } catch { return }
+    needsUpdateRecovery = false
+    startupRecoveryFailed = false
+    recoveredPendingUpdate = false
+    startSparkle()
     changed?()
-    return result.ready && !result.restored
+    recoveryCompleted?()
+  }
+
+  func resumeRecovery() async {
+    guard canResumeRecovery else { return }
+    // The journal restores the pre-update running services. Even if another
+    // worker finished it in the meantime, never run ordinary startup here.
+    _ = await start()
+    if !startupRecoveryFailed { recoveryCompleted?() }
   }
 
   /// This is the ordinary AppKit termination veto; optional relaunch callbacks are not the work guard.
@@ -287,7 +233,6 @@ final class TelaSparkleUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDri
     guard idleObservation == nil else { return .terminateCancel }
     guard let build = pendingBuild else { return .terminateNow }
     guard !preparingTermination else { return .terminateLater }
-    preserveDesktopApps(targetBuild: build)
     preparingTermination = true
     problem = nil
     preparationWindow = Self.makePreparationWindow()
@@ -296,7 +241,7 @@ final class TelaSparkleUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDri
     NSApp.activate(ignoringOtherApps: true)
     changed?()
     let started = ProcessInfo.processInfo.systemUptime
-    NSLog("Tela update preparation started for build %@", build)
+    NSLog("\(ProductBrand.name) update preparation started for build %@", build)
     prepareTermination(["prepare", "--target-build", build], build: build, app: app, started: started)
     return .terminateLater
   }
@@ -318,44 +263,29 @@ final class TelaSparkleUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDri
             self.preparingTermination = false
             app.reply(toApplicationShouldTerminate: false)
             if failure == nil { self.cancelPreparedUpdate(build: build) }
-            else { self.restoreDesktopApps(forBuild: build) }
             self.changed?()
             return
           }
-          if let blocked = failure as? TelaUpdateBlocked,
-             !arguments.contains("--close-chatgpt"), !arguments.contains("--interrupt-work") {
-            self.preparationWindow?.orderOut(nil)
-            let alert = NSAlert()
-            let closeOnly = blocked == .nativeActivityUnobservable
-            alert.messageText = closeOnly ? telaText("Close ChatGPT and update?") : telaText("Stop work and update?")
-            alert.informativeText = blocked.localizedDescription
-            alert.addButton(withTitle: closeOnly ? telaText("Close and Update") : telaText("Stop and Update"))
-            alert.addButton(withTitle: telaText("Later"))
-            if alert.runModal() == .alertFirstButtonReturn, self.pendingBuild == build {
-              self.preparationWindow?.makeKeyAndOrderFront(nil)
-              self.prepareTermination(arguments + [closeOnly ? "--close-chatgpt" : "--interrupt-work"], build: build, app: app, started: started)
-              return
-            }
-            failure = CancellationError()
-          }
           self.preparationWindow?.close()
           self.preparationWindow = nil
-          NSLog("Tela update preparation ended after %.3f seconds", ProcessInfo.processInfo.systemUptime - started)
+          NSLog("\(ProductBrand.name) update preparation ended after %.3f seconds", ProcessInfo.processInfo.systemUptime - started)
           self.preparingTermination = failure == nil
           self.problem = failure is CancellationError ? nil : failure?.localizedDescription
           if failure == nil {
             self.preparedBuild = build
             self.recoveredPendingUpdate = false
           } else {
-            self.restoreDesktopApps(forBuild: build)
+            self.pendingBuild = nil
+            // AppKit's veto leaves the Sparkle installer staged for a later
+            // process exit. Cancel the installer before returning to work.
+            self.userDriver.cancelStagedInstallation()
           }
           app.reply(toApplicationShouldTerminate: failure == nil)
           self.changed?()
           if let error = failure, !(error is CancellationError) {
             let alert = NSAlert()
             alert.messageText = telaText("Update postponed")
-            alert.informativeText = failure as? TelaUpdateBlocked == .workNotReady
-              ? telaText("Finish any work before continuing.") : error.localizedDescription
+            alert.informativeText = error.localizedDescription
             alert.addButton(withTitle: telaText("OK"))
             alert.runModal()
           }
@@ -365,7 +295,7 @@ final class TelaSparkleUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDri
   }
 
   private nonisolated func lifecycle(_ arguments: [String], observation: UpdateIdleObservation? = nil) async throws -> (ready: Bool, restored: Bool, prepared: Bool, sourceRestoredFor: String?) {
-    guard let launcher = Bundle.main.url(forAuxiliaryExecutable: "chatgpt-tela") else {
+    guard let launcher = Bundle.main.url(forAuxiliaryExecutable: ProductIdentity.cli) else {
       throw NSError(domain: "TelaUpdate", code: 1)
     }
     let payload = Bundle.main.bundleURL.path
@@ -388,9 +318,11 @@ final class TelaSparkleUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDri
       } catch { return (1, Data()) }
     }.value
     let value = (try? JSONSerialization.jsonObject(with: outcome.1)) as? [String: Any]
-    if let service = value?["blockedService"] as? String, ["chat", "codex", "gateway"].contains(service) {
-      throw value?["blockedReason"] as? String == "native_activity_unobservable"
-        ? TelaUpdateBlocked.nativeActivityUnobservable : TelaUpdateBlocked.workNotReady
+    if arguments == ["finish"], outcome.0 != 0, value?["recoveryPending"] as? Bool == true {
+      throw TelaUpdateRecoveryPending()
+    }
+    if let service = value?["blockedService"] as? String, ["chat", "gateway"].contains(service) {
+      throw TelaUpdateBlocked.workNotReady
     }
     guard outcome.0 == 0, let value,
       value["ready"] as? Bool == true || value["prepared"] as? Bool == true else {
@@ -429,10 +361,10 @@ final class TelaSparkleUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDri
     preparationWindow?.center()
     preparationWindow?.makeKeyAndOrderFront(nil)
     changed?()
-    NSLog("Tela update deferred by Sparkle; observing current work before invoking the install handler")
+    NSLog("\(ProductBrand.name) update deferred by Sparkle; observing current work before invoking the install handler")
     Task {
       do { _ = try await lifecycle(["wait"], observation: observation) }
-      catch { NSLog("Tela update idle observation ended; ordinary shutdown admission will decide: %@", error.localizedDescription) }
+      catch { NSLog("\(ProductBrand.name) update idle observation ended; ordinary shutdown admission will decide: %@", error.localizedDescription) }
       guard idleObservation === observation else { return }
       idleObservation = nil
       preparationWindow?.close()
@@ -440,7 +372,7 @@ final class TelaSparkleUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDri
       changed?()
       // Admission remains mandatory, including when this optional observation
       // is unavailable or new work was admitted after its last snapshot.
-      NSLog("Tela update idle observation settled; invoking Sparkle install handler")
+      NSLog("\(ProductBrand.name) update idle observation settled; invoking Sparkle install handler")
       installHandler()
     }
     return true
@@ -469,7 +401,6 @@ final class TelaSparkleUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDri
       do {
         _ = try await lifecycle(["cancel"])
         recoveredPendingUpdate = false
-        restoreDesktopApps(forBuild: build)
       }
       catch { problem = telaText("Tela recovery needs attention before updating.") }
       changed?()
@@ -477,6 +408,7 @@ final class TelaSparkleUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDri
   }
 }
 
+private struct TelaUpdateRecoveryPending: Error {}
 
 /// Cancellation owns only the read-only wait process, never a task or update worker.
 private final class UpdateIdleObservation: @unchecked Sendable {
@@ -498,3 +430,4 @@ private final class UpdateIdleObservation: @unchecked Sendable {
     if process.isRunning { process.terminate() }
   }
 }
+#endif

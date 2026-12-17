@@ -31,7 +31,7 @@ test('missing and partial measurements never become complete totals or semantic 
 });
 test('process-local cycle summary closes once, isolates scope and releases its observer',()=>{
  const root=mkdtempSync(join(tmpdir(),'tela-cycle-summary-')),file=join(root,'events.jsonl');
- const old=process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=file;
+ const old=process.env.TELA_DIAGNOSTIC_FILE;process.env.TELA_DIAGNOSTIC_FILE=file;
  const observer=startTurnDiagnosticSummary(scope,turn,request)!;
  try{
   withDiagnosticContext({scope_fingerprint:scope,turn_fingerprint:turn,request_fingerprint:request},()=>{
@@ -43,12 +43,12 @@ test('process-local cycle summary closes once, isolates scope and releases its o
   const rows=readFileSync(file,'utf8').trim().split('\n').map(s=>JSON.parse(s));
   const summaries=rows.filter(x=>x.stage==='native_cycle_summary');expect(summaries).toHaveLength(1);
   expect(summaries[0]).toMatchObject({local_final_committed:true,state:'completed',web_send_count:0,composer_measured:false});
- }finally{observer.finish();if(old===undefined)delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=old;rmSync(root,{recursive:true,force:true});}
+ }finally{observer.finish();if(old===undefined)delete process.env.TELA_DIAGNOSTIC_FILE;else process.env.TELA_DIAGNOSTIC_FILE=old;rmSync(root,{recursive:true,force:true});}
 });
 
 test('closing an old cycle during a later request preserves the original receipt identity',()=>{
  const root=mkdtempSync(join(tmpdir(),'tela-cycle-origin-')),file=join(root,'events.jsonl');
- const old=process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=file;
+ const old=process.env.TELA_DIAGNOSTIC_FILE;process.env.TELA_DIAGNOSTIC_FILE=file;
  const laterRequest='a'.repeat(24),laterOperation='b'.repeat(24);
  try{
   const observer=startTurnDiagnosticSummary(scope,turn,request)!;
@@ -59,7 +59,7 @@ test('closing an old cycle during a later request preserves the original receipt
    expect(row.request_fingerprint).toBe(request);
    expect(row.operation_fingerprint).toBeUndefined();
   }
- }finally{if(old===undefined)delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=old;rmSync(root,{recursive:true,force:true});}
+ }finally{if(old===undefined)delete process.env.TELA_DIAGNOSTIC_FILE;else process.env.TELA_DIAGNOSTIC_FILE=old;rmSync(root,{recursive:true,force:true});}
 });
 
 test('late inspection cannot inflate completed duration and a new cycle cannot inherit the old final',()=>{
@@ -69,6 +69,29 @@ test('late inspection cannot inflate completed duration and a new cycle cannot i
  expect(finished.durationMs).toBe(Date.parse(final.ts)-Date.parse(first.ts));expect(finished.evidence.postTerminalEvents).toBe(1);
  const next=e('native_cycle_observation_started');
  expect(summarizeTurnDiagnostics([first,final,next]).state).toBe('in_progress');
+});
+
+test('supplied Web completion, transport delivery and official terminal state stay separate',()=>{
+ const begin=e('native_cycle_observation_started',{request_fingerprint:request,route_kind:'supplied'});
+ const own=(stage:string,x:object={})=>e(stage,{request_fingerprint:request,operation_fingerprint:op,...x});
+ const rows=[begin,own('web_turn_identity_accepted'),own('http_transport_closed')];
+ expect(summarizeTurnDiagnostics(rows)).toMatchObject({state:'in_progress',completion:{
+  web:'accepted_terminal_unobserved',native:'not_observed',delivery:'not_observed'}});
+ rows.push(own('native_predecessor_terminal_observed',{status:'failed',prior_active:true}));
+ expect(summarizeTurnDiagnostics(rows)).toMatchObject({state:'native_ended_web_terminal_unobserved',completion:{native:'failed'}});
+ rows.push(own('provider_input_response_completed'));
+ expect(summarizeTurnDiagnostics(rows)).toMatchObject({state:'web_final_native_ended',localFinalCommitted:false,
+  completion:{web:'final_received',native:'failed',delivery:'not_observed'}});
+ const delivered=[begin,own('web_turn_identity_accepted'),own('provider_input_response_completed'),
+  own('provider_input_response_committed',{outcome:'final'}),own('native_response_body_closed',{outcome:'final',reason_class:'drained'})];
+ expect(summarizeTurnDiagnostics(delivered)).toMatchObject({state:'supplied_final_committed',localFinalCommitted:false,
+  completion:{web:'final_received',native:'not_observed',delivery:'body_drained',suppliedFinalCommitted:true}});
+ delivered.push(own('native_predecessor_terminal_observed',{status:'completed'}));
+ expect(summarizeTurnDiagnostics(delivered).completion.native).toBe('completed');
+ const successor='a'.repeat(24);
+ delivered.push(e('native_cycle_observation_started',{request_fingerprint:successor,route_kind:'supplied'}),
+  own('provider_input_response_committed',{outcome:'final'}));
+ expect(summarizeTurnDiagnostics(delivered)).toMatchObject({state:'in_progress',completion:{suppliedFinalCommitted:false}});
 });
 
 test('partial tool projection and repeated send boundary remain explicit',()=>{
@@ -97,7 +120,7 @@ test('preflight budget cause survives generic retirement and replay without clai
 
 test('cycle receipt includes preparation before generic execution failure',()=>{
  const root=mkdtempSync(join(tmpdir(),'tela-cycle-preflight-')),file=join(root,'events.jsonl');
- const old=process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=file;
+ const old=process.env.TELA_DIAGNOSTIC_FILE;process.env.TELA_DIAGNOSTIC_FILE=file;
  const observer=startTurnDiagnosticSummary(scope,turn,request)!;
  try{
   withDiagnosticContext({scope_fingerprint:scope,turn_fingerprint:turn,request_fingerprint:request},()=>{
@@ -111,7 +134,7 @@ test('cycle receipt includes preparation before generic execution failure',()=>{
    expect(readDiagnosticTail(file).events.find(x=>x.stage==='native_cycle_summary')?.first_planner_substage).toBe('working_checkpoint_publication_read');
     expect(summarizeTurnDiagnostics(rows).diagnosis.firstFailure).toMatchObject({reason:'unclassified',errorKind:'type_error',plannerSubstage:'working_checkpoint_publication_read'});
   expect(summarizeTurnDiagnostics(rows).diagnosis.certainty).toBe('insufficient_evidence');
- }finally{observer.finish();if(old===undefined)delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=old;rmSync(root,{recursive:true,force:true});}
+ }finally{observer.finish();if(old===undefined)delete process.env.TELA_DIAGNOSTIC_FILE;else process.env.TELA_DIAGNOSTIC_FILE=old;rmSync(root,{recursive:true,force:true});}
 });
 
 test('generic unknown failure cannot claim a classified cause',()=>{
@@ -124,7 +147,7 @@ test('generic unknown failure cannot claim a classified cause',()=>{
 
 test('checkpoint rejection keeps its exact reason through the live cycle receipt',()=>{
  const root=mkdtempSync(join(tmpdir(),'tela-checkpoint-rejection-')),file=join(root,'events.jsonl');
- const old=process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=file;
+ const old=process.env.TELA_DIAGNOSTIC_FILE;process.env.TELA_DIAGNOSTIC_FILE=file;
  const observer=startTurnDiagnosticSummary(scope,turn,request)!;
  try{
   // Isolated summarizer events have the preparation request, not the Native turn context.
@@ -142,7 +165,7 @@ test('checkpoint rejection keeps its exact reason through the live cycle receipt
   expect(summarizeTurnDiagnostics(rows).diagnosis.firstFailure).toMatchObject({stage:'checkpoint_response_rejected',reason:'receipt_mismatch'});
   const diagnostics=join(root,'diagnostics'),incidents=listDiagnosticIncidents(diagnostics);
   expect(incidents.some(item=>JSON.stringify(readDiagnosticIncident(diagnostics,item.ref)).includes('checkpoint_response_rejected'))).toBe(true);
- }finally{observer.finish();if(old===undefined)delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=old;rmSync(root,{recursive:true,force:true});}
+ }finally{observer.finish();if(old===undefined)delete process.env.TELA_DIAGNOSTIC_FILE;else process.env.TELA_DIAGNOSTIC_FILE=old;rmSync(root,{recursive:true,force:true});}
 });
 
 test('optional checkpoint refusal is not the cause of a later admitted task failure or a successful final',()=>{
@@ -231,7 +254,7 @@ test('planned, rejected and reused stages without provider invocation cost zero'
 
 test('cycle closure archives sparse context evidence locally without private prose',()=>{
  const root=mkdtempSync(join(tmpdir(),'tela-durable-cycle-')),file=join(root,'events.jsonl');
- const prior=process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=file;
+ const prior=process.env.TELA_DIAGNOSTIC_FILE;process.env.TELA_DIAGNOSTIC_FILE=file;
  const observer=startTurnDiagnosticSummary(scope,turn,request)!;
  try{
   withDiagnosticContext({scope_fingerprint:scope,turn_fingerprint:turn,request_fingerprint:request},()=>{
@@ -254,12 +277,36 @@ test('cycle closure archives sparse context evidence locally without private pro
   const restored=summarizeTurnDiagnostics(incident.timeline);
   expect(restored.cost.preparationModelCalls.total).toBe(1);
   expect(restored.cost.preparationModelDuration.total).toBe(34601);
- }finally{observer.finish();if(prior===undefined)delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=prior;rmSync(root,{recursive:true,force:true});}
+ }finally{observer.finish();if(prior===undefined)delete process.env.TELA_DIAGNOSTIC_FILE;else process.env.TELA_DIAGNOSTIC_FILE=prior;rmSync(root,{recursive:true,force:true});}
+});
+
+test('cycle archives exact request stream-close evidence after log rotation',()=>{
+ const root=mkdtempSync(join(tmpdir(),'tela-stream-boundary-')),file=join(root,'events.jsonl');
+ const prior=process.env.TELA_DIAGNOSTIC_FILE;process.env.TELA_DIAGNOSTIC_FILE=file;
+ const observer=startTurnDiagnosticSummary(scope,turn,request,'supplied')!;
+ try{
+  withDiagnosticContext({scope_fingerprint:scope,turn_fingerprint:turn,request_fingerprint:request},()=>{
+   emitDiagnosticEvent('chatgpt_tela_work','public_progress_stream_closed',{
+    reason_class:'drained',failed_response_count:1,last_pre_failure_frame_age_ms:18321});
+   emitDiagnosticEvent('chatgpt_tela_http','http_transport_closed',{
+    close_source:'response_closed',last_socket_write_age_ms:19321});
+  });
+  withDiagnosticContext({scope_fingerprint:scope,turn_fingerprint:turn,request_fingerprint:'a'.repeat(24)},()=>{
+   emitDiagnosticEvent('chatgpt_tela_http','http_transport_closed',{close_source:'response_closed'});
+  });
+  observer.finish();
+  const incidents=listDiagnosticIncidents(join(root,'diagnostics'));
+  const incident=readDiagnosticIncident(join(root,'diagnostics'),incidents.find(item=>item.stage==='native_cycle_summary')!.ref) as {timeline:StructuralDiagnosticEvent[]};
+  expect(incident.timeline.filter(row=>row.stage==='public_progress_stream_closed')).toMatchObject([
+   {request_fingerprint:request,last_pre_failure_frame_age_ms:18321}]);
+  expect(incident.timeline.filter(row=>row.stage==='http_transport_closed')).toMatchObject([
+   {request_fingerprint:request,close_source:'response_closed',last_socket_write_age_ms:19321}]);
+ }finally{observer.finish();if(prior===undefined)delete process.env.TELA_DIAGNOSTIC_FILE;else process.env.TELA_DIAGNOSTIC_FILE=prior;rmSync(root,{recursive:true,force:true});}
 });
 
 test('browser lineage and picker state transitions survive the canonical incident timeline',()=>{
  const root=mkdtempSync(join(tmpdir(),'tela-browser-lineage-summary-')),file=join(root,'events.jsonl');
- const prior=process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=file;
+ const prior=process.env.TELA_DIAGNOSTIC_FILE;process.env.TELA_DIAGNOSTIC_FILE=file;
  const lease='5'.repeat(24),surface='6'.repeat(24),operation='7'.repeat(24);
  const state=(stage:string,fields:Record<string,unknown>)=>emitDiagnosticEvent('chatgpt_tela_work',stage,fields as Record<string,string|number|boolean>);
  const ctx={scope_fingerprint:scope,turn_fingerprint:turn,request_fingerprint:request,operation_fingerprint:operation,
@@ -297,12 +344,12 @@ test('browser lineage and picker state transitions survive the canonical inciden
   expect(timeline.find(row=>row.stage==='web_model_picker_failed')).toMatchObject({operation_fingerprint:operation,surface_fingerprint:surface,phase:'selection',reason_class:'family_rows_missing'});
   expect(timeline.find(row=>row.stage==='web_model_picker_owner_observed')).toMatchObject({document_generation:4,input_revision:8,observation_revision:6});
   expect(JSON.stringify(timeline)).not.toMatch(/private prompt|https?:|cookie_value|raw URL/i);
- }finally{observer.finish();if(prior===undefined)delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=prior;rmSync(root,{recursive:true,force:true});}
+ }finally{observer.finish();if(prior===undefined)delete process.env.TELA_DIAGNOSTIC_FILE;else process.env.TELA_DIAGNOSTIC_FILE=prior;rmSync(root,{recursive:true,force:true});}
 });
 
 test('cycle incident retains checkpoint selection and distinct request decisions after log rotation',()=>{
  const root=mkdtempSync(join(tmpdir(),'tela-context-cycle-')),file=join(root,'events.jsonl');
- const prior=process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=file;
+ const prior=process.env.TELA_DIAGNOSTIC_FILE;process.env.TELA_DIAGNOSTIC_FILE=file;
  const observer=startTurnDiagnosticSummary(scope,turn,request)!;
  try{
   withDiagnosticContext({scope_fingerprint:scope,turn_fingerprint:turn},()=>{
@@ -327,5 +374,5 @@ test('cycle incident retains checkpoint selection and distinct request decisions
    .toEqual(['canonical_ancestry_mismatch','selected']);
   expect(incident.timeline.filter(row=>row.stage==='native_working_checkpoint_selected').map(row=>row.request_fingerprint))
    .toEqual([request,'6'.repeat(24)]);
- }finally{observer.finish();if(prior===undefined)delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=prior;rmSync(root,{recursive:true,force:true});}
+ }finally{observer.finish();if(prior===undefined)delete process.env.TELA_DIAGNOSTIC_FILE;else process.env.TELA_DIAGNOSTIC_FILE=prior;rmSync(root,{recursive:true,force:true});}
 });

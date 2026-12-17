@@ -26,7 +26,7 @@ import { spawnSync } from "node:child_process";
 <key>CFBundleVersion</key><string>1</string><key>CFBundlePackageType</key><string>APPL</string><key>LSUIElement</key><true/>
 <key>SUPublicEDKey</key><string>invalid-fixture-key</string>
 </dict></plist>`);
-    writeFileSync(join(mac, "chatgpt-tela"), `#!/bin/sh
+    writeFileSync(join(mac, "tela"), `#!/bin/sh
 case "$2" in
 wait) printf entered > "$TELA_IDLE_FIXTURE/wait-entered"
   if [ "$TELA_IDLE_FIXTURE_UI_EXIT" = 1 ]; then

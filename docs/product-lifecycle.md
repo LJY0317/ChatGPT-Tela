@@ -1,520 +1,253 @@
 # Product lifecycle
 
-Installation, upgrades, service supervision, and uninstall are one ownership problem. ChatGPT Tela must be
-easy to install without making itself difficult to remove later.
+Tela uses one ownership-aware install, repair, update and removal lifecycle
+for both editions. User instructions are in [installation](consumer-installation.md);
+this document defines the implementation boundary.
 
-## Acceptance scope
+## Ownership and plan
 
-Follow the [agreed implementation priorities](architecture.md#agreed-implementation-priorities).
-A signed package, fake service-manager fixture or backend readiness result does not establish consumer
-release acceptance. Keep source, candidate, installed and actually observed behavior distinct. Login and
-consent remain explicit; first-install interaction cost is measured separately from ordinary startup.
-Work/Codex preparation and Tela Chat recovery are independent completion criteria. DevSpace replacement
-requires its own execution-recovery acceptance, even after a Work/Codex candidate is installed.
+```text
+inspect -> plan -> apply -> verify
+```
 
-## Persistent format compatibility
+A versioned install ownership manifest binds the exact install identity to
+resource identities, ownership markers, fingerprints and creation intent.
+It is not a secret store. A prepared plan is evidence of what was observed,
+not permission to expand a later mutation. Reobserve at apply and before
+destructive effects. Unknown, foreign or drifted resources are preserved.
 
-Source packages declare Chat process-store read/write versions in their package manifest. Lifecycle
-planning/application, the post-shutdown replacement boundary and Chat startup check the existing
-bounded physical store. Incompatible readers or format downgrades refuse without rewriting state.
-The shared filename remains stable; the JSON header versions the format. Gateway/Codex startup does
-not depend on Chat storage health. Missing metadata describes the original version-1 contract.
+Product-owned resources include:
 
-The signed fixture gate passed with a real Chat/native owner and fake OS registrations. A format
-change during draining preserves the old payload and quiesced checkpoint; explicit cancellation now has a source gate described below. This is source acceptance, not installed OS restart, arbitrary
-old-installer enforcement or a consumer rollback guarantee. No idle scan or state-content log is added.
+- installed payload and generated launch helpers;
+- Chat/Gateway registrations and the full macOS menu registration;
+- config, state, cache, log and runtime roots;
+- owned browser profiles and associated metadata in the combined edition;
+- exact generated local MCP plugin source, where its ownership is proven;
+- exact managed Funnel route leases and owned platform credential entries;
+- bounded Chat execution, review and generated recovery state;
+- eligible managed worktree resources, only when their ownership is proven.
 
-## Starting services during a transition
+Approved project folders are references, never install-owned data. The user
+owns their source, commits and files. Changing folder access removes or adds
+permission, not ownership. Do not remove an active/dirty/committed worktree
+or an external directory merely because Tela used it.
 
-After physical installed-payload, receipt and ownership verification, the source launcher admits only
-recorded resume services at the final upgrade `manifest-updated` or repair `repaired` checkpoint.
-Install identity, version, target fingerprint and quiescence records must match. Earlier phases,
-unrecorded services and general/menu actions remain blocked. Journal reads are bounded to 16 KiB;
-unsafe or malformed records refuse without granting launch authority. Chat storage compatibility still
-applies independently.
+Browser profiles that predate an ownership marker are not silently claimed.
+An account's remote conversation, login in the official host, other plugins
+and unrelated account configuration remain outside local uninstall authority.
+See [Desktop independence](official-desktop-provider.md).
 
-The signed coordinator fixture invokes the actual resolver during upgrade and repair restart
-(`build/transition-launch-admission`). OS registration and service payloads are synthetic; repair
-shutdown is synthetic. This is source acceptance, not installed platform restoration or old-launcher
-compatibility. Explicit pre-replacement cancellation now verifies a retained signed source package against the exact
-installed source receipt, version, service definitions and current Chat store. A single
-`restoring-source` journal records progress; already-running services are not started again, and only
-prior running services are restored. Replacement phases cannot be cancelled. Interrupted restoration
-must finish before another upgrade. The packaged source CLI exposes explicit `cancel-upgrade --dry-run|--apply` with a required signed
-source package and external trusted key. A real blocked-input Chat/Native owner survives cancellation
-with its original descriptor/registry and completes exactly once; the stopped synthetic Gateway
-resumes through the actual resolver (`build/upgrade-source-cancel-live`). OS registrations/service
-payloads and Gateway shutdown are synthetic. These fixtures alone do not
-establish OS restoration or old installed-launcher support. A later local
-macOS signed rollout proved one real source restoration separately below;
-broader OS and legacy-launcher acceptance remain open.
+### Install receipt
 
-Source cancellation requires a signed lifecycle protocol declaration (`transitionLaunch: 1`,
-`sourceCancellation: 1`) from the exact installed source package. Missing metadata grants no support;
-unsupported versions refuse before the restoration journal changes. The production builder declares
-this protocol for the new launcher, and signature tests bind it to package bytes. Old-source refusal
-and new-source restoration both preserve a real active Native owner (`build/upgrade-launcher-contract`).
-Both the prior signed local `44ec214.1` installation and its successor
-`0.0.0-approval-sequential-20261018.5aca459.1` were verified to
-declare both lifecycle protocols. This does not retrofit older launchers.
-An old installation must finish its verified target upgrade rather than erase
-its checkpoint to start services. A full production-built signed package and compiled fixture coordinator now restore the real compiled
-Chat service while `restoring-source` exists, then complete authenticated shutdown and isolated removal
-(`build/compiled-transition-boundary`). OS registration is fake; initial refusal and the abandoned
-target are synthetic. Native engine was reused; owner activation remains off. The test package and
-fixture binary were removed after recording hashes/metadata. Actual platform registration and production
-CLI cancellation apply remain unproven; this fixture does not establish consumer release acceptance.
+The package declares its edition, version, launch entrypoints, payload
+resources, service definitions and supported lifecycle protocols. Validate
+the exact package contents, then reserve creation intents for planned
+resources. Publish the receipt only for verified payload bytes.
 
-### Local signed macOS upgrade receipt (2026-10-18)
+Install verifies an existing identity before reuse. A planned keep/preserve
+cannot become a create because the resource disappeared after planning;
+a planned create cannot overwrite a newly appearing foreign object. Interrupted
+creation may continue only when the ownership intent and actual artifact
+match. Do not adopt a same-named installation or edit its manifest.
 
-The source revision `5aca459` was compiled into a signed,
-ad-hoc macOS preview `0.0.0-approval-sequential-20261018.5aca459.1`,
-including the previously installed Native Codex engine and file
-publisher. The existing installed source, target and historical
-recovery-slot signatures were checked against **independent**
-maintainer trust keys. The target `upgrade --dry-run` succeeded with
-an exact clean, signed source recovery snapshot and explicit historical
-trust, without deleting or trusting a cached key.
-
-The **first** real `upgrade --apply` encountered an authenticated Chat
-`shutdown: not-started` refusal (`shutdown_rejected`:
-`reason_class=unresolved_work`, `active_calls=0`). The launcher
-returned `source-restored`, **not** target-install success, and
-restored the stopped Gateway/Codex services. A protected Chat command
-that had started at 09:35:21 UTC remained live at the 09:36:55 UTC
-shutdown attempt; its terminal archive receipt proves exit at
-09:38:25 UTC. A previous readiness snapshot therefore did not grant
-subsequent shutdown authority. No forced quit, stale-process
-reclassification or journal deletion was used.
-
-After completion was established, the **second** official
-`upgrade --apply` exited successfully. The independently verified
-installed manifest/signature reports the new version, all three
-authenticated services `ready`, profiles 1 and 2 Web/Native
-`ready`, retained Native engine and file publisher, and **no**
-outstanding upgrade/repair journal. The owner-bound, one-tool
-Web/Native/final-answer test passed on **both** profiles with exact
-synthetic-thread deletion in the former external-Native architecture. Current Web task
-management limits are documented in [Web tasks](web-delegation.md).
-Real consecutive approval cards, Windows/Linux installed rollout and
-full cross-product lifecycle/removal acceptance remain open.
-
-## Independence from original apps and optional providers
-
-**Release invariant:** OpenAI's original ChatGPT Desktop/Native Codex app must
-remain independently usable if Tela, Plura Desktop, both, or neither is
-installed. Tela and Plura are separately installed and removed products, not
-mutual prerequisites. Neither product owns the other's installation,
-launch agents, browser partitions, authentication, user data or workspaces.
-
-| Installed choice | Required owner and outcome |
-| --- | --- |
-| Neither Tela nor Plura | Original ChatGPT Desktop/Native Codex remains usable with its original state. |
-| Tela alone | Mainstream default target uses Tela's built-in original-Desktop adapter; Tela never invokes a Plura executable. |
-| Plura alone | Plura manages only its own explicitly owned targets; no Tela Gateway/Chat/Codex or Tela browser is required. |
-| Both, no provider selected in Tela | Tela default remains built-in; Plura is independently usable and its failure/removal does not affect Tela's default route. |
-| Both, Plura explicitly selected in Tela | Tela's built-in adapter still owns default slot 1; Plura owns only the selected additional managed slots (2+). Tela owns its separate Web/task/Responses routes. No slot has competing Desktop owners. |
-| Remove Tela, keep Plura | Tela's exact owner-verified uninstall removes only Tela assets and any Tela-owned route lease. Plura and original app continue unchanged. |
-| Remove Plura, keep Tela | First finish/disconnect any Plura-owned **additional** Tela targets. Default slot 1 stays on Tela's built-in adapter without reconfiguration. Extra managed slots become unavailable; explicit `configure` without the optional launcher may detach its stale reference. Never switch an active Native turn or take over another Desktop process. |
-| Remove both | Apply each product's own owner-verified uninstall independently, preserving the original app, Native home/history and any user-owned repositories. |
-
-Provider-unavailable **optional** selection is a typed target failure,
-while the built-in default remains available. It is not evidence that an
-unrelated app should be installed, started, shut down or uninstalled.
-Plura's public launcher is an optional adapter:
-Tela records a reference, not removal authority. Remove-data for Tela may
-delete only Tela-owned profile/binding/cache state; it must never remove
-Plura's or OpenAI's browser partitions, cookies or Native history.
-
-**Acceptance evidence must be separate:** fake-OS ownership and uninstall
-tests may establish source invariants; an installed Tela upgrade and service
-readiness do not establish removal of both independent products. Before a
-consumer release, exercise each row's install/start/stop/remove/reinstall
-flows on a disposable supported host with separate original-app, Tela and
-Plura ownership records. Verify the remaining app still starts and retains
-its own data after each removal, plus original Desktop startup after both
-are gone. The currently signed local preview has not passed that full
-installed cross-product removal matrix.
-An installed signed **Tela-only** `uninstall --dry-run` also enumerated
-exact Tela service registrations, its own route lease, managed worktrees and
-product binaries without treating Plura or the original app as an owned
-resource. This is a planning observation, not installed uninstall/apply
-acceptance. Actual removal of either/both products remains a separate
-operator-owned acceptance exercise; production builds must not report it
-complete from fake-OS tests alone.
-
-## Product-owned resources
-
-Every persistent resource created by Tela is recorded in one versioned ownership manifest with an install
-instance id. The manifest records identity and intent, not secrets. Product-owned resources include:
-
-- installed Tela binaries/application bundles and generated launch helpers;
-- Tela Gateway, Tela Chat, and Tela Codex service registrations;
-- product config/state/cache/log roots;
-- bounded historical Chat review artifacts stored inside the Chat state root;
-- Tela-owned ChatGPT browser profiles and account-binding metadata;
-- Tela-created temporary/managed worktrees whose ownership can be proven;
-- the exact Tailscale Funnel path lease created for the unified gateway;
-- exact per-user platform credential entries created for optional provider integrations (identity only; never
-  the secret value);
-- local runtime descriptors and other generated integration files.
-
-User project roots are **references**, never Tela-owned resources. Installing Tela inside or against a
-workspace never grants uninstall permission to delete that workspace.
-
-On macOS, registration names belong to the login session. Before changing a loaded service, Tela verifies
-that its actual launchd definition resolves to the expected physical file; matching names and local markers
-alone are insufficient. Lifecycle tests inject a service manager: a temporary home directory does not isolate
-the operating system's service registrations.
-
-Tela Chat keeps a separate locally approved-root configuration. Adding a root grants the Chat service access
-to operate inside that root; it does not add the root itself to the ownership manifest. Removing Tela or
-revoking a root therefore removes only Tela configuration/state, never the referenced project directory.
+Payload symlinks must be relative and resolve inside the payload, not
+arbitrary external links. The payload fingerprint binds link text and
+bytes. Full macOS verifies the signed app and keeps mutable receipts
+outside its signed bundle.
 
 ## Path layout
 
-Platform adapters choose native locations, but each resource belongs to one explicit category:
+Platform paths come from `packages/product-lifecycle/src/layout.ts`.
+Source `bun run cli -- paths` reports resolved locations.
+Installed launcher paths are in the [installation guide](consumer-installation.md#install).
 
-```text
-config/   durable user-selected product configuration
-state/    durable Tela-owned runtime metadata and service state
-cache/    disposable derived data
-logs/     bounded diagnostics
-runtime/  ephemeral pid/endpoint/credential descriptors
-```
+| Category | macOS | Windows | Linux |
+| --- | --- | --- | --- |
+| config | ~/Library/Application Support/Tela/config | %APPDATA%/Tela | XDG_CONFIG_HOME/tela |
+| state | ~/Library/Application Support/Tela/state | %LOCALAPPDATA%/Tela/state | XDG_STATE_HOME/tela |
+| runtime | ~/Library/Application Support/Tela/runtime | %LOCALAPPDATA%/Tela/runtime | XDG_RUNTIME_DIR/tela, else state/runtime |
+| cache | ~/Library/Caches/Tela | %LOCALAPPDATA%/Tela/cache | XDG_CACHE_HOME/tela |
+| logs | ~/Library/Logs/Tela | %LOCALAPPDATA%/Tela/logs | state/logs |
 
-Tela Chat and Tela Codex receive separate subroots. They do not share mutable databases or recovery state.
-Tela Gateway has its own small subroot. Removing/resetting one backend therefore does not require touching the
-other backend's state.
+Linux defaults for unset XDG variables are the standard home-relative
+.config, .local/state, .cache and .local/share locations.
 
-The product-native `config/` root contains `product-v1.json`, the canonical secret-free runtime/exposure
-configuration. This file is deliberately separate from ChatGPT browser-profile state. Source and signed
-packaged services read only this product-native config boundary.
+- `config/product-v1.json`: runtime/exposure config; use configure, not
+  a hand edit of an active installation.
+- `config/preferences-v1.json`: UI and display preferences.
+- `config/web-delegation.json`: independent Web settings; see
+  [Web configuration](multi-provider-web-delegation.md#configuration-and-cli).
+- `state/install/`: install ownership/receipt and lifecycle state.
+- `state/services/<service>/`: each service's own durable state.
+- `runtime/services/<service>/descriptor.json`: ephemeral authenticated
+  loopback endpoint, install/instance identity, PID, token and start time.
+- `runtime/activities/`: bounded product activity claims for setup and
+  Web runtime ownership.
 
-The same config root may contain `preferences-v1.json`, which is deliberately smaller than runtime config and
-contains only user-facing behavioral preferences. Its first setting is approval automation (`off` by default,
-or `full_access`) plus an optional bounded approval-delay preset from instant through 15 seconds. It
-contains no endpoint, browser/account identity, credential, prompt, tool argument, or account-wide grant.
-Previously saved enabled modes are normalized to `full_access`. Profile processes read the current preference
-only when they start/restart.
+Keep all credentials, descriptors and saved profile files private.
+A generated path is not permission to delete unverified external files.
+See [diagnostics](diagnostics.md#storage-and-retention) for log limits.
 
-Service diagnostics live under the platform-standard Tela logs root. Source supervision writes
-`<service>.log.diagnostics.jsonl`; installed packaged services write `<service>.diagnostics.jsonl`. Both use the
-same bounded payload-free event format with a shared 32 MiB / 30-day byte budget. Coalesced incidents use a separate
-16 MiB/30-day budget. The CLI diagnostics summary reads only file metadata and deliberately omits absolute paths
-and event contents.
+## Service control and platform adapters
 
-Each running service publishes a private mode-600 runtime descriptor containing only its install/instance
-identity, PID, loopback endpoint, ephemeral bearer, and start time. Supervision reuses a descriptor only after
-the endpoint proves the same service/instance identity. A dead-PID stale descriptor may be removed; an alive
-PID with an unavailable endpoint is reported and preserved rather than killed or replaced.
+New packages declare Chat and Gateway. Both editions can use Chat without
+Gateway; the full package additionally carries browser runtime entrypoints.
+The registration targets the stable launcher, which verifies the package
+receipt and dispatches the declared service.
 
-## Install and upgrade
+Platform service definitions are owned individually:
 
-Supported installation follows the same lifecycle as setup:
+| Platform | Control boundary |
+| --- | --- |
+| macOS | current-user launchd LaunchAgents, exact plist and loaded definition |
+| Linux | systemd user units, exact fragment and absence of foreign overrides |
+| Windows | current-user interactive Scheduled Tasks, exact action/principal/settings |
 
-```text
-inspect -> plan -> apply -> verify
-```
+The actual loaded registration and recorded ownership must agree. Matching a
+label, a local marker or a PID alone is insufficient. A temporary HOME by
+itself does not isolate OS service-manager labels.
 
-The plan is reviewable before mutation. For dynamically created resources such as managed worktrees, Apply
-may first reserve an ownership **intent** before the external mutation, then upgrades that record to proven
-active state after the resource marker/identity is established. This makes an interrupted creation visible
-instead of leaving an untracked directory. Verify checks the installed version, service registrations, local
-service endpoints, dynamic owned resources, and the exact owned Tailscale route. An interrupted install or
-resource creation can therefore resume from recorded state rather than guessing from filesystem leftovers.
+The optional bundled macOS registration path verifies the containing
+application, sealed plist and ServiceManagement identity. An unowned
+approval-required registration is not adopted. Real GUI acceptance is a
+separate release gate.
 
-The source lifecycle now enforces the plan boundary itself. An install plan may say `create`, `keep`, or
-`preserve`. Apply re-inspects every resource before mutation: a `keep`/`preserve` step can never widen into a
-create just because the resource later disappeared, and a planned create is abandoned if a foreign/drifted
-resource appears in the meantime. A fresh plan is required whenever the observed world changes across that
-boundary. Verification succeeds only when every desired resource is again observed as exact Tela-owned state.
+### Readiness and stop
 
-Default-profile platform readiness has a separate **read-only doctor** boundary. It performs package/runtime
-discovery, a bounded `codex --version` probe, and exact Desktop process observation only. It does not launch,
-quit, reroute, install, or rewrite configuration. This keeps Windows/Linux field validation and recovery
-diagnostics separate from the mutating `inspect -> plan -> apply -> verify` install lifecycle.
+Start/restart is complete only with authenticated ready status from the
+expected service, install and instance, not merely a successful OS command.
+Descriptor publication may lag process creation; use one bounded readiness
+observation. An already running registration still requires proof.
 
-The packaged-install library supplies the concrete operator for that lifecycle. A dry plan computes an exact
-payload fingerprint and three platform-native service definitions without creating the install manifest.
-Apply first reserves ownership intents for only the planned `create` steps, copies the exact validated binary
-payload into the marker-owned binary root, writes a payload receipt last, and registers Gateway/Chat/Codex as
-dormant OS registrations. Linux units are enabled but not started, macOS LaunchAgents are bootstrapped
-with `RunAtLoad=false`, and Windows registers enabled current-user interactive Scheduled Tasks
-for manual start. New tasks have no execution time limit and can run on battery power.
-Ownership checks also verify the current account and absence of automatic triggers.
-Interrupted binary copies or
-service registration can resume only while the same manifest/marker/definition identity is still provable.
-Foreign files, orphaned markers, changed payload bytes, and changed definitions remain non-destructive. On Linux, the loaded unit must also resolve to the recorded Tela file without applied drop-ins before lifecycle operations can act on it.
+A descriptor that is missing/unreachable while a registration is running
+does not authorize platform kill or replacement. Normal shutdown requires
+the owning service to acknowledge its lifecycle, then prove exit as needed.
+No forced-PID fallback is offered. A timeout/unknown owner remains protected.
 
-The source package builder now supplies the actual multi-file runtime payload. It compiles a stable launcher
-and separate Gateway/Chat/Codex executables, carries the Electron/profile runtime, and on macOS includes the
-signed AppKit menu-bar executable under the same owned payload tree. It writes
-`chatgpt-tela-package-v1.json` and performs platform-native signing before freezing the tree
-fingerprint. Install and upgrade use the same fingerprint and ownership transitions. The stable OS registration invokes only the launcher; the launcher re-proves
-the owned payload receipt and dispatches the exact service executable declared by the installed manifest.
+Local MCP can explicitly opt into starting Chat; an explicit Stop intent
+blocks lazy start. Starting only Gateway is not permission to start Chat,
+or to enable Remote. See [Local MCP](consumer-installation.md#local-clients)
+and [Remote MCP](remote-mcp-access.md).
 
-The menu-bar process is UI, not a fourth backend service. It may be launched from the installed launcher on
-macOS, reads the same standard product paths, and calls only authenticated loopback service endpoints. The
-macOS install blueprint registers `com.openai.chatgpt-tela.menu-bar` as a product-owned LaunchAgent with its
-own definition fingerprint and marker. Its one-shot `RunAtLoad` action uses `/usr/bin/open` to open the app
-through LaunchServices; it does not retain the replaced launcher executable’s signing identity. It is never treated as
-Gateway/Chat/Codex authority; uninstall removes it only when the exact definition/marker/manifest ownership is
-still proven. Upgrade and payload repair refresh this UI after the recorded background services have
-restored. Both Sparkle and ordinary app launches acknowledge the UI’s version and live PID after creating
-its status item. UI readiness is independent of launcher parentage or launch-command exit formatting.
-After replacement, the existing ownership lifecycle renews the exact menu registration before settling
-the update journal; foreign definitions remain preserved.
-Its launch is admitted at that final checkpoint, and a failed launch leaves the existing journal
-resumable without stopping the restored services again. A pre-replacement cancellation keeps the original
-UI alongside its restored source payload. Both direct apply and maintenance apply run in the existing
-independent worker so replacing the caller's menu bar cannot terminate the installation.
+The UI is independent of service ownership. Opening/closing the menu or
+Control Center does not in itself settle a command or browser task. Full
+macOS has an owned menu registration; standalone Chat UI is on demand.
 
-Payload symlinks are not a general escape hatch. They are permitted only as relative links whose lexical and
-resolved targets remain inside the same payload root. Their raw target text is included in the fingerprint and
-the installer recreates the link exactly. Absolute, broken/cyclic, or escaping links fail closed. This narrow
-allowance preserves native Electron framework bundle structure without allowing payload traversal outside the
-owned binary root.
+## Active work and transitions
 
-First-use bootstrap is part of the installed launcher. The macOS control center uses a receipt-verified,
-read-only `bootstrap-status` query to distinguish missing from configured state; verification/schema failures
-block setup without overwriting data. It opens first-use guidance only for missing configuration. Configuration
-travels over bounded stdin to `configure --stdin --if-missing`, using the same schema/ownership boundary as
-`configure --file`: reserve newly created config/service-state/runtime/log/cache directories and write only
-Tela configuration. Existing settings are never replaced by first-use UI. Development-only unauthenticated
-exposure requires explicit consent; HTTPS routing/Tailscale prerequisites and consumer-release limits remain
-visible rather than being silently provisioned.
+Install/update/repair/cancel/removal and installed service mutations use a
+product-owned writer lock and existing transition metadata. The lock prevents
+concurrent product lifecycle owners, not arbitrary external OS or host
+actions. A new process obtaining it must still reconcile any journal and
+outstanding activity. Never remove a journal merely to obtain launch authority.
 
-`setup [--slot N]` launches the signed package's declared login entrypoint with an install-scoped activity
-lease. It starts no Native route/model turn and rejects connected or orphaned Work profiles. A human finishes
-from the native browser menu or closes the window; proof runs before surface teardown, and an unsuccessful
-proof leaves login available. Cancel releases setup without claiming readiness. The control center waits for
-completion and then offers the existing Work connection lifecycle, which separately proves connector/model
-readiness. Existing unmarked data never gains removal authority. Older packages without setup fail with an
-update instruction. No idle login polling or additional always-hidden browser is introduced.
+Chat maintenance uses its authenticated readiness/stop contract and existing
+command reservations. A previous idle observation is advisory; work may
+arrive before actual stop admission. Preserve an uncertain owner and its
+receipts rather than replaying shutdown or commands.
 
-The integrated acceptance test drives signed install, configure, setup ownership/lease, service-restoring
-upgrade, keep-data uninstall, reinstall and remove-data uninstall in a temporary home. Exact saved config/login
-bytes and external app/config/conversation/project sentinels are checked throughout. Service management and
-login are fixtures: this proves lifecycle composition, not real Windows/Linux or login UI behavior.
+Web setup and delegation share the profile browser lock. Full macOS update
+checks the installed Web broker activity; uninstall also checks setup and
+Web broker activities. Active or unverified activity can block removal.
+Before any lifecycle apply, finish browser jobs and close setup/inspection
+windows. Do not assume that a retired UI or a returned ask implies the
+broker has already released the packaged resources.
 
-The remaining packaging boundary is product distribution UX/trust: Apple-trusted macOS distribution needs
-Developer ID signing and notarization; ad-hoc builds can use Sparkle's EdDSA-signed updates with macOS
-approval limitations. Windows/Linux still need real release
-signing and packaged E2E, and installer/updater UI must surface the existing plan/apply/verify results.
+The current same-edition package lifecycle supports matching update, repair
+and uninstall. Use the old release's own keep-data removal then fresh install
+when changing editions or when the old layout is unsupported. Do not
+manufacture compatibility by editing metadata.
 
-Cross-version packaged upgrade is a separate ownership transition. The first upgrade generation requires the
-three service-registration identities to remain byte-for-byte stable; a service definition change is treated
-as a future explicit migration rather than silently folded into binary replacement. Before touching payload
-bytes, upgrade writes an install-scoped journal, records which services are running, and normally quiesces
-Gateway first followed by Codex and Chat. Only after all three are stopped does it replace the exact owned
-payload. The new receipt is verified before the ownership manifest version is committed, then only the
-previously running services are restored backend-first with Gateway last.
+### Persistent format
 
-Before the first stop, the launcher checks every running participant through its authenticated runtime.
-Chat evaluates shutdown readiness only for this on-demand maintenance probe; routine health checks do
-not scan process reservations. A known blocker refuses maintenance before a stop journal is created.
-This observation is advisory: the service checks admission again at the actual shutdown boundary.
+The package manifest declares Chat process-store read/write compatibility.
+The existing physical store is checked before replacement and Chat startup.
+An incompatible reader/format refuses instead of rewriting user state.
+Other service readiness is independent of a damaged Chat store.
 
-If new work arrives after preflight, Chat can acknowledge `shutdown: not-started` with its exact service
-and instance identity. The launcher translates only that authenticated receipt into durable settlement
-of the pending stop. The existing signed recovery journal then restores peers already stopped, without
-restarting the refusing service or replacing payload bytes. HTTP status, error text, absent descriptors,
-timeouts and a previous in-progress shutdown cannot supply this proof. Unknown requests retain the
-settlement checkpoint. The shared service controller also performs preflight for repair and explicit
-service stops/restarts; damaged-payload repair retains its own recovery restrictions.
+Verify package and recovery source fingerprints, ownership and declared
+protocols before service shutdown. While a transition is pending, ordinary
+service starts must not revive a quiesced source. At the recorded final
+checkpoint only the intended resume services can start through the owning
+lifecycle.
 
-Run maintenance through the independent launcher/UI, outside the service being replaced. Launching
-an upgrade as a live Tela Chat command makes that command itself unresolved Chat work. Stopping a
-service registration and restoring its process is separate from profile/Web readiness: verify the
-previously intended profiles, Native connection and Web model catalog after the signed transition.
-Saved connection intent never authorizes taking over an app the user opened independently.
+See [upgrade recovery](upgrade-recovery.md) for the precise recovery sequence
+and Sparkle behavior. Unverified stop/replace effects remain pending.
 
-HTTP response settlement survives caller disconnects and late subscribers; completed shutdown cleanup
-must still release its service owner. Codex startup reports readiness after its single saved-profile
-restoration pass, recording per-profile results without conversation bodies or account identifiers.
-The launcher owns transition admission; Native engine selection verifies the committed payload and
-engine receipt without separately vetoing the journal needed for backend restoration.
+## Configuration and setup
 
-The journal records each quiesce/replacement/commit/resume boundary. A crash during binary replacement can
-therefore rebuild the target only inside the exact marker-owned binary root, while a restart failure after the
-version commit retries only outstanding service resumes. Ordinary source `start` and destructive uninstall
-apply refuse to run while the journal exists, so unrelated lifecycle commands cannot execute or remove a
-half-upgraded payload.
+Install is not connect. First-use UI uses receipt-verified bootstrap status.
+Missing config is an opportunity to set optional Remote settings; invalid
+configuration must not be silently replaced. New config persists Off before
+publishing the endpoint configuration. First-use stdin input is bounded.
+Use `configure --stdin --if-missing` or the documented file path.
 
-The concrete packaged service controller preserves registration identity. Quiescing uses authenticated
-private service shutdown after proving the install/runtime identity; active-work refusal or missing
-authority stops the transition without OS stop/kill fallback. Bounded platform observation must confirm
-stopped state before payload replacement. Resume uses `systemctl --user start`, macOS `launchctl kickstart`,
-or Windows `Start-ScheduledTask`. Transitional or unrecognized states fail closed. The controller requires
-an explicit shutdown dependency; production uses the owned supervisor, isolated tests a fake contract/OS
-runner. Source fixtures and actual OS-service/update acceptance remain separate evidence.
+If Gateway was already started unconfigured, restart only that service
+after saving its first configuration. Saved configuration, listener state
+and external route state are different facts. Authorization happens at the
+actual public host boundary.
 
-Same-version packaged repair is separate from both install and upgrade. Normal install deliberately treats a
-completed payload whose bytes drifted as ownership drift and will not overwrite it. Repair adds one narrower
-`repairable` state: the install manifest, binary-directory marker, payload receipt, install id, product
-version, resource id, and expected package fingerprint must all still match while only the current payload
-bytes differ. This is the proof that permits restoring Tela-owned product bytes.
+Independent profile login uses the packaged setup entrypoints, install
+ownership and the same profile browser lock. A verified login is not proof
+of provider connector consent. Setup must not launch a model turn or alter
+the official Desktop.
 
-Repair planning is non-escalating (`keep`, `repair`, or `preserve`). A resource planned as `keep` never gains
-repair authority merely because it breaks later, and foreign/unsafe service-registration drift is always
-preserved. Binary repair is blocked while any service registration is ambiguous. When authorized, Tela writes
-`packaged-repair-v1.json` before quiescing exact-owned services, repairs payload plus any exact-missing
-registrations idempotently, verifies all resources, then resumes only services that were running before the
-repair. A failed resume leaves completed checkpoints in the journal so retry resumes only outstanding
-services. Repair and upgrade journals are mutually exclusive, and package launch/install plus ordinary source
-start and destructive uninstall apply are blocked while either transition is incomplete.
+## Uninstall and keep-data behavior
 
-Install, repair and upgrade share the common ownership and payload-fingerprint implementation. The
-packaged launcher requires exactly one of `--dry-run`/`--apply`; the payload defaults to its directory
-and `--payload <directory>` selects another package. Planning fingerprints the target, and apply proves
-that its bytes still match the plan. There is no separate Tela package-signature or manual public-key layer.
-Platform code signing and release provenance remain distribution concerns. Use a trusted same-version
-package for repair and run the target package's launcher for an upgrade.
+Uninstall is reviewable and must be executed from an external extracted
+package (or the separately staged maintenance runner), not an installed
+binary directory.
 
-## Natural-language self-maintenance target
+The operator observes the exact install, activities, selected data policy,
+normal service shutdown and resource ownership. It:
 
-The operator CLI is an implementation boundary, not the intended everyday UX. Tela Chat and Tela Work/Codex
-should eventually accept ordinary requests such as "update Tela", "reinstall Tela", "repair this install",
-"remove Tela but keep my data", and "remove Tela completely" and map them to the same lifecycle state
-machines documented here.
+1. stops new admitted Gateway work and asks exact running services to settle;
+2. removes verified service/menu registrations and the exact owned route;
+3. handles managed workspace/review resources within their ownership boundary;
+4. removes only the selected, verified product-generated resources;
+5. removes the owned payload and finalizes its metadata.
 
-The model does not gain permission to improvise installation/removal shell scripts. A maintenance request must
-resolve to a typed lifecycle intent, inspect current ownership/transition state, produce a reviewable plan, and
-then invoke only the corresponding signed lifecycle operation. Destructive data removal remains explicit.
+A refused or uncertain service stop preserves dependent resources.
+Other independently owned resources may be handled only when their own
+admission/ownership and removal dependencies are satisfied. The plan
+reports protected items rather than guessing completion.
 
-Because a running executable is a poor authority for replacing or deleting itself, the final consumer flow
-uses a signed **external maintenance helper**. The helper is launched from outside the installed binary root,
-inherits the verified lifecycle plan, stops exact-owned Tela services, performs
-install/repair/upgrade/uninstall, verifies the resulting ownership/runtime state, restarts Tela when the
-operation requires it, and cleans itself up when finished. This also gives Windows, macOS, and Linux one
-consistent product contract instead of depending on platform-specific self-deletion behavior.
+Default keep-data removal preserves configuration, saved profiles,
+credentials and state. `--remove-data` is an explicit opt-in to removal
+of verified Tela-owned saved data, not permission to delete other
+applications, user projects, external profiles or account conversations.
+Unmarked/drifted browser directories are reported and preserved.
+A host's plugin or MCP registration must be disconnected through the host.
 
-Persistent ChatGPT profile data follows a stricter adoption rule because it may contain login cookies and
-other user-significant state. A fresh product setup may reserve and marker-own only the exact browser profile
-directory and account-binding directory it creates. If either directory already exists without a Tela marker,
-setup may use it but does not add it to uninstall authority. Foreign/orphaned markers fail closed. Profile
-setup also holds an install-scoped activity lease for its whole interactive lifetime; uninstall treats any
-live or ambiguous setup lease as a Codex-owner blocker instead of deleting browser/account state underneath a
-running setup surface.
+The current lifecycle never edits official Desktop configuration. Older
+three-service previews must use their own release to restore their settings
+and remove the installation with data kept; see
+[Desktop independence](official-desktop-provider.md).
 
-Upgrades replace only resources owned by the same install instance. Unknown files, replaced service units,
-or a Tailscale route whose current target no longer matches Tela's recorded lease fail closed instead of
-being overwritten.
+A durable removal checkpoint protects the namespace through finalization.
+Only final metadata cleanup may resume on proof of former owner absence.
+Unknown claims, drifted resources and interrupted destructive work are
+not permission to replay the removal. See [upgrade recovery](upgrade-recovery.md#removal-finalization).
 
-## Uninstall
+### Funnel and credentials
 
-Uninstall is a first-class product operation, not a README cleanup recipe:
+Managed Tailscale uses one exact owned set of MCP/OAuth paths. Verify the
+route before release. A proxy maintained by the user or another tool
+remains external; do not reset global Serve/Funnel configuration or claim
+external reachability has ceased based on local listener closure.
 
-```text
-inspect -> plan -> apply -> verify
-```
+Credential ownership records identity only. Store secrets using the existing
+platform credential or private owned state mechanism; never print them
+in an uninstall plan. Remove only entries whose owner is still proven.
 
-`tela uninstall --dry-run` (or its final packaged equivalent) shows everything Tela intends to stop, detach,
-or delete. The source pre-alpha CLI also has an explicit `--apply` path for resource kinds whose ownership
-adapters are already implemented. Apply never trusts the earlier plan blindly: it re-observes ownership
-immediately before every destructive resource operation. The normal uninstall sequence is:
+See [Remote MCP](remote-mcp-access.md#disable-and-drain) for the admission,
+drain and public route boundary.
 
-1. stop accepting new Gateway requests;
-2. ask Tela Chat and Tela Codex to stop through their normal service contracts independently;
-3. remove only service registrations still owned by the recorded install instance;
-4. remove only the exact Tailscale Funnel path lease still pointing at Tela Gateway;
-5. inspect managed worktrees while Chat ownership metadata is still available; remove only exact clean owned
-   worktrees and preserve/report dirty, committed, drifted, or orphaned worktrees;
-6. remove product-owned runtime/cache/log/state/config data selected by uninstall policy;
-7. remove product binaries/helpers last;
-8. verify that no removable owned service, listener, route, helper, worktree, or manifest entry remains.
+## Acceptance
 
-Source and packaged uninstall use one shared orchestration runtime rather than duplicating ownership policy.
-The packaged launcher exposes `uninstall --dry-run`, `uninstall --apply`, and optional `--remove-data`.
-Packaged apply must run from a separately extracted package copy: if the current executable resolves inside
-the installed Tela binary root, it fails before stopping services or deleting anything. This avoids relying
-on platform-specific self-deletion behavior and keeps the same removal sequence on macOS, Windows, and Linux.
-
-If a backend cannot stop, uninstall reports it separately; a Tela Chat failure must not prevent normal Tela
-Codex cleanup, and vice versa. Forced termination is a bounded fallback only for an exact product-owned pid
-whose executable/instance identity still matches the ownership record.
-
-The current source apply path deliberately has **no forced-PID fallback**. Service-registration removal is
-available only for registrations created with the newer exact ownership identity: the manifest records the
-platform, a Tela-owned sidecar marker, and a definition fingerprint (plus the exact unit/plist path for
-file-backed registrations). Legacy registration ids with no such evidence remain preserved. A backend that
-does not stop through its authenticated private lifecycle blocks removal of that backend's owned resources,
-while other owners still proceed.
-
-For macOS launchd and Linux systemd user units, removal requires the marker and exact definition bytes to
-still match before the normal service-manager unload/disable request and file removal. Windows uses a
-per-user Scheduled Task so Tela remains in the same user/config/Desktop session instead of running as
-`LocalSystem`. Its exact action, arguments, working directory, interactive principal, limited run level, and
-enabled state are fingerprinted and re-proven before normal stop/unregister. If the definition or registration
-identity changes, uninstall preserves it instead of assuming a matching name is still Tela-owned.
-
-## Tailscale ownership
-
-The intended product ingress is one Tailscale Funnel path terminating at Tela Gateway. Tela does not own the
-user's Tailnet, Tailscale installation, hostname, unrelated Serve/Funnel routes, or device login.
-
-The ingress adapter records an ownership lease for only the path/config fragment it creates. Uninstall may
-remove that fragment only while current Tailscale state still matches the recorded Tela target. If another
-program or the user has changed it, Tela preserves the current configuration and reports the drift instead of
-resetting the whole Serve/Funnel configuration.
-
-Route acquisition is transactional around observable state. Tela reserves the exact route identity in its
-ownership manifest before creating an absent Funnel mapping, executes only path-scoped `tailscale funnel`
-arguments, then re-reads `tailscale serve status --json` and accepts the operation only from that post-state.
-If the CLI reports failure after actually mutating the path, the verified post-state wins and the command is
-not blindly retried. If verification fails, ownership intent remains visible unless the route is proven
-absent. A pre-existing matching route is never auto-adopted into the manifest.
-
-`ingress status --public` distinguishes local MCP, tailnet access and public-DNS relay access.
-Local success does not prove that ChatGPT can reach Funnel. A public TLS failure with no ingress
-counter change occurs before Tela handles the request; it does not establish a Tela backend defect.
-On failed public transport/MCP checks, the existing diagnostic records optional network-map cache,
-ingress-peer and effective ingress-capability counts. It retains no node keys, peer addresses or
-raw network map. This debug interface is best-effort support evidence, not an execution gate or
-reason to reset Funnel, restart Tailscale, or change network settings automatically.
-
-## Service independence
-
-Packaged Native engines include their matching upstream `codex-code-mode-host` beside `codex`
-(`.exe` on Windows). The engine source supplied to the package builder must include that sibling
-executable. Both files belong to the signed product binary tree and are updated and removed together.
-Engine selection rejects missing, linked or non-executable helpers before launching the engine;
-the installed payload receipt detects helper byte changes as well as engine changes.
-
-Tela Gateway, Tela Chat, and Tela Codex are separately supervised processes. Installation may place them in
-one product bundle/repository, but lifecycle ownership stays independent:
-
-- Gateway can start while either backend is unavailable.
-- Chat can be installed/repaired/reset without initializing Codex browser/Responses state.
-- Codex can be installed/repaired/reset without opening Chat workspaces or process state.
-- Backend health checks are demand-driven/bounded; no backend's failure loop may create a busy loop in the
-  other backend or in Gateway.
-
-This independence is required both for day-to-day fallback and for reliable uninstall/repair.
-
-
-## macOS maintenance preview
-
-The control center launches `maintenance-open` through its installed launcher. A verified temporary copy
-of only the launcher and native UI runs outside the installation removal boundary. The standalone window
-invokes the existing repair and ownership uninstall engines; it adds no service authority.
-Damaged installations may stage this helper from an independently trusted signed same-version repair
-package, after the existing repair planner validates it. Missing launchers require an external installer.
-
-`maintenance review` returns a SHA256 review token bound to the observed plan, signature envelope, and
-trusted key bytes, including the complete cancellation journal checkpoint. `maintenance apply` recomputes the plan and rejects changed tokens before mutation.
-The UI shows immediate progress, blocks closing while applying, confirms interruptions, and preserves data
-by default. Tests inject fake OS managers for every lifecycle mutation, including uninstall.
-
-The native maintenance window groups action, signed-package input, and review; its action footer remains
-visible when the content scrolls. `maintenance-open --payload <repair-package>` validates a same-version
-repair source with a dedicated maintenance executable. macOS updates use Sparkle's standard window;
-the maintenance window has no upgrade or cancellation mode. Synthetic native UI review/confirmation
-and fake-OS lifecycle tests do not prove an installed consumer flow.
-
-Normal close removes the exact hash-checked private temporary snapshot. Unknown files or changed bytes
-are preserved. A crash may leave that snapshot in the OS temporary directory until temporary-directory
-cleanup; no permanent registration is created. Production feed/key configuration, notarized
-release distribution, and Windows/Linux maintenance UI remain pending. Ad-hoc app signing does
-not establish consumer release trust.
+Fixture service managers can prove composition and refusal behavior, but not
+actual host registration, signing trust, OS lifecycle or provider consent.
+Use isolated disposable identities and exact cleanup in tests, then
+authorized real-host acceptance before release. Do not test a destructive
+transition against a user's running service or account to resolve an
+otherwise synthetic test failure.

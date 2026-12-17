@@ -1,5 +1,5 @@
-import { DELEGATION_COMMANDS, runDelegationCommand } from "./delegation-command";
-import { DIAGNOSTIC_LIMITS, diagnosticLogPaths, diagnosticCenter, diagnosticSourcePaths } from "@chatgpt-tela/core";
+import { runWebCli, WEB_USAGE } from "./web-command";
+import { DIAGNOSTIC_LIMITS, diagnosticLogPaths, diagnosticCenter, diagnosticSourcePaths, PRODUCT_BRAND, ProfileBrowserInUseError, reportCliError } from "@tela/core";
 import {
   existsSync,
   lstatSync,
@@ -11,44 +11,25 @@ import { prepareProfileOwnership } from "./profile-ownership";
 import { summarizeDiagnosticWorkload } from "./diagnostic-workload";
 import { summarizeWorkIncident } from "./work-incident";
 import { observeDesktopPerformance } from "./desktop-performance";
-import { diagnosePublicIngress } from "@chatgpt-tela/tailscale-ingress";
-import { summarizeRetentionCanary } from "./retention-canary";
-import { diagnoseDefaultDesktop, resolveDefaultDesktopInstallation } from "@chatgpt-tela/default-desktop-target";
-import {
-  probePublicMcp,
-  probeUnifiedDevelopmentMcp,
-} from "@chatgpt-tela/gateway";
+import { diagnosePublicIngress } from "@tela/tailscale-ingress";
+import { diagnoseDefaultDesktop } from "@tela/default-desktop-target";
+import { probePublicMcp } from "@tela/gateway";
 import {
   hasEffectiveProductConfig,
   nativeProductConfigPath,
   readEffectiveProductConfig,
 } from "./product-config-selection";
 import { profileSlotFromArguments } from "./profile-selection";
-import { inspectNativeThreadHistoricalEvidence } from "./native-thread-inspection";
+import { inspectNativeThreadHistoricalEvidence } from "@tela/core";
 import {
-  readChatAgentProvidersConfig,
   readChatApprovedRootsConfig,
   manageChatApprovedRoots,
-  writeChatAgentProvidersConfig,
   writeChatApprovedRootsConfig,
-} from "@chatgpt-tela/chat-service";
+} from "@tela/chat-service";
 import {
-  CredentialOwnershipManager,
-  createPlatformCredentialStore,
-  OPENAI_AGENT_API_KEY_CREDENTIAL_ID,
-} from "@chatgpt-tela/credential-store";
-import {
-  CHATGPT_TELA_DISPLAY_NAME,
-  CHATGPT_TELA_SCHEMA_FINGERPRINT,
-} from "@chatgpt-tela/mcp";
-import {
-  readProductPreferences,
-  resolveProductPreferencesPath,
   writeProductConfig,
-  writeProductPreferences,
-  type ProductApprovalDelayPreset,
   type ProductConfig,
-} from "@chatgpt-tela/product-config";
+} from "@tela/product-config";
 import {
   acquireProductActivity,
   ensureOwnershipManifest,
@@ -60,22 +41,22 @@ import {
   readOwnershipManifest,
   releaseProductActivity,
   resolveProductPaths,
-} from "@chatgpt-tela/product-lifecycle";
-import { runProductUninstall } from "@chatgpt-tela/product-uninstall";
+} from "@tela/product-lifecycle";
+import { runUninstallCli } from "./uninstall-command";
 import {
+  readServiceRuntimeDescriptor,
   type TelaServiceId,
-} from "@chatgpt-tela/service-protocol";
+} from "@tela/service-protocol";
 import {
-  CodexServiceClient,
-  descriptorForService,
-} from "@chatgpt-tela/service-protocol/client";
-import { LocalServiceSupervisor } from "@chatgpt-tela/service-supervisor";
+  LocalServiceClient,
+} from "@tela/service-protocol/client";
+import { LocalServiceSupervisor } from "@tela/service-supervisor";
 import {
-  createTailscaleFunnelLease,
+  createRemoteMcpFunnelLeases,
   SystemTailscaleCommandRunner,
   tailscaleDiagnosisDetail,
   TailscaleFunnelLeaseManager,
-} from "@chatgpt-tela/tailscale-ingress";
+} from "@tela/tailscale-ingress";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 
@@ -110,38 +91,6 @@ function electronExecutable(): string {
   const path = resolve(repoRoot, "node_modules/.bin", name);
   if (!existsSync(path)) throw new Error(`Electron executable is missing: ${path}`);
   return path;
-}
-
-function manageApprovalPreferences(): void {
-  const subcommand = process.argv[3] ?? "status";
-  const path = resolveProductPreferencesPath();
-  const current = readProductPreferences(path);
-  if (subcommand === "status") {
-    console.log(JSON.stringify({ path, ...current }, null, 2));
-    return;
-  }
-  if (subcommand === "delay") {
-    const preset = process.argv[4] as ProductApprovalDelayPreset | undefined;
-    if (!preset) throw new Error("usage: chatgpt-tela approval delay <instant|250ms|500ms|1s|2s|5s|10s|15s>");
-    writeProductPreferences({ ...current, approvalDelay: preset }, path);
-    console.log(JSON.stringify({
-      path,
-      ...readProductPreferences(path),
-      appliesTo: "new-or-restarted-codex-profiles",
-    }, null, 2));
-    return;
-  }
-  if (subcommand !== "enable" && subcommand !== "disable") {
-    throw new Error("usage: chatgpt-tela approval <status|enable|disable|delay PRESET>");
-  }
-  const approvalAutomation = subcommand === "enable" ? "full_access" : "off";
-  writeProductPreferences({ ...current, approvalAutomation }, path);
-  console.log(JSON.stringify({
-    path,
-    approvalAutomation,
-    approvalDelay: current.approvalDelay ?? "instant",
-    appliesTo: "new-or-restarted-codex-profiles",
-  }, null, 2));
 }
 
 function serviceDescriptorPath(
@@ -196,7 +145,6 @@ function diagnosticsSummary(productPaths: ReturnType<typeof resolveProductPaths>
     services: Object.freeze({
       gateway: service("gateway"),
       chat: service("chat"),
-      codex: service("codex"),
     }),
   });
 }
@@ -221,96 +169,6 @@ function packagedTransitionStatus(productPaths: ReturnType<typeof resolveProduct
   return Object.freeze(results);
 }
 
-async function productSupervisor(productPaths: ReturnType<typeof resolveProductPaths>): Promise<{
-  readonly installId: string;
-  readonly supervisor: LocalServiceSupervisor;
-}> {
-  const manifest = await ensureOwnershipManifest({ path: productPaths.installManifest, productVersion: "0.0.0" });
-  return Object.freeze({ installId: manifest.installId, supervisor: new LocalServiceSupervisor({ installId: manifest.installId }) });
-}
-
-async function ensureSourceServices(
-  productPaths: ReturnType<typeof resolveProductPaths>,
-): Promise<{
-  readonly supervisor: LocalServiceSupervisor;
-  readonly codex: CodexServiceClient;
-  readonly chatError?: string;
-}> {
-  const config = readEffectiveProductConfig(productPaths);
-  const { installId, supervisor } = await productSupervisor(productPaths);
-  const upgradeJournal = readPackagedUpgradeJournal(packagedUpgradeJournalPath(productPaths));
-  if (upgradeJournal) {
-    throw new Error(`packaged upgrade ${upgradeJournal.fromVersion} -> ${upgradeJournal.toVersion} is incomplete; resume or repair it before starting Tela services`);
-  }
-  const repairJournal = readPackagedRepairJournal(packagedRepairJournalPath(productPaths));
-  if (repairJournal) {
-    throw new Error(`packaged repair for ${repairJournal.productVersion} is incomplete; resume it before starting Tela services`);
-  }
-  runScript("profile:runtime:build");
-
-  let chatError: string | undefined;
-  try {
-    await supervisor.ensure({
-      service: "chat",
-      descriptorPath: serviceDescriptorPath(productPaths, "chat"),
-      command: [process.execPath, resolve(repoRoot, "apps/packaged-launcher/src/entrypoint.ts"), "--tela-daemon", "chat"],
-      cwd: repoRoot,
-      environment: {
-        CHATGPT_TELA_INSTALL_ID: installId,
-        CHATGPT_TELA_PRODUCT_VERSION: "0.0.0",
-      },
-      logPath: serviceLogPath(productPaths, "chat"),
-    });
-  } catch (error) {
-    chatError = error instanceof Error ? error.message : String(error);
-  }
-
-  const codex = await supervisor.ensure({
-    service: "codex",
-    descriptorPath: serviceDescriptorPath(productPaths, "codex"),
-    command: [process.execPath, resolve(repoRoot, "apps/packaged-launcher/src/entrypoint.ts"), "--tela-daemon", "codex"],
-    cwd: repoRoot,
-    environment: {
-      CHATGPT_TELA_INSTALL_ID: installId,
-      ...(config.multiProfile
-        ? { CHATGPT_TELA_CODEX_MULTI_PROFILE_LAUNCHER_CLI: config.multiProfile.launcherCli }
-        : {}),
-      CHATGPT_TELA_PRODUCT_PUBLIC_MCP_ABI: config.publicMcpAbi,
-      CHATGPT_TELA_PRODUCT_PROFILE_RUNTIME_EXECUTABLE: electronExecutable(),
-      CHATGPT_TELA_PRODUCT_PROFILE_RUNTIME_ENTRYPOINT: resolve(repoRoot, "build/profile-runtime/main.cjs"),
-    },
-    logPath: serviceLogPath(productPaths, "codex"),
-  });
-
-  await supervisor.ensure({
-    service: "gateway",
-    descriptorPath: serviceDescriptorPath(productPaths, "gateway"),
-    command: [process.execPath, resolve(repoRoot, "apps/packaged-launcher/src/entrypoint.ts"), "--tela-daemon", "gateway"],
-    cwd: repoRoot,
-    environment: {
-      CHATGPT_TELA_INSTALL_ID: installId,
-      CHATGPT_TELA_PRODUCT_VERSION: "0.0.0",
-      CHATGPT_TELA_GATEWAY_PUBLIC_MCP_URL: config.exposure.publicUrl,
-      CHATGPT_TELA_GATEWAY_LOCAL_MCP_PORT: String(config.exposure.localPort),
-      CHATGPT_TELA_GATEWAY_ALLOW_UNAUTHENTICATED_PUBLIC_MCP: "1",
-      CHATGPT_TELA_GATEWAY_PUBLIC_MCP_ABI: config.publicMcpAbi,
-      ...(config.exposure.kind === "tailscale-funnel"
-        ? {
-            CHATGPT_TELA_GATEWAY_MANAGE_TAILSCALE_FUNNEL: "1",
-            CHATGPT_TELA_TAILSCALE_CLI: config.exposure.tailscaleCli,
-          }
-        : {}),
-    },
-    logPath: serviceLogPath(productPaths, "gateway"),
-  });
-
-  return Object.freeze({
-    supervisor,
-    codex: new CodexServiceClient(descriptorForService(codex.descriptor, "codex")),
-    ...(chatError ? { chatError } : {}),
-  });
-}
-
 async function serviceStatus(
   supervisor: LocalServiceSupervisor,
   productPaths: ReturnType<typeof resolveProductPaths>,
@@ -332,18 +190,7 @@ function publicMcpStatus(
   if (!hasEffectiveProductConfig(productPaths)) return { status: "unconfigured" };
   try {
     const config = readEffectiveProductConfig(productPaths);
-    return config.publicMcpAbi === "stable"
-      ? {
-          generation: 1,
-          displayName: CHATGPT_TELA_DISPLAY_NAME,
-          schemaFingerprint: CHATGPT_TELA_SCHEMA_FINGERPRINT,
-          status: "frozen",
-        }
-      : {
-          generation: "unified-development",
-          displayName: "ChatGPT Tela Development",
-          status: "development-unfrozen",
-        };
+    return { displayName: PRODUCT_BRAND.remoteMcp, endpoint: config.exposure.publicUrl, status: "configured" };
   } catch (error) {
     return { status: "configuration-error", detail: error instanceof Error ? error.message : String(error) };
   }
@@ -351,14 +198,26 @@ function publicMcpStatus(
 
 async function diagnoseConfiguredIngress(
   productPaths: ReturnType<typeof resolveProductPaths>,
+  publicTransport = false,
 ): Promise<Record<string, unknown>> {
   if (!hasEffectiveProductConfig(productPaths)) {
     return { state: "unconfigured", cause: "product-unconfigured" };
   }
   const config = readEffectiveProductConfig(productPaths);
-  const probe = config.publicMcpAbi === "stable" ? probePublicMcp : probeUnifiedDevelopmentMcp;
+  if (config.exposure.authentication === "oauth") {
+    try {
+      const descriptor = readServiceRuntimeDescriptor(serviceDescriptorPath(productPaths, "gateway"));
+      const owner = readOwnershipManifest(productPaths.installManifest);
+      if (!descriptor || !owner || descriptor.installId !== owner.installId || descriptor.service !== "gateway") throw Error("Gateway owner unavailable");
+      const observation = await new LocalServiceClient(descriptor).ingressStatus(AbortSignal.timeout(publicTransport ? 30_000 : 20_000), { publicTransport });
+      return { state: observation.availability, cause: observation.cause, detail: observation.detail, authentication: "oauth" };
+    } catch {
+      return { state: "unavailable", cause: "gateway-owner-unavailable", detail: "The authenticated local Gateway owner could not verify remote OAuth", authentication: "oauth" };
+    }
+  }
+  const probe = probePublicMcp;
   const probeEndpoint = async (url: URL): Promise<Record<string, unknown>> => {
-    const health = await probe(url, AbortSignal.timeout(4_000));
+    const health = await probe(url, AbortSignal.timeout(4_000), undefined, true);
     // This process may resolve a public Funnel hostname through MagicDNS to
     // its tailnet address. A successful schema probe cannot attest cloud access.
     return {
@@ -402,11 +261,12 @@ async function diagnoseConfiguredIngress(
     installId: manifest?.installId ?? "diagnostic-unowned-install",
     productVersion: manifest?.productVersion ?? "0.0.0",
   });
-  const lease = createTailscaleFunnelLease({
+  const leases = createRemoteMcpFunnelLeases({
     publicUrl: config.exposure.publicUrl,
     localTarget: `http://127.0.0.1:${config.exposure.localPort}/mcp`,
+    oauth: false,
   });
-  const tailscale = await manager.diagnose(lease);
+  const tailscale = await manager.diagnose(leases);
   if (tailscale.availability !== "ready") {
     return {
       kind: "tailscale-funnel",
@@ -446,44 +306,24 @@ async function diagnoseConfiguredIngress(
 async function configure(
   productPaths: ReturnType<typeof resolveProductPaths>,
 ): Promise<void> {
-  const launcher = option("--multi-profile-launcher");
-  if (launcher) {
-    const path = resolve(launcher);
-    if (!existsSync(path)) throw new Error(`optional multi-profile launcher does not exist: ${path}`);
-    const stat = lstatSync(path);
-    if (!stat.isFile() || stat.isSymbolicLink()) {
-      throw new Error("optional multi-profile launcher must be a regular non-symlink file");
-    }
-  }
   const publicMcpUrl = option("--public-mcp-url");
   if (!publicMcpUrl) {
     throw new Error("configure requires --public-mcp-url <https-url>");
   }
-  if (!flag("--allow-unauthenticated-public-mcp")) {
-    throw new Error("the current existing-HTTPS/no-auth development exposure requires --allow-unauthenticated-public-mcp");
-  }
+  const remoteAuth = flag("--allow-unauthenticated-public-mcp")
+    ? { authentication: "none" as const, allowUnauthenticatedPublicEndpoint: true as const }
+    : { authentication: "oauth" as const, allowUnauthenticatedPublicEndpoint: false as const };
   const localPort = Number(option("--local-mcp-port") ?? "18743");
   const manageTailscale = flag("--manage-tailscale-funnel");
   const requestedTailscaleCli = option("--tailscale-cli") ?? "tailscale";
-  const publicMcpAbi = option("--mcp-abi") ?? "stable";
-  if (publicMcpAbi !== "stable" && publicMcpAbi !== "unified-development") {
-    throw new Error("--mcp-abi must be stable or unified-development");
-  }
-  const existingConfig = hasEffectiveProductConfig(productPaths)
-    ? readEffectiveProductConfig(productPaths) : undefined;
   const config: ProductConfig = {
     version: 1,
-    ...(launcher ? { multiProfile: { launcherCli: launcher } }
-      : existingConfig?.multiProfile ? { multiProfile: existingConfig.multiProfile } : {}),
-    ...(existingConfig?.appOwnedResponses ? { appOwnedResponses: existingConfig.appOwnedResponses } : {}),
-    publicMcpAbi,
     exposure: manageTailscale
       ? {
           kind: "tailscale-funnel",
           publicUrl: publicMcpUrl,
           localPort,
-          authentication: "none",
-          allowUnauthenticatedPublicEndpoint: true,
+          ...remoteAuth,
           // Service managers often start Gateway with a narrower PATH than this setup shell.
           // Persist the resolved executable so source and packaged services use the same CLI.
           tailscaleCli: Bun.which(requestedTailscaleCli) ?? requestedTailscaleCli,
@@ -492,23 +332,18 @@ async function configure(
           kind: "existing-https",
           publicUrl: publicMcpUrl,
           localPort,
-          authentication: "none",
-          allowUnauthenticatedPublicEndpoint: true,
+          ...remoteAuth,
         },
   };
   const productConfigPath = nativeProductConfigPath(productPaths);
   writeProductConfig(config, productConfigPath);
   console.log(JSON.stringify({ configured: true, path: productConfigPath,
-    defaultNativeTarget: "default-desktop",
-    extraProfiles: launcher ? "multi-profile" : "none",
-    publicMcpAbi,
     exposureOwnership: manageTailscale ? "managed-tailscale-funnel" : "external-https" }, null, 2));
 }
 
 async function setupProfile(
   profileSlot: number,
   productPaths: ReturnType<typeof resolveProductPaths>,
-  input: { readonly contextCanary?: boolean } = {},
 ): Promise<void> {
   const manifest = await ensureOwnershipManifest({ path: productPaths.installManifest, productVersion: "0.0.0" });
   const activityPath = productActivityPath(productPaths.runtimeRoot, "profile-setup", String(profileSlot));
@@ -529,7 +364,7 @@ async function setupProfile(
     const external = [ownership.browserProfile, ownership.accountBindings]
       .filter(result => result.state === "external-existing").length;
     if (external > 0) {
-      console.error("Existing ChatGPT Tela profile data predates install ownership; it will be preserved by uninstall unless explicitly migrated later.");
+      console.error(`Existing ${PRODUCT_BRAND.name} profile data predates install ownership; it will be preserved by uninstall unless explicitly migrated later.`);
     }
     runScript("profile:setup:build");
     const result = spawnSync(electronExecutable(), [resolve(repoRoot, "build/profile-setup/main.cjs")], {
@@ -537,12 +372,14 @@ async function setupProfile(
       stdio: "inherit",
       env: {
         ...process.env,
-        CHATGPT_TELA_PROFILE_SETUP_SLOT: String(profileSlot),
-        CHATGPT_TELA_PROFILE_SETUP_REVEAL: input.contextCanary ? "0" : "1",
-        ...(input.contextCanary ? { CHATGPT_TELA_PROFILE_SETUP_CONTEXT_CANARY: "1" } : {}),
+        TELA_PROFILE_SETUP_SLOT: String(profileSlot),
+        TELA_PROFILE_SETUP_REVEAL: "1",
       },
     });
     if (result.error) throw result.error;
+    if (result.status === ProfileBrowserInUseError.exitCode) {
+      throw new ProfileBrowserInUseError(`ChatGPT profile ${profileSlot} is busy with a running delegation or another login window; try again when it finishes.`);
+    }
     if (result.status !== 0) throw new Error(`profile setup exited with code ${result.status ?? -1}`);
   } catch (error) {
     primaryError = error;
@@ -560,167 +397,8 @@ function chatRootsPath(productPaths: ReturnType<typeof resolveProductPaths>): st
   return join(productPaths.configRoot, "chat", "approved-roots-v1.json");
 }
 
-function chatAgentProvidersPath(productPaths: ReturnType<typeof resolveProductPaths>): string {
-  return join(productPaths.configRoot, "chat", "agent-providers-v1.json");
-}
-
 async function manageChatRoots(productPaths: ReturnType<typeof resolveProductPaths>): Promise<void> {
   const subcommand = process.argv[3] ?? "roots";
-  if (subcommand === "agent-providers") {
-    const path = chatAgentProvidersPath(productPaths);
-    const config = readChatAgentProvidersConfig(path);
-    const credentialStore = createPlatformCredentialStore({ stateRoot: productPaths.stateRoot });
-    const credentialStoreStatus = await credentialStore.status();
-    const ownershipManifest = readOwnershipManifest(productPaths.installManifest);
-    const credentialOwnership = ownershipManifest
-      ? new CredentialOwnershipManager({
-          store: credentialStore,
-          manifestPath: productPaths.installManifest,
-          installId: ownershipManifest.installId,
-          productVersion: ownershipManifest.productVersion,
-        })
-      : undefined;
-    const providers = await Promise.all(config.providers.map(async provider => {
-      const credentialId = provider.credentialId;
-      let credentialPresent = false;
-      let credentialOwnedByInstall = false;
-      if (credentialId && credentialStoreStatus.available && credentialOwnership && ownershipManifest) {
-        try {
-          credentialPresent = Boolean(await credentialOwnership.get(credentialId));
-          const resource = credentialOwnership.resource(credentialId);
-          credentialOwnedByInstall = resource
-            ? await credentialOwnership.observe(resource, ownershipManifest) === "owned"
-            : false;
-        }
-        catch { credentialPresent = false; }
-      }
-      return Object.freeze({
-        id: provider.id,
-        enabled: provider.enabled,
-        model: provider.model,
-        ...(provider.apiKeyEnv ? { apiKeyEnv: provider.apiKeyEnv } : {}),
-        ...(credentialId ? { credentialId } : {}),
-        availableInCurrentEnvironment: provider.apiKeyEnv
-          ? Boolean(process.env[provider.apiKeyEnv]?.trim())
-          : false,
-        credentialPresent,
-        credentialOwnedByInstall,
-      });
-    }));
-    console.log(JSON.stringify({
-      path,
-      credentialStore: credentialStoreStatus,
-      providers,
-    }, null, 2));
-    return;
-  }
-  if (subcommand === "configure-openai-agent") {
-    const model = option("--model")?.trim();
-    if (!model) throw new Error("chat configure-openai-agent requires --model <model-id>");
-    const apiKeyEnv = option("--api-key-env")?.trim() || "OPENAI_API_KEY";
-    const path = chatAgentProvidersPath(productPaths);
-    writeChatAgentProvidersConfig(path, {
-      version: 1,
-      providers: [{
-        id: "openai-responses",
-        enabled: true,
-        model,
-        apiKeyEnv,
-        credentialId: OPENAI_AGENT_API_KEY_CREDENTIAL_ID,
-      }],
-    });
-    console.log(JSON.stringify({
-      configured: true,
-      provider: "openai-responses",
-      model,
-      apiKeyEnv,
-      credentialId: OPENAI_AGENT_API_KEY_CREDENTIAL_ID,
-      credentialAvailableInCurrentEnvironment: Boolean(process.env[apiKeyEnv]?.trim()),
-      path,
-      secretPersisted: false,
-      requiresChatRestart: true,
-    }, null, 2));
-    return;
-  }
-  if (subcommand === "store-openai-api-key") {
-    const fromEnv = option("--from-env")?.trim();
-    const fromStdin = flag("--stdin");
-    if (Boolean(fromEnv) === fromStdin) {
-      throw new Error("chat store-openai-api-key requires exactly one of --from-env <NAME> or --stdin");
-    }
-    let secret: string;
-    if (fromEnv) {
-      secret = process.env[fromEnv]?.trim() ?? "";
-      if (!secret) throw new Error(`environment variable ${fromEnv} is empty or missing`);
-    } else {
-      if (process.stdin.isTTY) {
-        throw new Error("--stdin requires piped input so the API key is not echoed in an interactive terminal");
-      }
-      secret = (await Bun.stdin.text()).trim();
-      if (!secret) throw new Error("stdin did not contain an API key");
-    }
-    const credentialStore = createPlatformCredentialStore({ stateRoot: productPaths.stateRoot });
-    const status = await credentialStore.status();
-    if (!status.available) throw new Error(`platform credential store is unavailable: ${status.detail}`);
-    const manifest = await ensureOwnershipManifest({ path: productPaths.installManifest, productVersion: "0.0.0" });
-    const credentialOwnership = new CredentialOwnershipManager({
-      store: credentialStore,
-      manifestPath: productPaths.installManifest,
-      installId: manifest.installId,
-      productVersion: manifest.productVersion,
-    });
-    await credentialOwnership.storeOwned(OPENAI_AGENT_API_KEY_CREDENTIAL_ID, secret);
-    console.log(JSON.stringify({
-      stored: true,
-      credentialId: OPENAI_AGENT_API_KEY_CREDENTIAL_ID,
-      credentialStore: { kind: status.kind, available: status.available },
-      secretPersistedInTelaConfig: false,
-      requiresChatRestart: true,
-    }, null, 2));
-    return;
-  }
-  if (subcommand === "delete-openai-api-key") {
-    const credentialStore = createPlatformCredentialStore({ stateRoot: productPaths.stateRoot });
-    const status = await credentialStore.status();
-    if (!status.available) throw new Error(`platform credential store is unavailable: ${status.detail}`);
-    const manifest = readOwnershipManifest(productPaths.installManifest);
-    if (!manifest) {
-      console.log(JSON.stringify({
-        deleted: false,
-        credentialId: OPENAI_AGENT_API_KEY_CREDENTIAL_ID,
-        credentialStore: { kind: status.kind, available: status.available },
-        requiresChatRestart: false,
-      }, null, 2));
-      return;
-    }
-    const credentialOwnership = new CredentialOwnershipManager({
-      store: credentialStore,
-      manifestPath: productPaths.installManifest,
-      installId: manifest.installId,
-      productVersion: manifest.productVersion,
-    });
-    const deletion = await credentialOwnership.deleteOwned(OPENAI_AGENT_API_KEY_CREDENTIAL_ID);
-    console.log(JSON.stringify({
-      deleted: deletion.deleted,
-      detail: deletion.detail,
-      credentialId: OPENAI_AGENT_API_KEY_CREDENTIAL_ID,
-      credentialStore: { kind: status.kind, available: status.available },
-      requiresChatRestart: deletion.deleted,
-    }, null, 2));
-    return;
-  }
-  if (subcommand === "disable-openai-agent") {
-    const path = chatAgentProvidersPath(productPaths);
-    const current = readChatAgentProvidersConfig(path);
-    writeChatAgentProvidersConfig(path, {
-      version: 1,
-      providers: current.providers.map(provider => provider.id === "openai-responses"
-        ? { ...provider, enabled: false }
-        : provider),
-    });
-    console.log(JSON.stringify({ disabled: "openai-responses", path, requiresChatRestart: true }, null, 2));
-    return;
-  }
   const path = chatRootsPath(productPaths);
   if (subcommand === "roots" || subcommand === "allow-root" || subcommand === "disallow-root") {
     const config = manageChatApprovedRoots(path, subcommand, option("--path"));
@@ -739,12 +417,12 @@ async function manageIngress(
     throw new Error("ingress management requires configure --manage-tailscale-funnel");
   }
   if (subcommand === "status") {
-    const status = await diagnoseConfiguredIngress(productPaths);
+    const status = await diagnoseConfiguredIngress(productPaths, flag("--public"));
     // Explicit support probe only; never a startup, tool-admission or health gate.
-    if (flag("--public")) {
+    if (flag("--public") && config.exposure.authentication !== "oauth") {
       const transport = await diagnosePublicIngress(new URL(config.exposure.publicUrl),
         option("--public-dns-url") ?? "https://dns.google/resolve", new SystemTailscaleCommandRunner(config.exposure.tailscaleCli), {
-          verify: (fetch, signal) => (config.publicMcpAbi === "stable" ? probePublicMcp : probeUnifiedDevelopmentMcp)(new URL(config.exposure.publicUrl), signal, fetch),
+          verify: (fetch, signal) => probePublicMcp(new URL(config.exposure.publicUrl), signal, fetch, true),
         });
       status.publicTransport = transport;
       if (transport.state === "unavailable") Object.assign(status, { state: "unavailable",
@@ -760,17 +438,22 @@ async function manageIngress(
     installId: manifest.installId,
     productVersion: manifest.productVersion,
   });
-  const lease = createTailscaleFunnelLease({
+  const leases = createRemoteMcpFunnelLeases({
     publicUrl: config.exposure.publicUrl,
     localTarget: `http://127.0.0.1:${config.exposure.localPort}/mcp`,
+    oauth: config.exposure.authentication === "oauth",
   });
   if (subcommand === "adopt-existing") {
-    const physical = await manager.inspect(lease);
-    if (physical.state !== "owned") {
-      throw new Error(`cannot adopt Funnel path because its exact current mapping is not present (${physical.state})`);
+    const physical = await manager.inspectRoutes(leases);
+    if (physical.some(route => route.state === "drift")) throw Error("cannot adopt a drifted Funnel path");
+    const matching = leases.filter((_, index) => physical[index]?.state === "owned");
+    if (matching.length === 0) throw Error("cannot adopt Funnel path because its exact current mapping is not present");
+    const results = [];
+    for (const lease of matching) {
+      const result = await manager.acquire(lease, { adoptExisting: true });
+      results.push({ ...result, ownership: manager.ownership(lease) });
     }
-    const result = await manager.acquire(lease, { adoptExisting: true });
-    console.log(JSON.stringify({ ...result, ownership: manager.ownership(lease) }, null, 2));
+    console.log(JSON.stringify({ ...results[0], ...(results.length > 1 ? { aliases: results.slice(1) } : {}) }, null, 2));
     return;
   }
   throw new Error("ingress command must be status or adopt-existing");
@@ -780,7 +463,7 @@ async function main(): Promise<void> {
   const command = process.argv[2] ?? "help";
   const productPaths = resolveProductPaths();
   if (command === "version") {
-    console.log("ChatGPT Tela 0.0.0 (pre-alpha)");
+    console.log(`${PRODUCT_BRAND.name} 0.0.0 (pre-alpha)`);
     return;
   }
   if (command === "configure") {
@@ -805,10 +488,6 @@ async function main(): Promise<void> {
           state: productPaths.serviceState("chat"),
           runtime: productPaths.serviceRuntime("chat"),
         },
-        codex: {
-          state: productPaths.serviceState("codex"),
-          runtime: productPaths.serviceRuntime("codex"),
-        },
       },
     }, null, 2));
     return;
@@ -820,9 +499,6 @@ async function main(): Promise<void> {
       defaultDesktop: await diagnoseDefaultDesktop(),
       ingress: await diagnoseConfiguredIngress(productPaths),
       productConfigured: configured,
-      optionalMultiProfileConfigured: configured
-        ? Boolean(readEffectiveProductConfig(productPaths).multiProfile)
-        : false,
       packagedTransitions: packagedTransitionStatus(productPaths),
       mutating: false,
     }, null, 2));
@@ -856,40 +532,20 @@ async function main(): Promise<void> {
       }), null, 2));
       return;
     }
-    if (subcommand !== undefined) throw new Error("usage: chatgpt-tela diagnostics [list|inspect|record|activity|context|capture|workload|incident|trace] [--minutes <1-120>] | desktop [--seconds <5-60>]");
+    if (subcommand !== undefined) throw new Error("usage: tela diagnostics [list|inspect|record|activity|context|capture|workload|incident|trace] [--minutes <1-120>] | desktop [--seconds <5-60>]");
     console.log(JSON.stringify(diagnosticsSummary(productPaths), null, 2));
     return;
   }
-  if (command && DELEGATION_COMMANDS.includes(command)) {
-    console.log(JSON.stringify(await runDelegationCommand(process.argv.slice(2), { paths: productPaths }), null, 2));
-    return;
-  }
-  if (command === "retention-canary") {
-    const minutesRaw = option("--minutes");
-    const minutes = minutesRaw === undefined ? 15 : Number(minutesRaw);
-    console.log(JSON.stringify(summarizeRetentionCanary({
-      paths: diagnosticSourcePaths(productPaths.logsRoot),
-      minutes,
-    }), null, 2));
+  if (command === "web") {
+    await runWebCli(process.argv.slice(3), { paths: productPaths, repoRoot });
     return;
   }
   if (command === "uninstall") {
-    const dryRun = flag("--dry-run");
-    const apply = flag("--apply");
-    if (dryRun === apply) throw new Error("uninstall requires exactly one of --dry-run or --apply");
-    console.log(JSON.stringify(await runProductUninstall({
-      mode: apply ? "apply" : "dry-run",
-      removeData: flag("--remove-data"),
-      paths: productPaths,
-    }), null, 2));
+    await runUninstallCli(process.argv.slice(2), { paths: productPaths });
     return;
   }
   if (command === "chat") {
     await manageChatRoots(productPaths);
-    return;
-  }
-  if (command === "approval") {
-    manageApprovalPreferences();
     return;
   }
   if (command === "ingress") {
@@ -902,7 +558,7 @@ async function main(): Promise<void> {
   }
   if (command === "thread") {
     if (process.argv[3] !== "evidence") {
-      throw new Error("usage: chatgpt-tela thread evidence --thread UUID [--turn UUID] [--minutes 1-360]");
+      throw new Error("usage: tela thread evidence --thread UUID [--turn UUID] [--minutes 1-360]");
     }
     const threadId = option("--thread");
     if (!threadId) throw new Error("thread evidence requires --thread UUID");
@@ -913,57 +569,6 @@ async function main(): Promise<void> {
       diagnosticPaths: diagnosticSourcePaths(productPaths.logsRoot),
       ...(option("--minutes") ? { minutes: Number(option("--minutes")) } : {}),
     }), null, 2));
-    return;
-  }
-  if (command === "start") {
-    const expectedPidRaw = option("--expected-desktop-process-id");
-    const expectedPid = expectedPidRaw === undefined ? undefined : Number(expectedPidRaw);
-    if (expectedPid !== undefined && (!Number.isSafeInteger(expectedPid) || expectedPid < 1)) {
-      throw new Error("--expected-desktop-process-id must be a positive integer");
-    }
-    // An explicit PID-bound reopen uses the existing owner. It must not bootstrap services.
-    const services = expectedPid === undefined ? await ensureSourceServices(productPaths) : undefined;
-    const codex = services?.codex ?? await (async () => {
-      const manifest = readOwnershipManifest(productPaths.installManifest);
-      if (!manifest) throw new Error("PID-bound reopen requires an installed Tela Codex service");
-      const supervisor = new LocalServiceSupervisor({ installId: manifest.installId });
-      const running = await supervisor.current({ service: "codex", descriptorPath: serviceDescriptorPath(productPaths, "codex") });
-      if (!running) throw new Error("PID-bound reopen requires a running Tela Codex service");
-      return new CodexServiceClient(descriptorForService(running.descriptor, "codex"));
-    })();
-    const result = await codex.startProfile(slot(), undefined, expectedPid === undefined ? undefined : { expectedDesktopProcessId: expectedPid });
-    console.log(JSON.stringify({
-      ...result,
-      ...(services?.chatError ? { chatServiceWarning: services.chatError } : {}),
-    }, null, 2));
-    return;
-  }
-  if (command === "stop") {
-    const profileSlot = slot();
-    const manifest = readOwnershipManifest(productPaths.installManifest);
-    if (!manifest) {
-      console.log(JSON.stringify({ codex: "stopped", slot: profileSlot }, null, 2));
-      return;
-    }
-    const supervisor = new LocalServiceSupervisor({ installId: manifest.installId });
-    const running = await supervisor.current({ service: "codex", descriptorPath: serviceDescriptorPath(productPaths, "codex") });
-    if (!running) {
-      console.log(JSON.stringify({ codex: "stopped", slot: profileSlot }, null, 2));
-      return;
-    }
-    const codex = new CodexServiceClient(descriptorForService(running.descriptor, "codex"));
-    const result = await codex.stopProfile(profileSlot);
-    const profiles = await codex.profiles();
-    const stillOwned = profiles.some(profile => profile.controlState === "running" || profile.controlState === "orphaned");
-    if (!stillOwned) {
-      const failures: unknown[] = [];
-      try { await supervisor.shutdown({ service: "gateway", descriptorPath: serviceDescriptorPath(productPaths, "gateway") }); }
-      catch (error) { failures.push(error); }
-      try { await supervisor.shutdown({ service: "codex", descriptorPath: serviceDescriptorPath(productPaths, "codex") }); }
-      catch (error) { failures.push(error); }
-      if (failures.length > 0) throw new AggregateError(failures, "profile stopped but split service shutdown was incomplete");
-    }
-    console.log(JSON.stringify(result, null, 2));
     return;
   }
   if (command === "shutdown") {
@@ -977,28 +582,25 @@ async function main(): Promise<void> {
           stopped.push("gateway");
         }
       } catch (error) { failures.push(error); }
-      const backendResults = await Promise.allSettled((["chat", "codex"] as const).map(async service => {
-        if (await supervisor.shutdown({ service, descriptorPath: serviceDescriptorPath(productPaths, service) })) stopped.push(service);
-      }));
-      for (const result of backendResults) if (result.status === "rejected") failures.push(result.reason);
+      try {
+        if (await supervisor.shutdown({ service: "chat", descriptorPath: serviceDescriptorPath(productPaths, "chat") })) stopped.push("chat");
+      } catch (error) { failures.push(error); }
     }
     console.log(JSON.stringify({ stoppedServices: stopped }, null, 2));
     if (failures.length > 0) throw new AggregateError(failures, "one or more Tela services did not shut down normally");
     return;
   }
-  if (command === "status" || command === "profiles") {
+  if (command === "status") {
     const manifest = readOwnershipManifest(productPaths.installManifest);
     if (!manifest) {
       console.log(JSON.stringify({
         stage: "pre-alpha",
-        publicMcpAbi: publicMcpStatus(productPaths),
-        executableBridge: "live-canary-proven",
+        publicMcp: publicMcpStatus(productPaths),
         connectorSetup: "manual-pre-alpha",
         runtime: "split-services",
         services: {
           gateway: { state: "stopped" },
           chat: { state: "stopped" },
-          codex: { state: "stopped" },
         },
         packagedTransitions: packagedTransitionStatus(productPaths),
         configured: hasEffectiveProductConfig(productPaths),
@@ -1006,72 +608,28 @@ async function main(): Promise<void> {
       return;
     }
     const supervisor = new LocalServiceSupervisor({ installId: manifest.installId });
-    const codexRunning = await supervisor.current({ service: "codex", descriptorPath: serviceDescriptorPath(productPaths, "codex") })
-      .catch(() => undefined);
-    const profiles = codexRunning
-      ? await new CodexServiceClient(descriptorForService(codexRunning.descriptor, "codex")).profiles().catch(() => [])
-      : [];
-    if (command === "profiles") {
-      console.log(JSON.stringify(profiles, null, 2));
-      return;
-    }
-    const [gatewayStatus, chatStatus, codexStatus, ingressStatus] = await Promise.all([
+    const [gatewayStatus, chatStatus, ingressStatus] = await Promise.all([
       serviceStatus(supervisor, productPaths, "gateway"),
       serviceStatus(supervisor, productPaths, "chat"),
-      serviceStatus(supervisor, productPaths, "codex"),
       diagnoseConfiguredIngress(productPaths),
     ]);
     console.log(JSON.stringify({
       stage: "pre-alpha",
-      publicMcpAbi: publicMcpStatus(productPaths),
-      executableBridge: "live-canary-proven",
+      publicMcp: publicMcpStatus(productPaths),
       connectorSetup: "manual-pre-alpha",
       runtime: "split-services",
-      services: { gateway: gatewayStatus, chat: chatStatus, codex: codexStatus },
+      services: { gateway: gatewayStatus, chat: chatStatus },
       ingress: ingressStatus,
-      profiles,
       packagedTransitions: packagedTransitionStatus(productPaths),
       configured: hasEffectiveProductConfig(productPaths),
     }, null, 2));
     return;
   }
-  if (command === "model-canary") {
-    const profileSlot = slot();
-    const manifest = readOwnershipManifest(productPaths.installManifest);
-    if (!manifest) throw new Error("model-canary requires a running Tela Codex service/profile");
-    const supervisor = new LocalServiceSupervisor({ installId: manifest.installId });
-    const running = await supervisor.current({
-      service: "codex",
-      descriptorPath: serviceDescriptorPath(productPaths, "codex"),
-    });
-    if (!running) throw new Error("model-canary requires a running Tela Codex service/profile");
-    const codex = new CodexServiceClient(descriptorForService(running.descriptor, "codex"));
-    console.log(JSON.stringify(await codex.modelSelectionCanary(profileSlot), null, 2));
-    return;
-  }
-  if (command === "context-canary") {
-    const profileSlot = slot();
-    if (flag("--setup-only")) {
-      await setupProfile(profileSlot, productPaths, { contextCanary: true });
-      return;
-    }
-    const manifest = readOwnershipManifest(productPaths.installManifest);
-    if (!manifest) throw new Error("context-canary requires a running Tela Codex service/profile");
-    const supervisor = new LocalServiceSupervisor({ installId: manifest.installId });
-    const running = await supervisor.current({
-      service: "codex",
-      descriptorPath: serviceDescriptorPath(productPaths, "codex"),
-    });
-    if (!running) throw new Error("context-canary requires a running Tela Codex service/profile");
-    const codex = new CodexServiceClient(descriptorForService(running.descriptor, "codex"));
-    console.log(JSON.stringify(await codex.contextAttachmentCanary(profileSlot), null, 2));
-    return;
-  }
   console.log(
-    "ChatGPT Tela — independent Chat and Codex runtimes.\n\n"
+    `${PRODUCT_BRAND.name} — device-local MCP and Web delegation.\n\n`
     + "Commands:\n"
     + "  version\n"
-    + "  configure --public-mcp-url <https-url> --allow-unauthenticated-public-mcp [--multi-profile-launcher <path>] [--mcp-abi stable|unified-development] [--manage-tailscale-funnel] [--tailscale-cli <path-or-name>]\n"
+    + "  configure --public-mcp-url <https-url> --allow-unauthenticated-public-mcp [--manage-tailscale-funnel] [--tailscale-cli <path-or-name>]\n"
     + "  paths\n"
     + "  doctor\n"
     + "  diagnostics\n"
@@ -1080,40 +638,19 @@ async function main(): Promise<void> {
     + "  diagnostics incident [--minutes <1-120>]\n"
     + "  diagnostics trace [--minutes <1-120>]\n"
     + "  diagnostics desktop [--seconds <5-60>] (macOS)\n"
-    + "  start-web-delegation --slot <n> --title <title> [--model <id>] < assignment.txt\n"
-    + "  follow-up-web-delegation --thread <web-chat-id> --slot <n> [--wait] < assignment.txt\n"
-    + "  retain-delegation --thread <child-id> [--slot <n>]\n"
-    + "  retain-delegation --standalone --thread <web-chat-id> --slot <n>\n"
-    + "  list-delegations [--slot <n>]\n"
-    + "  read-delegation-result --thread <id> [--slot <n>] [--previous-before <turn-id>]\n"
-    + "  read-delegation-result --standalone --thread <web-chat-id> --slot <n>\n"
-    + "  reconcile-delegations [--slot <n>|--all]\n"
-    + "  retention-canary [--minutes <1-120>]\n"
-    + "  acknowledge-result --thread <id> --turn <id> (--item <id> | --outcome failed|interrupted) [--slot <n>]\n"
+    + WEB_USAGE.map(usage => "  " + usage + "\n").join("")
     + "  uninstall (--dry-run | --apply) [--remove-data]\n"
     + "  chat roots\n"
     + "  chat allow-root --path <workspace-root>\n"
     + "  chat disallow-root --path <workspace-root>\n"
-    + "  chat agent-providers\n"
-    + "  chat configure-openai-agent --model <model-id> [--api-key-env OPENAI_API_KEY]\n"
-    + "  chat store-openai-api-key (--from-env <NAME> | --stdin)\n"
-    + "  chat delete-openai-api-key\n"
-    + "  chat disable-openai-agent\n"
-    + "  approval [status|enable|disable]\n"
     + "  ingress status [--public] [--public-dns-url <DNS-JSON-URL>]\n"
     + "  ingress adopt-existing\n"
     + "  setup [--slot <n>]\n"
-    + "  start [--slot <n>] [--expected-desktop-process-id <pid>]\n"
-    + "  stop [--slot <n>]\n"
-    + "  profiles\n"
-    + "  model-canary [--slot <n>]\n"
-    + "  context-canary [--slot <n>] [--setup-only]\n"
     + "  status\n"
     + "  shutdown",
   );
 }
 
 void main().catch(error => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
+  process.exitCode = reportCliError(error);
 });

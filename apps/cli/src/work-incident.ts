@@ -1,4 +1,4 @@
-import { inspectMcpSessionCalls, readDiagnosticSources } from "@chatgpt-tela/core";
+import { inspectMcpSessionCalls, readDiagnosticSources } from "@tela/core";
 
 const MAX_TIMELINE_EVENTS = 128;
 const SAFE_NAME = /^[a-z][a-z0-9_]{0,63}$/;
@@ -96,7 +96,7 @@ export function summarizeWorkIncident(input: {
     window: Object.freeze({ minutes, from: new Date(fromMs).toISOString(), to: new Date(nowMs).toISOString() }),
     observedEvents: events.length,
     mcpCalls: Object.freeze(inspectMcpSessionCalls(source.events).slice(-MAX_TIMELINE_EVENTS)),
-    mcpAttribution: "session_only_native_turn_unproven",
+    mcpAttribution: "session_only_task_attribution_unproven",
     sourceCoverage: source.coverage,
     timeline: Object.freeze(timeline),
   });

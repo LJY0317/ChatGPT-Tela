@@ -1,3 +1,29 @@
+import { compactConnectorText, connectorAuthorText } from "./author-comparison";
+
+export interface AuthorBodyDiagnostic {
+  readonly author_first_kind: "at" | "letter" | "digit" | "space" | "format" | "other";
+  readonly author_space_count: number;
+  readonly author_format_count: number;
+  readonly author_body_length: number;
+  readonly author_question_suffix?: boolean;
+}
+
+/** Diagnostic only. The caller supplies the locally archived expected author, never a DOM name. */
+export function authorBodyDiagnostic(body: string, expected: string | undefined): AuthorBodyDiagnostic {
+  const first = body.codePointAt(0);
+  const char = first === undefined ? "" : String.fromCodePoint(first);
+  const kind = char === "@" ? "at" : /\p{L}/u.test(char) ? "letter" : /\p{Nd}/u.test(char) ? "digit"
+    : /\p{Cf}/u.test(char) ? "format" : /\s/u.test(char) ? "space" : "other";
+  const suffix = expected === undefined ? undefined : compactConnectorText(expected);
+  return {
+    author_first_kind: kind,
+    author_space_count: (body.match(/\s/gu) ?? []).length,
+    author_format_count: (body.match(/\p{Cf}/gu) ?? []).length,
+    author_body_length: body.length,
+    ...(suffix !== undefined ? { author_question_suffix: connectorAuthorText(body).endsWith(suffix) } : {}),
+  };
+}
+
 /** Renderer-local census of the latest user bubble; returns counts, never prose or DOM attributes. */
 export function authorDiagnosticProbe(bubble: HTMLElement): Record<string, number | boolean> {
   const roots = Array.from(bubble.querySelectorAll<HTMLElement>('[data-search-result-target]'));

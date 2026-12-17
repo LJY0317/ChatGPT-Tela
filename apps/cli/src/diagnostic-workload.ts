@@ -1,4 +1,4 @@
-import { readDiagnosticSources } from "@chatgpt-tela/core";
+import { readDiagnosticSources } from "@tela/core";
 
 interface DiagnosticEvent {
   readonly ts?: unknown;

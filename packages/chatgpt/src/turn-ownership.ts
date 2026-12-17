@@ -1,4 +1,4 @@
-import { diagnosticFingerprint, emitDiagnosticEvent, WebObservationUnproven } from "@chatgpt-tela/core";
+import { diagnosticFingerprint, emitDiagnosticEvent, WebObservationUnproven } from "@tela/core";
 import type { ChatGptSurfaceSnapshot, ChatGptTurnObservation } from "./surface";
 import { isChatGptProvisionalConversationUrl } from "./session";
 
@@ -16,13 +16,52 @@ export function authorFingerprint(turn: ChatGptTurnObservation | undefined, expe
     && candidates.filter(value => value === expected).length === 1 ? expected : undefined;
 }
 
+/** The single author admission rule for send acceptance and read-only recovery.
+ * A presentation match still needs one anchored, structurally owned, complete
+ * author candidate. Neither a matching prefix nor a second candidate is proof.
+ */
+export function matchChatGptAuthor(turn: ChatGptTurnObservation | undefined, proof: {
+  readonly questionFingerprint: string; readonly presentationFingerprint?: string | undefined;
+  readonly spacedFingerprint?: string | undefined;
+  readonly connectorBodyFingerprint?: string | undefined;
+}): "exact" | "whitespace" | "presentation" | undefined {
+  if (authorFingerprint(turn, proof.questionFingerprint) === proof.questionFingerprint) return "exact";
+  if (!turn || turn.role !== "user" || !turn.lineageAnchor) return;
+  const roots = turn.userPayloadStructure;
+  if (!roots || roots.rootCount < 1 || roots.rootCount > 64) return;
+  if (turn.userPayloadReason !== "author_payload" && !(turn.userPayloadReason === "ambiguous_author_root"
+    && roots.nestedRoots === true && roots.equivalentRoots === false && roots.rootCount >= 2
+    && turn.candidateFingerprints?.length === 2)) return;
+  if (proof.spacedFingerprint && turn.spacedFingerprints?.filter(value => value === proof.spacedFingerprint).length === 1)
+    return "whitespace";
+  if (proof.connectorBodyFingerprint && turn.userPayloadReason === "author_payload"
+    && turn.connectorBodyFingerprint === proof.connectorBodyFingerprint)
+    return "whitespace";
+  if (turn.richPresentation && proof.presentationFingerprint
+    && turn.presentationFingerprints?.filter(value => value === proof.presentationFingerprint).length === 1)
+    return "presentation";
+  return;
+}
+
+export interface PendingSteeringProof {
+  readonly operationId: string;
+  readonly questionFingerprint: string;
+  readonly presentationFingerprint?: string;
+  readonly spacedFingerprint?: string;
+  readonly characters: number;
+  readonly uncertain?: boolean;
+}
+
 export interface TurnOwnership {
   userTurnKey: string;
-  readonly acceptedUserFingerprint: string;
+  acceptedUserFingerprint: string;
+  acceptedPresentationFingerprint?: string;
+  acceptedSpacedFingerprint?: string;
+  acceptedConnectorBodyFingerprint?: string;
   acceptedLineageAnchor?: string;
   /** A receipt made from an exact composer/send and a unique paired logical turn.
    * This is not authority to ignore later request edits after outside input. */
-  readonly causalReceipt?: boolean;
+  causalReceipt?: boolean;
   /** Input fencing proves the original send only through acceptance. Later input
    * requires renewed visible author proof; it does not cancel observation. */
   readonly inputUnchanged?: () => boolean;
@@ -43,28 +82,73 @@ export interface TurnOwnership {
   readonly acceptedInputRevision?: number;
   readonly acceptedObservationRevision?: number;
   readonly acceptedObservationSource?: "inspection_input" | "unavailable";
-  readonly acceptedUserCharacters?: number;
-  readonly acceptedRequestDigest?: string;
+  acceptedUserCharacters?: number;
   /** Privacy-safe request lineage captured when the accepted Web turn was created. */
   readonly diagnosticLineage?: {
     readonly operation_fingerprint: string;
-    readonly native_task_fingerprint: string;
-    readonly native_turn_fingerprint: string;
-    readonly web_epoch_fingerprint: string;
-    readonly request_lineage_fingerprint: string;
+    readonly native_task_fingerprint?: string;
+    readonly native_turn_fingerprint?: string;
+    readonly web_epoch_fingerprint?: string;
+    readonly request_lineage_fingerprint?: string;
     readonly active_request_revision_fingerprint?: string;
     readonly head_revision_fingerprint?: string;
     readonly base_revision_fingerprint?: string;
-    readonly context_mode: "full" | "checkpoint-delta" | "retained-delta";
+    readonly context_mode?: "full" | "checkpoint-delta" | "retained-delta";
   };
   conversationRoute: string;
   pendingConversationRoute?: string;
   /** Same-document navigation suspends delivery until the original request is re-proven. */
   navigationSuspended?: boolean;
-  readonly baselineUserLineageKeys: ReadonlySet<string>;
+  baselineUserLineageKeys: ReadonlySet<string>;
+  /** Remounted baseline turns may receive new renderer keys; their original
+   * document-scoped anchors are never evidence of a new submitted author. */
+  baselineLineageAnchors?: ReadonlySet<string>;
+  /** Verified queued/network-accepted steering instructions awaiting user-turn materialization. */
+  pendingSteerings?: PendingSteeringProof[];
+  /** Uncertain post-activation steering instructions for read-only recovery if materialized. */
+  uncertainSteerings?: PendingSteeringProof[];
   identityPending?: boolean;
   ownershipWitness?: string;
   ownershipWitnessCount?: number;
+}
+
+/** Advance tracked turn ownership from the prior accepted user turn to a proven steered user turn.
+ * The prior user turn and its anchor move into baseline so its old assistant answer can never be
+ * mistaken for the steered answer, while foreign user turns remain rejected. */
+export function promoteSteeringUserTurn(
+  tracked: TurnOwnership,
+  matchedUser: ChatGptTurnObservation,
+  proof: PendingSteeringProof,
+  causalReceipt = false,
+): void {
+  const nextBaselineKeys = new Set(tracked.baselineUserLineageKeys);
+  nextBaselineKeys.add(tracked.userTurnKey);
+  tracked.baselineUserLineageKeys = nextBaselineKeys;
+  if (tracked.acceptedLineageAnchor) {
+    const nextBaselineAnchors = new Set(tracked.baselineLineageAnchors);
+    nextBaselineAnchors.add(tracked.acceptedLineageAnchor);
+    tracked.baselineLineageAnchors = nextBaselineAnchors;
+  }
+  tracked.userTurnKey = matchedUser.key;
+  tracked.acceptedUserFingerprint = proof.questionFingerprint;
+  if (proof.presentationFingerprint !== undefined) tracked.acceptedPresentationFingerprint = proof.presentationFingerprint;
+  else delete tracked.acceptedPresentationFingerprint;
+  if (proof.spacedFingerprint !== undefined) tracked.acceptedSpacedFingerprint = proof.spacedFingerprint;
+  else delete tracked.acceptedSpacedFingerprint;
+  delete tracked.acceptedConnectorBodyFingerprint;
+  tracked.acceptedUserCharacters = proof.characters;
+  if (matchedUser.lineageAnchor) tracked.acceptedLineageAnchor = matchedUser.lineageAnchor;
+  else delete tracked.acceptedLineageAnchor;
+  if (causalReceipt) tracked.causalReceipt = true;
+  else delete tracked.causalReceipt;
+  delete tracked.ownershipWitness;
+  emitDiagnosticEvent("chatgpt_tela_work", "web_turn_steering_promoted", {
+    ...(tracked.diagnosticLineage ?? {}),
+    operation_id_fingerprint: diagnosticFingerprint(proof.operationId),
+    uncertain_recovered: proof.uncertain === true,
+    causal_receipt: causalReceipt,
+    logical_anchor_present: matchedUser.lineageAnchor !== undefined,
+  });
 }
 
 export function assistantFor(snapshot: ChatGptSurfaceSnapshot, userTurnKey: string): readonly ChatGptTurnObservation[] {
@@ -91,21 +175,31 @@ export function baselineUserLineageKeys(snapshot: ChatGptSurfaceSnapshot): Reado
 function observationUnchanged(tracked: TurnOwnership): boolean {
   return tracked.observationInputState ? tracked.observationInputState() === "unchanged" : tracked.inputUnchanged?.() === true;
 }
-function ownedAuthorFingerprint(turn: ChatGptTurnObservation | undefined, tracked: TurnOwnership,
-  allowFoldedReceipt = false): string | undefined {
+/** Strong receipt for an accepted send in its original live document. */
+export function unchangedAcceptedDocument(tracked: TurnOwnership): boolean {
+  if (!tracked.causalReceipt || !tracked.acceptedLineageAnchor || tracked.navigationSuspended
+    || !observationUnchanged(tracked) || tracked.inputUnchanged?.() !== true) return false;
+  try {
+    const boundary = tracked.diagnosticBoundary?.();
+    return !!boundary && boundary.documentGeneration >= 0
+      && boundary.documentGeneration === tracked.acceptedDocumentGeneration
+      && !boundary.documentRevoked && !boundary.inputRevoked;
+  } catch { return false; }
+}
+function ownedAuthorFingerprint(turn: ChatGptTurnObservation | undefined, tracked: TurnOwnership): string | undefined {
   // This receipt binds the submitted composer, not a display-text digest. A
   // separately proven viewing gesture does not mutate that request. Unknown
   // or editing input still requires renewed exact author proof and lineage.
   if (tracked.causalReceipt && observationUnchanged(tracked) && turn?.role === "user" && tracked.acceptedLineageAnchor
     && turn.lineageAnchor === tracked.acceptedLineageAnchor) return tracked.acceptedUserFingerprint;
-  if (allowFoldedReceipt && turn?.role === "user" && turn.lineageAnchor
-    && turn.foldedRequestDigest === tracked.acceptedRequestDigest) return tracked.acceptedUserFingerprint;
-  const payload = authorFingerprint(turn, tracked.acceptedUserFingerprint);
-  return payload;
+  return matchChatGptAuthor(turn, { questionFingerprint: tracked.acceptedUserFingerprint,
+    presentationFingerprint: tracked.acceptedPresentationFingerprint,
+    spacedFingerprint: tracked.acceptedSpacedFingerprint, connectorBodyFingerprint: tracked.acceptedConnectorBodyFingerprint })
+    ? tracked.acceptedUserFingerprint : authorFingerprint(turn, tracked.acceptedUserFingerprint);
 }
 
 function assertTurnOwnership(snapshot: ChatGptSurfaceSnapshot, tracked: TurnOwnership,
-  allowFoldedReceipt: boolean, boundary: ReturnType<NonNullable<TurnOwnership["diagnosticBoundary"]>> | undefined): boolean {
+  boundary: ReturnType<NonNullable<TurnOwnership["diagnosticBoundary"]>> | undefined): boolean {
   const route = new URL(snapshot.url).origin + new URL(snapshot.url).pathname;
   const expectedRoute = new URL(tracked.conversationRoute);
   const currentRoute = new URL(route);
@@ -129,7 +223,7 @@ function assertTurnOwnership(snapshot: ChatGptSurfaceSnapshot, tracked: TurnOwne
   const renderedFingerprint = authorFingerprint(current, tracked.acceptedUserFingerprint);
   const renderedState = !current ? "unmounted" : renderedFingerprint === undefined ? "unavailable"
     : renderedFingerprint === tracked.acceptedUserFingerprint ? "matching" : "changed";
-  const ownedFingerprint = ownedAuthorFingerprint(current, tracked, allowFoldedReceipt);
+  const ownedFingerprint = ownedAuthorFingerprint(current, tracked);
   const payloadState = !current ? "unmounted" : ownedFingerprint === undefined ? "unavailable"
     : ownedFingerprint === tracked.acceptedUserFingerprint ? (tracked.causalReceipt && observationUnchanged(tracked) ? "causal" : "matching") : "changed";
   const inputState = tracked.observationInputState?.() ?? (tracked.inputUnchanged ? (tracked.inputUnchanged() ? "unchanged" : "changed") : "unknown");
@@ -200,7 +294,7 @@ function assertTurnOwnership(snapshot: ChatGptSurfaceSnapshot, tracked: TurnOwne
     && (previous.pathname === "/" || provisional)
     && /^\/c\/[^/]+$/.test(currentRoute.pathname) && !isChatGptProvisionalConversationUrl(currentRoute.href);
   const accepted = snapshot.turns.filter(item => item.role === "user"
-    && ownedAuthorFingerprint(item, tracked, allowFoldedReceipt) === tracked.acceptedUserFingerprint);
+    && ownedAuthorFingerprint(item, tracked) === tracked.acceptedUserFingerprint);
   // Pin the first canonical candidate without committing it. A second navigation,
   // including back to the provisional route, cannot borrow this pending proof.
   if (tracked.pendingConversationRoute && route !== tracked.pendingConversationRoute) {
@@ -213,7 +307,9 @@ function assertTurnOwnership(snapshot: ChatGptSurfaceSnapshot, tracked: TurnOwne
     // Returning to a URL is not a conversation proof. A unique exact author and
     // the accepted document-scoped anchor must be present before any delivery.
     const returned = snapshot.turns.filter(item => item.role === "user"
-      && authorFingerprint(item, tracked.acceptedUserFingerprint) === tracked.acceptedUserFingerprint
+      && matchChatGptAuthor(item, { questionFingerprint: tracked.acceptedUserFingerprint,
+        presentationFingerprint: tracked.acceptedPresentationFingerprint,
+        spacedFingerprint: tracked.acceptedSpacedFingerprint, connectorBodyFingerprint: tracked.acceptedConnectorBodyFingerprint }) !== undefined
       && (!tracked.acceptedLineageAnchor || item.lineageAnchor === tracked.acceptedLineageAnchor));
     if (returned.length !== 1) return false;
     tracked.navigationSuspended = false;
@@ -243,8 +339,6 @@ function assertTurnOwnership(snapshot: ChatGptSurfaceSnapshot, tracked: TurnOwne
       delete tracked.pendingConversationRoute;
       emitDiagnosticEvent("chatgpt_tela_work", "web_turn_identity_rebound", {
         reason_class: "canonical_route", renderer_key_changed: !sameKey,
-        folded_receipt: ownedFingerprint !== tracked.acceptedUserFingerprint
-          && acceptedUser.foldedRequestDigest === tracked.acceptedRequestDigest && tracked.acceptedRequestDigest !== undefined,
       });
     } else if (canonicalTransition && (
       // An empty/unanchored renderer provides no contrary request identity. It
@@ -295,6 +389,7 @@ function assertTurnOwnership(snapshot: ChatGptSurfaceSnapshot, tracked: TurnOwne
   return true;
 }
 
+/** Final-only proof when first-send hydration unmounts the author, before or after the canonical rebind. */
 export function resolveAssistantLineage(
   snapshot: ChatGptSurfaceSnapshot,
   tracked: TurnOwnership,
@@ -311,17 +406,8 @@ export function resolveAssistantLineage(
   // A different route still needs the existing canonical transition proof.
   let boundary: ReturnType<NonNullable<TurnOwnership["diagnosticBoundary"]>> | undefined;
   try { boundary = tracked.diagnosticBoundary?.(); } catch { /* Missing evidence cannot prove a document. */ }
-  const next = new URL(snapshot.url);
-  const previous = new URL(tracked.conversationRoute);
-  const allowFoldedReceipt = !!tracked.acceptedRequestDigest && tracked.causalReceipt === true
-    && !tracked.navigationSuspended && observationUnchanged(tracked) && next.origin === previous.origin
-    && /^\/c\/[^/]+$/.test(next.pathname) && !isChatGptProvisionalConversationUrl(next.href)
-    && (next.pathname === previous.pathname || previous.pathname === "/" || isChatGptProvisionalConversationUrl(previous.href))
-    && (tracked.diagnosticBoundary === undefined || (boundary !== undefined && !boundary.documentRevoked
-      && boundary.documentGeneration === tracked.acceptedDocumentGeneration))
-    && snapshot.turns.filter(item => item.role === "user" && !tracked.baselineUserLineageKeys.has(item.key)).length === 1;
-  const author = (turn: ChatGptTurnObservation | undefined) => ownedAuthorFingerprint(turn, tracked, allowFoldedReceipt);
-  const routeProven = assertTurnOwnership(snapshot, tracked, allowFoldedReceipt, boundary);
+  const author = (turn: ChatGptTurnObservation | undefined) => ownedAuthorFingerprint(turn, tracked);
+  const routeProven = assertTurnOwnership(snapshot, tracked, boundary);
   // Hydration can omit the accepted user bubble. Its exact accepted document/turn
   // anchor still proves the parent; an unanchored placeholder never does. Route
   // ownership above remains mandatory, including canonical-route hydration proof.
@@ -334,12 +420,67 @@ export function resolveAssistantLineage(
     throw new WebObservationUnproven("lineage_conflict", "ChatGPT assistant identity conflicts with the accepted document anchor");
   }
   const newUsers = snapshot.turns.filter(item => item.role === "user"
-    && item.key !== tracked.userTurnKey && !tracked.baselineUserLineageKeys.has(item.key));
+    && item.key !== tracked.userTurnKey && !tracked.baselineUserLineageKeys.has(item.key)
+    && (!item.lineageAnchor || !tracked.baselineLineageAnchors?.has(item.lineageAnchor)));
   if (acceptedUserPresent && newUsers.length) {
+    const acceptedIndex = snapshot.turns.findIndex(item => item.role === "user" && item.key === tracked.userTurnKey);
+    if (routeProven && newUsers.length === 1 && snapshot.turns.indexOf(newUsers[0]!) > acceptedIndex) {
+      const candidate = newUsers[0]!;
+      const nextPending = tracked.pendingSteerings?.[0];
+      if (nextPending && matchChatGptAuthor(candidate, nextPending) !== undefined) {
+        tracked.pendingSteerings!.shift();
+        promoteSteeringUserTurn(tracked, candidate, nextPending, false);
+        return resolveAssistantLineage(snapshot, tracked);
+      }
+      const uncertainIndex = tracked.uncertainSteerings?.findIndex(proof => matchChatGptAuthor(candidate, proof) !== undefined) ?? -1;
+      if (uncertainIndex >= 0) {
+        const [recovered] = tracked.uncertainSteerings!.splice(uncertainIndex, 1);
+        promoteSteeringUserTurn(tracked, candidate, recovered!, false);
+        return resolveAssistantLineage(snapshot, tracked);
+      }
+    }
+  }
+  if (acceptedUserPresent && newUsers.length) {
+    const acceptedIndex = snapshot.turns.findIndex(item => item.role === "user" && item.key === tracked.userTurnKey);
+    const earlierUserCount = newUsers.filter(item => snapshot.turns.indexOf(item) < acceptedIndex).length;
+    const sameDocumentReceipt = unchangedAcceptedDocument(tracked);
+    const competingEvidence = {
+      new_user_count: newUsers.length,
+      earlier_user_count: earlierUserCount,
+      readable_user_count: newUsers.filter(item => author(item) !== undefined).length,
+      anchored_user_count: newUsers.filter(item => item.lineageAnchor !== undefined).length,
+      accepted_pair_proven: anchored, same_document_receipt: sameDocumentReceipt,
+    };
+    // A virtualized history can reveal an earlier author absent from the send
+    // baseline. Its position and an intact receipt allow observation to continue,
+    // but do not establish its identity or authorize any answer/approval yet.
+    if (routeProven && anchored && earlierUserCount === newUsers.length && sameDocumentReceipt) {
+      if (!tracked.identityPending) emitDiagnosticEvent("chatgpt_tela_work", "web_turn_identity_pending", {
+        reason_class: "earlier_user_unclassified", ...competingEvidence,
+        ...(tracked.diagnosticLineage ?? {}),
+      });
+      tracked.identityPending = true;
+      return { assistants: [], ambiguous: false, identityPending: true };
+    }
     emitDiagnosticEvent("chatgpt_tela_work", "web_turn_identity_rejected", {
-      reason_class: "competing_user", new_user_count: newUsers.length,
+      reason_class: "competing_user", ...competingEvidence,
     });
     throw new WebObservationUnproven("lineage_conflict", "ChatGPT opened another user turn during the active Web turn");
+  }
+  if (!acceptedUserPresent && routeProven && newUsers.length === 1) {
+    const candidate = newUsers[0]!;
+    const nextPending = tracked.pendingSteerings?.[0];
+    if (nextPending && matchChatGptAuthor(candidate, nextPending) !== undefined) {
+      tracked.pendingSteerings!.shift();
+      promoteSteeringUserTurn(tracked, candidate, nextPending, false);
+      return resolveAssistantLineage(snapshot, tracked);
+    }
+    const uncertainIndex = tracked.uncertainSteerings?.findIndex(proof => matchChatGptAuthor(candidate, proof) !== undefined) ?? -1;
+    if (uncertainIndex >= 0) {
+      const [recovered] = tracked.uncertainSteerings!.splice(uncertainIndex, 1);
+      promoteSteeringUserTurn(tracked, candidate, recovered!, false);
+      return resolveAssistantLineage(snapshot, tracked);
+    }
   }
   if (!acceptedUserPresent && newUsers.some(item => author(item) !== undefined
     && author(item) !== tracked.acceptedUserFingerprint)) {

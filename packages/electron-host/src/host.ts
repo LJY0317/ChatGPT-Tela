@@ -1,31 +1,45 @@
-import { diagnosticContext, diagnosticFingerprint, emitDiagnosticEvent, withDiagnosticContext } from "@chatgpt-tela/core";
+import { browserInput, type InputTiming } from "./input-pacing";
+import { PRODUCT_BRAND, diagnosticContext, diagnosticFingerprint, emitDiagnosticEvent, withDiagnosticContext } from "@tela/core";
+import { EventEmitter, once } from "node:events";
 import {
   BROWSER_READ_ONLY_PREVIEW,
   BROWSER_INSPECTION_INPUT,
   BROWSER_INPUT_OWNERSHIP,
+  BROWSER_INPUT_PREPARATION,
   BROWSER_USER_HIDE,
   BROWSER_PAGE_AUTOMATION,
   BROWSER_DOCUMENT_LIFETIME,
+  BROWSER_MAIN_FRAME_HTTP_STATUS,
+  BROWSER_NETWORK_POSTS,
   ControlledBrowserHost,
   type BrowserHost,
+  type BrowserPreviewRegion,
   type BrowserSurfaceCapability,
-} from "@chatgpt-tela/browser-host";
-import type { BrowserWindowConstructorOptions, WebRequest } from "electron";
+  type BrowserNetworkPostEvent,
+  type BrowserNetworkPostWindow,
+} from "@tela/browser-host";
+import type { BrowserWindowConstructorOptions, Rectangle, WebRequest } from "electron";
 import { lstatSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import { ElectronWebContentsPageAutomation, type ElectronWebContentsLike } from "./page-automation";
+import { dispatchOwnedInput, prepareOwnedInput, ElectronWebContentsPageAutomation, type ElectronWebContentsLike } from "./page-automation";
 import { InspectionInput } from "./inspection-input";
 import { retainRendererNetworkDiagnostics } from "./network-diagnostics";
-import { electronProfileIdentity } from "./profile";
+import { browserProfileIdentity } from "@tela/browser-host";
 
 export interface ElectronBrowserWindowLike {
   readonly webContents: ElectronWebContentsLike;
   loadURL(url: string): Promise<void>;
   show(): void;
   hide(): void;
+  getBounds?(): Rectangle;
+  setBounds?(bounds: Partial<Rectangle>): void;
+  setMinimumSize?(width: number, height: number): void;
+  isVisible?(): boolean;
   isDestroyed(): boolean;
   destroy(): void;
   getTitle?(): string;
+  once?(event: "ready-to-show", listener: () => void): void;
+  off?(event: "ready-to-show", listener: () => void): void;
   on?(event: "close", listener: (event: { preventDefault(): void }) => void): void;
   removeListener?(event: "close", listener: (event: { preventDefault(): void }) => void): void;
 }
@@ -214,6 +228,11 @@ export interface ElectronMainRuntimeLike {
     whenReady(): Promise<void>;
   };
   readonly BrowserWindow: new (options: BrowserWindowConstructorOptions) => ElectronBrowserWindowLike;
+  readonly screen?: ElectronWindowScreen;
+}
+
+interface ElectronWindowScreen {
+  getDisplayMatching(bounds: Rectangle): { readonly workArea: Rectangle };
 }
 
 function supportedNavigation(url: string): URL {
@@ -230,33 +249,47 @@ function supportedNavigation(url: string): URL {
 }
 
 /**
- * Build ChatGPT Tela's Electron-backed BrowserHost without coupling core/runtime to Electron APIs.
+ * Build Tela's Electron-backed BrowserHost without coupling core/runtime to Electron APIs.
  *
  * Each acquired task/epoch gets a fresh BrowserWindow, while a stable profile id maps to one
  * persistent Electron partition so login/cookies survive surface teardown. Remote pages run with
  * Node integration disabled, context isolation enabled, and the Chromium sandbox enabled.
  */
 export function createElectronBrowserHost(input: {
+  readonly timing?: InputTiming;
   readonly profileId: string;
+  readonly partition?: string;
   readonly storageFingerprint?: string;
   readonly createWindow: ElectronWindowFactory;
+  readonly screen?: ElectronWindowScreen;
   readonly initialUrl?: string;
   readonly window?: Readonly<Pick<BrowserWindowConstructorOptions,
     "width" | "height" | "minWidth" | "minHeight" | "title">>;
 }): ControlledBrowserHost {
-  const profile = electronProfileIdentity(input.profileId);
+  const profile = browserProfileIdentity(input.profileId);
+  const timing = { ...input.timing, profileId: profile.profileId };
+  const partition = input.partition ?? profile.partition;
+  if (!partition.startsWith("persist:") || /[\x00-\x1f\x7f]/.test(partition)) {
+    throw new Error("Electron browser partition must be a valid persistent partition id");
+  }
   const initialUrl = input.initialUrl ? supportedNavigation(input.initialUrl).href : undefined;
+  // The lease, not the shared Electron partition or currently focused window,
+  // owns a renderer. Do not let two leases advertise the same WebContents.
+  const ownedContents = new WeakMap<ElectronWebContentsLike, string>();
+  const ownedNativeIds = new Map<number, string>();
+  // The hidden renderer must not inherit the physical display's smaller
+  // layout. The configured minimum is for the human-visible window only.
+  const width = Math.max(input.window?.width ?? 1280, input.window?.minWidth ?? 0);
+  const height = Math.max(input.window?.height ?? 900, input.window?.minHeight ?? 0);
 
   return new ControlledBrowserHost(async ({ taskId, epochId, leaseId }) => {
     const window = await input.createWindow({
       show: false,
-      width: input.window?.width ?? 1200,
-      height: input.window?.height ?? 900,
-      ...(input.window?.minWidth !== undefined ? { minWidth: input.window.minWidth } : {}),
-      ...(input.window?.minHeight !== undefined ? { minHeight: input.window.minHeight } : {}),
-      title: input.window?.title ?? "ChatGPT Tela",
+      width, height, minWidth: width, minHeight: height,
+      ...(process.platform === "darwin" ? { enableLargerThanScreen: true } : {}),
+      title: input.window?.title ?? PRODUCT_BRAND.name,
       webPreferences: {
-        partition: profile.partition,
+        partition,
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
@@ -266,9 +299,25 @@ export function createElectronBrowserHost(input: {
     if (window.isDestroyed() || window.webContents.isDestroyed()) {
       throw new Error("Electron window factory returned a destroyed surface");
     }
+    const contents = window.webContents;
+    const webContentsId = (contents as ElectronWebContentsLike & { readonly id?: number }).id;
+    if (ownedContents.has(contents) || (webContentsId !== undefined && ownedNativeIds.has(webContentsId))) {
+      // A factory bug must not destroy the first lease's still-owned window.
+      if (!ownedContents.has(contents)) window.destroy();
+      throw new Error("Electron renderer is already bound to another browser surface");
+    }
+    ownedContents.set(contents, leaseId);
+    if (webContentsId !== undefined) ownedNativeIds.set(webContentsId, leaseId);
+    const destroyOwnedWindow = () => {
+      if (!window.isDestroyed()) window.destroy();
+      if (window.isDestroyed()) {
+        ownedContents.delete(contents);
+        if (webContentsId !== undefined && ownedNativeIds.get(webContentsId) === leaseId) ownedNativeIds.delete(webContentsId);
+      }
+    };
 
     const origin = { ...diagnosticContext(), lease_fingerprint: diagnosticFingerprint(leaseId), profile_fingerprint: diagnosticFingerprint(input.profileId),
-      partition_fingerprint: diagnosticFingerprint(profile.partition),
+      partition_fingerprint: diagnosticFingerprint(partition),
       ...(input.storageFingerprint ? { storage_fingerprint: input.storageFingerprint } : {}),
       surface_fingerprint: diagnosticFingerprint(JSON.stringify([input.profileId, taskId, epochId])) };
     // Link renderer diagnostics to the logical epoch once; later network events
@@ -278,9 +327,41 @@ export function createElectronBrowserHost(input: {
     }));
     const browserSession = (window.webContents as unknown as { readonly session?: ElectronProfileSessionLike }).session;
     const sessionAuthDiagnostics = retainSessionAuthDiagnostics(browserSession, origin);
+    let activePostWindow: { readonly record: (event: BrowserNetworkPostEvent) => void;
+      readonly close: () => void } | undefined;
     const releaseNetworkDiagnostics = retainRendererNetworkDiagnostics(browserSession, {
-      webContentsId: (window.webContents as typeof window.webContents & { readonly id?: number }).id, origin,
+      webContentsId, origin,
+      onPost: event => activePostWindow?.record(event),
     });
+    const networkPosts = browserSession?.webRequest
+      && typeof webContentsId === "number"
+      ? { begin(): BrowserNetworkPostWindow {
+        if (activePostWindow) throw new Error("A network send witness is already active on this surface");
+        const emitter = new EventEmitter();
+        const events: BrowserNetworkPostEvent[] = [];
+        let revision = 0, overflowed = false, closed = false;
+        const close = () => {
+          if (closed) return;
+          closed = true;
+          activePostWindow = undefined;
+          emitter.emit("change");
+        };
+        activePostWindow = { close, record(event) {
+          if (closed) return;
+          if (events.length === 64) overflowed = true;
+          else events.push(event);
+          revision++;
+          emitter.emit("change");
+        } };
+        return {
+          snapshot: () => ({ revision, events: [...events], overflowed }),
+          async waitForChange(previous, signal) {
+            if (closed || revision !== previous) return;
+            await once(emitter, "change", { ...(signal ? { signal } : {}) });
+          },
+          close,
+        };
+      } } : undefined;
     const emitter = window.webContents as typeof window.webContents & {
       on?: (event: string, listener: (...args: unknown[]) => void) => void;
       removeListener?: (event: string, listener: (...args: unknown[]) => void) => void;
@@ -288,7 +369,27 @@ export function createElectronBrowserHost(input: {
     const listeners: [string, (...args: unknown[]) => void][] = [];
     let documentGeneration = 0;
     let documentController = new AbortController();
-    const invalidateDocument = () => {
+    let navigationPending = false;
+    let navigationCommitted = false;
+    let navigationError: Error | undefined;
+    let navigationChange = new AbortController();
+    const updateNavigation = (pending: boolean, error?: Error) => {
+      if (navigationPending === pending && navigationError === error) return;
+      navigationPending = pending;
+      navigationError = error;
+      const previous = navigationChange;
+      navigationChange = new AbortController();
+      previous.abort();
+      withDiagnosticContext(origin, () => emitDiagnosticEvent("chatgpt_tela_browser", "renderer_navigation_observation", {
+        document_generation: documentGeneration, phase: error ? "failed" : pending ? "pending" : "ready",
+      }));
+    };
+    const pageNavigation = { current: () => ({ pending: navigationPending,
+      signal: navigationChange.signal, ...(navigationError ? { error: navigationError } : {}) }) };
+    const invalidateDocument = (cause: string) => {
+      withDiagnosticContext(origin, () => emitDiagnosticEvent("chatgpt_tela_browser", "renderer_document_invalidated", {
+        document_generation: documentGeneration, reason_class: cause,
+      }));
       documentController.abort(new Error("owned browser document was replaced or lost"));
       documentGeneration += 1;
       documentController = new AbortController();
@@ -307,14 +408,38 @@ export function createElectronBrowserHost(input: {
       const navigation = (...args: unknown[]) => {
         const details = args[0] as { isMainFrame?: boolean; isSameDocument?: boolean } | undefined;
         if (details?.isMainFrame === false || details?.isSameDocument === true) return;
-        invalidateDocument();
+        invalidateDocument("main_frame_navigation");
+        navigationCommitted = false;
+        updateNavigation(true);
       };
       const loadFailure = (...args: unknown[]) => {
-        if (args[4] !== false) invalidateDocument();
+        if (args[4] !== false) {
+          invalidateDocument("load_failed");
+          // ERR_ABORTED can be a redirect or superseded provisional load.
+          // The next navigation/stop-loading event owns its settlement.
+          if (args[1] !== -3) updateNavigation(false, new Error("Browser main-frame navigation failed"));
+        }
       };
       for (const [event, listener] of [
+        // Chromium can emit this before did-start-navigation, while the old
+        // document is still present. Do not charge that interval to UI idle time.
+        ["did-start-loading", () => {
+          if (contents.isLoadingMainFrame?.() !== false && !navigationPending) {
+            navigationCommitted = false;
+            updateNavigation(true);
+          }
+        }],
         ["did-start-navigation", navigation], ["did-fail-load", loadFailure],
-        ["render-process-gone", invalidateDocument], ["destroyed", invalidateDocument],
+        ["did-navigate", () => { navigationCommitted = true; }],
+        ["dom-ready", () => { if (navigationPending && navigationCommitted) updateNavigation(false); }],
+        ["did-stop-loading", () => { if (navigationPending) updateNavigation(false); }],
+        ["render-process-gone", () => {
+          invalidateDocument("renderer_gone");
+          updateNavigation(false, new Error("Browser renderer was lost during navigation"));
+        }], ["destroyed", () => {
+          invalidateDocument("destroyed");
+          updateNavigation(false, new Error("Browser renderer was destroyed"));
+        }],
       ] as const) {
         emitter.on!(event, listener); listeners.push([event, listener]);
       }
@@ -330,6 +455,7 @@ export function createElectronBrowserHost(input: {
         observed++;
         withDiagnosticContext(origin, () => emitDiagnosticEvent("chatgpt_tela_browser", stage, {
           event_count: observed,
+          document_generation: documentGeneration,
           ...(["unresponsive", "responsive"].includes(event)
             ? { input_hit_test_pending: inputHitTestPending() } : {}),
           ...(event === "did-fail-load" && typeof args[1] === "number" ? { error_code: args[1] } : {}),
@@ -337,9 +463,17 @@ export function createElectronBrowserHost(input: {
       };
       emitter.on(event, listener); listeners.push([event, listener]);
     }
+    let mainFrameHttpStatus: { url: string; status: number } | undefined;
     if (emitter.on && emitter.removeListener) {
+      const resetHttpStatus = (...args: unknown[]) => {
+        const details = args[0] as { isMainFrame?: boolean; isSameDocument?: boolean } | undefined;
+        if (details?.isMainFrame === false || details?.isSameDocument === true || args[3] === false) return;
+        mainFrameHttpStatus = undefined;
+      };
       const navigationListener = (...args: unknown[]) => {
         if ((args[0] as { isMainFrame?: boolean } | undefined)?.isMainFrame === false) return;
+        mainFrameHttpStatus = typeof args[1] === "string" && typeof args[2] === "number"
+          && Number.isInteger(args[2]) && args[2] >= 100 && args[2] <= 599 ? { url: args[1], status: args[2] } : undefined;
         observeMainFrameRoute(origin, args[1], args[2]);
       };
       const redirectListener = (...args: unknown[]) => {
@@ -348,20 +482,88 @@ export function createElectronBrowserHost(input: {
         observeMainFrameRoute(origin, details?.url);
       };
       emitter.on("did-navigate", navigationListener); listeners.push(["did-navigate", navigationListener]);
+      emitter.on("did-start-navigation", resetHttpStatus); listeners.push(["did-start-navigation", resetHttpStatus]);
       emitter.on("did-redirect-navigation", redirectListener); listeners.push(["did-redirect-navigation", redirectListener]);
     }
     const detachDiagnostics = () => { for (const [event, listener] of listeners) emitter.removeListener?.(event, listener); };
     const inspection = withDiagnosticContext(origin, () => new InspectionInput(emitter));
     inputHitTestPending = () => inspection.observationCurrent().pending;
-    const automation = new ElectronWebContentsPageAutomation(window.webContents, inspection.send);
+    // The broker prepares the exact renderer for every automated input, even
+    // when another visible window has OS focus. A direct inspection-only
+    // caller can still use the native channel for its focused visible window.
+    const hidden = () => window.isVisible?.() === false;
+    const inputPreparation = { async acquire() {
+      // Legacy embedders may expose native input without a DevTools channel.
+      // Only a demonstrably hidden renderer requires the CDP transport.
+      return contents.debugger ? prepareOwnedInput(contents)
+        : hidden() ? prepareOwnedInput(contents) : async () => {};
+    } };
+    const automation = new ElectronWebContentsPageAutomation(window.webContents, event => {
+      if (contents.debugger?.isAttached()) return inspection.runOwnedInput(() => dispatchOwnedInput(contents, event));
+      if (hidden()) throw new Error("Hidden browser input was not prepared for its renderer");
+      inspection.send(event);
+    }, timing, documentLifetime ? pageNavigation : undefined);
+    // Navigation completion does not establish that a newly hidden window has a
+    // compositor frame. Observe Electron's initial paint before cropped capture.
+    let initialPaintPending = Boolean(window.once && window.off && window.isVisible);
+    const initialPaintReady = () => { initialPaintPending = false; };
+    if (initialPaintPending) window.once!("ready-to-show", initialPaintReady);
     const preview = window.webContents.capturePage
       ? Object.freeze({
-          async captureJpeg(): Promise<Uint8Array> {
+          async captureJpeg(lowerViewport = false, signal?: AbortSignal,
+            readRegion?: (signal?: AbortSignal) => Promise<BrowserPreviewRegion | undefined>): Promise<Uint8Array> {
             if (closed || window.isDestroyed() || window.webContents.isDestroyed()) {
               throw new Error("Electron browser surface is closed");
             }
-            const image = await window.webContents.capturePage!();
-            const bytes = image.toJPEG(70);
+            const cropped = lowerViewport || readRegion !== undefined;
+            const captureSignal = cropped
+              ? AbortSignal.any([documentController.signal, ...(signal ? [signal] : [])]) : signal;
+            captureSignal?.throwIfAborted();
+            if (cropped && initialPaintPending && window.isVisible?.() === false) {
+              await new Promise<void>((resolve, reject) => {
+                const cleanup = () => {
+                  window.off!("ready-to-show", ready);
+                  captureSignal!.removeEventListener("abort", abort);
+                };
+                const ready = () => { cleanup(); resolve(); };
+                const abort = () => { cleanup(); reject(captureSignal!.reason); };
+                window.once!("ready-to-show", ready);
+                captureSignal!.addEventListener("abort", abort, { once: true });
+                if (captureSignal!.aborted) abort();
+              });
+              captureSignal?.throwIfAborted();
+              if (closed || window.isDestroyed() || window.webContents.isDestroyed()) {
+                throw new Error("Electron browser surface is closed");
+              }
+            }
+            const region = readRegion ? await readRegion(captureSignal) : undefined;
+            if (readRegion && !region) throw new Error("Latest exchange viewport is unavailable");
+            captureSignal?.throwIfAborted();
+            const image = cropped
+              ? await window.webContents.capturePage!(undefined, { stayHidden: true })
+              : await window.webContents.capturePage!();
+            captureSignal?.throwIfAborted();
+            const size = cropped ? image.getSize?.() : undefined;
+            if (cropped && (!size?.width || size.height < 2 || !image.crop)) {
+              throw new Error("Electron browser preview cannot crop the viewport");
+            }
+            const height = size ? Math.min(600, Math.ceil(size.height / 2)) : 0;
+            let rectangle = size ? { x: 0, y: size.height - height, width: size.width, height } : undefined;
+            if (region) {
+              const current = await readRegion!(captureSignal);
+              captureSignal?.throwIfAborted();
+              if (!size || JSON.stringify(region) !== JSON.stringify(current)
+                || Math.abs(size.width * region.viewportHeight - size.height * region.viewportWidth)
+                  > Math.max(region.viewportWidth, region.viewportHeight)) {
+                throw new Error("Latest exchange viewport could not be confirmed");
+              }
+              const scaleX = size.width / region.viewportWidth, scaleY = size.height / region.viewportHeight;
+              const x = Math.ceil(region.x * scaleX), y = Math.ceil(region.y * scaleY);
+              rectangle = { x, y, width: Math.floor((region.x + region.width) * scaleX) - x,
+                height: Math.floor((region.y + region.height) * scaleY) - y };
+              if (rectangle.width <= 0 || rectangle.height <= 0) throw new Error("Latest exchange viewport is empty");
+            }
+            const bytes = (rectangle ? image.crop!(rectangle) : image).toJPEG(70);
             if (bytes.byteLength > 4 * 1024 * 1024) {
               throw new Error("Electron browser preview exceeded the bounded response size");
             }
@@ -370,17 +572,38 @@ export function createElectronBrowserHost(input: {
         })
       : undefined;
     try {
-      if (initialUrl) await window.loadURL(initialUrl);
+      if (initialUrl) await browserInput(() => window.loadURL(initialUrl), undefined, timing);
       sessionAuthDiagnostics.refreshStorage();
     } catch (error) {
+      window.off?.("ready-to-show", initialPaintReady);
       inspection.dispose();
       detachDiagnostics();
       sessionAuthDiagnostics.release();
       releaseNetworkDiagnostics();
-      if (!window.isDestroyed()) window.destroy();
+      destroyOwnedWindow();
       throw error;
     }
     let closed = false;
+    const fitVisibleWindow = () => {
+      if (!input.screen || !window.getBounds || !window.setBounds || !window.setMinimumSize) return;
+      const bounds = window.getBounds();
+      const area = input.screen.getDisplayMatching(bounds).workArea;
+      const visibleWidth = Math.min(area.width, bounds.width);
+      const visibleHeight = Math.min(area.height, bounds.height);
+      window.setMinimumSize(Math.min(input.window?.minWidth ?? 0, visibleWidth),
+        Math.min(input.window?.minHeight ?? 0, visibleHeight));
+      window.setBounds({
+        x: Math.max(area.x, Math.min(bounds.x, area.x + area.width - visibleWidth)),
+        y: Math.max(area.y, Math.min(bounds.y, area.y + area.height - visibleHeight)),
+        width: visibleWidth, height: visibleHeight,
+      });
+    };
+    const hideForAutomation = () => {
+      inspection.setInteractive(false);
+      window.hide();
+      window.setMinimumSize?.(width, height);
+      window.setBounds?.({ width, height });
+    };
     const recordInspection = (action: string) => withDiagnosticContext(origin, () =>
       emitDiagnosticEvent("chatgpt_tela_browser", "inspection_window_action", {
         action, owned_document_live: !documentController.signal.aborted, document_generation: documentGeneration,
@@ -392,7 +615,7 @@ export function createElectronBrowserHost(input: {
     const hideListeners = new Set<() => void>();
     const hideOnClose = (event: { preventDefault(): void }) => {
       if (!closed) {
-        event.preventDefault(); inspection.setInteractive(false); window.hide(); recordInspection("close_to_hide");
+        event.preventDefault(); hideForAutomation(); recordInspection("close_to_hide");
         // User gesture only. Callback must never grant task or account
         // authority; the specific lease owner decides whether to retire.
         for (const observer of [...hideListeners]) {
@@ -423,38 +646,43 @@ export function createElectronBrowserHost(input: {
       displayName: () => currentTitle,
       async navigate(url: string) {
         if (closed || window.isDestroyed()) throw new Error("Electron browser surface is closed");
-        await window.loadURL(supportedNavigation(url).href);
+        mainFrameHttpStatus = undefined;
+        const href = supportedNavigation(url).href;
+        await browserInput(() => window.loadURL(href), undefined, timing);
       },
       async reveal() {
         if (closed || window.isDestroyed()) throw new Error("Electron browser surface is closed");
+        fitVisibleWindow();
         window.show();
         recordInspection("reveal");
       },
       async hide() {
         if (closed || window.isDestroyed()) throw new Error("Electron browser surface is closed");
-        inspection.setInteractive(false);
-        window.hide();
+        hideForAutomation();
         recordInspection("hide");
       },
       async close() {
         // A previous close can have disposed observers but failed to destroy
         // the owned window. Resume that last physical release on retry.
         if (closed) {
-          if (!window.isDestroyed()) window.destroy();
+          destroyOwnedWindow();
           return;
         }
         closed = true;
+        window.off?.("ready-to-show", initialPaintReady);
         emitter.removeListener?.("page-title-updated", titleChanged);
         labelListeners.clear();
         window.removeListener?.("close", hideOnClose);
         hideListeners.clear();
         documentController.abort(new Error("owned browser document is closed"));
+        updateNavigation(false, new Error("Browser surface was closed"));
         recordInspection("release");
         inspection.dispose();
         detachDiagnostics();
         sessionAuthDiagnostics.release();
+        activePostWindow?.close();
         releaseNetworkDiagnostics();
-        if (!window.isDestroyed()) window.destroy();
+        destroyOwnedWindow();
       },
       capability<T>(capability: BrowserSurfaceCapability<T>): T | undefined {
         if (capability === BROWSER_USER_HIDE && observesUserClose) {
@@ -465,8 +693,11 @@ export function createElectronBrowserHost(input: {
           } } as T;
         }
         if (capability === BROWSER_INSPECTION_INPUT || capability === BROWSER_INPUT_OWNERSHIP) return inspection as T;
+        if (capability === BROWSER_INPUT_PREPARATION) return inputPreparation as T;
         if (capability === BROWSER_PAGE_AUTOMATION) return automation as T;
         if (capability === BROWSER_DOCUMENT_LIFETIME && documentLifetime) return documentLifetime as T;
+        if (capability === BROWSER_MAIN_FRAME_HTTP_STATUS && documentLifetime) return { current: () => mainFrameHttpStatus } as T;
+        if (capability === BROWSER_NETWORK_POSTS && networkPosts) return networkPosts as T;
         if (capability === BROWSER_READ_ONLY_PREVIEW && preview) return preview as T;
         return undefined;
       },
@@ -480,7 +711,7 @@ async function loadElectronMainRuntime(): Promise<ElectronMainRuntimeLike> {
   const runtime = await import("electron");
   if (!runtime.app || typeof runtime.app.whenReady !== "function"
     || typeof runtime.BrowserWindow !== "function") {
-    throw new Error("ChatGPT Tela Electron host must be created from an Electron main process");
+    throw new Error(`${PRODUCT_BRAND.name} Electron host must be created from an Electron main process`);
   }
   return runtime as unknown as ElectronMainRuntimeLike;
 }
@@ -494,7 +725,9 @@ function normalizedUserDataDir(value: string): string {
 
 /** Create the production BrowserWindow-backed host from an Electron main process. */
 export async function createElectronMainProcessBrowserHost(input: {
+  readonly timing?: InputTiming;
   readonly profileId: string;
+  readonly partition?: string;
   readonly userDataDir?: string;
   readonly initialUrl?: string;
   readonly window?: Readonly<Pick<BrowserWindowConstructorOptions,
@@ -520,9 +753,12 @@ export async function createElectronMainProcessBrowserHost(input: {
   await runtime.app.whenReady();
   return createElectronBrowserHost({
     profileId: input.profileId,
+    ...(input.timing ? { timing: input.timing } : {}),
+    ...(input.partition ? { partition: input.partition } : {}),
     ...(input.userDataDir ? { storageFingerprint: diagnosticFingerprint(normalizedUserDataDir(input.userDataDir)) } : {}),
     ...(input.initialUrl ? { initialUrl: input.initialUrl } : {}),
     ...(input.window ? { window: input.window } : {}),
+    ...(runtime.screen ? { screen: runtime.screen } : {}),
     createWindow: options => new runtime.BrowserWindow(options),
   });
 }

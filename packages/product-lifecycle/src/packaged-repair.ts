@@ -1,4 +1,4 @@
-import { refreshPackagedMenuBar } from "./packaged-menu-bar";
+import { refreshPackagedMenuBar, stopPackagedChatControlCenter } from "./packaged-menu-bar";
 import { withPackagedTransitionOwner } from "./transition-owner";
 import {
   chmodSync,
@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 import {
+  assertCompatiblePackagedEdition,
   createPackagedInstallBlueprint,
   type PackagedInstallBlueprint,
 } from "./packaged-install";
@@ -33,8 +34,8 @@ import {
   readPackagedTransitionValue,
 } from "./packaged-transition";
 
-const QUIESCE_ORDER = Object.freeze(["gateway", "codex", "chat"] as const);
-const RESUME_ORDER = Object.freeze(["chat", "codex", "gateway"] as const);
+const QUIESCE_ORDER = Object.freeze(["gateway", "chat"] as const);
+const RESUME_ORDER = Object.freeze(["chat", "gateway"] as const);
 
 export interface PackagedRepairServiceController {
   prepare?(services: readonly TelaServiceId[]): Promise<void>;
@@ -136,7 +137,7 @@ function fingerprint(value: unknown, field: string): string {
 }
 
 function serviceId(value: unknown, field: string): TelaServiceId {
-  if (!(value === "gateway" || value === "chat" || value === "codex")) throw new Error(`${field} is invalid`);
+  if (!(value === "gateway" || value === "chat")) throw new Error(`${field} is invalid`);
   return value;
 }
 
@@ -224,6 +225,7 @@ export async function planPackagedRepairFromPayload(input: {
   assertNoConflictingPackagedTransition(blueprint.paths, "repair");
   const manifest = readOwnershipManifest(blueprint.paths.installManifest);
   if (!manifest) throw new Error("packaged repair requires an existing owned install manifest");
+  assertCompatiblePackagedEdition(manifest, blueprint);
   if (manifest.productVersion !== spec.productVersion) {
     throw new Error("packaged repair requires the exact installed product version; use upgrade for a different version");
   }
@@ -371,6 +373,9 @@ async function applyPackagedRepairOwned(input: {
     serviceOutcomes.set(original.service, effective === "repair" ? "repaired" : effective === "keep" ? "kept" : "preserved");
   }
   const payloadEffective = effectiveAction(input.plan.payload.action, current.payload.action);
+  if (current.blueprint.edition === "chat" && (journal || payloadEffective === "repair")) {
+    stopPackagedChatControlCenter(current.blueprint.paths, manifest);
+  }
   let payloadOutcome: "kept" | "repaired" | "preserved" = payloadEffective === "repair"
     ? "repaired"
     : payloadEffective === "keep" ? "kept" : "preserved";
@@ -419,7 +424,8 @@ async function applyPackagedRepairOwned(input: {
     const repairServices: TelaServiceId[] = [];
     const resume: TelaServiceId[] = [];
     for (const service of QUIESCE_ORDER) {
-      const blueprintService = current.blueprint.services.find(candidate => candidate.service === service)!;
+      const blueprintService = current.blueprint.services.find(candidate => candidate.service === service);
+      if (!blueprintService) continue;
       const observed = await installer.observeReady(blueprintService.resource, manifest);
       if (effectiveServices.get(service) === "repair") repairServices.push(service);
       if (observed !== "owned") continue;

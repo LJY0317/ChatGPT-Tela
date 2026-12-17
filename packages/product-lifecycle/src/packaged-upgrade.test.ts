@@ -1,3 +1,5 @@
+import { runProductUninstall } from "../../product-uninstall/src/index";
+import { serviceRegistrationResourceForDefinition, ServiceRegistrationInstaller } from "./service-registration";
 import { systemdUnitFixture } from "../../../tests/support/systemd-unit";
 import { withPackagedTransitionOwner } from "./transition-owner";
 import { retainPackagedRecoveryArtifact, reviewPackagedRecoveryArtifact } from "./recovery-artifact";
@@ -18,7 +20,7 @@ import {
   readPackagedUpgradeJournal,
   type PackagedUpgradeServiceController,
 } from "./packaged-upgrade";
-import { applyPackagedUpgradeWithPlatformServices, PackagedPlatformServiceController } from "./packaged-service-controller";
+import { PackagedPlatformServiceController } from "./packaged-service-controller";
 import { readOwnershipManifest } from "./ownership";
 import type { ServiceRegistrationCommandResult, ServiceRegistrationCommandRunner } from "./service-registration";
 import type { TelaServiceId } from "./layout";
@@ -55,6 +57,12 @@ class SystemdUpgradeRunner implements ServiceRegistrationCommandRunner {
       this.enabled.add(unit);
       return { exitCode: 0, stdout: "", stderr: "" };
     }
+    if (arguments_.includes("disable")) {
+      this.loaded.delete(unit);
+      this.enabled.delete(unit);
+      this.running.delete(unit);
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }
     if (arguments_.includes("stop")) {
       this.running.delete(unit);
       return { exitCode: 0, stdout: "", stderr: "" };
@@ -86,9 +94,61 @@ async function recoveryFixture() {
   const planned = await planPackagedInstallFromPayload({ payloadSourcePath: source, ...options });
   await applyPackagedInstallFromPayload({ planned, payloadSourcePath: source, ...options });
   const plan = await planPackagedUpgradeFromPayload({ payloadSourcePath: target, ...options });
-  return { root, source, target, plan, options, services: new UpgradeServices(["gateway", "chat", "codex"]) };
+  return { root, source, target, plan, options, services: new UpgradeServices(["gateway", "chat"]) };
 }
 
+
+test("three-service preview refuses install, upgrade, recovery and removal before mutation", async () => {
+  const f = await recoveryFixture();
+  try {
+    const paths = f.plan.targetBlueprint.paths;
+    const planned = await planPackagedInstallFromPayload({ payloadSourcePath: f.source, ...f.options });
+    const owner = readOwnershipManifest(paths.installManifest)!;
+    const chat = owner.resources.find(r => r.id === "chat-service")!;
+    const old = { ...owner, resources: [...owner.resources,
+      { ...chat, owner: "codex", id: "codex-service", registrationId: "tela-codex.service" }] };
+    writeFileSync(paths.installManifest, JSON.stringify(old));
+    mkdirSync(paths.configRoot, { recursive: true });
+    const saved = join(paths.configRoot, "user-data.json");
+    writeFileSync(saved, "saved user settings and conversations");
+    const before = readFileSync(paths.installManifest);
+    const calls = [...f.options.runner.calls];
+    const message = "Use the previous Tela version to uninstall with data kept, then install this version.";
+    await expect(planPackagedInstallFromPayload({ payloadSourcePath: f.source, ...f.options })).rejects.toThrow(message);
+    await expect(applyPackagedInstallFromPayload({ planned, payloadSourcePath: f.source, ...f.options })).rejects.toThrow(message);
+    await expect(planPackagedUpgradeFromPayload({ payloadSourcePath: f.target, ...f.options })).rejects.toThrow(message);
+    const input = { plan: f.plan, payloadSourcePath: f.target, services: f.services, ...f.options };
+    await expect(applyPackagedUpgradeFromPayload(input)).rejects.toThrow(message);
+    await expect(applyPackagedUpgradeWithRecovery(input)).rejects.toThrow(message);
+    for (const mode of ["dry-run", "apply"] as const) {
+      await expect(runProductUninstall({ ...f.options, mode, serviceRegistrationRunner: f.options.runner })).rejects.toThrow(message);
+    }
+    expect(f.options.runner.calls).toEqual(calls);
+    expect(f.services.events).toEqual([]);
+    expect(readFileSync(paths.installManifest)).toEqual(before);
+    expect(readFileSync(saved, "utf8")).toBe("saved user settings and conversations");
+    expect(readPackagedUpgradeJournal(packagedUpgradeJournalPath(paths))).toBeUndefined();
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("upgrade still retires an exact-owned registration withdrawn by the target package", async () => {
+  const f = await recoveryFixture();
+  try {
+    const paths = f.plan.targetBlueprint.paths;
+    const registrationId = "tela-retired-fixture.service";
+    const definitionPath = join(f.options.home, ".config", "systemd", "user", registrationId);
+    const definition = { platform: "linux" as const, content: "[Service]\nExecStart=/bin/true\n" };
+    const resource = serviceRegistrationResourceForDefinition({ resourceId: "retired-fixture", owner: "product",
+      registrationId, definitionPath, markerPath: join(paths.stateRoot, "retired-fixture.json"), definition });
+    await new ServiceRegistrationInstaller({ platform: "linux", runner: f.options.runner }).install({
+      manifestPath: paths.installManifest, manifest: readOwnershipManifest(paths.installManifest)!, resource, definition });
+    expect(f.options.runner.loaded.has(registrationId)).toBe(true);
+    await applyPackagedUpgradeFromPayload({ plan: f.plan, payloadSourcePath: f.target, services: f.services, ...f.options });
+    expect(f.options.runner.loaded.has(registrationId)).toBe(false);
+    expect(existsSync(definitionPath)).toBe(false);
+    expect(readOwnershipManifest(paths.installManifest)!.resources.some(r => r.id === resource.id)).toBe(false);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
 
 test("a known participant blocker refuses the complete upgrade before any stop or journal", async () => {
   const f = await recoveryFixture();
@@ -117,8 +177,8 @@ test("a late no-admission receipt restores stopped peers and leaves the refusing
       recoveryState: "source-restored",
       message: expect.stringContaining("chat: not ready to stop. Finish active work or check the service status before maintenance. The previous version was restored and previously running services were resumed."),
     });
-    expect(f.services.events).toEqual(["stop:gateway", "stop:codex", "start:codex", "start:gateway"]);
-    expect([...f.services.states.values()]).toEqual(["running", "running", "running"]);
+    expect(f.services.events).toEqual(["stop:gateway", "start:gateway"]);
+    expect([...f.services.states.values()]).toEqual(["running", "running"]);
     expect(readPackagedUpgradeJournal(packagedUpgradeJournalPath(f.plan.targetBlueprint.paths))).toBeUndefined();
     expect(readOwnershipManifest(f.plan.targetBlueprint.paths.installManifest)?.productVersion).toBe("1.0.0");
   } finally { rmSync(f.root, { recursive: true, force: true }); }
@@ -135,11 +195,11 @@ test("ordinary upgrade snapshots the installed source and restores without an op
     f.services.quiesce = async service => {
       expect(reviewPackagedRecoveryArtifact(f.plan).origin).toBe("retained");
       await original(service);
-      if (service === "codex") throw new Error("synthetic stop failed after settlement");
+      if (service === "chat") throw new Error("synthetic stop failed after settlement");
     };
     await expect(applyPackagedUpgradeWithRecovery({ plan: f.plan, payloadSourcePath: f.target, services: f.services, ...f.options })).rejects.toMatchObject({ recoveryState: "source-restored" });
     expect(readOwnershipManifest(paths.installManifest)?.productVersion).toBe("1.0.0");
-    expect(f.services.events).toEqual(["stop:gateway", "stop:codex", "start:codex", "start:gateway"]);
+    expect(f.services.events).toEqual(["stop:gateway", "stop:chat", "start:chat", "start:gateway"]);
     expect(readPackagedUpgradeJournal(packagedUpgradeJournalPath(paths))).toBeUndefined();
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
@@ -148,7 +208,7 @@ test("retained recovery survives an interrupted restoration without a second sto
   const f = await recoveryFixture();
   try {
     const original = f.services.quiesce.bind(f.services);
-    f.services.quiesce = async service => { await original(service); if (service === "codex") throw new Error("synthetic stop failure"); };
+    f.services.quiesce = async service => { await original(service); if (service === "chat") throw new Error("synthetic stop failure"); };
     f.services.failResumeOnce = "gateway";
     const invoke = () => applyPackagedUpgradeWithRecovery({ plan: f.plan, payloadSourcePath: f.target, services: f.services, ...f.options });
     await expect(invoke()).rejects.toMatchObject({ recoveryState: "restoration-incomplete" });
@@ -194,14 +254,14 @@ for (const evidence of ["pending", "absent"] as const) test(`resumed shutdown ${
   const f = await recoveryFixture();
   try {
     const original = f.services.quiesce.bind(f.services);
-    f.services.quiesce = async service => { await original(service); if (service === "codex") throw new Error("interrupted before acknowledgment"); };
+    f.services.quiesce = async service => { await original(service); if (service === "chat") throw new Error("interrupted before acknowledgment"); };
     f.services.settleQuiescence = async () => false;
     const invoke = () => applyPackagedUpgradeWithRecovery({ plan: f.plan, payloadSourcePath: f.target, services: f.services, ...f.options });
     await expect(invoke()).rejects.toMatchObject({ recoveryState: "settlement-required" });
     expect(f.services.states.get("gateway")).toBe("running");
-    expect(f.services.states.get("codex")).toBe("stopped"); // Uncertain stop is never restarted.
+    expect(f.services.states.get("chat")).toBe("stopped"); // Uncertain stop is never restarted.
     const path = packagedUpgradeJournalPath(f.plan.targetBlueprint.paths);
-    expect(readPackagedUpgradeJournal(path)).toMatchObject({ stopEvidenceVersion: 1, pendingStop: "codex" });
+    expect(readPackagedUpgradeJournal(path)).toMatchObject({ stopEvidenceVersion: 1, pendingStop: "chat" });
     if (evidence === "absent") {
       const journal = JSON.parse(readFileSync(path, "utf8")); delete journal.stopEvidenceVersion; delete journal.pendingStop;
       writeFileSync(path, JSON.stringify(journal));
@@ -225,7 +285,7 @@ test("an acknowledged durable stop boundary permits source restoration with a fr
     writeFileSync(path, JSON.stringify({ version: 1, installId: f.plan.installId, fromVersion: f.plan.fromVersion,
       toVersion: f.plan.toVersion, sourcePayloadFingerprint: f.plan.sourcePayload.payloadFingerprint,
       targetPayloadFingerprint: f.plan.targetPayloadFingerprint, phase: "quiescing",
-      resumeServices: ["gateway", "codex", "chat"], quiescedServices: ["gateway"], resumedServices: [],
+      resumeServices: ["gateway", "chat"], quiescedServices: ["gateway"], resumedServices: [],
       stopEvidenceVersion: 1, pendingStop: null }));
     f.services.settleQuiescence = async () => false;
     await expect(applyPackagedUpgradeWithRecovery({ plan: f.plan, payloadSourcePath: f.target, services: f.services, ...f.options })).rejects.toMatchObject({ recoveryState: "source-restored" });
@@ -240,7 +300,7 @@ class UpgradeServices implements PackagedUpgradeServiceController {
   failResumeOnce: TelaServiceId | undefined;
 
   constructor(running: readonly TelaServiceId[]) {
-    for (const service of ["gateway", "chat", "codex"] as const) this.states.set(service, running.includes(service) ? "running" : "stopped");
+    for (const service of ["gateway", "chat"] as const) this.states.set(service, running.includes(service) ? "running" : "stopped");
   }
 
   async inspect(service: TelaServiceId): Promise<"running" | "stopped"> {
@@ -273,14 +333,13 @@ function createPayload(root: string, version: string, content: string, gatewayAr
   writeFileSync(join(payload, "native-engine", "codex"), `engine ${content}`, { mode: 0o755 });
   const manifest = {
     version: 1,
-    product: "chatgpt-tela",
+    product: "tela",
     productVersion: version,
     launcher: { executable: "tela" }, profileRuntime: { executable: "tela", entrypoint: "tela" },
     lifecycle: { transitionLaunch: 1, sourceCancellation: 1 },
     services: {
       gateway: { executable: "tela", arguments: ["service", gatewayArgument] },
       chat: { executable: "tela", arguments: ["service", "chat"] },
-      codex: { executable: "tela", arguments: ["service", "codex"] },
     },
   };
   writeFileSync(join(payload, PACKAGED_PRODUCT_MANIFEST), `${JSON.stringify(manifest)}\n`);
@@ -303,7 +362,7 @@ test("direct upgrade cannot stop services while another transition owns the inst
     const options = { platform: "linux" as const, home, environment: {}, runner };
     const target = createPayload(root, "2.0.0", "v2\n");
     const plan = await planPackagedUpgradeFromPayload({ payloadSourcePath: target, ...options });
-    const services = new UpgradeServices(["gateway", "chat", "codex"]);
+    const services = new UpgradeServices(["gateway", "chat"]);
     await withPackagedTransitionOwner({ paths: plan.targetBlueprint.paths, installId: plan.installId }, async () => {
       await expect(applyPackagedUpgradeFromPayload({ plan, payloadSourcePath: target, services, ...options })).rejects.toThrow("another installer owns");
       expect(services.events).toEqual([]);
@@ -356,10 +415,11 @@ describe("packaged upgrade journal", () => {
       const chat = plan.targetBlueprint.services.find(service => service.service === "chat")!.resource.registrationId;
       runner.running.add(gateway);
       runner.running.add(chat);
-      const result = await applyPackagedUpgradeWithPlatformServices({ plan, shutdownService: async service => {
+      const services = new PackagedPlatformServiceController({ blueprint: plan.targetBlueprint, runner, shutdownService: async service => {
         const id = plan.targetBlueprint.services.find(entry => entry.service === service)!.resource.registrationId;
         runner.running.delete(id);
-      }, payloadSourcePath: target,
+      } });
+      const result = await applyPackagedUpgradeFromPayload({ plan, services, payloadSourcePath: target,
         platform: "linux", home, environment: {}, runner });
       expect(result.resumedServices).toEqual(["chat", "gateway"]);
       expect(runner.running.has(gateway)).toBe(true);
@@ -384,12 +444,11 @@ describe("packaged upgrade journal", () => {
         platform: "linux", home, environment: {}, runner });
       expect(result).toMatchObject({ fromVersion: "1.0.0", toVersion: "2.0.0", resumedServices: ["chat", "gateway"] });
       expect(services.events).toEqual([
-        "stop:gateway", "stop:codex", "stop:chat",
+        "stop:gateway", "stop:chat",
         "start:chat", "start:gateway",
       ]);
       expect(services.states.get("gateway")).toBe("running");
       expect(services.states.get("chat")).toBe("running");
-      expect(services.states.get("codex")).toBe("stopped");
       const manifest = readOwnershipManifest(plan.targetBlueprint.paths.installManifest)!;
       expect(manifest.productVersion).toBe("2.0.0");
       expect(readFileSync(join(plan.targetBlueprint.paths.binaryRoot, "tela"), "utf8")).toBe("v2\n");
@@ -409,14 +468,14 @@ describe("packaged upgrade journal", () => {
       await installV1(root, home, runner);
       const target = createPayload(root, "2.0.0", "v2\n");
       const plan = await planPackagedUpgradeFromPayload({ payloadSourcePath: target, platform: "linux", home, environment: {}, runner });
-      const services = new UpgradeServices(["gateway", "chat", "codex"]);
+      const services = new UpgradeServices(["gateway", "chat"]);
       services.failResumeOnce = "gateway";
       await expect(applyPackagedUpgradeFromPayload({ plan, payloadSourcePath: target, services,
         platform: "linux", home, environment: {}, runner })).rejects.toThrow("fixture resume failure");
       const journalPath = packagedUpgradeJournalPath(plan.targetBlueprint.paths);
       const journal = readPackagedUpgradeJournal(journalPath)!;
       expect(journal.phase).toBe("manifest-updated");
-      expect(journal.resumedServices).toEqual(["chat", "codex"]);
+      expect(journal.resumedServices).toEqual(["chat"]);
       expect(readOwnershipManifest(plan.targetBlueprint.paths.installManifest)?.productVersion).toBe("2.0.0");
 
       services.events.length = 0;
@@ -425,7 +484,7 @@ describe("packaged upgrade journal", () => {
       expect(replanned).toMatchObject({ fromVersion: "1.0.0", toVersion: "2.0.0" });
       const completed = await applyPackagedUpgradeFromPayload({ plan: replanned, payloadSourcePath: target, services,
         platform: "linux", home, environment: {}, runner });
-      expect(completed.resumedServices).toEqual(["chat", "codex", "gateway"]);
+      expect(completed.resumedServices).toEqual(["chat", "gateway"]);
       expect(services.events).toEqual(["start:gateway"]);
       expect(existsSync(journalPath)).toBe(false);
     } finally {
@@ -452,7 +511,7 @@ describe("packaged upgrade journal", () => {
         home, environment: {}, runner })).rejects.toThrow("stable service registration identity");
 
       const target = createPayload(root, "2.0.0", "v2-other\n");
-      const installedBinary = join(home, ".local", "share", "chatgpt-tela", "bin", "tela");
+      const installedBinary = join(home, ".local", "share", "tela", "bin", "tela");
       writeFileSync(installedBinary, "foreign drift\n");
       await expect(planPackagedUpgradeFromPayload({ payloadSourcePath: target, platform: "linux",
         home, environment: {}, runner })).rejects.toThrow("cannot be proven exact");
@@ -475,13 +534,13 @@ test("isolated upgrade preserves optional provider, official config and external
     const provider = join(home, "PluraDesktop", "launcher");
     const official = join(home, ".codex", "config.toml");
     const integration = join(plan.targetBlueprint.paths.configRoot, "optional-provider-fixture.json");
-    const journal = join(plan.targetBlueprint.paths.serviceState("codex"), "web-delegations", "preserved.json");
+    const journal = join(plan.targetBlueprint.paths.stateRoot, "web-delegations", "preserved.json");
     const question = journal + ".request.ndjson";
     for (const path of [provider, official, integration, journal, question]) {
       mkdirSync(join(path, ".."), { recursive: true }); writeFileSync(path, "preserved-independent-fixture");
     }
     runner.loaded.add("plura-fixture.service"); runner.running.add("plura-fixture.service");
-    const services = new UpgradeServices(["codex"]);
+    const services = new UpgradeServices(["chat"]);
     const result = await applyPackagedUpgradeFromPayload({ plan, payloadSourcePath: target, services,
       platform: "linux", home, environment: {}, runner });
     expect(result.toVersion).toBe("2.0.0");
@@ -548,7 +607,6 @@ for (const boundary of ["restore", "interrupted", "replacing", "payload-drift", 
         expect((await cancel()).restoredServices).toEqual(["chat", "gateway"]);
         expect(existsSync(journalPath)).toBe(false);
         expect(services.events.filter(event => event === "start:chat")).toEqual([]);
-        expect(services.events.filter(event => event === "start:codex")).toEqual([]);
         expect(services.states.get("gateway")).toBe("running");
       } else {
         await expect(cancel()).rejects.toThrow();
@@ -575,9 +633,9 @@ for(const boundary of ['restore','uncertain','post-replacement','restoration-int
    const planned=await planPackagedInstallFromPayload({payloadSourcePath:source,...options});
    await applyPackagedInstallFromPayload({planned,payloadSourcePath:source,...options});
    const paths=resolveProductPaths(options),plan=await planPackagedUpgradeFromPayload({payloadSourcePath:target,...options});
-   const services=new UpgradeServices(['gateway','chat','codex']);
+   const services=new UpgradeServices(['gateway','chat']);
    if(boundary==='post-replacement')services.failResumeOnce='gateway';
-   else {const original=services.quiesce.bind(services);services.quiesce=async service=>{await original(service);if(service==='codex')throw Error('fixture shutdown failed after settlement');};}
+   else {const original=services.quiesce.bind(services);services.quiesce=async service=>{await original(service);if(service==='chat')throw Error('fixture shutdown failed after settlement');};}
    if(boundary==='uncertain')services.settleQuiescence=async()=>false;
    if(boundary==='restoration-interrupted')services.failResumeOnce='gateway';
    const invoke=()=>applyPackagedUpgradeWithRecovery({plan,payloadSourcePath:target,services,...options,
@@ -601,8 +659,8 @@ for(const boundary of ['restore','uncertain','post-replacement','restoration-int
     expect(readPackagedUpgradeJournal(packagedUpgradeJournalPath(paths))).toBeUndefined();
     expect(readOwnershipManifest(paths.installManifest)?.productVersion).toBe('1.0.0');
     expect(readFileSync(join(paths.binaryRoot,'tela'),'utf8')).toBe('source');
-    expect([...services.states.values()]).toEqual(['running','running','running']);
-    expect(services.events.filter(x=>x==='start:chat')).toHaveLength(0);
+    expect([...services.states.values()]).toEqual(['running','running']);
+    expect(services.events.filter(x=>x==='start:chat')).toHaveLength(1);
    }
   }finally{rmSync(root,{recursive:true,force:true});}
  });
@@ -620,10 +678,11 @@ test("runtime readiness failure retains target journal and retry observes withou
     const id = plan.targetBlueprint.services.find(entry => entry.service === "chat")!.resource.registrationId;
     runner.running.add(id);
     let ready = false, checks = 0;
-    const apply = () => applyPackagedUpgradeWithPlatformServices({ plan, payloadSourcePath: target, ...options,
+    const services = new PackagedPlatformServiceController({ blueprint: plan.targetBlueprint, runner,
       async shutdownService() { runner.running.delete(id); },
       async waitUntilReady(service) { expect(service).toBe("chat"); checks++; if (!ready) throw Error("runtime deadline"); },
     });
+    const apply = () => applyPackagedUpgradeFromPayload({ plan, payloadSourcePath: target, ...options, services });
     await expect(apply()).rejects.toThrow("runtime deadline");
     const journal = readPackagedUpgradeJournal(packagedUpgradeJournalPath(plan.targetBlueprint.paths));
     expect(journal?.phase).toBe("manifest-updated");

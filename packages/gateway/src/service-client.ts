@@ -2,8 +2,8 @@ import type {
   BackendServiceId,
   ServiceRuntimeDescriptor,
   ServiceStatus,
-} from "@chatgpt-tela/service-protocol";
-import { parseServiceStatus } from "@chatgpt-tela/service-protocol";
+} from "@tela/service-protocol";
+import { parseServiceStatus } from "@tela/service-protocol";
 import type { GatewayBackendClient } from "./backend-router";
 
 export class LoopbackBackendClient implements GatewayBackendClient {

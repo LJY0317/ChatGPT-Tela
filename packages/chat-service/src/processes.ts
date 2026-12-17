@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
-import { CURRENT_CHAT_PROCESS_STORE_COMPATIBILITY } from "@chatgpt-tela/product-lifecycle/chat-process-storage";
-import { diagnosticContext, diagnosticDurationMs, diagnosticFailureClass, diagnosticFingerprint, emitDiagnosticEvent, withDiagnosticContext } from "@chatgpt-tela/core";
-import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { CURRENT_CHAT_PROCESS_STORE_COMPATIBILITY } from "@tela/product-lifecycle/chat-process-storage";
+import { diagnosticContext, diagnosticDurationMs, diagnosticFailureClass, diagnosticFingerprint, emitDiagnosticEvent, withDiagnosticContext } from "@tela/core";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import {
   existsSync,
   lstatSync,
@@ -9,14 +9,16 @@ import {
 } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { ChatWorkspaceRegistry } from "./workspaces";
+import type { ManagedChatWorktreeConfig } from "./worktrees";
 import { resolveWorkspaceDirectory } from "./paths";
 import { readBoundedProcessState, replaceProcessState, writeExclusiveProcessState } from "./process-state";
-import { appendProcessOutput, consumeProcessOutput, PROCESS_OUTPUT_LIMIT } from "./process-output";
+import { consumeProcessOutput, PROCESS_OUTPUT_LIMIT, limitProcessOutput, validateOutputBudget, type ProcessOutputState } from "./process-output";
 import { ProcessExecutionJournal } from "./process-execution-journal";
 import { ProcessRetirement, type RetirementArtifactProof } from "./process-retirement";
 import { ProcessCompletionArchive } from "./process-completion-archive";
 import { callProcessOwner, type ProcessOwnerRequest } from "./process-owner";
-import { windowsCommandLine } from "./windows-command";
+import { commandInvocation } from "./command-environment";
+import { assertTerminalSupported, commandIdentity, commandInput, commandInputAvailable, spawnCommand, terminalDimensions, terminalRequested, type CommandChild, type TerminalDimensions } from "./command-terminal";
 
 const MAX_YIELD_MS = 12_000;
 const DEFAULT_YIELD_MS = 10_000;
@@ -30,6 +32,27 @@ const MAX_OPERATIONS = 1024;
 const MAX_COMPLETED_ARCHIVE = 50_000;
 const MAX_STORE_BYTES = 1024 * 1024;
 const TERMINAL_RETENTION_MS = 24 * 60 * 60 * 1000;
+
+function readMacBootTime(): number | undefined {
+  if (process.platform !== "darwin") return undefined;
+  try {
+    const value = execFileSync("/usr/sbin/sysctl", ["-n", "kern.boottime"], { encoding: "utf8" });
+    // Use the start of the reported second as a conservative cutoff.
+    const seconds = Number(/^\{\s*sec\s*=\s*(\d+),/.exec(value)?.[1]);
+    if (Number.isSafeInteger(seconds) && seconds > 0 && seconds * 1000 <= Date.now()) return seconds * 1000;
+  } catch { /* Without a boot observation, keep the existing shutdown rule. */ }
+}
+
+function noOwnerRecords(root: string, operationId: string): boolean {
+  try {
+    const directory = lstatSync(root, { throwIfNoEntry: false });
+    if (directory && !directory.isDirectory()) return false;
+    return ["claim", "live", "completed"].every(phase =>
+      lstatSync(`${root}/${operationId}.${phase}.json`, { throwIfNoEntry: false }) === undefined);
+  } catch {
+    return false;
+  }
+}
 
 /** Capacity-only, read-only outlook. Never promises successful archival, disk
  * persistence or a new execution: those require the real admission path.
@@ -92,9 +115,12 @@ interface DurableOperation {
   readonly serverInstanceId: string;
   readonly workspaceId: string;
   readonly requestFingerprint?: string;
-  readonly executionMode?: "owned-worker-v1";
+  readonly executionMode?: "owned-worker-v1" | undefined;
   readonly resultFingerprint?: string;
   readonly resultTruncated?: boolean;
+  readonly ownerAbsentSince?: string;
+  /** The reservation was still awaiting owner claim when first recovered. */
+  readonly recoveredFromStarting?: true;
   readonly sessionId: number;
   readonly pid?: number;
   readonly state: ProcessOperationState;
@@ -117,13 +143,14 @@ export interface OwnedProcessWorkerConfig {
   readonly executable: string;
   readonly workspaceStorePath: string;
   readonly approvedRootsPath: string;
+  readonly managedWorktrees?: ManagedChatWorktreeConfig;
 }
 
 interface LiveSession {
   readonly operationId: string;
   readonly workspaceId: string;
   readonly sessionId: number;
-  readonly child: ChildProcessWithoutNullStreams;
+  readonly child: CommandChild;
   chunks: Buffer[];
   outputBytes: number;
   baseOffset: number;
@@ -175,6 +202,8 @@ export interface ChatProcessStatus {
   readonly endedAt?: string;
   readonly exitCode?: number;
   readonly signal?: string;
+  /** Opaque retained result receipt, not a claim that output is still available. */
+  readonly resultReceipt?: { readonly fingerprint: string; readonly truncated: boolean };
 }
 
 function parseStore(value: unknown): OperationStore {
@@ -219,6 +248,13 @@ function parseStore(value: unknown): OperationStore {
     if (row.resultFingerprint !== undefined && (typeof row.resultFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(row.resultFingerprint)
       || root.requestKey === undefined || typeof row.resultTruncated !== "boolean"
       || !["exited", "signaled"].includes(state as string))) throw new Error("operation result identity is invalid");
+    const ownerAbsentSince = row.ownerAbsentSince === undefined ? undefined : text("ownerAbsentSince");
+    if (ownerAbsentSince !== undefined && (state !== "unknown" || !Number.isFinite(Date.parse(ownerAbsentSince)))) {
+      throw new Error("invalid process owner absence date");
+    }
+    if (row.recoveredFromStarting !== undefined && row.recoveredFromStarting !== true) {
+      throw new Error("invalid process starting recovery provenance");
+    }
     return Object.freeze({
       operationId,
       serverInstanceId: text("serverInstanceId"),
@@ -226,6 +262,8 @@ function parseStore(value: unknown): OperationStore {
       ...(row.requestFingerprint === undefined ? {} : { requestFingerprint: row.requestFingerprint as string }),
       ...(row.executionMode === undefined ? {} : { executionMode: "owned-worker-v1" as const }),
       ...(row.resultFingerprint === undefined ? {} : { resultFingerprint: row.resultFingerprint as string, resultTruncated: row.resultTruncated as boolean }),
+      ...(ownerAbsentSince === undefined ? {} : { ownerAbsentSince }),
+      ...(row.recoveredFromStarting === true ? { recoveredFromStarting: true as const } : {}),
       sessionId: row.sessionId as number,
       ...(row.pid === undefined ? {} : { pid: row.pid as number }),
       state: state as ProcessOperationState,
@@ -242,13 +280,6 @@ function parseStore(value: unknown): OperationStore {
   return Object.freeze({ version: CURRENT_CHAT_PROCESS_STORE_COMPATIBILITY.writeVersion, nextSessionId: (root.nextSessionId as number | undefined) ?? minimumNext,
     ...(root.requestKey === undefined ? {} : { requestKey: root.requestKey as string }),
     operations: Object.freeze(operations) });
-}
-
-function shell(command: string): { readonly executable: string; readonly args: readonly string[] } {
-  if (process.platform === "win32") {
-    return { executable: process.env.ComSpec || "cmd.exe", args: ["/d", "/s", "/c", windowsCommandLine(command)] };
-  }
-  return { executable: "/bin/sh", args: ["-lc", command] };
 }
 
 function yieldMs(value: number | undefined): number {
@@ -294,10 +325,12 @@ export class ChatProcessManager {
   readonly #operations = new Map<string, DurableOperation>();
   readonly #sessions = new Map<number, LiveSession>();
   readonly #completedSessions = new Map<number, CompletedSessionCursor>();
+  readonly #noLiveOwner = new Set<string>();
   #nextSessionId = 1;
   #closed = false;
 
-  constructor(input: { readonly workspaces: ChatWorkspaceRegistry; readonly storePath: string; readonly ownerWorker?: OwnedProcessWorkerConfig }) {
+  constructor(input: { readonly workspaces: ChatWorkspaceRegistry; readonly storePath: string;
+    readonly ownerWorker?: OwnedProcessWorkerConfig; readonly readBootTime?: () => number | undefined }) {
     this.#workspaces = input.workspaces;
     this.#storePath = resolve(input.storePath);
     this.#ownerWorker = input.ownerWorker;
@@ -307,21 +340,41 @@ export class ChatProcessManager {
         const store = parseStore(JSON.parse(readBoundedProcessState(this.#storePath, MAX_STORE_BYTES).toString("utf8")) as unknown);
         this.#requestKey = store.requestKey ?? randomBytes(32).toString("hex");
         this.#nextSessionId = store.nextSessionId!;
+        const isUnclaimedCandidate = (row: DurableOperation) => row.state === "starting"
+          || (row.state === "unknown" && row.recoveredFromStarting === true);
+        const bootTime = store.operations.some(row => isUnclaimedCandidate(row)
+          && row.executionMode === "owned-worker-v1")
+          ? (input.readBootTime ?? readMacBootTime)() : undefined;
         for (const stored of store.operations) {
           this.#nextSessionId = Math.max(this.#nextSessionId, stored.sessionId + 1);
           const operation = stored.state === "starting" || stored.state === "running"
             ? Object.freeze({ ...stored, state: "unknown" as const,
+                ...(stored.state === "starting" ? { recoveredFromStarting: true as const } : {}),
                 updatedAt: new Date().toISOString() })
             : stored;
-          this.#operations.set(operation.operationId, operation);
+          // Only a persisted pre-claim starting origin can establish non-execution
+          // after a boot; an unknown converted from running may have executed.
+          // Preserve a previously proven owner absence across service restarts.
+          const priorAbsenceProven = stored.state === "unknown"
+            && stored.recoveredFromStarting === true && stored.ownerAbsentSince !== undefined;
+          if (stored.executionMode === "owned-worker-v1" && isUnclaimedCandidate(stored)
+            && stored.pid === undefined && stored.resultFingerprint === undefined
+            && (priorAbsenceProven || (bootTime !== undefined
+              && Date.parse(stored.startedAt) < bootTime && Date.parse(stored.updatedAt) < bootTime))
+            && noOwnerRecords(`${this.#storePath}.executions`, stored.operationId)) {
+            this.#noLiveOwner.add(stored.operationId);
+            this.#operations.set(stored.operationId, Object.freeze({ ...operation,
+              state: "unknown" as const, ownerAbsentSince: stored.ownerAbsentSince ?? new Date().toISOString() }));
+          } else {
+            this.#operations.set(operation.operationId, operation);
+          }
         }
         this.#archive = new ProcessCompletionArchive(`${this.#storePath}.completed.sqlite`, this.#requestKey, MAX_COMPLETED_ARCHIVE);
         recoveryPhase = "retire";
         this.#prune();
-        // Completed receipts have an independent bounded SQLite owner.
-        // Drain pre-existing hot receipts on service startup, even if no
-        // subsequent command happens to arrive. This is not a background
-        // timer. Any archive failure leaves the original hot evidence intact.
+        this.#unsettledOperations();
+        // Drain hot terminal receipts on startup, even if no command arrives.
+        // Any archive failure leaves the original hot evidence intact.
         try { this.#archiveCompleted([...this.#operations.values()]); }
         catch (error) {
           emitDiagnosticEvent("chatgpt_tela_chat", "process_completion_archive_failed", {
@@ -346,8 +399,7 @@ export class ChatProcessManager {
     }
     this.#workspaces.registerRemovalGuard(ids => {
       for (const operation of this.#operations.values()) {
-        if (ids.has(operation.workspaceId)
-          && !["exited", "signaled", "spawn_failed"].includes(operation.state)) {
+        if (ids.has(operation.workspaceId) && this.#needsSettlement(operation)) {
           throw new Error("workspace has an active or unresolved process operation");
         }
       }
@@ -471,6 +523,23 @@ export class ChatProcessManager {
     };
     retirement.resume(commit);
     const threshold = Date.now() - TERMINAL_RETENTION_MS;
+    // These reservations have no owner files or output to retire. Their
+    // removal and the session high-water mark commit in one store write.
+    const expiredUnclaimed = [...this.#operations.values()].filter(operation =>
+      this.#noLiveOwner.has(operation.operationId) && operation.ownerAbsentSince !== undefined
+      && Date.parse(operation.ownerAbsentSince) <= threshold);
+    if (expiredUnclaimed.length) {
+      for (const operation of expiredUnclaimed) this.#operations.delete(operation.operationId);
+      try {
+        this.#save();
+        for (const operation of expiredUnclaimed) this.#noLiveOwner.delete(operation.operationId);
+      } catch (error) {
+        for (const operation of expiredUnclaimed) this.#operations.set(operation.operationId, operation);
+        emitDiagnosticEvent("chatgpt_tela_chat", "process_retirement_failed", {
+          reason_class: diagnosticFailureClass(error), registry_count: this.#operations.size,
+        });
+      }
+    }
     const retire = (operation: DurableOperation): void => {
       const artifacts: RetirementArtifactProof[] = [];
       if (operation.resultFingerprint !== undefined) {
@@ -543,8 +612,7 @@ export class ChatProcessManager {
 
   #directIoAvailable(operation: DurableOperation, session: LiveSession | undefined): boolean {
     return session !== undefined && ["starting", "running", "unknown"].includes(operation.state)
-      && session.child.pid !== undefined && session.child.exitCode === null
-      && session.child.signalCode === null && !session.child.stdin.destroyed && !session.child.stdin.writableEnded;
+      && commandInputAvailable(session.child);
   }
 
   #ownedEvidence(operation: DurableOperation, authenticatedDigest?: (digest: string) => void) {
@@ -561,10 +629,12 @@ export class ChatProcessManager {
     // receipt rather than updating a stale hot-record object.
     const current = this.#operations.get(operation.operationId) ?? this.#archive.get(operation.operationId);
     if (!current || current.workspaceId !== operation.workspaceId) throw new Error("process owner reservation changed");
-    if (current.executionMode !== "owned-worker-v1"
+    if (current.executionMode !== "owned-worker-v1" || this.#noLiveOwner.has(current.operationId)
       || ["exited", "signaled", "spawn_failed"].includes(current.state)) return current;
-    const { journal, claim } = this.#ownedEvidence(current);
+    // A reservation without a completion stays unresolved. Keep examining
+    // the other reservations even when this one never published a claim.
     if (!existsSync(`${this.#storePath}.executions/${current.operationId}.completed.json`)) return current;
+    const { journal, claim } = this.#ownedEvidence(current);
     const completion = journal.readCompletion(claim);
     const committed = this.#update(current.operationId, { ...completion, updatedAt: completion.endedAt });
     this.#archiveCompletedSafely(committed);
@@ -574,12 +644,25 @@ export class ChatProcessManager {
   async #observeOwned(operation: DurableOperation, request: ProcessOwnerRequest): Promise<ChatProcessSnapshot> {
     const completed = this.#reconcileOwnedCompletion(operation);
     if (["exited", "signaled", "spawn_failed"].includes(completed.state)) {
-      if (request.action === "stdin") throw new Error("process input is no longer available");
+      if (request.action === "stdin" || request.action === "terminal-input") throw new Error("process input is no longer available");
       return this.#snapshot(completed, false);
     }
     const { journal, claim } = this.#ownedEvidence(completed);
     const descriptor = journal.readLive(claim);
-    const result = await callProcessOwner(descriptor, request) as ChatProcessSnapshot;
+    let result: ChatProcessSnapshot;
+    try {
+      result = await callProcessOwner(descriptor, request) as ChatProcessSnapshot;
+    } catch (error) {
+      // A fast owner can publish its terminal receipt and close its transport
+      // after our initial read but before this observation is delivered.
+      // Recover only independently verified completion, never replay a write
+      // or claim that a lost cancellation/input acknowledgement was delivered.
+      if (request.action === "status" || request.action === "wait" || request.action === "await-completion") {
+        const settled = this.#reconcileOwnedCompletion(completed);
+        if (["exited", "signaled", "spawn_failed"].includes(settled.state)) return this.#snapshot(settled, false);
+      }
+      throw error;
+    }
     if (!result || result.operationId !== operation.operationId || result.workspaceId !== operation.workspaceId
       || result.serverInstanceId !== operation.serverInstanceId || result.sessionId !== operation.sessionId
       || result.startedAt !== operation.startedAt || typeof result.output !== "string"
@@ -594,18 +677,20 @@ export class ChatProcessManager {
     return Object.freeze(result);
   }
 
-  async #launchOwner(operation: DurableOperation, command: string, workingDirectory: string | undefined, interactive: boolean): Promise<void> {
+  async #launchOwner(operation: DurableOperation, command: string, workingDirectory: string | undefined, interactive: boolean,
+    tty?: Required<TerminalDimensions>): Promise<void> {
     const config = this.#ownerWorker!;
     let child: ChildProcess;
     try {
       // Independent owner lifetime; manager death must not close command pipes or authorize replay.
       child = spawn(config.executable, ["--tela-operation-owner-v1"], {
-        detached: true, stdio: ["pipe", "pipe", "ignore"], windowsHide: true,
+        cwd: dirname(this.#storePath), detached: true, stdio: ["pipe", "pipe", "ignore"], windowsHide: true,
       });
     } catch (error) {
-      this.#update(operation.operationId, { state: "spawn_failed", endedAt: new Date().toISOString() });
+      this.#update(operation.operationId, { executionMode: undefined, state: "spawn_failed", endedAt: new Date().toISOString() });
       throw error;
     }
+    let ownerExitedBeforeReady = false;
     const ready = new Promise<void>((resolveReady, reject) => {
       let bytes = 0, text = "", settled = false;
       const finish = (error?: Error) => {
@@ -631,25 +716,34 @@ export class ChatProcessManager {
         if (text === "TELA_OPERATION_READY\n") finish();
       };
       const failed = () => finish(new Error("process owner could not start; inspect execution evidence before retrying"));
-      const exited = () => finish(new Error("process owner exited before readiness; inspect execution evidence"));
+      const exited = () => {
+        ownerExitedBeforeReady = true;
+        finish(new Error("process owner exited before readiness; inspect execution evidence"));
+      };
       const timer = setTimeout(() => finish(new Error("process owner readiness is uncertain; execution was not retried")), MAX_YIELD_MS);
       child.stdout!.on("data", received);
       child.once("exit", exited); child.once("error", failed);
-      child.stdin!.once("error", failed);
+      // A closed bootstrap pipe alone does not settle whether a worker ran.
+      // Wait for its process exit or the existing readiness deadline.
+      child.stdin!.once("error", () => {});
     });
     // Key remains in the private reservation store, never in argv or this ephemeral command payload.
     child.stdin!.end(JSON.stringify({ version: 1, operationId: operation.operationId, storePath: this.#storePath,
       workspaceStorePath: config.workspaceStorePath, approvedRootsPath: config.approvedRootsPath, command,
-      ...(workingDirectory === undefined ? {} : { workingDirectory }), interactive }));
+      ...(config.managedWorktrees ? { managedWorktrees: config.managedWorktrees } : {}),
+      ...(workingDirectory === undefined ? {} : { workingDirectory }), interactive,
+      ...(tty ? { tty: true, ...tty } : {}) }));
     try { await ready; }
     catch (error) {
-      this.#update(operation.operationId, { state: "unknown" });
+      // The worker publishes its claim before launching the command. Only an
+      // observed failed launch or worker exit settles the missing evidence.
+      const claimMissing = (ownerExitedBeforeReady || child.pid === undefined)
+        && noOwnerRecords(`${this.#storePath}.executions`, operation.operationId);
+      this.#update(operation.operationId, claimMissing
+        ? { executionMode: undefined, state: "spawn_failed", endedAt: new Date().toISOString() }
+        : { state: "unknown" });
       throw error;
     }
-  }
-
-  #append(session: LiveSession, chunk: Buffer): void {
-    appendProcessOutput(session, chunk);
   }
 
   #resultPath(operationId: string): string {
@@ -756,6 +850,10 @@ export class ChatProcessManager {
     readonly operationId?: string;
     readonly yieldTimeMs?: number;
     readonly interactive?: boolean;
+    readonly tty?: boolean;
+    readonly columns?: number;
+    readonly rows?: number;
+    readonly maxOutputTokens?: number;
   }): Promise<ChatProcessSnapshot> {
     if (this.#closed) throw new Error("Tela Chat process manager is closed");
     if (typeof input.command !== "string" || !input.command.trim() || input.command.includes("\0")
@@ -763,21 +861,28 @@ export class ChatProcessManager {
       throw new Error("command is empty or too large");
     }
     const workspace = this.#workspaces.get(input.workspaceId);
-    if (this.#ownerWorker && workspace.kind !== "user") throw new Error("owner-worker managed workspace admission is not yet supported");
-    if (input.interactive !== undefined && typeof input.interactive !== "boolean") throw new Error("interactive must be a boolean");
+    if (this.#ownerWorker && workspace.kind === "managed" && !this.#ownerWorker.managedWorktrees) {
+      throw new Error("owner-worker managed workspace requires installed ownership");
+    }
+    const tty = terminalRequested(input);
+    const interactive = !!tty || input.interactive === true;
+    validateOutputBudget(input.maxOutputTokens);
     const cwd = resolveWorkspaceDirectory(workspace.root, input.workingDirectory);
     const waitTime = yieldMs(input.yieldTimeMs);
     const requestFingerprint = createHmac("sha256", Buffer.from(this.#requestKey, "hex"))
-      .update(JSON.stringify(["tela-chat-exec-v1", workspace.id, cwd, input.command, input.interactive === true])).digest("hex");
+      .update(commandIdentity(workspace.id, cwd, input.command, interactive, tty)).digest("hex");
     const operationId = input.operationId ? uuid(input.operationId) : randomUUID();
     const existing = this.#operations.get(operationId) ?? this.#archive.get(operationId);
     if (existing) {
       if (existing.workspaceId !== workspace.id) throw new Error("process operation belongs to another workspace");
       if (existing.requestFingerprint === undefined) throw new Error("process operation request identity is unavailable; inspect its status instead");
       if (existing.requestFingerprint !== requestFingerprint) throw new Error("process operation request does not match its reserved command and directory");
-      if (existing.executionMode === "owned-worker-v1") return this.#observeOwned(existing, { action: "wait", yieldTimeMs: waitTime });
-      return this.#snapshot(existing, false);
+      if (existing.executionMode === "owned-worker-v1" && !this.#noLiveOwner.has(operationId)) {
+        return limitProcessOutput(await this.#observeOwned(existing, { action: "wait", yieldTimeMs: waitTime }), input.maxOutputTokens);
+      }
+      return limitProcessOutput(this.#snapshot(existing, false), input.maxOutputTokens);
     }
+    if (tty) assertTerminalSupported();
     try {
       this.#prune(true);
     } catch (error) {
@@ -806,7 +911,8 @@ export class ChatProcessManager {
     if (this.#nextSessionId >= Number.MAX_SAFE_INTEGER) throw new Error("process session identity capacity exhausted");
     const sessionId = this.#nextSessionId++;
     const startedAt = new Date().toISOString();
-    const diagnosticOrigin = { ...diagnosticContext(), operation_fingerprint: diagnosticFingerprint(operationId), scope_fingerprint: diagnosticContext().scope_fingerprint ?? diagnosticFingerprint(workspace.id) };
+    const diagnostic = diagnosticContext();
+    const diagnosticOrigin = { ...diagnostic, operation_fingerprint: diagnosticFingerprint(operationId), scope_fingerprint: diagnostic.scope_fingerprint ?? diagnosticFingerprint(workspace.id) };
     const processDiagnostic = (stage: string, fields: Record<string, string | number | boolean> = {}) => withDiagnosticContext(diagnosticOrigin, () => emitDiagnosticEvent("chatgpt_tela_chat", stage, {
       duration_ms: diagnosticDurationMs(Date.parse(startedAt)), ...fields,
     }));
@@ -824,39 +930,27 @@ export class ChatProcessManager {
     this.#operations.set(operationId, reserved);
     this.#save();
     if (this.#ownerWorker) {
-      await this.#launchOwner(reserved, input.command, input.workingDirectory, input.interactive === true);
-      return this.#observeOwned(reserved, { action: "wait", yieldTimeMs: waitTime });
+      await this.#launchOwner(reserved, input.command, input.workingDirectory, interactive, tty);
+      return limitProcessOutput(await this.#observeOwned(reserved, { action: "wait", yieldTimeMs: waitTime }), input.maxOutputTokens);
     }
-    const invocation = shell(input.command);
-    let child: ChildProcessWithoutNullStreams;
+    const invocation = commandInvocation(input.command, { cwd, workspaceRoot: workspace.root });
+    let child: CommandChild;
+    const output: ProcessOutputState = { chunks: [], outputBytes: 0, baseOffset: 0, readOffset: 0, truncated: false };
     try {
-      child = spawn(invocation.executable, [...invocation.args], {
-        cwd,
-        env: process.env,
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-      });
+      child = spawnCommand(invocation, cwd, { interactive, ...(tty ? { tty } : {}) }, output);
     } catch (error) {
       processDiagnostic("process_spawn_failed", safeProcessSpawnFailure(error));
       this.#update(operationId, { state: "spawn_failed", endedAt: new Date().toISOString() });
       throw error;
     }
-    const session: LiveSession = {
+    const session: LiveSession = Object.assign(output, {
       operationId,
       workspaceId: workspace.id,
       sessionId,
       child,
-      chunks: [],
-      outputBytes: 0,
-      baseOffset: 0,
-      readOffset: 0,
-      truncated: false,
       closed: false,
-    };
+    });
     this.#sessions.set(sessionId, session);
-    child.stdout.on("data", (chunk: Buffer) => this.#append(session, chunk));
-    child.stderr.on("data", (chunk: Buffer) => this.#append(session, chunk));
-    if (!input.interactive) child.stdin.end();
     child.once("spawn", () => {
       processDiagnostic("process_started");
       if (!this.#recordTransition(operationId, { state: "running", ...(child.pid ? { pid: child.pid } : {}) })) {
@@ -918,7 +1012,7 @@ export class ChatProcessManager {
       else processDiagnostic("process_completion_storage_failed", { result_bytes: session.outputBytes, truncated: session.truncated });
     });
     await this.#wait(session, waitTime);
-    return this.#snapshot((this.#operations.get(operationId) ?? this.#archive.get(operationId))!, true);
+    return limitProcessOutput(this.#snapshot((this.#operations.get(operationId) ?? this.#archive.get(operationId))!, true), input.maxOutputTokens);
   }
 
   async writeStdin(input: {
@@ -926,8 +1020,17 @@ export class ChatProcessManager {
     readonly sessionId: number;
     readonly chars?: string;
     readonly yieldTimeMs?: number;
+    readonly columns?: number;
+    readonly rows?: number;
+    readonly maxOutputTokens?: number;
   }): Promise<ChatProcessSnapshot> {
     this.#workspaces.get(input.workspaceId);
+    terminalDimensions(input);
+    validateOutputBudget(input.maxOutputTokens);
+    if (input.chars !== undefined && (typeof input.chars !== "string" || Buffer.byteLength(input.chars) > 64 * 1024)) {
+      throw new Error("chars must be a string of at most 65536 bytes");
+    }
+    const resize = input.columns !== undefined || input.rows !== undefined;
     if (!Number.isSafeInteger(input.sessionId) || input.sessionId < 1) throw new Error("process session id is invalid");
     const waitTime = yieldMs(input.yieldTimeMs);
     const owned = [...this.#operations.values()].find(operation => operation.sessionId === input.sessionId
@@ -939,30 +1042,35 @@ export class ChatProcessManager {
       })();
     if (owned) {
       if (["exited", "signaled", "spawn_failed"].includes(owned.state)) {
-        if (input.chars) throw new Error("process input is no longer available");
-        return this.#snapshot(owned, false);
+        if (input.chars || resize) throw new Error("process input is no longer available");
+        return limitProcessOutput(this.#snapshot(owned, false), input.maxOutputTokens);
       }
-      if (input.chars) await this.#observeOwned(owned, { action: "stdin", chars: input.chars });
-      return this.#observeOwned((this.#operations.get(owned.operationId) ?? this.#archive.get(owned.operationId))!,
-        { action: "wait", yieldTimeMs: waitTime });
+      if (resize) await this.#observeOwned(owned, { action: "terminal-input",
+        ...(input.chars === undefined ? {} : { chars: input.chars }),
+        ...(input.columns === undefined ? {} : { columns: input.columns }),
+        ...(input.rows === undefined ? {} : { rows: input.rows }) });
+      else if (input.chars) await this.#observeOwned(owned, { action: "stdin", chars: input.chars });
+      return limitProcessOutput(await this.#observeOwned((this.#operations.get(owned.operationId) ?? this.#archive.get(owned.operationId))!,
+        { action: "wait", yieldTimeMs: waitTime }), input.maxOutputTokens);
     }
     const session = this.#sessions.get(input.sessionId);
     if (!session) {
       const finished = this.#completedSessions.get(input.sessionId);
       if (!finished || finished.workspaceId !== input.workspaceId) throw new Error("process session is not available in this workspace");
+      if (resize) throw new Error("process input is no longer available");
       const terminal = this.#operations.get(finished.operationId) ?? this.#archive.get(finished.operationId);
       if (!terminal) throw new Error("completed process receipt is no longer available");
-      return this.#snapshot(terminal, true);
+      return limitProcessOutput(this.#snapshot(terminal, true), input.maxOutputTokens);
     }
     if (session.workspaceId !== input.workspaceId) throw new Error("process session is not available in this workspace");
     const operation = this.#operations.get(session.operationId) ?? this.#archive.get(session.operationId);
     if (!operation) throw new Error("process reservation is no longer available");
-    if (input.chars) {
+    if (input.chars || resize) {
       if (!this.#directIoAvailable(operation, session)) throw new Error("process input is no longer available");
-      session.child.stdin.write(input.chars);
+      commandInput(session.child, input.chars, input);
     }
     await this.#wait(session, waitTime);
-    return this.#snapshot((this.#operations.get(session.operationId) ?? this.#archive.get(session.operationId))!, true);
+    return limitProcessOutput(this.#snapshot((this.#operations.get(session.operationId) ?? this.#archive.get(session.operationId))!, true), input.maxOutputTokens);
   }
 
   status(workspaceId: string, operationId: string): ChatProcessStatus {
@@ -976,7 +1084,7 @@ export class ChatProcessManager {
     const session = this.#sessions.get(operation.sessionId);
     const ioAvailable = this.#directIoAvailable(operation, session);
     const liveness = session && session.child.pid !== undefined && session.child.exitCode === null
-      && session.child.signalCode === null ? "alive" : ["exited", "signaled", "spawn_failed"].includes(operation.state)
+      && session.child.signalCode === null ? "alive" : !this.#needsSettlement(operation)
       ? "not_running" : "unknown";
     return Object.freeze({
       operationId: operation.operationId,
@@ -992,24 +1100,96 @@ export class ChatProcessManager {
       ...(operation.endedAt === undefined ? {} : { endedAt: operation.endedAt }),
       ...(operation.exitCode === undefined ? {} : { exitCode: operation.exitCode }),
       ...(operation.signal === undefined ? {} : { signal: operation.signal }),
+      ...(operation.resultFingerprint === undefined ? {} : {
+        resultReceipt: { fingerprint: operation.resultFingerprint, truncated: operation.resultTruncated! },
+      }),
     });
   }
 
-  /** Maintenance uses the same hot unresolved reservations that block shutdown.
-   * Workspace directories may have disappeared; their reservations still count. */
+  #needsSettlement(operation: DurableOperation): boolean {
+    return !this.#noLiveOwner.has(operation.operationId) && !["exited", "signaled", "spawn_failed"].includes(operation.state);
+  }
+
+  #unsettledOperations(): DurableOperation[] {
+    const unresolved: DurableOperation[] = [];
+    for (const operation of this.#operations.values()) {
+      if (!this.#needsSettlement(operation)) continue;
+      let current = operation;
+      try { current = this.#reconcileOwnedCompletion(operation); }
+      catch { /* Keep unverified evidence unresolved while settling other reservations. */ }
+      if (this.#needsSettlement(current)) unresolved.push(current);
+    }
+    return unresolved;
+  }
+
+  /** Workspace directories may have disappeared; their reservations still count. */
   maintenanceUnresolved(): readonly ChatProcessStatus[] {
-    return Object.freeze([...this.#operations.values()].map(operation =>
-      this.#reconcileOwnedCompletion(operation)).filter(operation =>
-      !["exited", "signaled", "spawn_failed"].includes(operation.state))
-      .map(operation => this.#statusSnapshot(operation)));
+    return Object.freeze(this.#unsettledOperations().map(operation => this.#statusSnapshot(operation)));
   }
 
   /** Wait for the exact existing executions to settle; the signal stops only this observer. */
+  async awaitProcess(input: { workspaceId: string; sessionId: number; signal?: AbortSignal }): Promise<ChatProcessSnapshot> {
+    const workspace = this.#workspaces.get(input.workspaceId);
+    if (!workspace) throw new Error("workspace is not open");
+    const operation = [...this.#operations.values()].find(candidate =>
+      candidate.workspaceId === input.workspaceId && candidate.sessionId === input.sessionId)
+      ?? this.#archive.getBySessionId(input.sessionId);
+    if (!operation || operation.workspaceId !== input.workspaceId) {
+      throw new Error("the exact process session is not available in this workspace");
+    }
+
+    const startedAt = Date.now();
+    const diagnostic = {
+      scope_fingerprint: diagnosticFingerprint(input.workspaceId),
+      operation_fingerprint: diagnosticFingerprint(operation.operationId),
+      wait_kind: "completion",
+    };
+    emitDiagnosticEvent("chatgpt_tela_chat", "process_wait_started", diagnostic);
+    try {
+      let current = await this.#reconcileOwnedCompletion(operation);
+      if (!["exited", "signaled", "spawn_failed"].includes(current.state)) {
+        if (current.executionMode === "owned-worker-v1") {
+          if (this.#noLiveOwner.has(current.operationId)) {
+            throw new Error("the exact process owner is unavailable");
+          }
+          const { journal, claim } = this.#ownedEvidence(current);
+          try {
+            await callProcessOwner(journal.readLive(claim), { action: "await-completion" }, input.signal);
+          } catch (error) {
+            input.signal?.throwIfAborted();
+            current = await this.#reconcileOwnedCompletion(current);
+            if (!["exited", "signaled", "spawn_failed"].includes(current.state)) throw error;
+          }
+        } else {
+          const session = this.#sessions.get(input.sessionId);
+          if (!session) throw new Error("the exact process session is no longer available for completion waiting");
+          await waitForProcessClose(session, input.signal);
+        }
+      }
+      input.signal?.throwIfAborted();
+      current = await this.#reconcileOwnedCompletion(current);
+      if (!["exited", "signaled", "spawn_failed"].includes(current.state)) {
+        throw new Error("the process owner returned without a terminal result");
+      }
+      const snapshot = await this.#snapshot(current, true);
+      emitDiagnosticEvent("chatgpt_tela_chat", "process_wait_completed", {
+        ...diagnostic, duration_ms: diagnosticDurationMs(startedAt), state: snapshot.state,
+      });
+      return snapshot;
+    } catch (error) {
+      emitDiagnosticEvent("chatgpt_tela_chat", "process_wait_failed", {
+        ...diagnostic, duration_ms: diagnosticDurationMs(startedAt),
+        reason_class: input.signal?.aborted ? "observer_aborted" : diagnosticFailureClass(error),
+        abort_observed: input.signal?.aborted === true,
+      });
+      throw error;
+    }
+  }
+
   async waitUntilResolved(signal?: AbortSignal): Promise<void> {
     while (true) {
-      if (signal?.aborted) throw new DOMException("operation aborted", "AbortError");
-      const unresolved = [...this.#operations.values()].filter(operation =>
-        !["exited", "signaled", "spawn_failed"].includes(operation.state));
+      signal?.throwIfAborted();
+      const unresolved = this.#unsettledOperations();
       if (!unresolved.length) return;
       for (const pending of unresolved) {
         signal?.throwIfAborted();
@@ -1074,7 +1254,7 @@ export class ChatProcessManager {
   async #observeProcess(workspaceId: string, operationId: string, action: "status" | "cancel"): Promise<ChatProcessStatus> {
     const known = this.status(workspaceId, operationId);
     const operation = this.#operations.get(known.operationId);
-    if (!operation || ["exited", "signaled", "spawn_failed"].includes(known.state)) return known;
+    if (!operation || !this.#needsSettlement(operation)) return known;
     if (operation.executionMode !== "owned-worker-v1") {
       if (action === "cancel") throw new Error("execution has no verified owner cancellation authority; inspect its original lifecycle");
       return known;
@@ -1098,11 +1278,8 @@ export class ChatProcessManager {
 
   /** Shutdown cannot substitute for unproved process-tree cancellation. */
   assertCanClose(): void {
-    for (const operation of this.#operations.values()) {
-      const reconciled = this.#reconcileOwnedCompletion(operation);
-      if (!["exited", "signaled", "spawn_failed"].includes(reconciled.state)) {
-        throw new Error("Tela Chat still has an unresolved execution; complete it before normal shutdown");
-      }
+    if (this.#unsettledOperations().length) {
+      throw new Error("Tela Chat still has an unresolved execution; complete it before normal shutdown");
     }
   }
 

@@ -2,10 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { observeDiagnosticEvents } from "@chatgpt-tela/core";
-import { readOwnershipManifest } from "@chatgpt-tela/product-lifecycle";
+import { observeDiagnosticEvents } from "@tela/core";
+import { readOwnershipManifest } from "@tela/product-lifecycle";
 import {
   createTailscaleFunnelLease,
+  createRemoteMcpFunnelLeases,
   inspectTailscaleBackendHealth,
   inspectTailscaleFunnelLease,
   planAcquireTailscaleFunnelLease,
@@ -329,9 +330,10 @@ describe("Tailscale Funnel ownership lease", () => {
     }
   });
 
-  test("startup verification failure rolls back only a route acquired by that prepare attempt", async () => {
+  for (const existingLegacy of [false, true]) test(`startup verification failure preserves only pre-existing routes (legacy=${existingLegacy})`, async () => {
     const root = mkdtempSync(join(tmpdir(), "tela-tailscale-exposure-"));
     const runner = new FakeTailscaleRunner();
+    if (existingLegacy) runner.handlers.set("/chatgpt-tela", "http://127.0.0.1:19000/mcp");
     const manager = new TailscaleFunnelLeaseManager({
       runner,
       manifestPath: join(root, "ownership-v1.json"),
@@ -350,6 +352,7 @@ describe("Tailscale Funnel ownership lease", () => {
       expect((await exposure.verify(endpoint)).ready).toBe(false);
       await exposure.stop();
       expect(runner.handlers.has("/tela")).toBe(false);
+      expect(runner.handlers.has("/chatgpt-tela")).toBe(existingLegacy);
       expect(readOwnershipManifest(join(root, "ownership-v1.json"))?.resources).toEqual([]);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -414,8 +417,34 @@ describe("Tailscale Funnel ownership lease", () => {
       expect(runner.handlers.get("/tela")).toBe("http://127.0.0.1:19000/mcp");
       expect(readOwnershipManifest(manifestPath)?.resources).toHaveLength(1);
       expect(runner.calls.filter(call => call.at(-1) === "off")).toHaveLength(0);
+      const leases = createRemoteMcpFunnelLeases({ publicUrl: endpoint.url, localTarget: "http://127.0.0.1:19000/mcp" });
+      expect((await manager.diagnose(leases)).availability).toBe("ready");
+      runner.handlers.delete("/tela");
+      expect(await manager.diagnose(leases)).toMatchObject({ availability: "unavailable", cause: "funnel-route-absent" });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
+});
+
+test("OAuth Funnel leases preserve DevSpace root and own only exact Tela metadata routes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-oauth-route-"));
+  const runner = new FakeTailscaleRunner();
+  const manager = new TailscaleFunnelLeaseManager({ runner, manifestPath: join(root, "ownership.json"), installId: "fixture-oauth", productVersion: "1" });
+  const url = "https://" + runner.host + "/tela";
+  const leases = createRemoteMcpFunnelLeases({ publicUrl: url, localTarget: "http://127.0.0.1:18743/mcp", oauth: true });
+  try {
+    expect(leases.map(lease => lease.publicPath)).toEqual([
+      "/tela", "/.well-known/oauth-authorization-server/tela-oauth",
+      "/tela-oauth/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource/tela",
+      "/tela-oauth/authorize", "/tela-oauth/token", "/tela-oauth/register", "/tela-oauth/revoke",
+    ]);
+    for (const lease of leases) expect((await manager.acquire(lease)).state).toBe("acquired");
+    expect(runner.handlers.get("/")).toBe("http://127.0.0.1:7676");
+    expect(runner.handlers.get("/tela")).toBe("http://127.0.0.1:18743/mcp");
+    expect(runner.handlers.get("/tela-oauth/token")).toBe("http://127.0.0.1:18743/tela-oauth/token");
+    expect((await manager.inspectRoutes(leases)).every(route => route.state === "owned")).toBe(true);
+    for (const lease of leases) expect((await manager.release(lease)).state).toBe("released");
+    expect([...runner.handlers.entries()]).toEqual([["/", "http://127.0.0.1:7676"]]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { homedir } from "node:os";
 import { promisify } from "node:util";
 import {
   readOwnershipManifest,
@@ -23,7 +24,7 @@ import {
   type OwnershipManifest,
   type OwnershipObservation,
   type UninstallObserver,
-} from "@chatgpt-tela/product-lifecycle";
+} from "@tela/product-lifecycle";
 import { ChatWorkspaceRegistry, type ChatWorkspace } from "./workspaces";
 
 const execFileAsync = promisify(execFile);
@@ -302,6 +303,15 @@ function resourceFor(record: ManagedChatWorktreeRecord): OwnedResource {
     path: record.path, repositoryIdentity: record.repositoryIdentity });
 }
 
+/** Internal installed-state paths, never supplied by a public tool call. */
+export interface ManagedChatWorktreeConfig {
+  readonly managedRoot: string;
+  readonly storePath: string;
+  readonly ownershipManifestPath: string;
+  readonly installId: string;
+  readonly productVersion: string;
+}
+
 export class ChatManagedWorktreeManager {
   readonly #workspaces: ChatWorkspaceRegistry | undefined;
   readonly #managedRoot: string;
@@ -311,13 +321,8 @@ export class ChatManagedWorktreeManager {
   readonly #productVersion: string;
   readonly #records = new Map<string, ManagedChatWorktreeRecord>();
 
-  constructor(input: {
+  constructor(input: ManagedChatWorktreeConfig & {
     readonly workspaces?: ChatWorkspaceRegistry;
-    readonly managedRoot: string;
-    readonly storePath: string;
-    readonly ownershipManifestPath: string;
-    readonly installId: string;
-    readonly productVersion: string;
     readonly createManagedRoot?: boolean;
   }) {
     this.#workspaces = input.workspaces;
@@ -391,7 +396,7 @@ export class ChatManagedWorktreeManager {
     writeFileSync(path, `${JSON.stringify(marker, null, 2)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
   }
 
-  async #manifestHasExactResource(record: ManagedChatWorktreeRecord): Promise<boolean> {
+  #manifestHasExactResource(record: ManagedChatWorktreeRecord): boolean {
     const manifest = readOwnershipManifest(this.#ownershipManifestPath);
     if (!manifest || manifest.installId !== this.#installId) return false;
     const resource = manifest.resources.find(item => item.id === record.resourceId);
@@ -401,6 +406,8 @@ export class ChatManagedWorktreeManager {
   async create(input: { readonly sourceWorkspaceId: string; readonly baseRef?: string }): Promise<{
     readonly worktree: ManagedChatWorktreeRecord;
     readonly workspace: ChatWorkspace;
+    readonly baseRef: string;
+    readonly dirtySource: boolean;
   }> {
     if (!this.#workspaces) throw new Error("managed worktree creation is unavailable in inspection-only mode");
     const source = this.#workspaces.get(input.sourceWorkspaceId);
@@ -411,6 +418,7 @@ export class ChatManagedWorktreeManager {
       throw new Error("managed worktree base ref is invalid");
     }
     const baseSha = sha((await git(source.root, ["rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`])).trim(), "base commit");
+    const dirtySource = !!(await git(source.root, ["status", "--porcelain=v1", "--untracked-files=all", "--ignored=no"])).trim();
     const id = `chatwt_${randomUUID()}`;
     const resourceId = `chat-managed-worktree:${id}`;
     const path = resolve(this.#managedRoot, id);
@@ -453,7 +461,7 @@ export class ChatManagedWorktreeManager {
       record = Object.freeze({ ...record, workspaceId: workspace.id, lifecycle: "active",
         updatedAt: new Date().toISOString() });
       this.#set(record);
-      return Object.freeze({ worktree: record, workspace });
+      return Object.freeze({ worktree: record, workspace, baseRef, dirtySource });
     } catch (error) {
       if (workspace) this.#workspaces.forget(workspace.id, "managed");
       if (existsSync(path)) {
@@ -468,6 +476,40 @@ export class ChatManagedWorktreeManager {
       this.#delete(id);
       throw error;
     }
+  }
+
+  /** Reopening an existing managed path must not turn it into a user workspace
+   * or mint an unrelated ID. No Git execution is needed for this admission. */
+  reopen(path: string): ChatWorkspace | undefined {
+    if (!this.#workspaces) return undefined;
+    const expanded = path === "~" ? homedir()
+      : path.startsWith("~/") || path.startsWith("~\\") ? resolve(homedir(), path.slice(2))
+      : path;
+    const root = canonicalDirectory(expanded, "workspace root");
+    if (!inside(this.#managedRoot, root)) return undefined;
+    const matches = [...this.#records.values()].filter(item => item.path === root);
+    const record = matches.length === 1 ? matches[0] : undefined;
+    if (!record) {
+      throw new Error("managed worktree is not registered as active");
+    }
+    return this.requireActiveWorkspace(record.workspaceId);
+  }
+
+  /** Read existing installed ownership; never create, repair or adopt a workspace. */
+  requireActiveWorkspace(workspaceId: string): ChatWorkspace {
+    if (!this.#workspaces?.hasApprovedRoots) throw new Error("managed workspace requires locally approved access");
+    const matches = [...this.#records.values()].filter(item => item.workspaceId === workspaceId);
+    const record = matches.length === 1 ? matches[0] : undefined;
+    if (!record || record.lifecycle !== "active" || record.workspaceId === "pending") {
+      throw new Error("managed worktree is not registered as active");
+    }
+    this.#record(record.id);
+    if (!this.#manifestHasExactResource(record)) throw new Error("managed worktree ownership is not registered");
+    const workspace = this.#workspaces.get(record.workspaceId);
+    if (workspace.kind !== "managed" || workspace.root !== record.path || !inside(this.#managedRoot, record.path)) {
+      throw new Error("managed worktree workspace identity does not match its ownership record");
+    }
+    return workspace;
   }
 
   async inspect(id: string, options: { readonly requireManifest?: boolean } = {}): Promise<ManagedChatWorktreeInspection> {

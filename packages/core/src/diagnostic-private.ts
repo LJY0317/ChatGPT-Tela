@@ -1,3 +1,4 @@
+import { isTelaDiagnosticOwner } from "./diagnostic-store";
 import { diagnosticContext } from "./diagnostic-context";
 import { configuredDiagnosticRoot, diagnosticFingerprint, emitDiagnosticEvent, registerPrivateDiagnosticArtifact } from "./diagnostic-events";
 import { privateDiagnosticCaptureEnabled, privateDiagnosticCaptureStatus, writePrivateDiagnosticArtifact } from "./diagnostic-store";
@@ -58,7 +59,7 @@ export function capturePrivateDiagnosticValue(phase: "tool_request" | "tool_resu
       if (file.isFile() && !file.isSymbolicLink() && file.size === bytes.length
         && metaFile.isFile() && !metaFile.isSymbolicLink() && metaFile.size <= 4096) {
         const meta = JSON.parse(readFileSync(metaPath, "utf8"));
-        verified = meta.owner === "chatgpt-tela-diagnostics-v1"
+        verified = isTelaDiagnosticOwner(meta.owner)
           && meta.operationFingerprint === operation && meta.kind === "json"
           && meta.bytes === bytes.length;
       }

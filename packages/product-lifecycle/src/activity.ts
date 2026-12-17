@@ -4,13 +4,29 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { CliRefusalError } from "@tela/core";
 
-export type ProductActivityKind = "profile-setup";
+export type ProductActivityKind = "profile-setup" | "web-broker";
+
+export class ProductActivityActiveError extends CliRefusalError {
+  readonly kind: ProductActivityKind;
+  readonly scope: string;
+
+  constructor(kind: ProductActivityKind, scope: string) {
+    super(kind === "profile-setup"
+      ? `Login setup for profile ${scope} is already active; finish or close the existing setup window before trying again.`
+      : `Web profile ${scope} is already active; try again when its running delegation finishes.`);
+    this.name = "ProductActivityActiveError";
+    this.kind = kind;
+    this.scope = scope;
+  }
+}
 
 export interface ProductActivityRecord {
   readonly version: 1;
@@ -29,12 +45,12 @@ function singleLine(value: unknown, field: string): string {
 function parseRecord(value: unknown): ProductActivityRecord {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("product activity record is invalid");
   const item = value as Record<string, unknown>;
-  if (item.version !== 1 || item.kind !== "profile-setup") throw new Error("product activity record is unsupported");
+  if (item.version !== 1 || (item.kind !== "profile-setup" && item.kind !== "web-broker")) throw new Error("product activity record is unsupported");
   if (!Number.isSafeInteger(item.pid) || (item.pid as number) < 1) throw new Error("product activity pid is invalid");
   return Object.freeze({
     version: 1,
     installId: singleLine(item.installId, "product activity install id"),
-    kind: "profile-setup",
+    kind: item.kind,
     scope: singleLine(item.scope, "product activity scope"),
     pid: item.pid as number,
     startedAt: singleLine(item.startedAt, "product activity start time"),
@@ -87,7 +103,7 @@ export function acquireProductActivity(input: {
   readonly pid?: number;
 }): ProductActivityRecord {
   const current = observeProductActivity(input);
-  if (current === "active") throw new Error(`${input.kind} is already active for scope ${input.scope}`);
+  if (current === "active") throw new ProductActivityActiveError(input.kind, input.scope);
   if (current === "drift") throw new Error("product activity lock belongs to different ownership state");
   if (current === "stale") rmSync(input.path, { force: true });
   const pid = input.pid ?? process.pid;
@@ -118,4 +134,19 @@ export function releaseProductActivity(input: {
     throw new Error("product activity lock changed ownership before release");
   }
   rmSync(input.path, { force: true });
+}
+
+/** An updater must not replace the executable or its resources while a Web
+ * profile owns them. Observe only the existing owned activity directory. */
+export function webBrokerActivityBlockers(paths: { runtimeRoot: string }, installId: string): readonly string[] {
+  const directory = join(paths.runtimeRoot, "activities");
+  if (!existsSync(directory)) return [];
+  return readdirSync(directory).filter(name => /^web-broker-(chatgpt|gemini|claude|ai-studio)-[0-9]+\.json$/.test(name))
+    .flatMap(name => {
+      const scope = name.slice("web-broker-".length, -5);
+      try {
+        const state = observeProductActivity({ path: join(directory, name), installId, kind: "web-broker", scope });
+        return state === "active" || state === "drift" ? ["Web broker " + scope + " is active or its ownership is unresolved"] : [];
+      } catch { return ["Web broker " + scope + " activity cannot be verified"]; }
+    });
 }

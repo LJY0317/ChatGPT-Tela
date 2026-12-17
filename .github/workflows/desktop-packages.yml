@@ -13,24 +13,39 @@ permissions:
 
 jobs:
   package:
-    name: ${{ matrix.target }}
+    name: ${{ matrix.job_name }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          - job_name: windows-x64 (full)
+            os: windows-latest
             target: windows-x64
-            helper: tela-workspace-files.exe
+            platform: win32
+            edition: full
+            package_name: ChatGPT-Tela
             extension: zip
-          - os: ubuntu-latest
+          - job_name: windows-x64 (chat)
+            os: windows-latest
+            target: windows-x64
+            platform: win32
+            edition: chat
+            package_name: Tela-Chat
+            extension: zip
+          - job_name: linux-x64
+            os: ubuntu-latest
             target: linux-x64
-            helper: tela-workspace-files
+            platform: linux
+            edition: full
+            package_name: ChatGPT-Tela
             extension: tar.gz
     runs-on: ${{ matrix.os }}
     env:
       TELA_PACKAGE_VERSION: ${{ inputs.version }}
       TELA_PACKAGE_TARGET: ${{ matrix.target }}
-      TELA_PACKAGE_HELPER: ${{ matrix.helper }}
+      TELA_PACKAGE_EDITION: ${{ matrix.edition }}
+      TELA_PACKAGE_NAME: ${{ matrix.package_name }}
+      TELA_PACKAGE_DIR: build/packages/${{ inputs.version }}/${{ matrix.edition }}-${{ matrix.platform }}-x64
     steps:
       - name: Validate package version
         shell: bash
@@ -41,44 +56,60 @@ jobs:
           fi
       - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
-      - uses: dtolnay/rust-toolchain@stable
       - run: bun install --frozen-lockfile
-      - run: bun run workspace-files:build
       - name: Assemble package
         shell: bash
         run: |
           bun run package:build \
-            --output "build/desktop-packages/ChatGPT-Tela" \
-            --version "$TELA_PACKAGE_VERSION" \
-            --workspace-files "build/workspace-files-target/release/$TELA_PACKAGE_HELPER"
+            --edition "$TELA_PACKAGE_EDITION" \
+            --version "$TELA_PACKAGE_VERSION"
       - name: Archive Windows package
         if: runner.os == 'Windows'
         shell: pwsh
-        working-directory: build/desktop-packages
+        working-directory: ${{ env.TELA_PACKAGE_DIR }}
         run: |
-          $archive = "ChatGPT-Tela-$env:TELA_PACKAGE_VERSION-$env:TELA_PACKAGE_TARGET.zip"
-          & "$env:SystemRoot\System32\tar.exe" -a -cf $archive ChatGPT-Tela
+          $archive = "$env:TELA_PACKAGE_NAME-$env:TELA_PACKAGE_VERSION-$env:TELA_PACKAGE_TARGET.zip"
+          & "$env:SystemRoot\System32\tar.exe" -a -cf $archive $env:TELA_PACKAGE_NAME
           if ($LASTEXITCODE -ne 0) { throw "Could not create the package archive." }
           $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $archive" | Set-Content -Encoding utf8NoBOM SHA256SUMS.txt
+      - name: Assemble the Windows upgrade test baseline
+        if: runner.os == 'Windows' && matrix.edition == 'full'
+        shell: bash
+        run: |
+          baseline=0.0.0-windows-acceptance.1
+          if [[ "$TELA_PACKAGE_VERSION" == "$baseline" ]]; then
+            baseline=0.0.0-windows-acceptance.2
+          fi
+          bun run package:build \
+            --edition full \
+            --version "$baseline"
+          echo "TELA_BASELINE_PACKAGE=build/packages/$baseline/full-win32-x64/ChatGPT-Tela" >> "$GITHUB_ENV"
       - name: Verify the extracted Windows archive with Task Scheduler
         if: runner.os == 'Windows'
         shell: powershell
         run: |
-          $archive = "build/desktop-packages/ChatGPT-Tela-$env:TELA_PACKAGE_VERSION-$env:TELA_PACKAGE_TARGET.zip"
-          $extracted = Join-Path $env:RUNNER_TEMP 'tela-package-acceptance'
+          $archive = Join-Path $env:TELA_PACKAGE_DIR "$env:TELA_PACKAGE_NAME-$env:TELA_PACKAGE_VERSION-$env:TELA_PACKAGE_TARGET.zip"
+          $extracted = Join-Path $env:RUNNER_TEMP "tela-package-acceptance-$env:TELA_PACKAGE_EDITION"
           New-Item -ItemType Directory -Path $extracted -ErrorAction Stop | Out-Null
           try {
             & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $extracted
             if ($LASTEXITCODE -ne 0) { throw "Could not extract the package archive." }
-            ./apps/package-smoke/src/windows-acceptance.ps1 -PackagePath (Join-Path $extracted 'ChatGPT-Tela')
+            $acceptanceArgs = @{
+              PackagePath = Join-Path $extracted $env:TELA_PACKAGE_NAME
+              Edition = $env:TELA_PACKAGE_EDITION
+            }
+            if ($env:TELA_BASELINE_PACKAGE) {
+              $acceptanceArgs.BaselinePackagePath = $env:TELA_BASELINE_PACKAGE
+            }
+            ./apps/package-smoke/src/windows-acceptance.ps1 @acceptanceArgs
           } finally {
-            Remove-Item -LiteralPath $extracted -Recurse
+            Remove-Item -LiteralPath $extracted -Recurse -Force -ErrorAction SilentlyContinue
           }
       - name: Archive Linux package
         if: runner.os == 'Linux'
         shell: bash
-        working-directory: build/desktop-packages
+        working-directory: ${{ env.TELA_PACKAGE_DIR }}
         run: |
           archive="ChatGPT-Tela-$TELA_PACKAGE_VERSION-$TELA_PACKAGE_TARGET.tar.gz"
           tar -czf "$archive" ChatGPT-Tela
@@ -97,7 +128,7 @@ jobs:
           }
           trap cleanup EXIT
           home_dir="$(getent passwd "$account" | cut -d: -f6)"
-          archive="build/desktop-packages/ChatGPT-Tela-$TELA_PACKAGE_VERSION-$TELA_PACKAGE_TARGET.tar.gz"
+          archive="$TELA_PACKAGE_DIR/ChatGPT-Tela-$TELA_PACKAGE_VERSION-$TELA_PACKAGE_TARGET.tar.gz"
           sudo -H -u "$account" tar -xzf - -C "$home_dir" < "$archive"
           sudo install -o "$account" -m 0644 apps/package-smoke/src/linux-acceptance.sh "$home_dir/linux-acceptance.sh"
           sudo loginctl enable-linger "$account"
@@ -107,9 +138,10 @@ jobs:
             bash "$home_dir/linux-acceptance.sh" "$home_dir/ChatGPT-Tela"
       - uses: actions/upload-artifact@v4
         with:
-          name: ChatGPT-Tela-${{ inputs.version }}-${{ matrix.target }}
+          name: ${{ matrix.package_name }}-${{ inputs.version }}-${{ matrix.target }}
           path: |
-            build/desktop-packages/ChatGPT-Tela-${{ inputs.version }}-${{ matrix.target }}.${{ matrix.extension }}
-            build/desktop-packages/SHA256SUMS.txt
+            ${{ env.TELA_PACKAGE_DIR }}/${{ matrix.package_name }}-${{ inputs.version }}-${{ matrix.target }}.${{ matrix.extension }}
+            ${{ env.TELA_PACKAGE_DIR }}/SHA256SUMS.txt
+          retention-days: 7
           compression-level: 0
           if-no-files-found: error

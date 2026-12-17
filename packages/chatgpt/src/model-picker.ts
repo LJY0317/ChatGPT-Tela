@@ -1,8 +1,10 @@
+import { clickRevalidatedPointer, ownedPointerPoint, type OwnedPointerPoint } from "./pointer-target";
 import { createHash } from "node:crypto";
 import {
+  BROWSER_DOCUMENT_LIFETIME, BrowserPointerTargetChangedError,
   type BrowserSurfaceLease,
-} from "@chatgpt-tela/browser-host";
-import { diagnosticFingerprint, emitDiagnosticEvent } from "@chatgpt-tela/core";
+} from "@tela/browser-host";
+import { diagnosticFingerprint, emitDiagnosticEvent } from "@tela/core";
 import { runModelPickerOperation, type ModelPickerDiagnostics } from "./model-picker-diagnostics";
 import { CHATGPT_CURRENT_COMPOSER_SELECTOR } from "./dom-driver";
 
@@ -38,17 +40,15 @@ export class ChatGptWebModelPickerControlUnavailableError extends Error {
   }
 }
 
-export interface ChatGptWebModelSelectionCanary {
-  readonly familyCount: number;
-  readonly exercised: boolean;
-  readonly testedEffort?: ChatGptWebEffort;
-  readonly restoredEffort: ChatGptWebEffort;
-}
-
 export function chatGptWebFamilyKey(label: string): string {
   const normalized = label.normalize("NFKC").replace(/\s+/g, " ").trim().toLocaleLowerCase("en-US");
   if (!normalized) throw new Error("ChatGPT model family label must be non-empty");
-  return createHash("sha256").update("chatgpt-tela-web-family-v1\0").update(normalized).digest("hex").slice(0, 20);
+  // Preserve the established Latest identifier across the observed picker locales.
+  // The same numbered family can be rendered as "GPT-6.2" or just "6.2".
+  // Do not equate the floating Latest alias with a fixed numbered family.
+  const numbered = /^(?:gpt[ -]*)?(\d+(?:\.\d+)*)$/.exec(normalized);
+  const identity = normalized === "최신" ? "latest" : numbered ? `gpt-${numbered[1]}` : normalized;
+  return createHash("sha256").update("chatgpt-tela-web-family-v1\0").update(identity).digest("hex").slice(0, 20);
 }
 
 export function chatGptWebModelId(familyKey: string): string {
@@ -74,6 +74,7 @@ export const CHATGPT_MODEL_CONTROL_SELECTOR = [
 interface PickerPoint { readonly x: number; readonly y: number }
 interface PickerFamilyRow {
   readonly label: string;
+  readonly text?: string;
   readonly checked: boolean;
   readonly disabled: boolean;
   readonly point?: PickerPoint;
@@ -83,13 +84,16 @@ interface PickerSlider {
   readonly max: number;
   readonly value: number;
   readonly power: boolean;
+  readonly currentLabel?: string;
   readonly ticks: readonly {
+    readonly label?: string;
     readonly locked: boolean | null;
     readonly selected: boolean;
     readonly point?: PickerPoint;
   }[];
 }
 interface PickerSnapshot {
+  readonly url?: string;
   readonly diagnostic?: Readonly<Record<string, number | boolean>>;
   readonly structure?: {
     readonly composerCount: number;
@@ -102,6 +106,7 @@ interface PickerSnapshot {
   readonly controlPoint?: PickerPoint;
   readonly menuCount: number;
   readonly view?: "simple" | "advanced" | "legacy";
+  /** Visible view toggle, in either direction (family list <-> reasoning panel). */
   readonly advancedPoint?: PickerPoint;
   readonly families: readonly PickerFamilyRow[];
   readonly slider?: PickerSlider;
@@ -159,8 +164,10 @@ const OBSERVE_MODEL_PICKER = String.raw`function () {
     const label = normalize(primary?.textContent || row.querySelector("span")?.textContent || row.textContent);
     return {
       label,
+      text: normalize(row.textContent).slice(0, 120),
       checked: row.getAttribute("aria-checked") === "true",
-      disabled: row.getAttribute("aria-disabled") === "true",
+      disabled: row.getAttribute("aria-disabled") === "true" || row.hasAttribute("disabled")
+        || row.hasAttribute("data-disabled") || Boolean(row.closest("[inert]")),
       point: point(row),
     };
   }).filter(row => row.label);
@@ -172,15 +179,26 @@ const OBSERVE_MODEL_PICKER = String.raw`function () {
     const max = Number(slider.getAttribute("aria-valuemax"));
     const value = Number(slider.getAttribute("aria-valuenow"));
     const owner = slider.closest('[data-model-reasoning-effort-slider], [data-model-picker-power-slider], [role="menuitem"]');
-    const power = Boolean(owner?.hasAttribute('data-model-picker-power-slider')
-      && owner.querySelector('[data-orientation="horizontal"][aria-disabled="false"]'));
+    // Interactivity follows the slider's own ARIA state, not a container
+    // attribute: ChatGPT stopped exposing aria-disabled="false" on 2026-12-11.
+    const power = Boolean(owner) && slider.getAttribute("aria-disabled") !== "true"
+      && !slider.hasAttribute("data-disabled") && !slider.closest('[inert], [aria-disabled="true"]');
+    const ownerKind = !owner ? "none" : owner.hasAttribute('data-model-picker-power-slider') ? "power"
+      : owner.hasAttribute('data-model-reasoning-effort-slider') ? "effort" : "menuitem";
     const ticks = owner ? [...owner.querySelectorAll('[data-selected]')].map(tick => ({
+      label: normalize(tick.getAttribute("aria-label") || tick.textContent || "").slice(0, 40),
       locked: tick.getAttribute("data-locked") === "true" ? true
         : tick.getAttribute("data-locked") === "false" ? false : null,
       selected: tick.getAttribute("data-selected") === "true",
       point: point(tick),
     })) : [];
-    sliderState = { min, max, value, power, ticks };
+    // Power menus can expose the active level only in the slider announcement.
+    const currentLabel = slider.getAttribute("aria-valuetext") || (menu.innerText || "").split(/\n/)
+      .map(line => line.split(/[,›]/)[0].trim())
+      .find(line => /^(?:(?:GPT[- ]?)?\d+(?:\.\d+)*\s+)?(?:Low|Medium|High|Extra High|Pro|Max)$/i.test(line));
+    const controlLabel = normalize(control?.textContent || "");
+    sliderState = { min, max, value, power, ownerKind, ticks,
+      currentLabel: currentLabel || ticks[value - min]?.label || controlLabel };
   }
   let diagnostic = { probe_available: false };
   try {
@@ -247,6 +265,7 @@ const OBSERVE_MODEL_PICKER = String.raw`function () {
     };
   } catch { /* Diagnostic probes never affect picker decisions. */ }
   return {
+    url: typeof location === "undefined" ? undefined : location.href,
     diagnostic,
     structure: {
       composerCount: composers.length,
@@ -269,6 +288,9 @@ const OBSERVE_MODEL_PICKER = String.raw`function () {
 
 const ACTIVATE_MODEL_PICKER_TARGET = String.raw`function (input) {
   const marker = "chatgpt-tela-model-picker-activate-v1"; void marker;
+  if (input.method === "trusted-target" && input.url !== undefined && input.url !== location.href) {
+    return { ok: false, reason: "route-changed" };
+  }
   const visible = element => {
     if (!(element instanceof HTMLElement)) return false;
     const style = getComputedStyle(element);
@@ -283,10 +305,10 @@ const ACTIVATE_MODEL_PICKER_TARGET = String.raw`function (input) {
   const controls = form ? [...form.querySelectorAll(${JSON.stringify(CHATGPT_MODEL_CONTROL_SELECTOR)})].filter(visible) : [];
   if (controls.length !== 1) return { ok: false, reason: "control-count", count: controls.length };
   const control = controls[0];
-  let target = control;
+  let target = control, menu;
   if (input.target !== "control") {
     const ownedId = control.getAttribute("aria-controls");
-    let menu = ownedId ? document.getElementById(ownedId) : undefined;
+    menu = ownedId ? document.getElementById(ownedId) : undefined;
     if (!menu) {
       const candidates = [...document.querySelectorAll(
         '[data-testid="composer-intelligence-picker-content"], [role="menu"], [role="group"]'
@@ -297,6 +319,12 @@ const ACTIVATE_MODEL_PICKER_TARGET = String.raw`function (input) {
       menu = candidates[0];
     }
     if (!menu) return { ok: false, reason: "menu-missing" };
+    if (input.method === "trusted-target") {
+      const rawView = menu.querySelector('[data-model-picker-view]')?.getAttribute('data-model-picker-view');
+      const view = rawView === "simple" || rawView === "advanced" ? rawView : "legacy";
+      if ((control.getAttribute("aria-expanded") !== "true" && control.getAttribute("data-state") !== "open")
+        || (input.view !== undefined && view !== input.view)) return { ok: false, reason: "menu-changed" };
+    }
     if (input.target === "advanced") {
       const matches = [...menu.querySelectorAll('[data-model-picker-view-toggle="true"]')]
         .filter(element => visible(element) && element.getAttribute("aria-hidden") !== "true"
@@ -306,7 +334,8 @@ const ACTIVATE_MODEL_PICKER_TARGET = String.raw`function (input) {
     } else if (input.target === "family") {
       const expected = normalize(input.label);
       const matches = [...menu.querySelectorAll('[role="menuitemradio"]')].filter(row => {
-        if (row.getAttribute("aria-disabled") === "true") return false;
+        if (row.getAttribute("aria-disabled") === "true" || row.hasAttribute("disabled")
+          || row.hasAttribute("data-disabled") || row.closest("[inert]")) return false;
         const structured = row.querySelector('[data-menu-row-content="true"]');
         const primary = structured?.querySelector("span");
         const label = primary?.textContent || row.querySelector("span")?.textContent || row.textContent;
@@ -327,10 +356,23 @@ const ACTIVATE_MODEL_PICKER_TARGET = String.raw`function (input) {
           return { ok: false, reason: "effort-index", count: ticks.length };
         }
         target = ticks[input.index];
+        if (input.method === "trusted-target" && (!slider || slider.getAttribute("aria-disabled") === "true"
+          || slider.hasAttribute("data-disabled") || slider.closest('[inert], [aria-disabled="true"]')
+          || Number(slider.getAttribute("aria-valuemin")) !== input.min
+          || Number(slider.getAttribute("aria-valuemax")) !== input.max
+          || target.getAttribute("data-locked") === "true")) return { ok: false, reason: "effort-changed" };
       }
     }
   }
   if (!(target instanceof HTMLElement)) return { ok: false, reason: "target-missing" };
+  if (!visible(target)) return { ok: false, reason: "target-hidden" };
+  if (input.method === "trusted-target") {
+    try { return { ok: true, point: (${ownedPointerPoint.toString()})(target, input.recheck, false, menu) }; }
+    catch (error) {
+      return { ok: false, reason: error instanceof Error && error.message === "ChatGPT pointer target overlaps another picker action"
+        ? "different-action" : "target-unproven" };
+    }
+  }
   if (input.method === "focus") {
     target.focus({ preventScroll: true });
   } else if (input.method === "pointerdown") {
@@ -408,13 +450,53 @@ async function activateTarget(
   const result = await page.action(input.target + "_" + input.method.replaceAll("-", "_"), () => page.page.evaluate<typeof input, { readonly ok: boolean; readonly reason?: string; readonly count?: number }>(
     ACTIVATE_MODEL_PICKER_TARGET,
     input,
-    signal,
+    signal, input.method === "focus" ? "input" : "click",
   ));
   if (!result.ok) {
     emitDiagnosticEvent("chatgpt_tela_work", "web_model_picker_activation_rejected", { phase: page.phase,
       target_kind: input.target, match_count: result.count ?? -1,
       reason_class: ["composer-count", "control-count", "menu-count", "menu-missing", "advanced-count", "family-count", "slider-missing", "effort-index", "effort-owner-missing", "effort-tick-missing", "target-missing"].includes(result.reason ?? "") ? result.reason! : "unknown" });
     throw new Error(`ChatGPT model picker activation failed (${result.reason ?? "unknown"}${result.count === undefined ? "" : `:${result.count}`})`);
+  }
+}
+
+/** Re-resolve the exact semantic model control after the native click delay.
+ * Synthetic activation already resolves and invokes the element in one evaluation. */
+async function trustedPickerClick(page: ModelPickerDiagnostics, snapshot: PickerSnapshot,
+  target: { readonly target: "advanced" | "family" | "effort"; readonly label?: string; readonly index?: number;
+    readonly min?: number; readonly max?: number }, signal?: AbortSignal): Promise<void> {
+  const document = page.surface.capability(BROWSER_DOCUMENT_LIFETIME)?.current();
+  const ownerSignal = document ? AbortSignal.any([...(signal ? [signal] : []), document.signal]) : signal;
+  let refusal: Error | undefined;
+  try {
+    await page.action("trusted_pointer", async () => {
+      let reason: string | undefined;
+      let clicked = false;
+      try {
+        clicked = await clickRevalidatedPointer(page.page, async (recheck, owner) => {
+          const result = await page.page.evaluate<unknown, { ok: boolean; reason?: string; point?: OwnedPointerPoint }>(
+            ACTIVATE_MODEL_PICKER_TARGET, { ...target, method: "trusted-target", url: snapshot.url, view: snapshot.view, recheck }, owner);
+          reason = result.reason;
+          return result.ok ? result.point : undefined;
+        }, ownerSignal);
+      } catch (error) {
+        // This host error guarantees no input was dispatched. Other pointer
+        // errors, including an uncertain mouseDown/mouseUp, are not skippable.
+        if (!(error instanceof BrowserPointerTargetChangedError)) throw error;
+        reason ??= "target-changed";
+      }
+      ownerSignal?.throwIfAborted();
+      if (!clicked) {
+        const error = new Error("ChatGPT model picker trusted pointer target is unproven (" + (reason ?? "no point") + ")");
+        // Keep the existing action-failure diagnostic, then allow the
+        // caller's existing readback/fallback. Never fall back on a lost route.
+        if (reason !== "route-changed") refusal = error;
+        throw error;
+      }
+    });
+  } catch (error) {
+    if (error !== refusal) throw error;
+    ownerSignal?.throwIfAborted();
   }
 }
 
@@ -509,7 +591,7 @@ async function advancedPicker(page: ModelPickerDiagnostics, signal?: AbortSignal
       await activateTarget(page, { target: "advanced", method: "click" }, signal);
     } catch {
       if (!snapshot.advancedPoint) throw new Error("ChatGPT model picker has no unique advanced-family trigger");
-      await page.action("trusted_pointer", () => page.page.pointerClick(snapshot.advancedPoint!, signal));
+      await trustedPickerClick(page, snapshot, { target: "advanced" }, signal);
     }
     // Switching views can commit the preference and dismiss the menu. Reopen that same
     // control once; dismissal alone never proves either a family or an advanced view.
@@ -523,7 +605,7 @@ async function advancedPicker(page: ModelPickerDiagnostics, signal?: AbortSignal
       if (current.menuCount !== 1 || current.view !== "simple" || !current.advancedPoint) {
         throw new Error("ChatGPT model picker advanced transition was not confirmed");
       }
-      await page.action("trusted_pointer", () => page.page.pointerClick(current.advancedPoint!, signal));
+      await trustedPickerClick(page, current, { target: "advanced" }, signal);
       const nativeTransition = await waitForOptional(page, value => value.menuCount === 0
         || ((value.view === "advanced" || value.view === "legacy") && value.families.length > 0), 1_000, signal);
       if (nativeTransition?.menuCount === 0) await openPicker(page, signal);
@@ -534,7 +616,56 @@ async function advancedPicker(page: ModelPickerDiagnostics, signal?: AbortSignal
   return snapshot;
 }
 
-function families(snapshot: PickerSnapshot): readonly { key: string; label: string; checked: boolean; point?: PickerPoint }[] {
+function usableEffortSlider(snapshot: PickerSnapshot): boolean {
+  // Some advanced menus retain an inert copy of the simple view's slider in
+  // the DOM. Its value is useful for readback but its unlocked ticks do not
+  // prove availability until the reasoning panel is actually shown.
+  return Boolean(snapshot.slider && (snapshot.view !== "advanced" || snapshot.slider.power
+    || snapshot.slider.ticks.some(tick => tick.locked !== null)));
+}
+
+/** Open the reasoning panel when the family list exposes no usable slider. */
+async function effortPicker(page: ModelPickerDiagnostics, signal?: AbortSignal): Promise<PickerSnapshot> {
+  page.step("effort_view");
+  let snapshot = await openPicker(page, signal);
+  if (usableEffortSlider(snapshot)) return snapshot;
+
+  if (snapshot.advancedPoint) {
+    try {
+      await activateTarget(page, { target: "advanced", method: "click" }, signal);
+    } catch {
+      await trustedPickerClick(page, snapshot, { target: "advanced" }, signal);
+    }
+    const changed = await waitForOptional(page, value => value.menuCount === 0 || usableEffortSlider(value), 1_000, signal);
+    snapshot = changed?.menuCount === 0 ? await openPicker(page, signal) : changed ?? await observe(page, signal);
+    if (usableEffortSlider(snapshot)) return snapshot;
+    // The live list ignores a synthetic toggle click and covers the toggle with
+    // a model row, so a pointer there would pick that model. Choosing a row is
+    // what returns to the reasoning panel: choose the one already selected.
+    const selected = snapshot.view === "advanced" ? snapshot.families.filter(row => row.checked && !row.disabled) : [];
+    const attempts: readonly (() => Promise<void>)[] = [
+      ...(selected.length === 1 ? [
+        () => activateTarget(page, { target: "family", method: "click", label: selected[0]!.label }, signal),
+        () => trustedPickerClick(page, snapshot, { target: "family", label: selected[0]!.label }, signal),
+      ] : []),
+      () => trustedPickerClick(page, snapshot, { target: "advanced" }, signal),
+    ];
+    for (const attempt of attempts) {
+      if (!snapshot.advancedPoint) break;
+      await attempt();
+      const shown = await waitForOptional(page, value => value.menuCount === 0 || usableEffortSlider(value), 1_000, signal);
+      snapshot = shown?.menuCount === 0 ? await openPicker(page, signal) : shown ?? await observe(page, signal);
+      if (usableEffortSlider(snapshot)) return snapshot;
+    }
+  }
+  // Some pickers reopen the simple panel directly after dismissing the list.
+  await page.action("key_escape", () => page.page.pressKey("Escape", signal));
+  snapshot = await openPicker(page, signal);
+  if (!usableEffortSlider(snapshot)) throw new Error("ChatGPT model picker exposes no effort slider");
+  return snapshot;
+}
+
+function families(snapshot: PickerSnapshot, requiredFamilyKey?: string): readonly { key: string; label: string; checked: boolean; point?: PickerPoint }[] {
   const seen = new Set<string>();
   const result = snapshot.families.filter(row => !row.disabled).map(row => {
     const key = chatGptWebFamilyKey(row.label);
@@ -542,10 +673,20 @@ function families(snapshot: PickerSnapshot): readonly { key: string; label: stri
     seen.add(key);
     return Object.freeze({ key, label: row.label, checked: row.checked, ...(row.point ? { point: row.point } : {}) });
   });
+  // The selected row can become disabled when availability changes. Report the
+  // requested unavailable family before interpreting the remaining selection.
+  if (requiredFamilyKey !== undefined && !result.some(row => row.key === requiredFamilyKey)) {
+    throw new ChatGptWebModelUnavailableError();
+  }
   if (result.length > 0 && result.filter(row => row.checked).length !== 1) {
     throw new Error("ChatGPT model picker does not expose exactly one selected family");
   }
   return Object.freeze(result);
+}
+
+function labeledEffort(slider: PickerSlider, index: number): string | undefined {
+  const label = (slider.value === slider.min + index && slider.currentLabel) || slider.ticks[index]?.label;
+  return label?.trim().replace(/^(?:GPT[- ]?)?\d+(?:\.\d+)*\s+/i, "").toLowerCase().replace(/^extra high$/, "xhigh");
 }
 
 function effortAvailability(snapshot: PickerSnapshot): readonly ChatGptWebEffort[] {
@@ -555,7 +696,11 @@ function effortAvailability(snapshot: PickerSnapshot): readonly ChatGptWebEffort
   if (slider.ticks.length !== count) throw new Error("ChatGPT model picker effort tick count is ambiguous");
   return Object.freeze(slider.ticks.flatMap((tick, index) => {
     const available = tick.locked === false || (tick.locked === null && slider.power);
-    return available && CHATGPT_WEB_EFFORTS[index] ? [CHATGPT_WEB_EFFORTS[index]!] : [];
+    const level = CHATGPT_WEB_EFFORTS[index];
+    const label = labeledEffort(slider, index);
+    // A fourth stop can be Pro. Never infer Extra High or Max from its position.
+    if (label ? label !== level : level === "xhigh" || level === "max") return [];
+    return available && level ? [level] : [];
   }));
 }
 
@@ -573,8 +718,9 @@ async function selectFamily(
     }
   };
   const verifyAfterActivation = async (): Promise<PickerSnapshot | undefined> => {
-    const immediate = await waitForOptional(page, checked, 1_250, signal);
-    if (immediate) return immediate;
+    const immediate = await waitForOptional(page, value => checked(value)
+      || value.menuCount === 0 || value.view === "simple", 1_250, signal);
+    if (immediate && checked(immediate)) return immediate;
     // A successful family commit may collapse the advanced menu. Re-open it and require the same
     // semantic row to be checked; a menu transition by itself is never proof of selection.
     const reopened = await advancedPicker(page, signal);
@@ -582,7 +728,7 @@ async function selectFamily(
   };
 
   let snapshot = await advancedPicker(page, signal);
-  let target = families(snapshot).find(row => row.key === familyKey);
+  let target = families(snapshot, familyKey).find(row => row.key === familyKey);
   if (!target) throw new ChatGptWebModelUnavailableError();
   if (target.checked) return snapshot;
 
@@ -592,7 +738,7 @@ async function selectFamily(
   // attempt requires semantic `aria-checked` readback before it is accepted.
   for (const [attempt, method] of (["click", "pointer-sequence"] as const).entries()) {
     snapshot = await advancedPicker(page, signal);
-    target = families(snapshot).find(row => row.key === familyKey);
+    target = families(snapshot, familyKey).find(row => row.key === familyKey);
     if (!target) throw new ChatGptWebModelUnavailableError();
     if (target.checked) return snapshot;
     emitDiagnosticEvent("chatgpt_tela_work", "web_model_family_selection_start", {
@@ -611,7 +757,7 @@ async function selectFamily(
   }
 
   snapshot = await advancedPicker(page, signal);
-  target = families(snapshot).find(row => row.key === familyKey);
+  target = families(snapshot, familyKey).find(row => row.key === familyKey);
   if (!target) throw new ChatGptWebModelUnavailableError();
   if (target.checked) return snapshot;
   if (target.point) {
@@ -619,7 +765,7 @@ async function selectFamily(
       attempt: 2,
       method: "trusted-pointer",
     });
-    await page.action("trusted_pointer", () => page.page.pointerClick(target.point!, signal));
+    await trustedPickerClick(page, snapshot, { target: "family", label: target.label }, signal);
     const committed = await verifyAfterActivation();
     if (committed) {
       emitDiagnosticEvent("chatgpt_tela_work", "web_model_family_selection_complete", {
@@ -639,10 +785,16 @@ async function setEffort(
 ): Promise<void> {
   page.step("select_effort");
   let snapshot = await openPicker(page, signal);
+  const targetIndex = CHATGPT_WEB_EFFORTS.indexOf(effort);
+  const currentSlider = snapshot.slider;
+  // A retained inert slider is still an exact readback when already set.
+  if (currentSlider && currentSlider.value === currentSlider.min + targetIndex
+    && currentSlider.ticks[targetIndex]?.locked !== true) return;
+  snapshot = await effortPicker(page, signal);
   const slider = snapshot.slider;
   if (!slider) throw new Error("ChatGPT model picker exposes no effort slider");
-  const targetIndex = CHATGPT_WEB_EFFORTS.indexOf(effort);
-  if (!effortAvailability(snapshot).includes(effort)) throw new ChatGptWebModelUnavailableError("effort");
+  const committed = slider.value === slider.min + targetIndex && slider.ticks[targetIndex]?.locked !== true;
+  if (!committed && !effortAvailability(snapshot).includes(effort)) throw new ChatGptWebModelUnavailableError("effort");
   const tick = slider.ticks[targetIndex]!;
   const targetValue = slider.min + targetIndex;
   if (slider.value !== targetValue) {
@@ -657,7 +809,7 @@ async function setEffort(
     });
     if (slider.power) {
       if (tick.point) {
-        await page.action("trusted_pointer", () => page.page.pointerClick(tick.point!, signal));
+        await trustedPickerClick(page, snapshot, { target: "effort", index: targetIndex, min: slider.min, max: slider.max }, signal);
         const pointerCommitted = await waitForOptional(page, value => value.slider?.value === targetValue, 1_500, signal);
         if (pointerCommitted) {
           emitDiagnosticEvent("chatgpt_tela_work", "web_model_effort_selection_complete", {
@@ -726,7 +878,9 @@ export async function discoverChatGptWebModelFamilies(
     const candidates = families(snapshot);
     if (candidates.length === 0) return Object.freeze([]);
     const original = candidates.find(row => row.checked)!;
-    const originalSlider = snapshot.slider;
+    // The retained slider already reads the original value; opening the panel
+    // may re-select the family and reset it.
+    const originalSlider = snapshot.slider ?? (await effortPicker(page, signal)).slider;
     const originalEffortIndex = originalSlider ? originalSlider.value - originalSlider.min : undefined;
     const discovered: ChatGptWebModelFamily[] = [];
     let primaryError: unknown;
@@ -734,7 +888,14 @@ export async function discoverChatGptWebModelFamilies(
       for (const candidate of candidates) {
         snapshot = await selectFamily(page, candidate.key, signal);
         page.step("read_efforts");
-        const availableEfforts = effortAvailability(snapshot);
+        const availableEfforts = effortAvailability(await effortPicker(page, signal));
+        // Model names are public catalog text; record the whole row so a label
+        // change (e.g. a version shown outside the first span) is diagnosable.
+        emitDiagnosticEvent("chatgpt_tela_work", "web_model_catalog_row", {
+          label: candidate.label,
+          text: snapshot.families.find(row => chatGptWebFamilyKey(row.label) === candidate.key)?.text ?? "",
+          effort_count: availableEfforts.length,
+        });
         if (availableEfforts.length > 0) {
           discovered.push(Object.freeze({ key: candidate.key, label: candidate.label, availableEfforts }));
         }
@@ -751,7 +912,7 @@ export async function discoverChatGptWebModelFamilies(
       try {
         await selectFamily(page, original.key, signal);
         if (originalEffortIndex !== undefined) {
-          const restored = await openPicker(page, signal);
+          const restored = await effortPicker(page, signal);
           const slider = restored.slider;
           if (!slider || originalEffortIndex < 0 || originalEffortIndex >= slider.ticks.length) {
             throw new Error("ChatGPT model discovery could not restore the original effort");
@@ -786,16 +947,30 @@ export async function selectChatGptWebModel(
     // family or effort is allowed only after the mismatch itself has been structurally observed.
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const verified = await advancedPicker(page, signal);
-      const verifiedFamilies = families(verified);
+      const verifiedFamilies = families(verified, input.familyKey);
       const family = verifiedFamilies.find(row => row.key === input.familyKey);
-      const slider = verified.slider;
+      const effortSnapshot = verified.slider ? verified : await effortPicker(page, signal);
+      const slider = effortSnapshot.slider;
       if (!family) throw new ChatGptWebModelUnavailableError();
-      const familyReady = family.checked;
-      if (familyReady && slider && !effortAvailability(verified).includes(input.effort)) {
+      // Split views must confirm the checked family again after reading the
+      // reasoning panel; a slider value alone cannot prove which model owns it.
+      const familyReady = family.checked && (effortSnapshot === verified
+        || families(await advancedPicker(page, signal), input.familyKey)
+          .some(row => row.key === input.familyKey && row.checked));
+      const effortReady = Boolean(slider && slider.value === slider.min + effortIndex);
+      // The committed slider value is the readback proof. An explicit lock is
+      // always refused; otherwise availability matters only before changing it:
+      // the advanced view can keep the hidden simple view's slider mounted but inert.
+      const explicitlyLocked = slider?.ticks[effortIndex]?.locked === true;
+      if (familyReady && slider && (explicitlyLocked
+        || (!effortReady && !effortAvailability(effortSnapshot).includes(input.effort)))) {
         throw new ChatGptWebModelUnavailableError("effort");
       }
-      const effortReady = Boolean(slider && slider.value === slider.min + effortIndex);
-      if (familyReady && effortReady) {
+      if (familyReady && effortReady && slider) {
+        const label = labeledEffort(slider, effortIndex);
+        if (label ? label !== input.effort : ["high", "xhigh", "max"].includes(input.effort)) {
+          throw new ChatGptWebModelUnavailableError("effort");
+        }
         await page.action("key_escape", () => page.page.pressKey("Escape", signal));
         emitDiagnosticEvent("chatgpt_tela_work", "web_model_selected", {
           provider_kind: "web", effort: input.effort,
@@ -821,105 +996,5 @@ export async function selectChatGptWebModel(
       await page.action("key_escape", () => page.page.pressKey("Escape", signal));
     }
     throw new Error("ChatGPT model family/effort readback did not converge on the requested Web route");
-  });
-}
-
-async function currentChatGptWebModelSelection(
-  page: ModelPickerDiagnostics,
-  signal?: AbortSignal,
-): Promise<{ readonly familyKey: string; readonly effort: ChatGptWebEffort }> {
-  try {
-    const snapshot = await advancedPicker(page, signal);
-    const family = families(snapshot).find(row => row.checked);
-    const slider = snapshot.slider;
-    if (!family || !slider) throw new Error("ChatGPT model picker has no current family/effort selection");
-    const effortIndex = slider.value - slider.min;
-    const effort = CHATGPT_WEB_EFFORTS[effortIndex];
-    if (!effort) throw new Error("ChatGPT model picker current effort is outside the supported semantic range");
-    return Object.freeze({ familyKey: family.key, effort });
-  } finally {
-    await page.action("key_escape", () => page.page.pressKey("Escape", signal)).catch(() => {});
-  }
-}
-
-/**
- * Non-submit live canary for the browser model picker.
- *
- * The canary changes only the model/effort UI, proves exact semantic readback, and then restores the
- * original family/effort before returning. A restoration failure is never hidden behind a primary
- * selection failure because leaving the persistent ChatGPT profile in an unknown mode is itself a
- * failed canary.
- */
-export async function probeChatGptWebModelSelection(
-  surface: BrowserSurfaceLease,
-  signal?: AbortSignal,
-): Promise<ChatGptWebModelSelectionCanary> {
-  return runModelPickerOperation(surface, "canary", async page => {
-    const catalog = await discoverChatGptWebModelFamilies(surface, signal);
-    const original = await currentChatGptWebModelSelection(page, signal);
-    const originalFamily = catalog.find(family => family.key === original.familyKey);
-    if (!originalFamily || !originalFamily.availableEfforts.includes(original.effort)) {
-      throw new Error("ChatGPT model selection canary could not prove the original family/effort in the live catalog");
-    }
-
-    let target: { readonly familyKey: string; readonly effort: ChatGptWebEffort } | undefined;
-    const alternateEffort = originalFamily.availableEfforts.find(effort => effort !== original.effort);
-    if (alternateEffort) {
-      target = Object.freeze({ familyKey: original.familyKey, effort: alternateEffort });
-    } else {
-      const alternateFamily = catalog.find(family => family.key !== original.familyKey && family.availableEfforts.length > 0);
-      const effort = alternateFamily?.availableEfforts[0];
-      if (alternateFamily && effort) target = Object.freeze({ familyKey: alternateFamily.key, effort });
-    }
-
-    if (!target) {
-      emitDiagnosticEvent("chatgpt_tela_work", "web_model_selection_canary_complete", {
-        family_count: catalog.length,
-        exercised: false,
-        restored: true,
-      });
-      return Object.freeze({
-        familyCount: catalog.length,
-        exercised: false,
-        restoredEffort: original.effort,
-      });
-    }
-
-    let primaryError: unknown;
-    try {
-      await selectChatGptWebModel(surface, target, signal);
-    } catch (error) {
-      primaryError = error;
-    }
-
-    let restoreError: unknown;
-    try {
-      await selectChatGptWebModel(surface, original, signal);
-      const restored = await currentChatGptWebModelSelection(page, signal);
-      if (restored.familyKey !== original.familyKey || restored.effort !== original.effort) {
-        throw new Error("ChatGPT model selection canary restoration readback did not match the original mode");
-      }
-    } catch (error) {
-      restoreError = error;
-    }
-
-    if (primaryError && restoreError) {
-      throw new AggregateError([primaryError, restoreError], "ChatGPT model selection canary failed and could not restore the original mode");
-    }
-    if (restoreError) throw restoreError;
-    if (primaryError) throw primaryError;
-
-    emitDiagnosticEvent("chatgpt_tela_work", "web_model_selection_canary_complete", {
-      family_count: catalog.length,
-      exercised: true,
-      tested_effort: target.effort,
-      restored: true,
-    });
-    return Object.freeze({
-      familyCount: catalog.length,
-      exercised: true,
-      testedEffort: target.effort,
-      restoredEffort: original.effort,
-    });
   });
 }

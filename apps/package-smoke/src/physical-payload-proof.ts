@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { packagedPayloadFingerprint } from "@chatgpt-tela/product-lifecycle";
+import { packagedPayloadFingerprint } from "@tela/product-lifecycle";
 
 // Cross-runtime integration gate: an ASAR archive must remain a physical file.
 const electron = createRequire(import.meta.url)("electron") as string;

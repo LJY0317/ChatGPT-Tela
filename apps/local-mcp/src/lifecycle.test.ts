@@ -10,7 +10,7 @@ import {
   applyPackagedInstallFromPayload, applyPackagedUpgradeFromPayload, planPackagedInstallFromPayload,
   planPackagedUpgradeFromPayload, prepareOwnedDirectory, readOwnershipManifest,
   registerLocalMarketplace, resolveProductPaths, PACKAGED_PRODUCT_MANIFEST, type ServiceRegistrationCommandRunner,
-} from "@chatgpt-tela/product-lifecycle";
+} from "@tela/product-lifecycle";
 import { runProductUninstall } from "../../../packages/product-uninstall/src/index";
 import { createDeviceLocalChatMcpServer } from "./main";
 import { prepareLocalChatPlugin, validateOwnedLocalChatPlugin } from "./plugin-package";
@@ -39,9 +39,9 @@ function payload(root: string, version: string) {
   mkdirSync(path, { recursive: true });
   writeFileSync(join(path, "tela"), "#!/bin/sh\nexit 0\n# " + version, { mode: 0o755 });
   writeFileSync(join(path, PACKAGED_PRODUCT_MANIFEST), JSON.stringify({
-    version: 1, product: "chatgpt-tela", productVersion: version,
+    version: 1, product: "tela", productVersion: version,
     launcher: { executable: "tela" }, profileRuntime: { executable: "tela", entrypoint: "tela" },
-    services: Object.fromEntries(["gateway", "chat", "codex"].map(service =>
+    services: Object.fromEntries(["gateway", "chat"].map(service =>
       [service, { executable: "tela", arguments: ["service", service] }])),
   }));
   return path;
@@ -91,7 +91,7 @@ test("owned local MCP source, alias and marketplace settle across packaged insta
     const configPath = join(plugin, ".mcp.json");
     const before = JSON.parse(readFileSync(configPath, "utf8")).mcpServers["tela-local-chat"];
     expect(before).toEqual({ type: "stdio", command: "tela", env: { PATH: paths.binaryRoot },
-      args: ["local-mcp"], cwd: "${PLUGIN_ROOT}" });
+      args: ["local-mcp"] });
     expect(before.command).toBe(basename(join(paths.binaryRoot, "tela")));
     // The SDK observes only this computer's MCP tools. No backend descriptor
     // exists, so inventory fails locally rather than using an account endpoint.
@@ -100,10 +100,8 @@ test("owned local MCP source, alias and marketplace settle across packaged insta
     await server.connect(serverTransport);
     client = new Client({ name: "lifecycle", version: "1" }, { capabilities: {} });
     await client.connect(clientTransport);
-    expect((await client.listTools()).tools.map(x => x.name).sort()).toEqual([
-      "chatgpt_tela_chat_capability_call", "chatgpt_tela_chat_capability_inventory",
-    ]);
-    expect((await client.callTool({ name: "chatgpt_tela_chat_capability_inventory", arguments: {} })).isError).toBe(true);
+    expect((await client.listTools()).tools).toEqual([]);
+    expect((await client.callTool({ name: "open_workspace", arguments: { path: root } })).isError).toBe(true);
 
     const originalPluginConfig = readFileSync(configPath, "utf8");
     const upgrade = await planPackagedUpgradeFromPayload({ payloadSourcePath: second, ...options });
@@ -140,7 +138,7 @@ test("owned local MCP source, alias and marketplace settle across packaged insta
     expect(JSON.parse(readFileSync(personal, "utf8")).plugins).toEqual([foreign]);
     expect(readFileSync(join(userFolder, "keep.txt"), "utf8")).toBe("personal");
     expect(readFileSync(join(keepSettings.path, "settings.json"), "utf8")).toBe("{\"user\":true}");
-    expect((await client.callTool({ name: "chatgpt_tela_chat_capability_inventory", arguments: {} })).isError).toBe(true);
+    expect((await client.callTool({ name: "open_workspace", arguments: { path: root } })).isError).toBe(true);
     // The local alias is missing: never execute a similarly named program from
     // a different PATH, nor try Node or a remote server.
     const stale = spawnSync(before.command, before.args, {
@@ -165,7 +163,7 @@ test("owned local MCP source, alias and marketplace settle across packaged insta
     expect(JSON.parse(readFileSync(personal, "utf8")).plugins[0]).toEqual(foreign);
     // Old connections never follow a new installation merely because its
     // launcher and owned source occupy the same filesystem path.
-    expect((await client.callTool({ name: "chatgpt_tela_chat_capability_inventory", arguments: {} })).isError).toBe(true);
+    expect((await client.callTool({ name: "open_workspace", arguments: { path: root } })).isError).toBe(true);
   } finally {
     await client?.close();
     await server?.close();

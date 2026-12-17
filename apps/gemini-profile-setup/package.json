@@ -1,0 +1,13 @@
+{
+  "name": "@tela/gemini-profile-setup",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@tela/core": "workspace:*",
+    "@tela/electron-host": "workspace:*",
+    "@tela/provider-gemini-web": "workspace:*",
+    "@tela/provider-ai-studio-web": "workspace:*",
+    "@tela/provider-claude-web": "workspace:*"
+  }
+}

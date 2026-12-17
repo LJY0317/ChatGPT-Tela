@@ -3,9 +3,9 @@ import {
   BROWSER_PAGE_AUTOMATION,
   type BrowserPageAutomation,
   type BrowserSurfaceLease,
-} from "@chatgpt-tela/browser-host";
-import { ChatGptWebLoginRequiredError, observeChatGptAccountDisplay, observeChatGptAccountIdentity } from "./account-identity";
-import { observeDiagnosticEvents, type StructuralDiagnosticEvent } from "@chatgpt-tela/core";
+} from "@tela/browser-host";
+import { ChatGptWebLoginRequiredError, observeChatGptAccountIdentity } from "./account-identity";
+import { observeDiagnosticEvents, type StructuralDiagnosticEvent } from "@tela/core";
 
 test("identity timeout records fetch deadline separately from external evaluation abort", async () => {
   const rows: StructuralDiagnosticEvent[] = [];
@@ -66,36 +66,17 @@ test("session authentication is explicit, bounded and never inferred from transp
   for (const signedOut of [{}, null, { user: null }]) {
     body = signedOut;
     await expect(observeChatGptAccountIdentity(surface)).rejects.toBeInstanceOf(ChatGptWebLoginRequiredError);
-    expect(await observeChatGptAccountDisplay(surface)).toEqual({ state: "signed-out" });
   }
   status = 401; body = { ignored: true };
   await expect(observeChatGptAccountIdentity(surface)).rejects.toBeInstanceOf(ChatGptWebLoginRequiredError);
   for (const unavailable of [429, 503]) {
     status = unavailable;
     await expect(observeChatGptAccountIdentity(surface)).rejects.toThrow("ChatGPT account identity is unavailable");
-    await expect(observeChatGptAccountDisplay(surface)).rejects.toThrow();
   }
   status = 200; body = { unexpected: true };
   await expect(observeChatGptAccountIdentity(surface)).rejects.not.toBeInstanceOf(ChatGptWebLoginRequiredError);
   url = "https://example.invalid/api/auth/session"; status = 401;
   await expect(observeChatGptAccountIdentity(surface)).rejects.not.toBeInstanceOf(ChatGptWebLoginRequiredError);
-  await expect(observeChatGptAccountDisplay(surface)).rejects.toThrow();
-});
-
-test("display-only email observation never changes authentication and rejects unsafe renderer values", async () => {
-  let value: unknown = { state: "signed-in", email: "user@example.invalid" };
-  const page = { async evaluate(source: string) {
-    expect(source).toContain("/api/auth/session"); expect(source).toContain('cache: "no-store"');
-    expect(source).not.toContain("logout"); expect(source).not.toContain("document.cookie");
-    return value;
-  } } as unknown as BrowserPageAutomation;
-  const surface = { capability: () => page } as unknown as BrowserSurfaceLease;
-  expect(await observeChatGptAccountDisplay(surface)).toEqual({ state: "signed-in", email: "user@example.invalid" });
-  for (const invalid of [{ state: "signed-in", email: "user\r@example.invalid" }, { state: "signed-out", email: "user@example.invalid" }, { state: "unknown" }]) {
-    value = invalid; await expect(observeChatGptAccountDisplay(surface)).rejects.toThrow("Invalid");
-  }
-  value = { state: "signed-out" };
-  expect(await observeChatGptAccountDisplay(surface)).toEqual({ state: "signed-out" });
 });
 
 test("ChatGPT account identity exports only SHA-256 fingerprints plus coarse account structure from the page", async () => {
@@ -112,8 +93,10 @@ test("ChatGPT account identity exports only SHA-256 fingerprints plus coarse acc
         accountStructure: "workspace",
       } as never;
     },
+      async pointerMove() {},
       async pointerClick() {},
       async typeFocusedEditable() {},
+      async insertFocusedText() {},
       async pressKey() {},
       async clearFocusedEditable() {},
     async mutationRevision() { return 0; },
@@ -148,8 +131,10 @@ test("ChatGPT account identity rejects malformed renderer output", async () => {
         accountStructure: "personal",
       } as never;
     },
+      async pointerMove() {},
       async pointerClick() {},
       async typeFocusedEditable() {},
+      async insertFocusedText() {},
       async pressKey() {},
       async clearFocusedEditable() {},
     async mutationRevision() { return 0; },

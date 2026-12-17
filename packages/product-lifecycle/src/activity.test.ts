@@ -2,9 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { isCliRefusalError } from "@tela/core";
 import {
   acquireProductActivity,
   observeProductActivity,
+  ProductActivityActiveError,
   productActivityPath,
   releaseProductActivity,
 } from "./activity";
@@ -16,8 +18,15 @@ describe("product activity lease", () => {
     try {
       const record = acquireProductActivity({ path, installId: "install-1", kind: "profile-setup", scope: "1" });
       expect(observeProductActivity({ path, installId: "install-1", kind: "profile-setup", scope: "1" })).toBe("active");
-      expect(() => acquireProductActivity({ path, installId: "install-1", kind: "profile-setup", scope: "1" }))
-        .toThrow("already active");
+      let caught: unknown;
+      try {
+        acquireProductActivity({ path, installId: "install-1", kind: "profile-setup", scope: "1" });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ProductActivityActiveError);
+      expect(isCliRefusalError(caught)).toBe(true);
+      expect((caught as Error).message).toContain("already active");
       releaseProductActivity({ path, expected: record });
       expect(observeProductActivity({ path, installId: "install-1", kind: "profile-setup", scope: "1" })).toBe("missing");
     } finally {

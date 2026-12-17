@@ -6,7 +6,7 @@ import {
   OWNERSHIP_MARKER,
   readOwnershipManifest,
   resolveProductPaths,
-} from "@chatgpt-tela/product-lifecycle";
+} from "@tela/product-lifecycle";
 import { prepareProfileOwnership } from "./profile-ownership";
 
 describe("CLI profile ownership preparation", () => {
@@ -29,11 +29,11 @@ describe("CLI profile ownership preparation", () => {
       expect(existsSync(join(one.profile.userDataDir, OWNERSHIP_MARKER))).toBe(true);
       expect(existsSync(join(two.profile.userDataDir, OWNERSHIP_MARKER))).toBe(true);
       const resources = readOwnershipManifest(productPaths.installManifest)?.resources ?? [];
-      expect(resources).toContainEqual({ kind: "directory", id: "browser-profile:1", owner: "codex",
+      expect(resources).toContainEqual({ kind: "directory", id: "browser-profile:1", owner: "product",
         path: one.profile.userDataDir, dataClass: "browser-profile" });
-      expect(resources).toContainEqual({ kind: "directory", id: "browser-profile:2", owner: "codex",
+      expect(resources).toContainEqual({ kind: "directory", id: "browser-profile:2", owner: "product",
         path: two.profile.userDataDir, dataClass: "browser-profile" });
-      expect(resources).toContainEqual({ kind: "directory", id: "account-bindings", owner: "codex",
+      expect(resources).toContainEqual({ kind: "directory", id: "account-bindings", owner: "product",
         path: join(one.profile.profileRoot, "account-bindings"), dataClass: "state" });
       expect(resources.filter(resource => resource.kind === "directory" && resource.id.startsWith("browser-profile:")).length).toBe(2);
       expect(resources.some(resource => resource.kind === "directory" && resource.path === one.profile.profileRoot)).toBe(false);
@@ -42,10 +42,10 @@ describe("CLI profile ownership preparation", () => {
     }
   });
 
-  test("legacy cookie/account state stays external and unchanged", async () => {
+  test.each(["Tela", "ChatGPT Tela"])("unmarked cookie/account state stays external and unchanged at %s", async directory => {
     const home = mkdtempSync(join(tmpdir(), "tela-profile-legacy-"));
     const productPaths = resolveProductPaths({ platform: "darwin", home, environment: { HOME: home } });
-    const profileRoot = join(home, "Library", "Application Support", "ChatGPT Tela");
+    const profileRoot = join(home, "Library", "Application Support", directory);
     const browser = join(profileRoot, "Canary-Profile1");
     const bindings = join(profileRoot, "account-bindings");
     mkdirSync(browser, { recursive: true });
@@ -59,8 +59,9 @@ describe("CLI profile ownership preparation", () => {
         productVersion: "0.0.0",
         platform: "darwin",
         homeDirectory: home,
-        environment: { HOME: home },
+        environment: { HOME: home, ...(directory === "ChatGPT Tela" ? { TELA_PROFILE_ROOT: profileRoot } : {}) },
       });
+      expect(result.profile.profileRoot).toBe(profileRoot);
       expect(result.browserProfile.state).toBe("external-existing");
       expect(result.accountBindings.state).toBe("external-existing");
       expect(readFileSync(join(browser, "Cookies"), "utf8")).toBe("legacy-cookie-state");

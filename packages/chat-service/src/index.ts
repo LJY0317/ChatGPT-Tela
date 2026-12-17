@@ -1,26 +1,21 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { capturePrivateDiagnosticValue, diagnosticFingerprint, diagnosticDurationMs, diagnosticFailureFields, emitDiagnosticEvent } from "@chatgpt-tela/core";
-import { startWebHttpServer, type WebHttpServer } from "@chatgpt-tela/http-host";
-import type { ServiceStatus } from "@chatgpt-tela/service-protocol";
+import { capturePrivateDiagnosticValue, diagnosticFingerprint, diagnosticDurationMs, diagnosticFailureFields, emitDiagnosticEvent } from "@tela/core";
+import { startWebHttpServer, type WebHttpServer } from "@tela/http-host";
+import { LocalChatPermissionError, parseLocalChatPermissionMode, type LocalChatPermissionMode, type ServiceStatus } from "@tela/service-protocol";
 import { chatCapabilityCatalog } from "./capability-contracts";
 import { type ChatToolRuntime, type TelaChatCapability } from "./tools";
 
 export * from "./capability-contracts";
 export * from "./changes";
-export * from "./agents";
 export * from "./config";
 export * from "./files";
-export * from "./exports";
 export * from "./imports";
 export * from "./exploration";
-export * from "./incidents";
-export * from "./openai-agent";
 export * from "./patch";
 export * from "./paths";
 export * from "./processes";
 export * from "./reviews";
 export * from "./review-diff";
-export * from "./skills";
 export * from "./tools";
 export * from "./workspaces";
 export * from "./worktrees";
@@ -77,10 +72,13 @@ export async function startChatService(input: {
   readonly bearerToken: string;
   readonly tools?: ChatToolRuntime;
   readonly workspacePolicyFingerprint?: string;
+  /** Reload the installed local approval file, never roots from an HTTP body. */
+  readonly reloadWorkspacePolicy?: () => string;
 }): Promise<ChatService> {
   if (input.bearerToken.length < 32) throw new Error("Chat service bearer token is too short");
   const instanceId = randomUUID();
   let stopping = false;
+  let workspacePolicyFingerprint = input.workspacePolicyFingerprint;
   let activeCalls = 0;
   let activityRevision = 0;
   const activityWaiters = new Set<() => void>();
@@ -171,8 +169,16 @@ export async function startChatService(input: {
           catch { return Response.json({ error: "Cannot verify owned executions" }, { status: 409 }); }
         }
       }
-      if (request.method === "GET" && url.pathname === "/v1/chat/workspace-policy") {
-        return Response.json({contractVersion:1,service:"chat",fingerprint:input.workspacePolicyFingerprint ?? null});
+      if (url.pathname === "/v1/chat/workspace-policy") {
+        if (request.method === "POST" && input.reloadWorkspacePolicy) {
+          try {
+            if (stopping || activeCalls > 0) throw Error("Chat is busy or stopping");
+            workspacePolicyFingerprint = input.reloadWorkspacePolicy();
+          } catch {
+            return Response.json({ error: "Chat folder access has not been applied" }, { status: 409 });
+          }
+        } else if (request.method !== "GET") return new Response(null, { status: 405 });
+        return Response.json({contractVersion:1,service:"chat",fingerprint:workspacePolicyFingerprint ?? null});
       }
       if (request.method === "GET" && url.pathname === "/v1/capabilities") {
         emitDiagnosticEvent("chatgpt_tela_chat", "capability_inventory", {
@@ -182,7 +188,7 @@ export async function startChatService(input: {
           capabilities: input.tools ? input.tools.capabilities : [],
           catalog: input.tools ? chatCapabilityCatalog(input.tools.capabilities) : [] });
       }
-      if (request.method === "POST" && url.pathname === "/v1/call") {
+      if (request.method === "POST" && (url.pathname === "/v1/call" || url.pathname === "/v1/local-call")) {
         if (stopping) return Response.json({ error: { type: "tela_chat_stopping", message: "Tela Chat is shutting down" } }, { status: 503 });
         activeCalls++;
         activityChanged();
@@ -197,7 +203,7 @@ export async function startChatService(input: {
         const delivered = () => { deliveryFinished = true; release(); };
         void lifecycle.responseFinished.then(delivered);
         try {
-          if (!input.tools) {
+          if (!input.tools || input.tools.capabilities.length === 0) {
             return Response.json({ error: { type: "tela_chat_not_configured", message: "no locally approved workspace roots" } }, { status: 409 });
           }
           let body: unknown;
@@ -207,6 +213,11 @@ export async function startChatService(input: {
             return Response.json({ error: { type: "tela_chat_invalid_request", message: "request body must be an object" } }, { status: 400 });
           }
           const record = body as Record<string, unknown>;
+          let permissionMode: LocalChatPermissionMode | undefined;
+          if (url.pathname === "/v1/local-call") {
+            try { permissionMode = parseLocalChatPermissionMode(record.permissionMode); }
+            catch { return Response.json({ error: { type: "tela_chat_invalid_request", message: "Invalid local permission mode" } }, { status: 400 }); }
+          }
           if (typeof record.capability !== "string") {
             return Response.json({ error: { type: "tela_chat_invalid_request", message: "capability is required" } }, { status: 400 });
           }
@@ -234,7 +245,7 @@ export async function startChatService(input: {
             capability: diagnosticCapability,
           });
           try {
-            const result = await input.tools.call(record.capability as TelaChatCapability, record.arguments ?? {});
+            const result = await input.tools.call(record.capability as TelaChatCapability, record.arguments ?? {}, undefined, permissionMode);
             // Construct the reply before reporting completion: an unserializable
             // result is a failed delivery boundary, not a successful tool return.
             const response = Response.json({ contractVersion: 1, service: "chat", capability: record.capability, result });
@@ -245,6 +256,12 @@ export async function startChatService(input: {
             });
             return response;
           } catch (error) {
+            if (error instanceof LocalChatPermissionError) {
+              emitDiagnosticEvent("chatgpt_tela_chat", "capability_call_failed", { ...correlation,
+                capability: diagnosticCapability, duration_ms: diagnosticDurationMs(startedAt), reason_class: "permission_rejected",
+                phase: "capability" });
+              return Response.json({ error: error.toJSON() }, { status: 403 });
+            }
             if (diagnosticCapability === "apply_patch") {
               const args = record.arguments as { patch?: unknown; workspace_id?: unknown } | null;
               // Only the existing opt-in private capture retains error/path

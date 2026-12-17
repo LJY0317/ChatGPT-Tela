@@ -1,32 +1,31 @@
+import { profileSetupActivityBlockers } from "./profile-activity";
+export { profileSetupActivityBlockers } from "./profile-activity";
+import { readTelaEnv } from "@tela/core";
+import { CliRefusalError, PRODUCT_BRAND } from "@tela/core";
 import { coordinatorResource, finalizeUninstall, readUninstallCheckpoint, startUninstallCheckpoint, clearUninstallCheckpoint, writeUninstallCheckpoint } from "./coordination";
-import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
-import { editOfficialCodexProviderFile, officialCodexConfigPath } from "@chatgpt-tela/default-desktop-target";
-import { readProductConfig } from "@chatgpt-tela/product-config";
-import { MultiProfileControlClient } from "@chatgpt-tela/setup";
+import { existsSync, lstatSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   hasPendingFileImports,
   ChatManagedWorktreeManager,
   ChatManagedWorktreeOwnershipObserver,
-} from "@chatgpt-tela/chat-service";
+} from "@tela/chat-service";
 import {
   CredentialOwnershipManager,
   createPlatformCredentialStore,
-} from "@chatgpt-tela/credential-store";
+} from "@tela/credential-store";
 import {
   applyUninstallPlan,
-  OWNERSHIP_MARKER,
-  PACKAGED_PAYLOAD_RECEIPT,
+  OWNERSHIP_MARKERS,
+  PACKAGED_PAYLOAD_RECEIPTS,
   observeInstalledPackagedPayload,
   withPackagedTransitionOwner,
+  stopPackagedChatControlCenter,
   FilesystemOwnershipObserver,
-  observeProductActivity,
   packagedRepairJournalPath,
   packagedUpgradeJournalPath,
   planUninstall,
-  productActivityPath,
   readOwnershipManifest,
-  readOwnershipMarker,
   observeLocalMarketplaceEntry,
   removeLocalMarketplaceEntry,
   readPackagedRepairJournal,
@@ -36,20 +35,21 @@ import {
   ServiceRegistrationOwnershipObserver,
   SystemServiceRegistrationCommandRunner,
   unregisterOwnedResource,
+  webBrokerActivityBlockers,
   type OwnedResource,
   type OwnershipManifest,
   type ProductPathOptions,
   type ProductPaths,
   type ServiceRegistrationCommandRunner,
   type TelaServiceId,
-} from "@chatgpt-tela/product-lifecycle";
-import { LocalServiceSupervisor } from "@chatgpt-tela/service-supervisor";
+} from "@tela/product-lifecycle";
+import { LocalServiceSupervisor } from "@tela/service-supervisor";
 import {
   SystemTailscaleCommandRunner,
   TailscaleFunnelLeaseManager,
   tailscaleFunnelLeaseFromResource,
   TailscaleFunnelOwnershipObserver,
-} from "@chatgpt-tela/tailscale-ingress";
+} from "@tela/tailscale-ingress";
 
 export type ProductUninstallMode = "dry-run" | "apply";
 
@@ -59,8 +59,6 @@ export interface ProductUninstallOptions extends ProductPathOptions {
   readonly paths?: ProductPaths;
   readonly executingBinaryPath?: string;
   readonly serviceRegistrationRunner?: ServiceRegistrationCommandRunner;
-  /** Isolated public launcher adapter for tests; production uses the configured launcher. */
-  readonly multiProfileControlClient?: Pick<MultiProfileControlClient, "targets" | "targetSession">;
 }
 
 function serviceDescriptorPath(paths: ProductPaths, service: TelaServiceId): string {
@@ -72,6 +70,13 @@ function inside(rootValue: string, candidateValue: string): boolean {
   const candidate = resolve(candidateValue);
   const rel = relative(root, candidate);
   return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
+}
+
+function hasDirectSymlink(directory: string): boolean {
+  for (const name of readdirSync(directory)) {
+    if (lstatSync(join(directory, name)).isSymbolicLink()) return true;
+  }
+  return false;
 }
 
 function assertExternalUninstaller(manifest: OwnershipManifest, executingBinaryPath: string | undefined): void {
@@ -91,89 +96,7 @@ function assertExternalUninstaller(manifest: OwnershipManifest, executingBinaryP
   };
   if (binary?.kind === "directory" && (inside(binary.path, executingBinaryPath)
     || inside(canonical(binary.path), canonical(executingBinaryPath)))) {
-    throw new Error("uninstall --apply cannot run from the installed ChatGPT Tela binary directory; run it from a separately extracted package copy");
-  }
-}
-
-export function profileSetupActivityBlockers(paths: ProductPaths, installId: string): readonly string[] {
-  const blockers: string[] = [];
-  for (let profileSlot = 1; profileSlot <= 99; profileSlot += 1) {
-    const path = productActivityPath(paths.runtimeRoot, "profile-setup", String(profileSlot));
-    try {
-      const state = observeProductActivity({ path, installId, kind: "profile-setup", scope: String(profileSlot) });
-      if (state === "active") blockers.push(`profile ${profileSlot} setup is active`);
-      else if (state === "drift") blockers.push(`profile ${profileSlot} setup activity ownership is ambiguous`);
-    } catch {
-      blockers.push(`profile ${profileSlot} setup activity state is unreadable or unsafe`);
-    }
-  }
-  return Object.freeze(blockers);
-}
-
-/** External Codex config remains user-owned; only the exact install-marked stanza is touched. */
-const APP_OWNED_DESKTOP_CATALOG_RESOURCE_ID = "app-owned-desktop-model-catalog";
-
-function restoreOwnedDesktopProvider(input: ProductUninstallOptions, paths: ProductPaths, installId: string, manifest: OwnershipManifest) {
-  const configPath = join(paths.configRoot, "product-v1.json");
-  const routes = existsSync(configPath) ? readProductConfig(configPath).appOwnedResponses ?? [] : [];
-  const slots = [1, ...routes.filter(route => route.slot > 1 && route.desktopConfigPath).map(route => route.slot)];
-  const results = slots.map(slot => restoreOwnedDesktopProviderForSlot(input, paths, installId, manifest, slot));
-  const summary = results.find(result => result.status === "preserved" && result.selected)
-    ?? results.find(result => result.status === "preserved")
-    ?? results.find(result => result.status === "restored" || result.status === "planned") ?? results[0]!;
-  const catalogsToDetach = slots.filter((_slot, index) => {
-    const result = results[index]!;
-    return result.status === "planned" && "catalogStatus" in result && result.catalogStatus === "removed";
-  }).map(slot => slot === 1 ? APP_OWNED_DESKTOP_CATALOG_RESOURCE_ID : `${APP_OWNED_DESKTOP_CATALOG_RESOURCE_ID}-${slot}`);
-  return { ...summary, catalogsToDetach };
-}
-
-function restoreOwnedDesktopProviderForSlot(input: ProductUninstallOptions, paths: ProductPaths, installId: string, manifest: OwnershipManifest, slot: number) {
-  const productPath = join(paths.configRoot, "product-v1.json");
-  const registered = existsSync(productPath) ? readProductConfig(productPath).appOwnedResponses?.find(route => route.slot === slot) : undefined;
-  const configPath = registered?.desktopConfigPath ?? officialCodexConfigPath(input.home);
-  const selectedByUser = () => {
-    if (!existsSync(configPath)) return false;
-    const parsed = Bun.TOML.parse(readFileSync(configPath, "utf8")) as Record<string, any>;
-    return (registered && parsed.openai_base_url === `http://127.0.0.1:${registered.port}/${registered.capability}/v1`)
-      || (!registered && readFileSync(configPath, "utf8").includes(`# ChatGPT Tela route begin: ${installId}`))
-      || parsed.model_provider === "chatgpt_tela_local"
-      || Object.values(parsed.profiles ?? {}).some((profile: any) => profile?.model_provider === "chatgpt_tela_local"
-        || registered && profile?.openai_base_url === `http://127.0.0.1:${registered.port}/${registered.capability}/v1`);
-  };
-  try {
-    const withoutOwnedRoute = () => {
-      // No install-owned route record exists. A surviving registration marker
-      // is still an uninstall dependency, but its URL cannot be re-proven.
-      if (existsSync(configPath) && lstatSync(configPath).isFile()
-        && !lstatSync(configPath).isSymbolicLink()
-        && ["provider", "route"].some(kind => readFileSync(configPath, "utf8").includes(`# ChatGPT Tela ${kind} begin: ${installId}`))) {
-        return { status: "preserved" as const,
-          selected: selectedByUser(),
-          reason: "Owned Desktop provider marker remains but install-owned Responses configuration is missing" };
-      }
-      return { status: "not-configured" as const };
-    };
-    if (!existsSync(productPath)) return withoutOwnedRoute();
-    const config = readProductConfig(productPath);
-    const ingress = config.appOwnedResponses?.find(item => item.slot === slot);
-    if (!ingress) return withoutOwnedRoute();
-    if (!existsSync(configPath)) return { status: "already-absent" as const };
-    const result = editOfficialCodexProviderFile({
-      configPath, action: "restore", mode: input.mode,
-      installId, baseUrl: `http://127.0.0.1:${ingress.port}/${ingress.capability}/v1`,
-      result: "detailed",
-    });
-    const changed = result.changed;
-    return { status: changed ? input.mode === "apply" ? "restored" as const : "planned" as const
-      : "already-absent" as const,
-      catalogStatus: result.catalogStatus };
-  } catch (error) {
-    let selected = true;
-    try { selected = selectedByUser(); }
-    catch { /* Unreadable selection remains dependent on the original provider. */ }
-    return { status: "preserved" as const,
-      selected, reason: error instanceof Error ? error.message : "Codex provider ownership could not be established" };
+    throw new CliRefusalError(`uninstall --apply cannot run from the installed ${PRODUCT_BRAND.name} binary directory; run it from a separately extracted package copy`);
   }
 }
 
@@ -207,9 +130,6 @@ async function runProductUninstallOwned(input: ProductUninstallOptions): Promise
       throw new Error(`packaged repair for ${repairJournal.productVersion} is incomplete; resume it before uninstall apply`);
     }
   }
-  let providerRestore = restoreOwnedDesktopProvider({ ...input, mode: "dry-run" }, paths, manifest.installId, manifest);
-  const managedRouteBlockers: readonly string[] = [];
-
   const filesystemObserver = new FilesystemOwnershipObserver();
   const hasManagedWorktrees = manifest.resources.some(resource => resource.kind === "managed-worktree");
   const hasTailscaleRoutes = manifest.resources.some(resource => resource.kind === "tailscale-route");
@@ -230,7 +150,7 @@ async function runProductUninstallOwned(input: ProductUninstallOptions): Promise
     : undefined;
   const tailscaleManager = hasTailscaleRoutes
     ? new TailscaleFunnelLeaseManager({
-        runner: new SystemTailscaleCommandRunner(environment.CHATGPT_TELA_TAILSCALE_CLI?.trim() || "tailscale"),
+        runner: new SystemTailscaleCommandRunner(readTelaEnv(environment, "TAILSCALE_CLI")?.trim() || "tailscale"),
         manifestPath: paths.installManifest,
         installId: manifest.installId,
         productVersion: manifest.productVersion,
@@ -254,10 +174,35 @@ async function runProductUninstallOwned(input: ProductUninstallOptions): Promise
         productVersion: manifest.productVersion,
       })
     : undefined;
-  const activityBlockers = profileSetupActivityBlockers(paths, manifest.installId);
-  const codexActivityBlocked = activityBlockers.length > 0;
+  const activityBlockers = [
+    ...profileSetupActivityBlockers(paths, manifest.installId),
+    ...webBrokerActivityBlockers(paths, manifest.installId),
+  ];
+  const managedWorktreesRoot = join(paths.serviceState("chat"), "managed-worktrees");
+  const observeManagedWorktreesSubtree = async (
+    directoryPath: string,
+    currentManifest: OwnershipManifest,
+  ): Promise<"clean" | "dirty" | "unsafe"> => {
+    if (!inside(directoryPath, managedWorktreesRoot)) return "clean";
+    const rootStat = lstatSync(managedWorktreesRoot, { throwIfNoEntry: false });
+    if (!rootStat) return "clean";
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return "unsafe";
+    for (const name of readdirSync(managedWorktreesRoot)) {
+      const entryPath = join(managedWorktreesRoot, name);
+      const entryStat = lstatSync(entryPath);
+      if (entryStat.isSymbolicLink()) return "unsafe";
+      const resolvedEntry = resolve(entryPath);
+      const matching = currentManifest.resources.find(
+        candidate => candidate.kind === "managed-worktree" && resolve(candidate.path) === resolvedEntry,
+      );
+      if (!matching || !managedWorktreeObserver) return "dirty";
+      const observation = await managedWorktreeObserver.observe(matching, currentManifest);
+      if (observation !== "owned" && observation !== "missing") return "dirty";
+    }
+    return "clean";
+  };
   const observer = {
-    observe(resource: OwnedResource, currentManifest: OwnershipManifest) {
+    async observe(resource: OwnedResource, currentManifest: OwnershipManifest) {
       if (resource.kind === "directory" && resource.id !== "transition-coordinator"
         && inside(resource.path, coordinatorResource(paths).path)) return "dirty" as const;
       if (resource.kind === "directory" && resource.id === "product-binaries" && resource.dataClass === "binary") {
@@ -270,25 +215,10 @@ async function runProductUninstallOwned(input: ProductUninstallOptions): Promise
         return payload.state === "owned" && payload.receipt.productVersion === currentManifest.productVersion
           ? "owned" as const : payload.state === "missing" ? "ownership-drift" as const : payload.state;
       }
-      // A planned detach is not its result: after editing Desktop config,
-      // recheck the live shared catalog reference before removing its file.
-      if (resource.kind === "directory" && (resource.id === APP_OWNED_DESKTOP_CATALOG_RESOURCE_ID || resource.id.startsWith(`${APP_OWNED_DESKTOP_CATALOG_RESOURCE_ID}-`))
-        && !providerRestore.catalogsToDetach.includes(resource.id)) {
-        try {
-          const productPath = join(paths.configRoot, "product-v1.json");
-          const explicitPaths = existsSync(productPath) ? readProductConfig(productPath).appOwnedResponses?.flatMap(route => route.desktopConfigPath ? [route.desktopConfigPath] : []) ?? [] : [];
-          for (const configPath of new Set([officialCodexConfigPath(input.home), ...explicitPaths])) {
-            if (!existsSync(configPath)) continue;
-            const config = Bun.TOML.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
-            if (config.model_catalog_json === join(resource.path, "models.json")) return "dirty" as const;
-          }
-        } catch { return "dirty" as const; }
-      }
       if (resource.kind === "directory" && hasPendingFileImports(join(paths.serviceState("chat"), "imports-v2"))
         && (inside(resource.path, join(paths.serviceState("chat"), "imports-v2")) || inside(resource.path, paths.installManifest))) {
         return "dirty" as const;
       }
-      if (resource.owner === "codex" && codexActivityBlocked) return "dirty" as const;
       if (resource.kind === "managed-worktree" && managedWorktreeObserver) {
         return managedWorktreeObserver.observe(resource, currentManifest);
       }
@@ -302,36 +232,54 @@ async function runProductUninstallOwned(input: ProductUninstallOptions): Promise
         return credentialOwnership.observe(resource, currentManifest);
       }
       if (resource.kind === "marketplace-entry") return observeLocalMarketplaceEntry(resource);
-      return filesystemObserver.observe(resource, currentManifest);
+      const observed = filesystemObserver.observe(resource, currentManifest);
+      if (observed !== "owned" || resource.kind !== "directory"
+        || resource.dataClass === "binary" || resource.dataClass === "browser-profile") {
+        return observed;
+      }
+      const worktrees = await observeManagedWorktreesSubtree(resource.path, currentManifest);
+      if (worktrees !== "clean") return worktrees;
+      if (hasDirectSymlink(resource.path)) return "unsafe" as const;
+      return "owned" as const;
     },
   };
 
-  const blockedOwners = new Set<"product" | "gateway" | "chat" | "codex">();
+  const blockedOwners = new Set<"product" | "gateway" | "chat">();
   const shutdownFailures: Array<{ readonly owner: string; readonly detail: string }> = [];
-  if (codexActivityBlocked) {
-    blockedOwners.add("codex");
-    shutdownFailures.push({ owner: "codex-profile-setup", detail: activityBlockers.join("; ") });
-  }
-  const providerDependency = providerRestore.status === "preserved" && providerRestore.selected;
-  // Establish the removal plan before touching any service or external config.
   const plan = await planUninstall({ manifest: { ...manifest, resources: manifest.resources.filter(row => row.id !== "transition-coordinator") }, observer, removeData });
   const recoveryNotice = hasPendingFileImports(join(paths.serviceState("chat"), "imports-v2"))
-    ? { fileImportRecoveryPending: true, recoveryNotice: "Resolve pending file imports in Tela before removing saved data; recovery records are preserved." } : {};
+    ? { fileImportRecoveryPending: true, recoveryNotice: "Resolve pending file imports with the previous verified package before removing saved data; recovery records are preserved." } : {};
+  const services: readonly TelaServiceId[] = ["gateway", "chat"];
+  const supervisor = new LocalServiceSupervisor({ installId: manifest.installId });
+  const readiness = await Promise.all(services.map(async owner => {
+    try {
+      const running = await supervisor.current({ service: owner, descriptorPath: serviceDescriptorPath(paths, owner),
+        shutdownReadiness: true });
+      if (running && (running.status.state !== "ready" || running.status.shutdownReadiness === "blocked")) {
+        const detail = "the service has unfinished or unresolved work";
+        return { owner, detail };
+      }
+    } catch (error) {
+      return { owner, detail: error instanceof Error ? error.message : String(error) };
+    }
+  }));
+  const serviceBlockers = readiness.filter(failure => failure !== undefined);
   if (input.mode === "dry-run") {
-    return Object.freeze({ dryRun: true, activityBlockers, managedRouteBlockers, providerRestore, ...recoveryNotice, ...plan });
+    const shutdownBlockers = serviceBlockers.map(({ owner, detail }) => `Tela ${owner}: ${detail}`);
+    return Object.freeze({ dryRun: true, activityBlockers, shutdownBlockers, ...recoveryNotice, ...plan });
   }
-  const nothingRemovable = plan.removableCount === 0 && plan.preservedCount > 0 && providerRestore.status === "planned";
-  // Activity admission and external provider ownership must settle before
-  // stopping services or modifying the user's Codex settings.
-  if (activityBlockers.length > 0 || providerDependency || nothingRemovable) {
-    return Object.freeze({ applied: false, status: "uninstall-blocked", providerRestore,
-      activityBlockers, managedRouteBlockers, removedCount: 0, preservedCount: Number(providerDependency),
-      failedCount: 1, shutdownFailures, destructiveActions: 0,
-      ...(nothingRemovable ? { reason: "No owned resources can be removed; Codex provider selection was preserved" } : {}) });
+  if (activityBlockers.length) return Object.freeze({ applied: false, status: "uninstall-blocked",
+    activityBlockers, removedCount: 0, preservedCount: 0, failedCount: 1,
+    shutdownFailures: [{ owner: "web", detail: activityBlockers.join("; ") }], destructiveActions: 0 });
+  shutdownFailures.push(...serviceBlockers);
+  if (shutdownFailures.length === 0) {
+    try { stopPackagedChatControlCenter(paths, manifest); }
+    catch (error) {
+      shutdownFailures.push({ owner: "control-center", detail: error instanceof Error ? error.message : String(error) });
+    }
   }
-  if (input.mode === "apply") {
-    const supervisor = new LocalServiceSupervisor({ installId: manifest.installId });
-    for (const service of ["gateway", "chat", "codex"] as const) {
+  if (shutdownFailures.length === 0) {
+    for (const service of services) {
       try {
         await supervisor.shutdown({ service, descriptorPath: serviceDescriptorPath(paths, service) });
       } catch (error) {
@@ -342,17 +290,10 @@ async function runProductUninstallOwned(input: ProductUninstallOptions): Promise
   }
 
   if (shutdownFailures.length > 0) {
-    return Object.freeze({ applied: false, status: "uninstall-blocked", providerRestore,
+    return Object.freeze({ applied: false, status: "uninstall-blocked",
       activityBlockers, shutdownFailures, removedCount: 0, preservedCount: 0,
       failedCount: shutdownFailures.length, destructiveActions: 0 });
   }
-  providerRestore = restoreOwnedDesktopProvider(input, paths, manifest.installId, manifest);
-  if (providerRestore.status === "preserved" && providerRestore.selected) {
-    return Object.freeze({ applied: false, status: "uninstall-blocked", providerRestore,
-      activityBlockers, shutdownFailures, removedCount: 0, preservedCount: 1,
-      failedCount: 1, destructiveActions: 0 });
-  }
-
   const result = await applyUninstallPlan({
     manifest,
     plan,
@@ -373,12 +314,13 @@ async function runProductUninstallOwned(input: ProductUninstallOptions): Promise
           return { removed: released.state === "released" || released.state === "already-absent", detail: released.detail };
         }
         if (resource.kind === "directory") {
-          if (await filesystemObserver.observe(resource, currentManifest) !== "owned") {
+          if (await observer.observe(resource, currentManifest) !== "owned") {
             return { removed: false, detail: "directory ownership could not be re-proven immediately before removal" };
           }
           const absolute = resolve(resource.path);
           if (dirname(absolute) === absolute) throw new Error("refusing to remove a filesystem root");
-          if (resource.metadataRoot && readdirSync(resource.metadataRoot).some(name => ![OWNERSHIP_MARKER, PACKAGED_PAYLOAD_RECEIPT].includes(name))) {
+          const allowedMetadata: readonly string[] = [...OWNERSHIP_MARKERS, ...PACKAGED_PAYLOAD_RECEIPTS];
+          if (resource.metadataRoot && readdirSync(resource.metadataRoot).some(name => !allowedMetadata.includes(name))) {
             return { removed: false, detail: "binary metadata contains files outside this resource" };
           }
           rmSync(absolute, { recursive: true, force: true });
@@ -419,10 +361,8 @@ async function runProductUninstallOwned(input: ProductUninstallOptions): Promise
     ...recoveryNotice,
     removeData,
     activityBlockers,
-    providerRestore,
     shutdownFailures,
     ...result,
-    preservedCount: result.preservedCount + Number(providerRestore.status === "preserved"),
     manifestRemoved: false,
     coordinatorCleanupReady: canRemoveManifest,
   });
@@ -431,13 +371,13 @@ async function runProductUninstallOwned(input: ProductUninstallOptions): Promise
 /** One mutation owner from admission through service/resource removal. */
 export async function runProductUninstall(input: ProductUninstallOptions): Promise<Readonly<Record<string, unknown>>> {
   const paths = input.paths ?? resolveProductPaths(input);
+  const manifest = readOwnershipManifest(paths.installManifest);
   const checkpoint = readUninstallCheckpoint(paths);
   if (checkpoint?.phase === "finalizing") {
     if (input.mode === "dry-run") return Object.freeze({ dryRun: true, status: "uninstall-incomplete", phase: checkpoint.phase, destructiveActions: 0 });
     await finalizeUninstall(paths, checkpoint);
     return Object.freeze({ applied: true, manifestRemoved: true, resumedMetadataCleanup: true });
   }
-  const manifest = readOwnershipManifest(paths.installManifest);
   if (checkpoint && (!manifest || manifest.installId !== checkpoint.installId)) throw new Error("uninstall checkpoint does not match the installed owner");
   if (input.mode === "dry-run" || !manifest) return runProductUninstallOwned(input);
   assertExternalUninstaller(manifest, input.executingBinaryPath);

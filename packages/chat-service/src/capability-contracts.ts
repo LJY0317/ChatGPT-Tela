@@ -1,5 +1,5 @@
 import type { TelaChatCapability } from "./tools";
-import type { ChatCapabilitySemantics } from "@chatgpt-tela/service-protocol";
+import type { ChatCapabilitySemantics } from "@tela/service-protocol";
 import { CHAT_CAPABILITY_SEMANTICS } from "./capability-semantics";
 
 export interface ChatCapabilityContract {
@@ -30,41 +30,18 @@ const path = string(16_384);
 const boolean = Object.freeze({ type: "boolean" });
 const reviewSince = Object.freeze({ type: "string", enum: Object.freeze(["last_shown", "workspace_open"]) });
 const operationId = Object.freeze({ type: "string", format: "uuid" });
-const agentId = string(512);
 
 export const TELA_CHAT_CAPABILITY_CONTRACTS: readonly ChatCapabilityContract[] = Object.freeze([
   {
-    capability: "inspect_native_evidence",
-    description: "Read-only, exact-UUID historical Tela diagnostic evidence for one Native conversation, even when its profile is stopped. Requires an opened workspace. Optionally filter by exact turn_id to return bounded inventory, tool-result, MCP RPC and transport shape/size/error metadata joined only through unique recorded fingerprints. No bodies, arguments, credentials, current ownership claims, approval click, retry, or mutation. Server-side send evidence does not prove model receipt.",
-    inputSchema: object({
-      workspace_id: workspaceId,
-      thread_id: Object.freeze({ type: "string", format: "uuid", maxLength: 36 }),
-      turn_id: Object.freeze({ type: "string", format: "uuid", maxLength: 36 }),
-      minutes: integer(1, 360),
-    }, ["workspace_id", "thread_id"]),
-  },
-  {
     capability: "open_workspace",
-    description: "Open or reuse one locally approved workspace root. Reuse the returned workspace_id for continued work. Follow returned user-level and project-root instructions; before working under a subtree listed in availableInstructionFiles, read its applicable instruction file. If instructionScanComplete is false, do not assume undiscovered subtrees have no instructions. A Git workspace also establishes or reuses a private last-shown review baseline when safe. The workspace remains user-owned.",
-    inputSchema: object({ path, known_instruction_revision: {
+    description: "Open or reuse an approved checkout (default), or create an isolated managed Git worktree in full permission mode. Worktree mode requires installed ownership and an exact approved repository root; base_ref defaults to HEAD. Uncommitted source changes are not copied. Accepts an absolute or home-relative ~/ path. Reuse workspace_id for continued work. Follow returned user-level and project-root instructions; before working under a subtree listed in availableInstructionFiles, read its applicable instruction file. If instructionScanComplete is false, do not assume undiscovered subtrees have no instructions. A Git workspace establishes or reuses a private last-shown review baseline when safe.",
+    inputSchema: object({ path,
+      mode: Object.freeze({ type: "string", enum: Object.freeze(["checkout", "worktree"]) }),
+      base_ref: { ...string(512), description: "Git ref for worktree mode only; defaults to HEAD." },
+      known_instruction_revision: {
       type: "string", pattern: "^[a-f0-9]{64}$",
       description: "Only pass instructionRevision from this workspace's prior Tela Chat result when its full instructions remain in your current context. Omit in a new chat or after context loss. Matching sources return instructionsUnchanged=true without repeating bodies; edits return full instructions.",
     } }, ["path"]),
-  },
-  {
-    capability: "export_file",
-    description: "Prepare one existing regular workspace file (up to 2 MiB) for user download. Does not modify files or follow symlinks. The download card receives bytes privately; model output contains only filename, size and digest. Requires an export-capable installed file helper.",
-    inputSchema: object({ workspace_id: workspaceId, path }, ["workspace_id", "path"]),
-  },
-  {
-    capability: "open_file_import",
-    description: "Open a file import card for an already opened workspace. The user selects a file and confirms its destination; existing files are never overwritten.",
-    inputSchema: object({ workspace_id: workspaceId }, ["workspace_id"]),
-  },
-  {
-    capability: "import_file",
-    description: "Publish one binary file (up to 2 MiB) in an opened workspace, without overwriting files or following symlink parents. Prefer open_file_import for user files so bytes do not enter model context. Destination parent folders must already exist.",
-    inputSchema: object({ workspace_id: workspaceId, path: string(4096), data_base64: { type: "string", maxLength: 2796204 } }, ["workspace_id", "path", "data_base64"]),
   },
   {
     capability: "list_directory",
@@ -83,41 +60,9 @@ export const TELA_CHAT_CAPABILITY_CONTRACTS: readonly ChatCapabilityContract[] =
     }, ["workspace_id", "query"]),
   },
   {
-    capability: "search_files",
-    description: "Find files by a literal filename substring inside an opened workspace without reading file contents or running shell commands. Skips dependency/build trees and symlinks; scanComplete=false marks partial results.",
-    inputSchema: object({
-      workspace_id: workspaceId,
-      query: string(4 * 1024),
-      path,
-      case_sensitive: boolean,
-      max_results: integer(1, 200),
-    }, ["workspace_id", "query"]),
-  },
-  {
-    capability: "list_skills",
-    description: "List standard model-invocable skills available from the opened project's .agents/skills and the user's standard ~/.agents/skills roots. Project skills override same-named global skills, including disable-model-invocation. Duplicate names within one root are rejected.",
-    inputSchema: object({ workspace_id: workspaceId, query: string(2_048) }, ["workspace_id"]),
-  },
-  {
-    capability: "read_skill",
-    description: "Read bounded lines from one discovered skill's SKILL.md or a supporting file inside that exact skill directory. Read the matching skill before following its workflow.",
-    inputSchema: object({
-      workspace_id: workspaceId,
-      name: string(128),
-      path,
-      offset: integer(1),
-      limit: integer(1, 400),
-    }, ["workspace_id", "name"]),
-  },
-  {
     capability: "read",
     description: "Read a bounded line range from one file inside an opened Tela Chat workspace.",
     inputSchema: object({ workspace_id: workspaceId, path, offset: integer(1), limit: integer(1, 400) }, ["workspace_id", "path"]),
-  },
-  {
-    capability: "view_image",
-    description: "View a PNG, JPEG, GIF or WebP image in the opened workspace (up to 2 MiB). Returns the image to the model as image content, without storing a copy or starting a helper.",
-    inputSchema: object({ workspace_id: workspaceId, path }, ["workspace_id", "path"]),
   },
   {
     capability: "read_many",
@@ -130,6 +75,7 @@ export const TELA_CHAT_CAPABILITY_CONTRACTS: readonly ChatCapabilityContract[] =
         maxItems: 20,
         items: object({ path, offset: integer(1), limit: integer(1, 400) }, ["path"]),
       }),
+      max_total_lines: integer(1, 1_200),
     }, ["workspace_id", "reads"]),
   },
   {
@@ -139,7 +85,7 @@ export const TELA_CHAT_CAPABILITY_CONTRACTS: readonly ChatCapabilityContract[] =
   },
   {
     capability: "exec_command",
-    description: "Start one resumable command inside an opened workspace. stdin receives EOF by default; set interactive=true when the command requires later write_stdin input. Use this route for Git writes when apply_patch or another tool is unavailable or has a technical failure, subject to this route's authorization. operation_id makes retries idempotent.",
+    description: "Run workspace-relative commands. interactive opens stdin; tty uses Bun PTY/ConPTY (80x24). operation_id prevents replay.",
     inputSchema: object({
       workspace_id: workspaceId,
       cmd: string(64 * 1024),
@@ -147,23 +93,31 @@ export const TELA_CHAT_CAPABILITY_CONTRACTS: readonly ChatCapabilityContract[] =
       operation_id: operationId,
       yield_time_ms: integer(0, 12_000),
       interactive: Object.freeze({ type: "boolean" }),
+      tty: boolean,
+      columns: integer(1, 1000),
+      rows: integer(1, 1000),
+      max_output_tokens: integer(1, 100_000),
     }, ["workspace_id", "cmd"]),
   },
   {
     capability: "write_stdin",
-    description: "Write to or collect incremental output from one live Tela Chat process session.",
+    description: "Write to, resize or collect incremental output from one live Tela Chat process session. Omit chars to poll output; columns and rows resize a live PTY. In a PTY send \\u0003 to interrupt. max_output_tokens limits returned output approximately.",
     inputSchema: object({
       workspace_id: workspaceId,
       session_id: integer(1),
       chars: Object.freeze({ type: "string", maxLength: 64 * 1024 }),
       yield_time_ms: integer(0, 12_000),
+      columns: integer(1, 1000),
+      rows: integer(1, 1000),
+      max_output_tokens: integer(1, 100_000),
     }, ["workspace_id", "session_id"]),
   },
   {
     capability: "list_processes",
     description: "List saved command reservations in one approved workspace, including after a Chat service restart. Defaults to unresolved records; include_completed includes terminal command records. Use nextAfterSessionId as after_session_id for another bounded page. The capacity object is service-wide aggregate reservation occupancy plus read-only admissionOutlook: zero availableSlots can still have an on_demand_reclaim_candidate. The outlook does not guarantee archival/storage success or authorize deletion of protected work. observation=registry is not a fresh owner probe; use process_status for authenticated current owner status. Does not start commands, consume output, send input or clear uncertain records.",
     inputSchema: object({ workspace_id: workspaceId, after_session_id: integer(0),
-      limit: integer(1, 50), include_completed: boolean }, ["workspace_id"]),
+      limit: integer(1, 50), include_completed: boolean,
+    }, ["workspace_id"]),
   },
   {
     capability: "cancel_process",
@@ -173,102 +127,15 @@ export const TELA_CHAT_CAPABILITY_CONTRACTS: readonly ChatCapabilityContract[] =
   {
     capability: "process_status",
     description: "Inspect one durable Tela Chat process operation without re-running it.",
-    inputSchema: object({ workspace_id: workspaceId, operation_id: operationId }, ["workspace_id", "operation_id"]),
+    inputSchema: object({ workspace_id: workspaceId, operation_id: operationId,
+    }, ["workspace_id", "operation_id"]),
   },
   {
     capability: "show_changes",
     description: "Show current Git-backed changes with a compact summary and create a bounded historical checkpoint. reviewDelta compares against the private last_shown baseline by default or the original workspace_open baseline when requested. A proven comparison advances last_shown unless mark_reviewed=false. Use once after the final related workspace edit when review is useful.",
     inputSchema: object({ workspace_id: workspaceId, since: reviewSince, mark_reviewed: boolean }, ["workspace_id"]),
   },
-  {
-    capability: "show_review",
-    description: "Open one immutable bounded Tela Chat review checkpoint by review_ref, including its compact change summary.",
-    inputSchema: object({ workspace_id: workspaceId, review_ref: string(512) }, ["workspace_id", "review_ref"]),
-  },
-  {
-    capability: "list_reviews",
-    description: "List bounded historical review checkpoints for one opened Tela Chat workspace.",
-    inputSchema: object({ workspace_id: workspaceId }, ["workspace_id"]),
-  },
-  {
-    capability: "list_incidents",
-    description: "List bounded privacy-safe failure metadata for one opened Tela Chat workspace.",
-    inputSchema: object({ workspace_id: workspaceId, limit: integer(1, 100) }, ["workspace_id"]),
-  },
-  {
-    capability: "show_incident",
-    description: "Open one privacy-safe Tela Chat incident record without raw command/path/prompt/output payloads.",
-    inputSchema: object({ workspace_id: workspaceId, incident_ref: string(512) }, ["workspace_id", "incident_ref"]),
-  },
-  {
-    capability: "create_worktree",
-    description: "Create a Tela-owned detached Git worktree under Tela state from an opened source workspace.",
-    inputSchema: object({ source_workspace_id: workspaceId, base_ref: string(1024) }, ["source_workspace_id"]),
-  },
-  {
-    capability: "inspect_worktree",
-    description: "Inspect exact ownership, cleanliness, and removability of one Tela-managed worktree.",
-    inputSchema: object({ worktree_id: string(512) }, ["worktree_id"]),
-  },
-  {
-    capability: "remove_worktree",
-    description: "Remove one managed worktree only when Tela can re-prove exact ownership and safe clean state.",
-    inputSchema: object({ worktree_id: string(512) }, ["worktree_id"]),
-  },
-  {
-    capability: "list_worktrees",
-    description: "List Tela-managed worktree ownership records.",
-    inputSchema: object({}),
-  },
-  {
-    capability: "list_agent_targets",
-    description: "List agent providers currently available inside the independent Tela Chat runtime.",
-    inputSchema: object({}),
-  },
-  {
-    capability: "start_agent",
-    description: "Start one bounded durable agent turn scoped to an opened workspace and explicit read/write mode. Prefer direct workspace capabilities for routine work; delegate when separate context or specialization materially helps.",
-    inputSchema: object({
-      workspace_id: workspaceId,
-      target: string(256),
-      prompt: string(256 * 1024),
-      write_mode: Object.freeze({ type: "string", enum: ["read_only", "workspace_write"] }),
-    }, ["workspace_id", "target", "prompt"]),
-  },
-  {
-    capability: "continue_agent",
-    description: "Continue an agent whose previous turn completed successfully in the same opened workspace. Each turn defaults to read_only unless workspace_write is explicitly requested. For a failed, stopped or interrupted turn, use start_agent or another available capability to continue the same user goal.",
-    inputSchema: object({
-      workspace_id: workspaceId,
-      agent_id: agentId,
-      prompt: string(256 * 1024),
-      write_mode: Object.freeze({ type: "string", enum: ["read_only", "workspace_write"] }),
-    }, ["workspace_id", "agent_id", "prompt"]),
-  },
-  {
-    capability: "get_agent",
-    description: "Inspect one durable Tela Chat agent without provider-internal prompt or tool-traffic details.",
-    inputSchema: object({ workspace_id: workspaceId, agent_id: agentId }, ["workspace_id", "agent_id"]),
-  },
-  {
-    capability: "list_agents",
-    description: "List durable agent summaries for one opened Tela Chat workspace.",
-    inputSchema: object({ workspace_id: workspaceId }, ["workspace_id"]),
-  },
-  {
-    capability: "wait_agents",
-    description: "Wait a bounded time for one or more Tela Chat agent turns and return their current observations.",
-    inputSchema: object({
-      workspace_id: workspaceId,
-      agent_ids: Object.freeze({ type: "array", minItems: 1, maxItems: 32, items: agentId }),
-      timeout_ms: integer(0, 12_000),
-    }, ["workspace_id", "agent_ids"]),
-  },
-  {
-    capability: "stop_agent",
-    description: "Abort only the currently active turn for one workspace-scoped Tela Chat agent.",
-    inputSchema: object({ workspace_id: workspaceId, agent_id: agentId }, ["workspace_id", "agent_id"]),
-  },
+
 ]);
 
 export function chatCapabilityCatalog(

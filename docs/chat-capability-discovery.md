@@ -1,11 +1,11 @@
 # Chat capability discovery
 
 Tela Chat publishes only capabilities available in its current runtime. Each catalog entry keeps its
-existing name, description and input schema, and adds optional `semantics` version 1. Older inventories
-without this field remain readable. The public connector functions and fingerprint are unchanged.
+existing name, description and input schema, and adds optional `semantics` version 1. The public Local and Remote
+MCP connections expose the same 11 unprefixed tool names, subject to authorization and readiness.
 
 The descriptor records effect, resource scope, replay policy, verification route, the owning
-sandbox declaration, automatic retry policy or proof of Work/Codex parity. The service still checks
+sandbox declaration, retry policy and verification metadata. The service still checks
 workspace, resource identity and ownership for each invocation. Unknown descriptor versions or invalid
 values are rejected rather than interpreted as permission; unknown fields are discarded.
 
@@ -15,31 +15,48 @@ values are rejected rather than interpreted as permission; unknown fields are di
 | `inspect_before_repeat` | Inspect the affected resource/result before deciding whether a new action is needed. An uncertain accepted action must not be blindly repeated. |
 | `same_operation_id` | For `exec_command`, supply and retain `operation_id` before the first call. Reconcile with `process_status` after delivery loss. Omitting the ID generates a fresh operation and cannot deduplicate a later request. |
 
+With full permission and installed ownership, `open_workspace` accepts `mode=worktree` on an
+approved Git repository root. This creates a detached worktree from `base_ref` (default `HEAD`).
+Uncommitted source edits stay in the original checkout. Reuse the returned `workspace_id` or
+reopen its path without specifying a mode. Repeating the creation request creates another worktree.
+
+Use `read_many.max_total_lines` to bound a batch. For shell input, `interactive=true` keeps a pipe
+open and `tty=true` provides a terminal. Set `columns` and `rows` at launch or resize through
+`write_stdin`. Both command tools accept `max_output_tokens` to return just the output tail
+(approximately four UTF-8 bytes per token). Check `outputTruncated` before relying on completeness.
+
 Shell commands use the user's local execution permissions: workspace scope selects an approved cwd,
-not a filesystem or network sandbox. Commands, nonempty process input and agents therefore advertise
+not a filesystem or network sandbox. Commands and nonempty process input therefore advertise
 `arbitrary_execution`. A command exit is not proof the requested task succeeded; validate its effects.
 `write_stdin` may consume output even when input is empty. Prefer `process_status` for reconciliation.
 `show_changes` creates review state and may advance a baseline, so it also requires inspection before
-repetition. Agent write scope must be selected and enforced independently of this conservative maximum
-effect classification. Missing agent capabilities in discovery mean no provider is currently exposed;
-an agent contract in source does not prove an installed provider is available.
+repetition.
 
 Verification labels identify the kind of evidence to collect, not a finished acceptance check:
-workspace diffs/content, exact process status, review checkpoint, owned worktree status, agent status,
-bounded read result or user confirmation. For non-Git imported files, inspect bytes/digest rather than
-assuming a Git diff exists. Keep unavailable, advertised, source-tested, installed and model-verified
-states separate. Native capabilities require the exact active turn's independent discovery/authority.
+workspace diffs/content, exact process status, review checkpoint, bounded read result
+or user confirmation. Keep unavailable, advertised, source-tested, installed and
+model-verified states separate.
 
-Source tests cover completeness, runtime availability filtering, legacy compatibility, descriptor
-validation and delivery through the Chat service/protocol/Gateway. They do not establish real-model
-success, cost superiority, or Native recovery. Result-schema metadata, task-scoped broker policies,
-logical checkpoint persistence and matched end-to-end parity measurement remain separate work.
+Source tests cover descriptor validation, runtime availability filtering
+and service/protocol/Gateway delivery. They do not establish real-model
+success or cost superiority. See [remaining work](roadmap.md).
 
-Metadata adds inventory bytes, not a model inference or execution call. Query only the capabilities
-needed for the current action using the existing catalog filter. The source fixture's 31-entry
-catalog adds 5,578 UTF-8 bytes; its single `exec_command` query is 743 bytes including the input
-schema. Regression ceilings are 6 KiB of full-catalog metadata and 1 KiB for that query. These are
-local serialized-byte budgets, not provider-billed tokens, measured model savings or parity proof.
+The private capability catalog supplies the public schemas. Its metadata adds
+serialized bytes, not a model inference or execution call. Public discovery uses
+standard MCP `tools/list` directly rather than a capability-discovery tool.
+
+## Read result projection and discovery diagnostics
+
+An empty public tool list can indicate that Chat is unavailable or that approved
+folders have not been applied. Check the service and folder policy with the
+documented Local or Remote probes. Discovery is not evidence of authorization
+or successful execution.
+
+For model-facing MCP calls, public single-file `read` projects
+the file contents as `fileText` alongside the existing line/path metadata,
+rather than a top-level `content` string. The private Chat HTTP result and read_many array retain their existing
+content fields. A missing host result is not evidence of an empty file
+or an unavailable service.
 
 `open_workspace` returns an `instructionRevision` for its global and project-root instruction set.
 Supply it as `known_instruction_revision` only when that exact prior set remains in the caller's context.
@@ -48,3 +65,34 @@ array; this means reuse the retained set, not that no instructions apply. New ch
 the argument to receive full bodies. Changed sources return a new revision and the full current set,
 which supersedes the old set. Nested files remain explicit reads advertised by `availableInstructionFiles`;
 this revision does not attest their contents. No server-side delivery history, cache or model call is added.
+
+## Tool selection and recovery
+
+Use the host's runtime discovery rather than assuming every named tool
+is available. The [installation guide](consumer-installation.md#local-clients)
+lists the public names and permission modes.
+
+| Operation | Ownership / observation |
+| --- | --- |
+| open_workspace | Approved root, instruction set and private review state |
+| list_directory / search_text | Bounded scoped exploration; report partial coverage |
+| read / read_many | Exact relative file/range; independent bounded reads |
+| apply_patch | Transactional workspace-relative file effects; inspect changes before repeat |
+| exec_command | OS-user command with reserved operation identity |
+| write_stdin | Exact live process input or incremental output, may consume output |
+| list_processes / process_status | Scoped operation inventory or exact status without replay |
+| show_changes | Private review checkpoint; no Git commit authority |
+
+If a tool fails technically before an effect, an available authorized
+alternative can complete the user's goal. For uncertain accepted effects
+inspect the original operation/resource first. No tool result authorizes
+cross-account, cross-workspace or unapproved access.
+
+A public catalog is not a static permission grant. Changes to approved
+folders, service availability or Remote admission can affect subsequent
+calls. A ready server with an empty applied folder policy may legitimately
+offer no tools. Use the exact permission in doctor/probe and distinguish
+host registration from local health.
+
+See [local command recovery](diagnostics.md#local-command-recovery) for
+receipt lifetimes, capacity and output limits.

@@ -22,6 +22,7 @@ function fixture() {
   const operations = Array.from({ length: 62 }, (_, i) => ({ operationId: randomUUID(),
     serverInstanceId: randomUUID(), workspaceId: i === 61 ? second.id : first.id,
     sessionId: i + 1, state: i === 60 ? "exited" : "running", startedAt: now, updatedAt: now,
+    ...(i === 0 || i === 60 ? { scopeFingerprint: "a".repeat(24), turnFingerprint: "b".repeat(24) } : {}),
     ...(i === 60 ? { endedAt: now, exitCode: 0 } : {}) }));
   writeFileSync(storePath, JSON.stringify({ version: 1, requestKey: "1".repeat(64), operations }));
   const runtime = createChatToolRuntime({ allowedRoots: roots, stateRoot });
@@ -55,6 +56,12 @@ test("public registry discovery paginates unresolved work without cross-workspac
     }
     const all: any = await f.runtime.call("list_processes", { workspace_id: f.first.id, after_session_id: 60, include_completed: true });
     expect(all.processes.map((row: any) => row.sessionId)).toEqual([61]);
+    expect(all.processes[0]).not.toHaveProperty("turnFingerprint");
+    const status: any = await f.runtime.call("process_status", { workspace_id: f.first.id, operation_id: f.operations[60]!.operationId });
+    expect(status).toMatchObject({ operationId: f.operations[60]!.operationId, state: "exited", exitCode: 0 });
+    expect(status).not.toHaveProperty("turnMatch");
+    await expect(f.runtime.call("process_status", { workspace_id: f.first.id, operation_id: f.operations[60]!.operationId,
+      scope_fingerprint: "a".repeat(24), turn_fingerprint: "b".repeat(24) })).rejects.toThrow("Unknown");
     const other: any = await f.runtime.call("list_processes", { workspace_id: f.second.id });
     expect(other.processes.map((row: any) => row.sessionId)).toEqual([62]);
     // The only service-wide information is aggregate capacity; no foreign
@@ -106,7 +113,9 @@ test("list bounds and workspace authority reject invalid discovery without chang
   const f = fixture();
   try {
     const before = readFileSync(f.storePath, "utf8");
-    for (const args of [{ limit: 0 }, { limit: 51 }, { after_session_id: -1 }, { after_session_id: 1.5 }, { include_completed: "yes" }]) {
+    for (const args of [{ limit: 0 }, { limit: 51 }, { after_session_id: -1 }, { after_session_id: 1.5 },
+      { include_completed: "yes" }, { scope_fingerprint: "a".repeat(24) },
+      { scope_fingerprint: "a".repeat(24), turn_fingerprint: "invalid" }]) {
       await expect(f.runtime.call("list_processes", { workspace_id: f.first.id, ...args })).rejects.toThrow();
     }
     await expect(f.runtime.call("list_processes", { workspace_id: "unapproved" })).rejects.toThrow();

@@ -1,24 +1,51 @@
 import { DatabaseSync } from "node:sqlite";
 import { closeSync, lstatSync, openSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { CliRefusalError } from "@tela/core";
 import { prepareOwnedDirectory } from "./directory-registration";
 import { readOwnershipManifest } from "./ownership";
 import type { ProductPaths } from "./layout";
-import { assertNoPackagedUninstall, macApplicationUpdatePath, packagedUninstallJournalPath, packagedUpgradeJournalPath, readPackagedTransitionValue } from "./packaged-transition";
+import { assertNoActivePackagedTransition, assertNoPackagedUninstall, macApplicationUpdatePath, packagedUninstallJournalPath, packagedUpgradeJournalPath, readPackagedTransitionValue } from "./packaged-transition";
 
 const APPLICATION_ID = 0x54454c41;
+/** Bounded wait for short runtime admissions (typically 5-50ms of local JSON/stat I/O)
+ * so concurrent broker/setup starts serialize cleanly without hanging on a real transition. */
+export const PACKAGED_ADMISSION_LOCK_TIMEOUT_MS = 2_000;
+const ADMISSION_POLL_INTERVAL_MS = 25;
+
+function isSqliteBusyError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const errcode = (error as { errcode?: unknown }).errcode;
+  if (typeof errcode === "number") return (errcode & 0xff) === 5;
+  const message = (error as { message?: unknown }).message;
+  return typeof message === "string" && /database is locked/i.test(message);
+}
 
 /** One OS-backed writer lock, held across the whole transition, not each JSON write.
  * A process crash releases SQLite's lock. Uninstall may then re-observe its
  * remaining resources under the exact removal operation, never replay a plan.
- * No PID guessing, stale-age takeover, heartbeat, retry or background worker.
+ * Transitions never retry or take over another installer's lock; short runtime
+ * admissions may wait briefly for another admission while immediately refusing
+ * any active transition journal.
  */
 export async function withPackagedTransitionOwner<T>(input: {
   readonly paths: ProductPaths;
   readonly installId: string;
   readonly uninstallOperationId?: string;
+  readonly admission?: {
+    readonly requested: string;
+    readonly timeoutMs?: number;
+  };
 }, action: () => Promise<T>): Promise<T> {
+  if (input.admission && input.uninstallOperationId !== undefined) {
+    throw new Error("admission lock cannot be combined with uninstall resumption");
+  }
+  const admissionTimeoutMs = input.admission ? input.admission.timeoutMs ?? PACKAGED_ADMISSION_LOCK_TIMEOUT_MS : 0;
+  if (!Number.isFinite(admissionTimeoutMs) || admissionTimeoutMs < 0) {
+    throw new Error("admission lock timeout must be a non-negative finite number");
+  }
   const admit = () => {
+    if (input.admission) return assertNoActivePackagedTransition(input.paths, input.admission.requested);
     if (input.uninstallOperationId === undefined) return assertNoPackagedUninstall(input.paths);
     const removal = readPackagedTransitionValue(packagedUninstallJournalPath(input.paths)) as Record<string, unknown> | null;
     if (removal?.version !== 1 || removal.installId !== input.installId
@@ -26,8 +53,8 @@ export async function withPackagedTransitionOwner<T>(input: {
       throw new Error("uninstall operation changed before removal could resume");
     }
   };
-  admit();
   const manifest = readOwnershipManifest(input.paths.installManifest);
+  admit();
   if (!manifest || manifest.installId !== input.installId) throw new Error("transition coordinator install ownership changed");
   const installIdHex = Buffer.from(input.installId, "utf8").toString("hex");
   const directory = join(input.paths.stateRoot, "install", "coordinator");
@@ -43,9 +70,22 @@ export async function withPackagedTransitionOwner<T>(input: {
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024) throw new Error("transition coordinator database is unsafe");
   const database = new DatabaseSync(path);
   let locked = false;
-  const lock = () => {
-    try { database.exec("BEGIN IMMEDIATE"); locked = true; }
-    catch (error) { throw new Error("another installer owns this transition; do not retry or replace its lock", { cause: error }); }
+  const lock = async () => {
+    const deadline = admissionTimeoutMs > 0 ? performance.now() + admissionTimeoutMs : 0;
+    for (;;) {
+      try { database.exec("BEGIN IMMEDIATE"); locked = true; return; }
+      catch (error) {
+        if (!input.admission || !isSqliteBusyError(error)) {
+          throw new CliRefusalError("another installer owns this transition; do not retry or replace its lock", { cause: error });
+        }
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) {
+          throw new CliRefusalError("another installer owns this transition; do not retry or replace its lock", { cause: error });
+        }
+        await new Promise(resolve => setTimeout(resolve, Math.min(ADMISSION_POLL_INTERVAL_MS, remaining)));
+        admit();
+      }
+    }
   };
   const prove = (expression: string) => {
     // Avoid leaving JS-owned prepared statements open on Bun for Windows.
@@ -56,7 +96,7 @@ export async function withPackagedTransitionOwner<T>(input: {
   };
   try {
     database.exec("PRAGMA busy_timeout=0");
-    lock();
+    await lock();
     const current = lstatSync(path);
     if (current.dev !== stat.dev || current.ino !== stat.ino || current.isSymbolicLink()) throw new Error("transition coordinator database was replaced");
     let uninitialized = false;
@@ -72,7 +112,7 @@ export async function withPackagedTransitionOwner<T>(input: {
         INSERT INTO authority VALUES (CAST(X'${installIdHex}' AS TEXT));`);
       database.exec("COMMIT"); locked = false;
       // Keep the same database inode and re-acquire before admitting work.
-      lock();
+      await lock();
     }
     try {
       prove(`(SELECT application_id FROM pragma_application_id) = ${APPLICATION_ID}
@@ -84,8 +124,10 @@ export async function withPackagedTransitionOwner<T>(input: {
     }
     admit();
     // Only the renamed journal commits recovery state; a dead writer may leave its scratch file.
-    for (const journal of [macApplicationUpdatePath(input.paths), packagedUpgradeJournalPath(input.paths)]) {
-      rmSync(journal + ".pending", { force: true });
+    if (!input.admission) {
+      for (const journal of [macApplicationUpdatePath(input.paths), packagedUpgradeJournalPath(input.paths)]) {
+        rmSync(journal + ".pending", { force: true });
+      }
     }
     return await action();
   } finally {

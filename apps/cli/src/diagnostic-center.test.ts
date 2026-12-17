@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { diagnosticCenter } from "@chatgpt-tela/core";
+import { diagnosticCenter } from "@tela/core";
 test("pre-ingress review reports retain source provenance and missing receipts without inferring a cause",()=>{
   const root=mkdtempSync(join(tmpdir(),"tela-center-test-"));
   try {

@@ -11,7 +11,7 @@ function fixture(root: string): { source: string; target: string } {
   const source = join(root, "source");
   const target = join(root, "installed", "bin");
   mkdirSync(join(source, "lib"), { recursive: true });
-  writeFileSync(join(source, "chatgpt-tela"), "#!/bin/sh\necho tela\n", { mode: 0o755 });
+  writeFileSync(join(source, "tela"), "#!/bin/sh\necho tela\n", { mode: 0o755 });
   writeFileSync(join(source, "lib", "runtime.js"), "export const ready = true;\n");
   return { source, target };
 }
@@ -91,9 +91,9 @@ describe("packaged binary payload ownership", () => {
       const otherPath = join(root, "other/ownership.json");
       const other = await ensureOwnershipManifest({ path: otherPath, productVersion: "1.2.3" });
       const otherManager = new PackagedPayloadManager({ manifestPath: otherPath, installId: other.installId, spec: { sourcePath: source, productVersion: "1.2.3", resource } });
-      const before = readFileSync(join(metadataRoot, ".chatgpt-tela-owner.json"), "utf8");
+      const before = readFileSync(join(metadataRoot, ".tela-owner.json"), "utf8");
       await expect(otherManager.install(other)).rejects.toThrow("ownership-drift");
-      expect(readFileSync(join(metadataRoot, ".chatgpt-tela-owner.json"), "utf8")).toBe(before);
+      expect(readFileSync(join(metadataRoot, ".tela-owner.json"), "utf8")).toBe(before);
       expect(existsSync(target)).toBe(false);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
@@ -135,11 +135,11 @@ describe("packaged binary payload ownership", () => {
           resource: { kind: "directory", id: "product-binaries", owner: "product", path: target, dataClass: "binary" } },
       });
       await manager.install(manifest);
-      writeFileSync(join(target, "chatgpt-tela"), "foreign replacement\n");
+      writeFileSync(join(target, "tela"), "foreign replacement\n");
       const current = readOwnershipManifest(manifestPath)!;
       expect(manager.observe(current)).toBe("ownership-drift");
       await expect(manager.install(current)).rejects.toThrow("cannot be repaired");
-      expect(readFileSync(join(target, "chatgpt-tela"), "utf8")).toBe("foreign replacement\n");
+      expect(readFileSync(join(target, "tela"), "utf8")).toBe("foreign replacement\n");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -158,12 +158,12 @@ describe("packaged binary payload ownership", () => {
           resource: { kind: "directory", id: "product-binaries", owner: "product", path: target, dataClass: "binary" } },
       });
       await manager.install(manifest);
-      writeFileSync(join(target, "chatgpt-tela"), "damaged\n");
+      writeFileSync(join(target, "tela"), "damaged\n");
       const drifted = readOwnershipManifest(manifestPath)!;
       expect(manager.observe(drifted)).toBe("ownership-drift");
       expect(manager.observeRepair(drifted)).toBe("repairable");
       expect(await manager.repair(drifted)).toMatchObject({ repaired: true });
-      expect(readFileSync(join(target, "chatgpt-tela"), "utf8")).toBe("#!/bin/sh\necho tela\n");
+      expect(readFileSync(join(target, "tela"), "utf8")).toBe("#!/bin/sh\necho tela\n");
       expect(manager.observeRepair(readOwnershipManifest(manifestPath)!)).toBe("owned");
     } finally {
       rmSync(root, { recursive: true, force: true });

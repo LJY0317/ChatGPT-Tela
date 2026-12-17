@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { listDiagnosticIncidents, readDiagnosticIncident } from "@chatgpt-tela/core";
+import { listDiagnosticIncidents, readDiagnosticIncident } from "@tela/core";
 
 test("an import failure before daemon hooks records a classified incident and retains fatal exit", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-daemon-import-"));
@@ -11,7 +11,7 @@ test("an import failure before daemon hooks records a classified incident and re
     await launchDaemon("chat", () => import("./tela-intentionally-missing-entrypoint"));`;
   try {
     const child = Bun.spawn([process.execPath, "--eval", source], {
-      env: { ...process.env, CHATGPT_TELA_DIAGNOSTIC_FILE: join(root, "chat.diagnostics.jsonl") },
+      env: { ...process.env, TELA_DIAGNOSTIC_FILE: join(root, "chat.diagnostics.jsonl") },
       stdout: "pipe", stderr: "pipe",
     });
     const [exitCode, stdout, stderr] = await Promise.all([

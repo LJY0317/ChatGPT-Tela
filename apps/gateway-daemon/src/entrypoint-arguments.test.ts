@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
 
-for (const daemon of ["gateway", "chat", "codex"]) {
+for (const daemon of ["gateway", "chat"]) {
   test.each(["--help", "--unknown"])(`${daemon} rejects %s before service configuration or publication`, async flag => {
     const entry = fileURLToPath(new URL(`../../${daemon}-daemon/src/main.ts`, import.meta.url));
     // No production credentials or runtime authority are inherited by the fixture.

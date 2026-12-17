@@ -4,13 +4,13 @@ import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdtempSync, re
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { readOwnershipManifest, resolveProductPaths, readPackagedUpgradeJournal, readPackagedRepairJournal,
-  packagedUpgradeJournalPath, packagedRepairJournalPath, packagedUninstallJournalPath, readMacApplicationUpdate, PackagedServiceShutdownNotStartedError } from "@chatgpt-tela/product-lifecycle";
-import { runProductUninstall } from "@chatgpt-tela/product-uninstall";
+  packagedUpgradeJournalPath, packagedRepairJournalPath, packagedUninstallJournalPath, readMacApplicationUpdate, PackagedServiceShutdownNotStartedError } from "@tela/product-lifecycle";
+import { runProductUninstall } from "@tela/product-uninstall";
 import { parsePackagedLifecycleCommand, runPackagedLifecycleCommand, type PackagedLifecycleOptions } from "./lifecycle";
-import { packagedPayloadFingerprint, readPackagedProductManifest } from "@chatgpt-tela/product-lifecycle";
+import { packagedPayloadFingerprint, readPackagedProductManifest } from "@tela/product-lifecycle";
 import { resolvePackagedMenuBarLaunch } from "./runtime";
-import { LocalServiceSupervisor } from "@chatgpt-tela/service-supervisor";
-import { ChatServiceClient, descriptorForService } from "@chatgpt-tela/service-protocol/client";
+import { LocalServiceSupervisor } from "@tela/service-supervisor";
+import { ChatServiceClient, descriptorForService } from "@tela/service-protocol/client";
 
 async function maintenanceChatClient(options: PackagedLifecycleOptions): Promise<ChatServiceClient> {
   const paths = resolveProductPaths(options);
@@ -35,7 +35,10 @@ function canonical(value: any): string {
 }
 
 /** Review/status are read-only; explicit apply uses the normal owned lifecycle. */
-export async function runMaintenanceCommand(args: readonly string[], options: PackagedLifecycleOptions & { executingBinaryPath?: string } = {}) {
+export async function runMaintenanceCommand(args: readonly string[], options: PackagedLifecycleOptions & {
+  executingBinaryPath?: string;
+  unregisteredProfiles?: (options: PackagedLifecycleOptions, paths: ReturnType<typeof resolveProductPaths>) => string[];
+} = {}) {
   if (args[0] !== "maintenance") throw new Error("expected maintenance command");
   const paths = resolveProductPaths({ platform: options.platform ?? process.platform,
     ...(options.home ? { home: options.home } : {}), ...(options.environment ? { environment: options.environment } : {}) });
@@ -69,6 +72,7 @@ export async function runMaintenanceCommand(args: readonly string[], options: Pa
   if (rest.includes("--apply") || rest.includes("--dry-run")) throw new Error("maintenance mode is explicit");
   if (operation === "uninstall" && (rest.length > 1 || rest.some(x => x !== "--remove-data"))) throw new Error("uninstall only accepts --remove-data");
   const removeData = rest.includes("--remove-data");
+  const preservedProfiles = operation === "uninstall" && removeData ? options.unregisteredProfiles?.(options, paths) ?? [] : [];
   if (operation !== "uninstall" && !rest.includes("--payload")) {
     throw new Error("maintenance requires an explicit package");
   }
@@ -103,11 +107,9 @@ export async function runMaintenanceCommand(args: readonly string[], options: Pa
     const preservedRepair = operation === "repair" && (result.payload === "preserved" || result.services?.some((s: any) => s.outcome === "preserved"));
     const preserved = operation === "repair" ? Number(result.payload === "preserved") + (result.services?.filter((s: any) => s.outcome === "preserved").length ?? 0) : result.preservedCount ?? 0;
     return { operation, success: failed === 0 && result.applied !== false && !preservedRepair,
-      removedCount: result.removedCount ?? 0, preservedCount: preserved, failedCount: failed,
+      removedCount: result.removedCount ?? 0, preservedCount: preserved + preservedProfiles.length, failedCount: failed,
       productVersion: result.toVersion ?? result.productVersion ?? null,
-      ...(operation === "uninstall" ? { providerRestore: result.providerRestore,
-        ...(result.applied === false ? { blockers: [result.providerRestore?.reason
-          ?? result.activityBlockers?.join("; ") ?? result.status ?? "Uninstall was not applied"] } : {}) } : {}),
+      ...(operation === "uninstall" ? { ...(result.applied === false ? { blockers: [result.activityBlockers?.join("; ") || result.status || "Uninstall was not applied"] } : {}) } : {}),
       ...(operation === "uninstall" ? { accountCleanup: {
         status: "not-performed",
         message: "Local removal does not remove the ChatGPT plugin or separately connected MCP integrations. Manage them in ChatGPT if needed.",
@@ -116,6 +118,7 @@ export async function runMaintenanceCommand(args: readonly string[], options: Pa
   const resources: { name: string; action: string }[] = [];
   if (operation === "uninstall") {
     for (const step of raw.steps ?? []) resources.push({ name: step.resourceId, action: step.action });
+    for (const path of preservedProfiles) resources.push({ name: path, action: "preserve-ownership-unverified" });
   } else {
     resources.push({ name: "Tela files", action: raw.payload?.action ?? "review" });
     for (const service of raw.services ?? []) resources.push({ name: service.service, action: service.action });
@@ -134,7 +137,7 @@ function maintenanceApp(executable: string): string {
 
 /** Preserve a small, signed helper app outside the files being repaired or removed. */
 export function stageMaintenanceWindow(input: { launcher: string; ui: string; temporaryRoot?: string }) {
-  const root = mkdtempSync(join(input.temporaryRoot ?? tmpdir(), "chatgpt-tela-maintenance-"));
+  const root = mkdtempSync(join(input.temporaryRoot ?? tmpdir(), "tela-maintenance-"));
   chmodSync(root, 0o700);
   try {
     const app = maintenanceApp(input.ui);
@@ -150,7 +153,7 @@ export function stageMaintenanceWindow(input: { launcher: string; ui: string; te
 
 export function cleanupMaintenanceWindow(root: string): void {
   const absolute = resolve(root);
-  if (!basename(absolute).startsWith("chatgpt-tela-maintenance-") || lstatSync(absolute).isSymbolicLink()
+  if (!basename(absolute).startsWith("tela-maintenance-") || lstatSync(absolute).isSymbolicLink()
     || realpathSync(dirname(absolute)) !== realpathSync(tmpdir())) throw Error("unsafe maintenance workspace");
   const stat = lstatSync(absolute), marker = lstatSync(join(absolute, OWNER));
   if (!stat.isDirectory() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()
@@ -192,10 +195,10 @@ export async function openMaintenanceWindow(payloadRoot: string, launcherExecuta
     if (digest(readFileSync(verified.launcher)) !== snapshot.files.launcher
       || packagedPayloadFingerprint(maintenanceApp(verified.ui)) !== snapshot.files["Maintenance.app"]) throw new Error("verified executables changed while staging");
     const args = ["-n", "-a", join(root, "Maintenance.app"),
-      "--env", `CHATGPT_TELA_PACKAGED_LAUNCHER_EXECUTABLE=${join(root, "launcher")}`,
-      "--env", `CHATGPT_TELA_MAINTENANCE_WORKSPACE=${root}`,
-      "--env", `CHATGPT_TELA_MAINTENANCE_OPERATION=${verified.operation}`,
-      ...(verified.payload ? ["--env", `CHATGPT_TELA_MAINTENANCE_PAYLOAD=${verified.payload}`] : []), "--args", "--maintenance-only"];
+      "--env", `TELA_PACKAGED_LAUNCHER_EXECUTABLE=${join(root, "launcher")}`,
+      "--env", `TELA_MAINTENANCE_WORKSPACE=${root}`,
+      "--env", `TELA_MAINTENANCE_OPERATION=${verified.operation}`,
+      ...(verified.payload ? ["--env", `TELA_MAINTENANCE_PAYLOAD=${verified.payload}`] : []), "--args", "--maintenance-only"];
     const child = spawn("/usr/bin/open", args, { detached: true, stdio: "ignore" });
     await new Promise<void>((resolve, reject) => {
       child.once("error", reject);

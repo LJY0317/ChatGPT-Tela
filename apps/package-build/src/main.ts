@@ -1,20 +1,18 @@
+import { installedPackageVersion, packageOutputPath, prunePackageVersions } from "./retention";
+import { PRODUCT_IDENTIFIERS } from "@tela/core";
 import { assembleMacApplication } from "../../../packages/product-lifecycle/src/mac-application";
 import project from "../../../package.json";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import {
-  closeSync,
   copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
-  mkdtempSync,
-  openSync,
-  readSync,
   realpathSync,
+  renameSync,
   rmSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import {
@@ -22,15 +20,15 @@ import {
   CURRENT_PACKAGED_LIFECYCLE,
   CURRENT_CHAT_PROCESS_STORE_COMPATIBILITY,
   type PackagedProductManifest,
-} from "@chatgpt-tela/product-lifecycle";
+} from "@tela/product-lifecycle";
 
 const repoRoot = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 type PackagePlatform = "darwin" | "win32" | "linux";
 type PackageArch = "arm64" | "x64";
 
-function target(): { platform: PackagePlatform; arch: PackageArch } {
-  const platform = option("--target-platform") ?? process.platform;
-  const arch = option("--target-arch") ?? process.arch;
+function target(args: readonly string[]): { platform: PackagePlatform; arch: PackageArch } {
+  const platform = option(args, "--target-platform") ?? process.platform;
+  const arch = option(args, "--target-arch") ?? process.arch;
   if ((platform !== "darwin" && platform !== "win32" && platform !== "linux")
     || (arch !== "arm64" && arch !== "x64")) {
     throw Error(`unsupported package target: ${platform}/${arch}`);
@@ -38,16 +36,16 @@ function target(): { platform: PackagePlatform; arch: PackageArch } {
   return { platform, arch };
 }
 
-function option(name: string): string | undefined {
-  const index = process.argv.indexOf(name);
+function option(args: readonly string[], name: string): string | undefined {
+  const index = args.indexOf(name);
   if (index < 0) return undefined;
-  const value = process.argv[index + 1];
+  const value = args[index + 1];
   if (!value || value.startsWith("--")) throw new Error(`${name} requires a value`);
   return value;
 }
 
-function requiredOption(name: string): string {
-  const value = option(name);
+function requiredOption(args: readonly string[], name: string): string {
+  const value = option(args, name);
   if (!value) throw new Error(`${name} is required`);
   return value;
 }
@@ -71,35 +69,6 @@ function compileExecutable(entrypoint: string, output: string, platform: Package
 function electronExecutableRelativePath(platform: PackagePlatform): string {
   if (platform === "darwin") return "Electron.app/Contents/MacOS/Electron";
   return platform === "win32" ? "electron.exe" : "electron";
-}
-
-function verifyWorkspaceHelper(path: string, platform: PackagePlatform, arch: PackageArch): void {
-  if (platform === "darwin") {
-    // macOS assembly already requires a matching macOS host. lipo handles universal helpers.
-    const result = spawnSync("/usr/bin/lipo", ["-verify_arch", arch === "x64" ? "x86_64" : arch, resolve(path)]);
-    if (result.error) throw result.error;
-    if (result.status === 0) return;
-  } else {
-    const descriptor = openSync(path, "r");
-    const header = Buffer.alloc(64);
-    try {
-      if (readSync(descriptor, header, 0, header.length, 0) === header.length) {
-        if (platform === "linux") {
-          const elf64LittleEndian = header.subarray(0, 6).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1]));
-          const machine = header.readUInt16LE(18); // ELF e_machine
-          if (elf64LittleEndian && machine === (arch === "arm64" ? 183 : 62)) return;
-        } else if (header.toString("ascii", 0, 2) === "MZ") {
-          const peOffset = header.readUInt32LE(0x3c);
-          const pe = Buffer.alloc(6);
-          if (readSync(descriptor, pe, 0, pe.length, peOffset) === pe.length && pe.readUInt32LE(0) === 0x00004550
-            && pe.readUInt16LE(4) === (arch === "arm64" ? 0xaa64 : 0x8664)) return;
-        }
-      }
-    } finally {
-      closeSync(descriptor);
-    }
-  }
-  throw Error(`Workspace files helper must be built for ${platform}/${arch}`);
 }
 
 async function electronDistribution(platform: PackagePlatform, arch: PackageArch, temporary: string): Promise<string> {
@@ -145,7 +114,7 @@ function macCodesign(outputPath: string, identity: string, manifest: PackagedPro
   for (const executable of new Set([manifest.launcher!.executable, ...Object.values(manifest.services).map(service => service.executable)])) {
     sign(join(outputPath, executable));
   }
-  const menuBarApp = join(outputPath, "ui", "ChatGPT Tela.app");
+  const menuBarApp = join(outputPath, "ui", PRODUCT_IDENTIFIERS.appBundle);
   const sparkle = join(menuBarApp, "Contents/Frameworks/Sparkle.framework");
   if (existsSync(sparkle)) {
     // This app does not use Sparkle's sandbox XPC services. Trim them before signing.
@@ -158,40 +127,61 @@ function macCodesign(outputPath: string, identity: string, manifest: PackagedPro
   if (existsSync(menuBarApp)) sign(menuBarApp);
   const maintenanceApp = join(outputPath, "ui", "Tela Maintenance.app");
   if (existsSync(maintenanceApp)) sign(maintenanceApp);
-  const workspaceFiles = join(outputPath, "helpers", "tela-workspace-files");
-  if (existsSync(workspaceFiles)) sign(workspaceFiles);
-  sign(join(outputPath, "electron", "Electron.app"), ["--deep"]);
+  if (manifest.profileRuntime) sign(join(outputPath, "electron", "Electron.app"), ["--deep"]);
 }
 
-async function main(): Promise<void> {
-  const { platform, arch } = target();
-  const outputPath = resolve(requiredOption("--output"));
-  const productVersion = requiredOption("--version");
-  const macApp = platform === "darwin";
-  if (macApp && (process.platform !== "darwin" || arch !== process.arch)) {
+// Smoke callers use the same layout in their own temporary fixture, rather
+// than exposing an alternate output path or pruning the developer's builds.
+export async function buildPackage(args: readonly string[], repository: string, installed?: string) {
+  // Refuse obsolete or misspelled build options instead of silently ignoring them.
+  const valueOptions = new Set(["--version", "--edition", "--target-platform", "--target-arch",
+    "--build-number", "--update-feed-url", "--update-public-key", "--mac-codesign-identity"]);
+  for (let i = 0; i < args.length; i++) {
+    const argument = args[i]!;
+    if (argument === "--mac-bundled-agents") continue;
+    if (!valueOptions.has(argument)) throw Error(`unknown package build option: ${argument}`);
+    if (!args[i + 1] || args[i + 1]!.startsWith("--")) throw Error(`${argument} requires a value`);
+    i++;
+  }
+  const { platform, arch } = target(args);
+  const productVersion = requiredOption(args, "--version");
+  const edition = option(args, "--edition") ?? "full";
+  if (edition !== "full" && edition !== "chat") throw Error("unsupported package edition");
+  const chatOnly = edition === "chat";
+  const macApp = platform === "darwin" && !chatOnly;
+  if (chatOnly && (args.includes("--mac-bundled-agents") || args.includes("--build-number") || args.includes("--update-feed-url") || args.includes("--update-public-key"))) throw Error("Tela Chat is a directory package, not the full macOS application");
+  if (platform === "darwin" && (process.platform !== "darwin" || arch !== process.arch)) {
     throw Error("macOS app assembly/signing requires a matching macOS build host");
   }
-  if (macApp && !outputPath.endsWith(".app")) throw Error("macOS package builds require a .app output");
-  const appOptions = macApp ? { buildVersion: requiredOption("--build-number"), feedURL: requiredOption("--update-feed-url"), publicKey: requiredOption("--update-public-key") } : undefined;
-  const macCodesignIdentity = macApp ? option("--mac-codesign-identity") ?? "-" : undefined;
-  const workspaceFilesSourcePath = option("--workspace-files");
-  if (workspaceFilesSourcePath) verifyWorkspaceHelper(workspaceFilesSourcePath, platform, arch);
-  const temporary = mkdtempSync(join(tmpdir(), "chatgpt-tela-package-build-"));
+  const appOptions = macApp ? { buildVersion: requiredOption(args, "--build-number"), feedURL: requiredOption(args, "--update-feed-url"), publicKey: requiredOption(args, "--update-public-key") } : undefined;
+  const macCodesignIdentity = platform === "darwin" && process.platform === "darwin" && arch === process.arch ? option(args, "--mac-codesign-identity") ?? "-" : undefined;
+  const outputPath = packageOutputPath(repository, { version: productVersion, edition, platform, arch });
+  if (lstatSync(outputPath, { throwIfNoEntry: false })) throw Error("package output already exists; choose a new version");
+  const temporary = join(dirname(outputPath), ".build-stage");
+  rmSync(temporary, { recursive: true, force: true });
+  mkdirSync(temporary);
   try {
-    const electronBundle = await electronDistribution(platform, arch, temporary);
+    const stagedOutput = join(temporary, basename(outputPath));
+    const electronBundle = chatOnly ? undefined : await electronDistribution(platform, arch, temporary);
     const executableExtension = platform === "win32" ? ".exe" : "";
-    const launcher = join(temporary, `chatgpt-tela${executableExtension}`);
-    const profileRuntime = join(temporary, "profile-runtime.cjs");
+    const launcher = join(temporary, `tela${executableExtension}`);
     const profileSetup = join(temporary, "profile-setup.cjs");
-    const menuBar = macApp ? join(temporary, "chatgpt-tela-menu-bar") : undefined;
+    const webRuntime = join(temporary, "web-runtime-main.cjs");
+    // The legacy manifest entrypoint now serves Gemini and AI Studio setup.
+    const googleWebSetup = join(temporary, "gemini-profile-setup.cjs");
+    const menuBar = platform === "darwin" ? join(temporary, "tela-menu-bar") : undefined;
 
-    compileExecutable("apps/packaged-launcher/src/entrypoint.ts", launcher, platform, arch);
-    runBun(["build", "apps/profile-runtime/src/main.ts", "--target=node", "--format=cjs", "--external", "electron",
-      `--outfile=${profileRuntime}`]);
-    runBun(["build", "apps/profile-setup/src/main.ts", "--target=node", "--format=cjs", "--external", "electron",
-      `--outfile=${profileSetup}`]);
+    compileExecutable(chatOnly ? "apps/packaged-launcher/src/entrypoint-chat.ts" : "apps/packaged-launcher/src/entrypoint.ts", launcher, platform, arch);
+    if (!chatOnly) {
+      runBun(["build", "apps/profile-setup/src/main.ts", "--target=node", "--format=cjs", "--external", "electron",
+        `--outfile=${profileSetup}`]);
+      runBun(["build", "apps/cli/src/web-runtime-main.ts", "--target=node", "--format=cjs", "--external", "electron",
+        `--outfile=${webRuntime}`]);
+      runBun(["build", "apps/gemini-profile-setup/src/main.ts", "--target=node", "--format=cjs", "--external", "electron",
+        `--outfile=${googleWebSetup}`]);
+    }
     if (menuBar) {
-      runBun(["run", "apps/menu-bar-macos/build.ts", "--output", menuBar]);
+      runBun(["run", "apps/menu-bar-macos/build.ts", "--output", menuBar, ...(chatOnly ? ["--chat"] : [])]);
     }
 
     const notices = join(temporary, "third-party-notices");
@@ -199,55 +189,63 @@ async function main(): Promise<void> {
     copyFileSync(join(repoRoot, "LICENSE"), join(notices, "ChatGPT-Tela.txt"));
     // Other platforms retain the complete Electron distribution, including its notices.
     for (const name of macApp ? ["LICENSE", "LICENSES.chromium.html"] : []) {
-      copyFileSync(join(electronBundle, name), join(notices, name === "LICENSE" ? "Electron.txt" : name));
+      copyFileSync(join(electronBundle!, name), join(notices, name === "LICENSE" ? "Electron.txt" : name));
     }
-    if (menuBar) copyFileSync(join(temporary, "Sparkle-LICENSE.txt"), join(notices, "Sparkle.txt"));
+    if (macApp) copyFileSync(join(temporary, "Sparkle-LICENSE.txt"), join(notices, "Sparkle.txt"));
     let built = buildPackagedPayload({
-      outputPath,
+      outputPath: stagedOutput,
       noticesSourcePath: notices,
       productVersion,
       chatProcessStore: CURRENT_CHAT_PROCESS_STORE_COMPATIBILITY,
       lifecycle: CURRENT_PACKAGED_LIFECYCLE,
       launcherSourcePath: launcher,
+      ...(chatOnly ? { edition: "chat" as const } : {}),
       services: {
-        gateway: { executableSourcePath: launcher, arguments: ["--tela-daemon", "gateway"] },
         chat: { executableSourcePath: launcher, arguments: ["--tela-daemon", "chat"] },
-        codex: { executableSourcePath: launcher, arguments: ["--tela-daemon", "codex"] },
+        gateway: { executableSourcePath: launcher, arguments: ["--tela-daemon", "gateway"] },
       },
-      profileRuntime: {
+      ...(electronBundle ? { profileRuntime: {
         electronBundleSourcePath: electronBundle,
         electronExecutableRelativePath: electronExecutableRelativePath(platform),
-        entrypointSourcePath: profileRuntime,
         setupEntrypointSourcePath: profileSetup,
-      },
-      ...(menuBar ? { menuBarSourcePath: menuBar, menuBarFrameworkSourcePath: join(temporary, "Sparkle.framework"), menuBarLocalizationSourcePath: join(temporary, "TelaLocalizations.bundle"), maintenanceUISourcePath: join(temporary, "chatgpt-tela-maintenance") } : {}),
-      ...(workspaceFilesSourcePath ? { workspaceFilesSourcePath } : {}),
+        webEntrypointSourcePath: webRuntime,
+        geminiSetupEntrypointSourcePath: googleWebSetup,
+      } } : {}),
+      ...(menuBar ? { menuBarSourcePath: menuBar, menuBarLocalizationSourcePath: join(temporary, "TelaLocalizations.bundle") } : {}),
+      ...(macApp ? { menuBarFrameworkSourcePath: join(temporary, "Sparkle.framework"), maintenanceUISourcePath: join(temporary, "tela-maintenance") } : {}),
       ...(macCodesignIdentity
         ? { finalizeStagedPayload: ({ outputPath: staged, manifest }) => macCodesign(staged, macCodesignIdentity, manifest) }
         : {}),
     });
 
-    if (appOptions) built = assembleMacApplication({ payloadPath: outputPath, ...appOptions, finalizeBundle(appPath) {
+    if (appOptions) built = assembleMacApplication({ payloadPath: stagedOutput, ...appOptions, bundledAgents: args.includes("--mac-bundled-agents"), finalizeBundle(appPath) {
       execFileSync("/usr/bin/codesign", ["--force", "--sign", macCodesignIdentity!, appPath], { stdio: "inherit" });
       execFileSync("/usr/bin/codesign", ["--verify", "--strict", "--deep", appPath], { stdio: "inherit" });
     } });
 
-    console.log(JSON.stringify({
-      outputPath: built.outputPath,
+    renameSync(stagedOutput, outputPath);
+    return {
+      retiredBuildVersions: prunePackageVersions(repository, productVersion, installed),
+      outputPath,
+      edition: built.manifest.edition ?? "full",
       productVersion: built.manifest.productVersion,
       payloadFingerprint: built.payloadFingerprint,
       services: built.manifest.services,
       launcher: built.manifest.launcher,
       profileRuntime: built.manifest.profileRuntime,
       menuBar: built.manifest.menuBar,
-      workspaceFiles: built.manifest.workspaceFiles,
-    }, null, 2));
+    };
   } finally {
     rmSync(temporary, { recursive: true, force: true });
   }
 }
 
-void main().catch(error => {
+async function main(): Promise<void> {
+  const result = await buildPackage(process.argv.slice(2), repoRoot, installedPackageVersion());
+  console.log(JSON.stringify(result, null, 2));
+}
+
+if (import.meta.main) void main().catch(error => {
   console.error(error);
   process.exitCode = 1;
 });

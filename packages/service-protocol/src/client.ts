@@ -1,32 +1,8 @@
-import type {
-  NativeToolInvocation,
-  NativeToolResult,
-} from "@chatgpt-tela/core";
-import { diagnosticContext, diagnosticDurationMs, diagnosticFailureFields, emitDiagnosticEvent } from "@chatgpt-tela/core";
+import { diagnosticContext, diagnosticDurationMs, diagnosticFailureFields, emitDiagnosticEvent } from "@tela/core";
+import { LocalChatPermissionError, parseLocalChatPermissionMode, type LocalChatPermissionMode } from "./local-chat-permission";
 import {
   parseChatCapabilityContract,
-  parseCodexTerminalSessionContract,
-  parseCodexAccountCheckContract,
-  type CodexAccountCheckContract,
-  parseCodexAccountDisplayContract,
-  parseCodexHistoryUiContract,
-  type CodexHistoryUiContract,
-  parseCodexSavedDeleteAcceptanceContract,
-  type CodexSavedDeleteAcceptanceContract,
-  parseCodexSyntheticRecoveryContract,
-  type CodexSyntheticRecoveryContract,
-  type CodexAccountDisplayContract,
-  parseCodexBridgePreviewContract,
-  parseCodexModelSelectionCanaryContract,
-  parseCodexContextAttachmentCanaryContract,
-  parseCodexProfileStatusContract,
-  parseCodexToolInventoryResponse,
-  parseCodexToolInvokeResponse,
   parseServiceStatus,
-  type CodexProfileStatusContract,
-  type CodexBridgePreviewContract,
-  type CodexModelSelectionCanaryContract,
-  type CodexContextAttachmentCanaryContract,
   type ChatCapabilityContract,
   type ServiceRuntimeDescriptor,
   type ServiceStatus,
@@ -49,7 +25,7 @@ export class ServiceHttpError extends Error {
 
 /** Exact authenticated response from the shutdown admission boundary, not an HTTP error guess. */
 export class ServiceShutdownNotStartedError extends ServiceHttpError {
-  constructor(readonly reason?: "native_activity_unobservable" | "work_not_ready") {
+  constructor(readonly reason?: "work_not_ready") {
     super(409, "The service acknowledged that shutdown was not started"); this.name = "ServiceShutdownNotStartedError";
   }
 }
@@ -71,19 +47,20 @@ export class LocalServiceClient {
     signal?: AbortSignal,
   ): Promise<unknown> {
     const started = Date.now(); let phase: "transport" | "decode" | "http" = "transport";
+    const diagnostic = diagnosticContext();
     try {
       const response = await fetch(new URL(path, this.descriptor.endpoint), {
         method,
         headers: {
           authorization: `Bearer ${this.descriptor.bearerToken}`,
-          ...(diagnosticContext().request_fingerprint ? { "x-tela-diagnostic-parent": diagnosticContext().request_fingerprint! } : {}),
-          ...(diagnosticContext().scope_fingerprint ? { "x-tela-diagnostic-scope": diagnosticContext().scope_fingerprint! } : {}),
+          ...(diagnostic.request_fingerprint ? { "x-tela-diagnostic-parent": diagnostic.request_fingerprint } : {}),
+          ...(diagnostic.scope_fingerprint ? { "x-tela-diagnostic-scope": diagnostic.scope_fingerprint } : {}),
+          ...(diagnostic.turn_fingerprint ? { "x-tela-diagnostic-turn": diagnostic.turn_fingerprint } : {}),
           ...(body === undefined ? {} : { "content-type": "application/json" }),
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         // Bun's ordinary fetch idle timer must not expire an event-driven wait.
-        ...(path === "v1/wait-shutdown-readiness" || path === "v1/codex/web-delegations"
-          || path === "v1/codex/web-follow-ups" ? { timeout: false as const } : {}),
+        ...(path === "v1/wait-shutdown-readiness" ? { timeout: false as const } : {}),
         ...(signal ? { signal } : {}),
       });
       phase = "decode";
@@ -100,9 +77,17 @@ export class LocalServiceClient {
         if ((path === "v1/shutdown" || path === "v1/wait-shutdown-readiness") && method === "POST" && response.status === 409
           && receipt?.contractVersion === 1 && receipt.service === this.descriptor.service
           && receipt.instanceId === this.descriptor.instanceId && receipt.shutdown === "not-started") {
-          throw new ServiceShutdownNotStartedError(receipt.reason === "native_activity_unobservable" || receipt.reason === "work_not_ready" ? receipt.reason : undefined);
+          throw new ServiceShutdownNotStartedError(receipt.reason === "work_not_ready" ? receipt.reason : undefined);
         }
-        throw new ServiceHttpError(response.status, errorMessage(value, `${this.descriptor.service} service request failed with HTTP ${response.status}`));
+        const message = errorMessage(value, `${this.descriptor.service} service request failed with HTTP ${response.status}`);
+        if (path === "v1/local-call" && response.status === 403) {
+          const denied = receipt?.error as { code?: unknown; permissionMode?: unknown } | undefined;
+          const requested = (body as { permissionMode?: unknown } | undefined)?.permissionMode;
+          if (denied?.code === "local_permission_denied" && denied.permissionMode === requested) {
+            throw new LocalChatPermissionError(parseLocalChatPermissionMode(requested));
+          }
+        }
+        throw new ServiceHttpError(response.status, message);
       }
       return value;
     } catch (error) {
@@ -112,6 +97,16 @@ export class LocalServiceClient {
       });
       throw error;
     }
+  }
+
+  async ingressStatus(signal?: AbortSignal, options?: { readonly publicTransport?: boolean }): Promise<{ availability: string; cause: string; detail: string }> {
+    if (this.descriptor.service !== "gateway") throw Error("Gateway is required for connector diagnostics");
+    const value = await this.request(options?.publicTransport ? "v1/ingress?public=1" : "v1/ingress", "GET", undefined, signal) as {
+      contractVersion?: number; availability?: string; cause?: string; detail?: string;
+    } | null;
+    if (value?.contractVersion !== 1 || !["ready", "unavailable", "unconfigured"].includes(value.availability ?? "")
+      || typeof value.cause !== "string" || typeof value.detail !== "string") throw Error("Invalid Gateway connector diagnosis");
+    return { availability: value.availability!, cause: value.cause, detail: value.detail };
   }
 
   async status(signal?: AbortSignal, options?: { readonly shutdownReadiness?: boolean }): Promise<ServiceStatus> {
@@ -133,183 +128,6 @@ export class LocalServiceClient {
   async close(): Promise<void> {}
 }
 
-export class CodexServiceClient extends LocalServiceClient {
-  declare readonly descriptor: ServiceRuntimeDescriptor & { readonly service: "codex" };
-  readonly service = "codex" as const;
-
-  constructor(descriptor: ServiceRuntimeDescriptor & { readonly service: "codex" }) {
-    super(descriptor);
-    this.descriptor = descriptor;
-  }
-
-  async waitForShutdownReadiness(signal?: AbortSignal): Promise<void> {
-    const value = parseServiceStatus(await this.request("v1/wait-shutdown-readiness", "POST", {}, signal));
-    if (value.service !== "codex" || value.instanceId !== this.descriptor.instanceId
-      || value.state !== "ready" || value.shutdownReadiness !== "ready") throw new ServiceStatusValidationError("invalid Codex shutdown readiness receipt");
-  }
-
-  async inventory(capability: string, query = "") {
-    return parseCodexToolInventoryResponse(await this.request("v1/codex/tools/inventory", "POST", {
-      turnCapability: capability,
-      query,
-    })).tools;
-  }
-
-  async invoke(capability: string, invocation: NativeToolInvocation): Promise<NativeToolResult> {
-    return parseCodexToolInvokeResponse(await this.request("v1/codex/tools/invoke", "POST", {
-      turnCapability: capability,
-      invocation,
-    })).result;
-  }
-
-  async manageDelegation(input:
-    | { action: "reconcile"; slot?: number }
-    | ({ slot: number } & (
-      { action: "register-dispatch"; coordinatorThreadId: string; threadId: string; promptDigest: string }
-      | { action: "observe-web-child"; parentThreadId: string; threadId: string; turnId: string }
-      | { action: "list-tracked"; parentThreadId: string }
-      | ({ threadId: string } & ({ action: "enroll" } | { action: "accept-turn"; turnId: string }
-        | { action: "read-result"; previousBefore?: string; expectedTurnId?: string })
-        & ({ parentThreadId: string } | { standalone: true }))
-      | ({ action: "acknowledge"; threadId: string; turnId: string }
-        & ({ parentThreadId: string } | { standalone: true })
-        & ({ outcome: "answer"; itemId: string } | { outcome: "failed" | "interrupted" }))
-    )), signal?: AbortSignal): Promise<unknown> {
-    return this.request("v1/codex/delegations", "POST", input, signal);
-  }
-
-  async startWebDelegation(input: {
-    slot: number; title: string; prompt: string; cwd: string;
-    model?: string; coordinatorThreadId?: string; wait?: boolean;
-  }): Promise<unknown> {
-    return this.request("v1/codex/web-delegations", "POST", input);
-  }
-
-  async submitWebFollowUp(input: {
-    slot: number; coordinatorThreadId: string; threadId: string; prompt: string; wait?: boolean;
-  }, signal?: AbortSignal): Promise<unknown> {
-    return this.request("v1/codex/web-follow-ups", "POST", input, signal);
-  }
-
-  async interruptWebWork(slot: number, signal?: AbortSignal): Promise<number> {
-    const result = await this.request(`v1/codex/profiles/${slot}/interrupt-work`, "POST", {}, signal) as { count: number };
-    return result.count;
-  }
-
-  async profiles(signal?: AbortSignal): Promise<readonly CodexProfileStatusContract[]> {
-    const value = await this.request("v1/codex/profiles", "GET", undefined, signal);
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-      throw new Error("Codex profiles response must be an object");
-    }
-    const profiles = (value as { profiles?: unknown }).profiles;
-    if (!Array.isArray(profiles)) throw new Error("Codex profiles response is missing profiles");
-    return Object.freeze(profiles.map(parseCodexProfileStatusContract));
-  }
-
-  async reconnectWeb(slot: number, signal?: AbortSignal): Promise<CodexProfileStatusContract> {
-    if (!Number.isSafeInteger(slot) || slot < 1 || slot > 99) throw new Error("invalid profile slot");
-    return parseCodexProfileStatusContract(await this.request(`v1/codex/profiles/${slot}/web-reconnect`, "POST", {}, signal));
-  }
-  /** Explicit owner-bound account-browser close; not a chat deletion API. */
-  async closeAccountBrowser(slot: number, signal?: AbortSignal): Promise<void> {
-    if (!Number.isSafeInteger(slot) || slot < 1 || slot > 99) throw new Error("invalid profile slot");
-    await this.request(`v1/codex/profiles/${slot}/account-browser-close`, "POST", {}, signal);
-  }
-
-  /** Owner-bound, content-free official saved chat history observation. No Delete action. */
-  async inspectAccountBrowserHistoryUi(slot: number, signal?: AbortSignal): Promise<CodexHistoryUiContract> {
-    if (!Number.isSafeInteger(slot) || slot < 1 || slot > 99) throw new Error("invalid profile slot");
-    const response = parseCodexHistoryUiContract(await this.request(
-      `v1/codex/profiles/${slot}/account-browser-history-ui`, "GET", undefined, signal));
-    if (response.slot !== slot) throw new Error("history UI observation slot does not match request");
-    return response;
-  }
-  /** One-shot test-only operation. Never repeat automatically after an uncertain Send. */
-  async runSavedDeleteAcceptance(slot: number, signal?: AbortSignal): Promise<CodexSavedDeleteAcceptanceContract> {
-    if (!Number.isSafeInteger(slot) || slot < 1 || slot > 99) throw new Error("invalid profile slot");
-    const result = parseCodexSavedDeleteAcceptanceContract(await this.request(
-      `v1/codex/profiles/${slot}/saved-delete-acceptance`, "POST", {}, signal));
-    if (result.slot !== slot) throw new Error("Saved Chat deletion receipt slot does not match request");
-    return result;
-  }
-  /** Delete-only owner-bound recovery of one saved test chat. No Send and no automatic retry. */
-  async recoverSyntheticSavedChat(slot: number, signal?: AbortSignal): Promise<CodexSyntheticRecoveryContract> {
-    if (!Number.isSafeInteger(slot) || slot < 1 || slot > 99) throw Error("invalid profile slot");
-    const result = parseCodexSyntheticRecoveryContract(await this.request(
-      `v1/codex/profiles/${slot}/synthetic-cleanup`, "POST", {}, signal));
-    if (result.slot !== slot) throw Error("synthetic cleanup receipt slot mismatch");
-    return result;
-  }
-
-  async accountCheck(slot: number, signal?: AbortSignal): Promise<CodexAccountCheckContract> {
-    if (!Number.isSafeInteger(slot) || slot < 1 || slot > 99) throw new Error("invalid profile slot");
-    const value = parseCodexAccountCheckContract(await this.request(`v1/codex/profiles/${slot}/account-check`, "GET", undefined, signal));
-    if (value.slot !== slot) throw new Error("account observation slot does not match request");
-    return value;
-  }
-
-  async accountDisplay(slot: number, signal?: AbortSignal): Promise<CodexAccountDisplayContract> {
-    if (!Number.isSafeInteger(slot) || slot < 1 || slot > 99) throw new Error("invalid profile slot");
-    const value = parseCodexAccountDisplayContract(await this.request(`v1/codex/profiles/${slot}/account-display`, "GET", undefined, signal));
-    if (value.slot !== slot) throw new Error("account display slot does not match request");
-    return value;
-  }
-
-  async startProfile(slot: number, signal?: AbortSignal, options?: { readonly expectedDesktopProcessId?: number }): Promise<CodexProfileStatusContract> {
-    if (!Number.isSafeInteger(slot) || slot < 1 || slot > 99) throw new Error("Codex profile slot must be an integer from 1 to 99");
-    if (options?.expectedDesktopProcessId !== undefined && (!Number.isSafeInteger(options.expectedDesktopProcessId) || options.expectedDesktopProcessId < 1)) {
-      throw new Error("expected Desktop process ID must be a positive integer");
-    }
-    return parseCodexProfileStatusContract(await this.request(`v1/codex/profiles/${slot}/start`, "POST", options ?? {}, signal));
-  }
-
-  async stopProfile(slot: number, signal?: AbortSignal): Promise<CodexProfileStatusContract> {
-    if (!Number.isSafeInteger(slot) || slot < 1 || slot > 99) throw new Error("Codex profile slot must be an integer from 1 to 99");
-    return parseCodexProfileStatusContract(await this.request(`v1/codex/profiles/${slot}/stop`, "POST", {}, signal));
-  }
-
-  async terminalSession(slot: number, signal?: AbortSignal) {
-    if (!Number.isSafeInteger(slot) || slot < 1 || slot > 99) throw new Error("invalid profile slot");
-    const session = parseCodexTerminalSessionContract(await this.request(
-      `v1/codex/profiles/${slot}/terminal-session`, "GET", undefined, signal,
-    ));
-    if (session.slot !== slot) throw new Error("terminal session does not match requested profile");
-    return session;
-  }
-
-  async bridgePreview(slot: number, signal?: AbortSignal, surfaceId?: string, threadId?: string): Promise<CodexBridgePreviewContract> {
-    if (!Number.isSafeInteger(slot) || slot < 1 || slot > 99) throw new Error("Codex profile slot must be an integer from 1 to 99");
-    return parseCodexBridgePreviewContract(await this.request(
-      `v1/codex/profiles/${slot}/bridge-preview?${new URLSearchParams({
-        ...(surfaceId ? { surfaceId } : {}), ...(threadId ? { threadId } : {}),
-      })}`,
-      "GET",
-      undefined,
-      signal,
-    ));
-  }
-
-  async modelSelectionCanary(slot: number, signal?: AbortSignal): Promise<CodexModelSelectionCanaryContract> {
-    if (!Number.isSafeInteger(slot) || slot < 1 || slot > 99) throw new Error("Codex profile slot must be an integer from 1 to 99");
-    return parseCodexModelSelectionCanaryContract(await this.request(
-      `v1/codex/profiles/${slot}/model-selection-canary`,
-      "POST",
-      {},
-      signal,
-    ));
-  }
-
-  async contextAttachmentCanary(slot: number, signal?: AbortSignal): Promise<CodexContextAttachmentCanaryContract> {
-    if (!Number.isSafeInteger(slot) || slot < 1 || slot > 99) throw new Error("Codex profile slot must be an integer from 1 to 99");
-    return parseCodexContextAttachmentCanaryContract(await this.request(
-      `v1/codex/profiles/${slot}/context-attachment-canary`,
-      "POST",
-      {},
-      signal,
-    ));
-  }
-}
-
 export class ChatServiceClient extends LocalServiceClient {
   async waitForShutdownReadiness(signal?: AbortSignal): Promise<void> {
     const value = parseServiceStatus(await this.request("v1/wait-shutdown-readiness", "POST", {}, signal));
@@ -322,8 +140,8 @@ export class ChatServiceClient extends LocalServiceClient {
     if (value.contractVersion !== 1 || value.instanceId !== this.descriptor.instanceId || !Array.isArray(value.processes)) throw Error("invalid maintenance process inventory");
     return value.processes as { workspaceId: string; workspaceName: string; operationId: string; sessionId: number; startedAt: string; state: string; liveness: string }[];
   }
-  async workspacePolicyFingerprint(signal?: AbortSignal): Promise<string | undefined> {
-    const value = await this.request("v1/chat/workspace-policy", "GET", undefined, signal) as Record<string, unknown>;
+  async workspacePolicyFingerprint(signal?: AbortSignal, method: "GET" | "POST" = "GET"): Promise<string | undefined> {
+    const value = await this.request("v1/chat/workspace-policy", method, undefined, signal) as Record<string, unknown>;
     if (value.contractVersion !== 1 || value.service !== "chat") throw new Error("invalid Chat workspace policy");
     if (value.fingerprint === null) return undefined;
     if (typeof value.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(value.fingerprint)) throw new Error("invalid Chat workspace policy fingerprint");
@@ -333,7 +151,7 @@ export class ChatServiceClient extends LocalServiceClient {
   declare readonly descriptor: ServiceRuntimeDescriptor & { readonly service: "chat" };
   readonly service = "chat" as const;
 
-  constructor(descriptor: ServiceRuntimeDescriptor & { readonly service: "chat" }) {
+  constructor(descriptor: ServiceRuntimeDescriptor & { readonly service: "chat" }, readonly localPermissionMode?: LocalChatPermissionMode) {
     super(descriptor);
     this.descriptor = descriptor;
   }
@@ -365,7 +183,10 @@ export class ChatServiceClient extends LocalServiceClient {
 
   async call(capability: string, arguments_: Readonly<Record<string, unknown>>, signal?: AbortSignal): Promise<unknown> {
     if (!capability.trim() || /[\u0000\r\n]/.test(capability)) throw new Error("Chat capability is invalid");
-    const value = await this.request("v1/call", "POST", { capability, arguments: arguments_ }, signal);
+    const restricted = this.localPermissionMode !== undefined && this.localPermissionMode !== "full";
+    const value = await this.request(restricted ? "v1/local-call" : "v1/call", "POST", {
+      capability, arguments: arguments_, ...(restricted ? { permissionMode: this.localPermissionMode } : {}),
+    }, signal);
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Chat capability response must be an object");
     const item = value as Record<string, unknown>;
     if (item.contractVersion !== 1 || item.service !== "chat" || item.capability !== capability || !("result" in item)) {

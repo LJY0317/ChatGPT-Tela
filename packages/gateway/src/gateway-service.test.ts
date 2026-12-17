@@ -1,17 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { startChatService } from "@chatgpt-tela/chat-service";
-import { LocalServiceClient } from "@chatgpt-tela/service-protocol/client";
+import { startChatService } from "@tela/chat-service";
+import { LocalServiceClient } from "@tela/service-protocol/client";
 import { startGatewayService } from "./gateway-service";
 
 describe("Tela Gateway service isolation", () => {
-  test("starts and stays ready with both backends absent", async () => {
+  test("starts and stays ready with Chat backend absent", async () => {
     const gateway = await startGatewayService({ resolveBackend: () => undefined, backendTimeoutMs: 25 });
     try {
       const status = await gateway.status();
       expect(status.service.state).toBe("ready");
       expect(status.backends.map(item => [item.service, item.availability])).toEqual([
         ["chat", "unavailable"],
-        ["codex", "unavailable"],
       ]);
       const client = new LocalServiceClient({
         version: 1,
@@ -29,13 +28,12 @@ describe("Tela Gateway service isolation", () => {
     }
   });
 
-  test("healthy Chat stays available while Codex descriptor resolution fails", async () => {
+  test("healthy Chat is the only Gateway backend", async () => {
     const token = "q".repeat(48);
     const chat = await startChatService({ bearerToken: token });
     const gateway = await startGatewayService({
       backendTimeoutMs: 50,
       resolveBackend(service) {
-        if (service === "codex") throw new Error("codex descriptor corrupt");
         return {
           version: 1,
           service: "chat",
@@ -51,11 +49,7 @@ describe("Tela Gateway service isolation", () => {
     try {
       const status = await gateway.status();
       expect(status.backends[0]?.availability).toBe("ready");
-      expect(status.backends[1]).toEqual({
-        service: "codex",
-        availability: "unavailable",
-        detail: "codex descriptor corrupt",
-      });
+      expect(status.backends).toHaveLength(1);
     } finally {
       await gateway.close();
       await chat.close();

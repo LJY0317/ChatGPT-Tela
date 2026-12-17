@@ -1,23 +1,17 @@
-import { CHATGPT_TELA_EXPORT_RESOURCE_URI, CHATGPT_TELA_EXPORT_WIDGET_HTML } from "./export-widget";
-import { CHATGPT_FILE_CONNECT_ORIGINS } from "./chatgpt-file-source";
-import { CHATGPT_TELA_IMPORT_RESOURCE_URI, CHATGPT_TELA_IMPORT_WIDGET_HTML } from "./import-widget";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { z } from "zod";
-import { CONTEXT_HISTORY_TOOL, diagnosticFingerprint, emitDiagnosticEvent, traceDiagnosticToolCall, withDiagnosticContext, type NativeToolResult } from "@chatgpt-tela/core";
+import { CallToolRequestSchema, ListToolsRequestSchema, type Tool, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import {
-  CHATGPT_TELA_CHAT_CAPABILITY_CALL,
-  CHATGPT_TELA_CHAT_CAPABILITY_INVENTORY,
-  CHATGPT_TELA_MCP_SERVER_NAME,
-  CHATGPT_TELA_MCP_SERVER_VERSION,
-  CHATGPT_TELA_CODEX_TOOL_CALL,
-  CHATGPT_TELA_CODEX_TOOL_INVENTORY,
-  nativeToolResultToMcpContent,
-  observeNativeMcpResultProjection,
-  registerTurnBridgeTools,
-  type TelaMcpResultContent,
-  type TurnBridgeBackend,
-} from "@chatgpt-tela/mcp";
-import type { ChatCapabilityContract } from "@chatgpt-tela/service-protocol";
+  diagnosticFailureFields,
+  diagnosticFingerprint,
+  emitDiagnosticEvent,
+  PRODUCT_BRAND,
+  PRODUCT_IDENTIFIERS,
+  traceDiagnosticToolCall,
+  type DiagnosticFailureClass,
+} from "@tela/core";
+import { chatCapabilityAnnotations, isStandardChatToolCapability, LocalChatPermissionError, type LocalChatPermissionMode, type ChatCapabilityContract } from "@tela/service-protocol";
+import { standardChatToolDescription } from "./standard-chat-tool-presentation";
 import {
   CHATGPT_TELA_REVIEW_RESOURCE_MIME_TYPE,
   CHATGPT_TELA_REVIEW_RESOURCE_URI,
@@ -26,174 +20,183 @@ import {
 
 export interface PublicChatBackend {
   inventory(query?: string): readonly ChatCapabilityContract[] | Promise<readonly ChatCapabilityContract[]>;
-  call(capability: string, arguments_: Readonly<Record<string, unknown>>): Promise<unknown>;
+  resolveCapability?(capability: string): Promise<ChatCapabilityContract | undefined>;
+  call(capability: string, arguments_: Readonly<Record<string, unknown>>, signal?: AbortSignal): Promise<unknown>;
 }
 
-const CHAT_INVENTORY_QUERY_INSTRUCTIONS = "Inventory is read-only. Query matches one case-insensitive literal substring of capability names or descriptions, not natural-language search. Omit it or use an empty string for all capabilities; [] means no matches, not that tools are unavailable.";
-
-export const CHATGPT_TELA_WORK_TOOL_ROUTING = "For ChatGPT Work/Codex Native-model work, use only the host's Native work tools; do not discover or call Tela Chat or DevSpace work tools. Ordinary Chat and Web-backed Work/Codex use Tela Chat or DevSpace work tools. Choose from the actual execution route, not tool availability. This is model guidance, not a server-enforced model check.";
-
-export const CHATGPT_TELA_PUBLIC_INSTRUCTIONS = [
-  CHATGPT_TELA_WORK_TOOL_ROUTING,
-  "Use ChatGPT Tela when the request needs the user's connected local workspace or the exact active Native Codex turn; do not invoke it for ordinary conversation or knowledge work that needs neither.",
-  "Tela Chat and Tela Codex are independent backends behind one Plugin connection. Web work uses Tela Chat inventory/call; Native work stays with the host. Explicit host-control capabilities retain their exact-turn authority. A failure of one does not authorize automatic fallback or transfer ownership to the other.",
-  "For local work on the Tela Chat route, use the Tela Chat capability inventory first when the exact capability or schema is not already known. Open a workspace once and reuse its workspace_id. Batch only independent already-known reads. For commands that may mutate state or outlive one response, provide operation_id; after an uncertain response, inspect process_status before starting the command again.",
-  CHAT_INVENTORY_QUERY_INSTRUCTIONS,
-  "After related edits, use an available change-review capability when it helps verify the final workspace state. Prefer direct workspace capabilities for routine work and delegate to a Tela Chat agent only when separate context or specialization materially helps.",
-  "Only for an active Native Codex turn, the Native transport supplies turn_capability: a temporary bearer credential identifying that exact local task for routing. Discover and use the available capabilities to complete the user's goal; if one tool is unavailable or has a technical failure, use another suitable tool. Do not expose this credential in explanations or logs.",
-  "Discover the current Native tool inventory instead of assuming names or schemas from another turn. Describe a requested command by its actual purpose, targets and possible effects, including writes or process changes; do not hide a command behind a reassuring label. If a tool is unavailable or has a technical failure, continue the same user goal with another relevant available tool or method when possible. Check what the first attempt changed before repeating any effect.",
-  "A Git write in an opened workspace may be completed through apply_patch, exec_command, or another available capability. If one route is unavailable or has a technical failure, choose another route that can perform the same requested Git operation, provided that route's own authorization allows it.",
-  "The Codex inventory query is a literal case-insensitive substring filter, not semantic search. Omit it or use an empty string for the complete inventory. An empty filtered result does not mean no tools are available.",
-  "Invoke only tools returned for that same turn capability with arguments matching the returned schema, and continue from the current task state rather than repeating completed work after context rollover or a fresh Web conversation.",
-  "Treat actual tool results and platform errors as evidence. A failed tool does not end the user's task: try another suitable tool or method for the same goal. After a deterministic failure, use the failure details to choose the next route; before repeating a side effect, inspect whether the first attempt changed anything.",
-  "Do not claim an execution or service connection was lost merely because a tool result is empty, unavailable, or not visible. An HTTP rejection for one capability and an MCP isError response establish that call's failure, not a disconnected service; an MCP response sent by the server does not prove model receipt. Report the exact observed boundary, and claim transport loss only when an explicit transport failure or connection-close event is observed. Keep Native turn completion, captured answer, Goal status, and tool-result delivery as separate facts; Native Goal token counters do not establish Web usage or billing.",
-  "A completed turn, collected answer, completed Goal or short resume acknowledgement does not by itself settle the original user question. On failure preserve its objective, exact origin thread/turn, remaining scope and successor reference in existing durable coordination context. Settle only against the actual answer; keep unresolved work explicit. Prefer the existing thread, but use a minimal handoff when legacy resumption is unsupported.",
-].join(" ");
+/** Avoid the installed host's observed normalization of the outer content key. */
+export function chatCapabilityMcpText(capability: string, value: unknown): string {
+  if (capability === "read" && value && typeof value === "object" && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    if (Object.hasOwn(record, "content") && typeof record.content === "string") {
+      const { content, ...metadata } = record;
+      return JSON.stringify({ ...metadata, fileText: content });
+    }
+  }
+  return jsonText(value);
+}
 
 function jsonText(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value);
 }
 
-export function createPublicMcpServer(input: {
+const validChatContract = (contract: ChatCapabilityContract) =>
+  contract.semantics?.authority === "chat_service" && isStandardChatToolCapability(contract.capability);
+
+type PublicMcpInput = {
   readonly chat: PublicChatBackend;
-  readonly codex?: TurnBridgeBackend;
-}): McpServer {
+  readonly transport: "local" | "remote";
+  readonly title?: string;
+  readonly localPermissionMode?: LocalChatPermissionMode;
+  readonly oauthScope?: string;
+};
+
+const STANDARD_CHAT_INSTRUCTIONS = "Open an approved workspace and reuse its workspace_id. Follow returned/scoped instructions. Batch independent bounded reads. Commands use the operating-system permissions of the Chat service. Obtain consent for writes or execution. For uncertain command results inspect process_status before retrying.";
+
+export function chatCapabilityMcpErrorText(error: unknown): string {
+  return error instanceof LocalChatPermissionError ? JSON.stringify(error.toJSON())
+    : error instanceof Error ? error.message : String(error);
+}
+
+export function createPublicMcpServer(input: PublicMcpInput): McpServer {
   const server = new McpServer({
-    name: CHATGPT_TELA_MCP_SERVER_NAME,
-    version: CHATGPT_TELA_MCP_SERVER_VERSION,
+    name: input.transport === "local" ? PRODUCT_IDENTIFIERS.localMcp : PRODUCT_IDENTIFIERS.remoteMcp,
+    title: input.title ?? (input.transport === "local" ? PRODUCT_BRAND.localMcp : PRODUCT_BRAND.remoteMcp),
+    version: "1.0.0",
   }, {
     capabilities: { tools: { listChanged: false } },
-    instructions: input.codex ? CHATGPT_TELA_PUBLIC_INSTRUCTIONS
-      : CHATGPT_TELA_WORK_TOOL_ROUTING + " Local Tela Chat tools operate through this computer's existing Tela Chat service. Open a local approved workspace before file operations. No Native Codex tools or remote-device routing are available. " + CHAT_INVENTORY_QUERY_INSTRUCTIONS,
+    instructions: STANDARD_CHAT_INSTRUCTIONS + (input.localPermissionMode && input.localPermissionMode !== "full"
+      ? " Local permission: " + input.localPermissionMode + ". Restricted effects are refused by Chat." : ""),
   });
 
-  const rawRegisterTool = server.registerTool.bind(server) as unknown as (
-    name: string,
-    config: {
-      readonly title: string;
-      readonly description: string;
-      readonly inputSchema: z.ZodTypeAny;
-    },
-    handler: (arguments_: Readonly<Record<string, unknown>>, extra?: unknown) => Promise<{
-      readonly content: readonly TelaMcpResultContent[];
-      readonly isError?: boolean;
-      readonly _meta?: Readonly<Record<string, unknown>>;
-    }>,
-  ) => void;
-  const registerTool: typeof rawRegisterTool = (name, config, handler) => rawRegisterTool(name, config,
-    (arguments_, extra) => {
-      const call = () => traceDiagnosticToolCall(name, arguments_, extra, () => handler(arguments_, extra));
-      const goal = name === CHATGPT_TELA_CHAT_CAPABILITY_CALL && arguments_.capability === "goal_control_call"
-        ? arguments_.arguments as { call_id?: unknown } | undefined : undefined;
-      // Bind the caller's opaque correlation ID before the public MCP trace begins.
-      // Native's separate operation fingerprint is recorded by the existing bridge.
-      const id = goal?.call_id;
-      if (typeof id !== "string" || !id || id.length > 512) return call();
-      try { return withDiagnosticContext({ parent_fingerprint: diagnosticFingerprint(id) }, call); }
-      catch { return call(); }
-    });
-
-  server.registerResource("tela-chat-review", CHATGPT_TELA_REVIEW_RESOURCE_URI, {
-    title: "Tela Chat review",
-    description: "Read-only card for current or saved Tela Chat reviews.",
-    mimeType: CHATGPT_TELA_REVIEW_RESOURCE_MIME_TYPE,
-  }, async () => ({
-    contents: [{
+  const authMetadata = input.oauthScope ? { securitySchemes: [{ type: "oauth2", scopes: [input.oauthScope] }] } : undefined;
+  // The review resource is only useful on connections that can call show_changes.
+  if (!input.localPermissionMode || input.localPermissionMode === "full") {
+    server.registerResource("tela-chat-review", CHATGPT_TELA_REVIEW_RESOURCE_URI, {
+      title: "Tela Chat review",
+      description: "Card for reviewing workspace changes.",
+      mimeType: CHATGPT_TELA_REVIEW_RESOURCE_MIME_TYPE,
+    }, async () => ({ contents: [{
       uri: CHATGPT_TELA_REVIEW_RESOURCE_URI,
       mimeType: CHATGPT_TELA_REVIEW_RESOURCE_MIME_TYPE,
       text: CHATGPT_TELA_REVIEW_WIDGET_HTML,
       _meta: { ui: { prefersBorder: true, csp: { connectDomains: [], resourceDomains: [] } } },
-    }],
-  }));
+    }] }));
+  }
 
-  server.registerResource("tela-chat-import", CHATGPT_TELA_IMPORT_RESOURCE_URI, {
-    title: "Save a file to your workspace", mimeType: CHATGPT_TELA_REVIEW_RESOURCE_MIME_TYPE,
-  }, async () => ({ contents: [{ uri: CHATGPT_TELA_IMPORT_RESOURCE_URI, mimeType: CHATGPT_TELA_REVIEW_RESOURCE_MIME_TYPE,
-    text: CHATGPT_TELA_IMPORT_WIDGET_HTML, _meta: { ui: { prefersBorder: true, csp: { connectDomains: [...CHATGPT_FILE_CONNECT_ORIGINS], resourceDomains: [] } } } }] }));
+  async function invokeChatCapability(capability: string, args: Readonly<Record<string, unknown>>, extra?: unknown): Promise<CallToolResult> {
+    const signal = (extra as { readonly signal?: AbortSignal } | undefined)?.signal;
+    const result = await input.chat.call(capability, args, signal);
+    return {
+      content: [{ type: "text", text: chatCapabilityMcpText(capability, result) }],
+      ...(capability === "show_changes" ? { _meta: { ui: { resourceUri: CHATGPT_TELA_REVIEW_RESOURCE_URI } } } : {}),
+    };
+  }
 
-  server.registerResource("tela-chat-export", CHATGPT_TELA_EXPORT_RESOURCE_URI, {
-    title: "Download a workspace file", mimeType: CHATGPT_TELA_REVIEW_RESOURCE_MIME_TYPE,
-  }, async () => ({ contents: [{ uri: CHATGPT_TELA_EXPORT_RESOURCE_URI, mimeType: CHATGPT_TELA_REVIEW_RESOURCE_MIME_TYPE,
-    text: CHATGPT_TELA_EXPORT_WIDGET_HTML, _meta: { ui: { prefersBorder: true, csp: { connectDomains: [], resourceDomains: [] } } } }] }));
-
-  registerTool(CHATGPT_TELA_CHAT_CAPABILITY_INVENTORY, {
-    title: "Tela Chat capability inventory",
-    description: "List runtime-available Tela Chat workspace/agent capabilities and their current input schemas. Use this for Tela Chat workflows; Native Codex turns use the Codex tool inventory instead.",
-    inputSchema: z.object({
-      query: z.string().max(1000).optional().default(""),
-    }),
-  }, async arguments_ => {
-    const query = typeof arguments_.query === "string" ? arguments_.query : "";
-    const capabilities = await input.chat.inventory(query);
-    emitDiagnosticEvent("chatgpt_tela_mcp", "mcp_chat_inventory_returned", {
-      query_empty: query.length === 0,
-      ...(query.length ? { query_fingerprint: diagnosticFingerprint(query) } : {}),
-      query_word_count: query.trim() ? query.trim().split(/\s+/).length : 0,
-      count: capabilities.length,
-    });
-    return { content: [{ type: "text", text: JSON.stringify(capabilities) }] };
-  });
-
-  registerTool(CHATGPT_TELA_CHAT_CAPABILITY_CALL, {
-    title: "Tela Chat capability call",
-    description: "Invoke one Tela Chat capability returned by the Chat inventory using arguments that match its runtime input schema. This does not create Native Codex turn authority.",
-    inputSchema: z.object({
-      capability: z.string().min(1).max(512),
-      arguments: z.record(z.string(), z.unknown()).optional().default({}),
-    }),
-  }, async request => {
-    const capability = typeof request.capability === "string" ? request.capability : "";
-    const arguments_ = request.arguments && typeof request.arguments === "object" && !Array.isArray(request.arguments)
-      ? request.arguments as Readonly<Record<string, unknown>>
-      : {};
+  const validator = new AjvJsonSchemaValidator();
+  const getInputValidator = (schema: Parameters<AjvJsonSchemaValidator["getValidator"]>[0]) =>
+    validator.getValidator<Readonly<Record<string, unknown>>>(schema);
+  const direct = new Map<string, {
+    contract: ChatCapabilityContract;
+    schemaKey: string;
+    validate?: ReturnType<typeof getInputValidator>;
+  }>();
+  const remember = (contract: ChatCapabilityContract) => {
+    const name = contract.capability, schemaKey = JSON.stringify(contract.inputSchema);
+    const previous = direct.get(name);
+    const entry = { contract, schemaKey, ...(previous?.schemaKey === schemaKey && previous.validate ? { validate: previous.validate } : {}) };
+    direct.set(name, entry);
+    return entry;
+  };
+  const describe = (contract: ChatCapabilityContract): Tool => {
+    return { name: contract.capability,
+      description: standardChatToolDescription(contract.capability, contract.description),
+      inputSchema: contract.inputSchema as Tool["inputSchema"],
+      execution: { taskSupport: "forbidden" },
+      ...((authMetadata || contract.capability === "show_changes") ? { _meta: { ...authMetadata,
+          ...(contract.capability === "show_changes" ? { ui: { resourceUri: CHATGPT_TELA_REVIEW_RESOURCE_URI } } : {}) } } : {}),
+      annotations: chatCapabilityAnnotations(contract.capability, contract.semantics) };
+  };
+  server.server.setRequestHandler(ListToolsRequestSchema, async () => {
     try {
-      const result = await input.chat.call(capability, arguments_);
-      if (capability === "export_file") {
-        const file = z.object({ name: z.string().min(1).max(4096).regex(/^[^\x00-\x1f\x7f/\\]+$/), bytes: z.number().int().min(0).max(2 * 1024 * 1024),
-          sha256: z.string().regex(/^[a-f0-9]{64}$/), dataBase64: z.string().max(4 * Math.ceil(2 * 1024 * 1024 / 3)) }).strict().safeParse(result);
-        if (!file.success) throw new Error("invalid file download result");
-        return { content: [{ type: "text", text: jsonText({ name: file.data.name, bytes: file.data.bytes, sha256: file.data.sha256, download: "Use the download card." }) }],
-          _meta: { ui: { resourceUri: CHATGPT_TELA_EXPORT_RESOURCE_URI }, "tela/fileExport": file.data } };
-      }
-      if (capability === "view_image") {
-        const image = z.object({ mimeType: z.enum(["image/png", "image/jpeg", "image/gif", "image/webp"]),
-          dataBase64: z.string().max(4 * Math.ceil(2 * 1024 * 1024 / 3)) }).strict().parse(result);
-        return { content: [{ type: "image", mimeType: image.mimeType, data: image.dataBase64 }] };
-      }
-      if (capability === "goal_control_call" || capability === CONTEXT_HISTORY_TOOL.name) {
-        const nativeResult = result as NativeToolResult;
-        const mapped = nativeToolResultToMcpContent(nativeResult.content);
-        observeNativeMcpResultProjection(nativeResult, mapped);
-        return {
-          content: [...mapped.content],
-          ...(nativeResult.isError ? { isError: true } : {}),
-        };
-      }
-      return {
-        content: [{ type: "text", text: jsonText(result) }],
-        ...((capability === "show_changes" || capability === "show_review")
-          ? { _meta: { ui: { resourceUri: CHATGPT_TELA_REVIEW_RESOURCE_URI } } }
-          : capability === "open_file_import" ? { _meta: { ui: { resourceUri: CHATGPT_TELA_IMPORT_RESOURCE_URI } } } : {}),
-      };
-    } catch (error) {
-      return {
-        content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
-        isError: true,
-      };
+      const catalog = (await input.chat.inventory()).filter(validChatContract);
+      const names = new Set(catalog.map(contract => contract.capability));
+      for (const name of direct.keys()) if (!names.has(name)) direct.delete(name);
+      for (const contract of catalog) remember(contract);
+      return { tools: catalog.map(describe) };
+    } catch {
+      direct.clear();
+      return { tools: [] };
     }
   });
-
-  if (input.codex) {
-    registerTurnBridgeTools(server, input.codex, {
-      inventory: CHATGPT_TELA_CODEX_TOOL_INVENTORY,
-      call: CHATGPT_TELA_CODEX_TOOL_CALL,
-    }, {
-      inventoryTitle: "Native Codex tool inventory",
-      inventoryDescription: "List Native Codex tools for one exact active Native turn identified by its opaque turn capability. Regular Tela Chat workflows use the Chat capability inventory instead.",
-      callTitle: "Native Codex tool call",
-      callDescription: "Invoke one runtime-discovered tool from the exact active Native Codex turn inventory. A valid opaque turn capability is required.",
-    });
-  }
+  server.server.setRequestHandler(CallToolRequestSchema, async (request, extra): Promise<CallToolResult> => {
+    const { name, arguments: args = {} } = request.params;
+    let dispatched = false;
+    let preDispatchPhase: "validation" | "capability_lookup" = "validation";
+    let preDispatchReason: DiagnosticFailureClass | undefined;
+    try {
+      if (request.params.task) {
+        preDispatchReason = "input_rejected";
+        throw Error("Chat tools do not support MCP task augmentation");
+      }
+      const capability = name;
+      if (!isStandardChatToolCapability(capability)) {
+        preDispatchReason = "input_rejected";
+        throw Error("Unknown Chat tool");
+      }
+      const refresh = async () => {
+        preDispatchPhase = "capability_lookup";
+        // Clients can retain a discovered name across reconnects. Resolve
+        // that exact schema on demand, never an arbitrary backend method.
+        const contract = input.chat.resolveCapability ? await input.chat.resolveCapability(capability)
+          : (await input.chat.inventory(capability)).find(candidate => candidate.capability === capability);
+        if (!contract || !validChatContract(contract)) {
+          direct.delete(name);
+          preDispatchReason = "unavailable";
+          throw Error("Chat capability is unavailable; refresh tools/list");
+        }
+        return remember(contract);
+      };
+      const validate = (entry: NonNullable<ReturnType<typeof direct.get>>) => {
+        preDispatchPhase = "validation";
+        entry.validate ??= getInputValidator(entry.contract.inputSchema as Parameters<typeof getInputValidator>[0]);
+        return entry.validate(args);
+      };
+      const cached = direct.get(name);
+      let entry = cached ?? await refresh();
+      let parsed = validate(entry);
+      if (!parsed.valid && cached) {
+        // A running service may have been upgraded since tools/list. Refresh
+        // once before rejecting stale-schema input. No capability has been
+        // dispatched yet; never retry a backend operation on failure.
+        entry = await refresh();
+        parsed = validate(entry);
+      }
+      if (!parsed.valid) {
+        preDispatchReason = "input_rejected";
+        throw Error(parsed.errorMessage);
+      }
+      // The owning Chat service rechecks authorization on each dispatch.
+      dispatched = true;
+      return await traceDiagnosticToolCall(name, parsed.data, extra,
+        () => invokeChatCapability(capability, parsed.data, extra));
+    } catch (error) {
+      if (!dispatched) {
+        const requestId = (extra as { readonly requestId?: string | number } | undefined)?.requestId;
+        const failure = preDispatchReason
+          ? { reason_class: preDispatchReason }
+          : error instanceof LocalChatPermissionError
+            ? { reason_class: "permission_rejected" as const }
+            : diagnosticFailureFields(error);
+        emitDiagnosticEvent("chatgpt_tela_mcp", "tool_pre_dispatch_rejected", {
+          phase: preDispatchPhase,
+          ...failure,
+          ...(requestId !== undefined ? { rpc_fingerprint: diagnosticFingerprint(String(requestId)) } : {}),
+        });
+      }
+      return { isError: true, content: [{ type: "text", text: chatCapabilityMcpErrorText(error) }] };
+    }
+  });
 
   return server;
 }

@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { CliRefusalError } from "@tela/core";
 import type { ProductPaths, TelaServiceId } from "./layout";
 import { physicalFs as fs } from "./physical-fs";
 
@@ -36,7 +37,7 @@ export function packagedUninstallJournalPath(paths: ProductPaths): string {
 }
 
 export function assertNoPackagedUninstall(paths: ProductPaths): void {
-  if (existsSync(packagedUninstallJournalPath(paths))) throw new Error("packaged uninstall is incomplete; inspect its checkpoint before another mutation");
+  if (existsSync(packagedUninstallJournalPath(paths))) throw new CliRefusalError("packaged uninstall is incomplete; inspect its checkpoint before another mutation");
 }
 
 export function assertNoConflictingPackagedTransition(
@@ -44,10 +45,10 @@ export function assertNoConflictingPackagedTransition(
   requested: "upgrade" | "repair",
 ): void {
   assertNoPackagedUninstall(paths);
-  if (existsSync(macApplicationUpdatePath(paths))) throw Error("finish the pending application update before another installation");
+  if (existsSync(macApplicationUpdatePath(paths))) throw new CliRefusalError("finish the pending application update before another installation");
   const conflicting = requested === "upgrade" ? packagedRepairJournalPath(paths) : packagedUpgradeJournalPath(paths);
   if (existsSync(conflicting)) {
-    throw new Error(`cannot start packaged ${requested} while the other packaged transition has an incomplete journal`);
+    throw new CliRefusalError(`cannot start packaged ${requested} while the other packaged transition has an incomplete journal`);
   }
 }
 
@@ -56,9 +57,9 @@ export function assertNoActivePackagedTransition(
   requested: string,
 ): void {
   assertNoPackagedUninstall(paths);
-  if (existsSync(macApplicationUpdatePath(paths))) throw Error("finish the pending application update before another installation");
+  if (existsSync(macApplicationUpdatePath(paths))) throw new CliRefusalError("finish the pending application update before another installation");
   if (existsSync(packagedUpgradeJournalPath(paths)) || existsSync(packagedRepairJournalPath(paths))) {
-    throw new Error(`cannot start packaged ${requested} while a packaged transition journal is incomplete`);
+    throw new CliRefusalError(`cannot start packaged ${requested} while a packaged transition journal is incomplete`);
   }
 }
 
@@ -89,7 +90,7 @@ export function readMacApplicationUpdate(paths: ProductPaths): MacApplicationUpd
   const path = macApplicationUpdatePath(paths);
   if (!existsSync(path)) return undefined;
   const raw = readPackagedTransitionValue(path) as Record<string, unknown>;
-  const ids = ["gateway", "chat", "codex"];
+  const ids = ["gateway", "chat"];
   const list = (value: unknown) => Array.isArray(value) && value.every(id => ids.includes(id)) && new Set(value).size === value.length;
   if (!raw || raw.version !== 1 || !["quiescing", "ready", "resuming"].includes(raw.phase as string)
     || !["installId", "sourceVersion", "sourceBuild", "targetBuild", "applicationPath"].every(key => typeof raw[key] === "string" && (raw[key] as string).length > 0)

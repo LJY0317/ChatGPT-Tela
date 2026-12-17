@@ -1,3 +1,4 @@
+import { CliRefusalError, PRODUCT_IDENTIFIERS } from "@tela/core";
 import { randomUUID } from "node:crypto";
 import {
   chmodSync,
@@ -11,7 +12,8 @@ import {
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { TelaServiceId } from "./layout";
 
-export const OWNERSHIP_MARKER = ".chatgpt-tela-owner.json";
+export const OWNERSHIP_MARKER = PRODUCT_IDENTIFIERS.ownershipMarker;
+export const OWNERSHIP_MARKERS = [OWNERSHIP_MARKER] as const;
 
 export type DirectoryDataClass =
   | "binary"
@@ -30,6 +32,7 @@ export interface ServiceRegistrationIdentity {
   readonly markerPath: string;
   readonly definitionFingerprint: string;
   readonly definitionPath?: string;
+  readonly macBundleProgram?: typeof PRODUCT_IDENTIFIERS.macLauncherPath;
 }
 
 export type OwnedResource =
@@ -119,7 +122,7 @@ export function parseOwnedResource(value: unknown): OwnedResource {
   const kind = item.kind;
   const owner = item.owner;
   if (kind === "directory") {
-    if (!(["product", "gateway", "chat", "codex"] as const).includes(owner as never)) {
+    if (!(["product", "gateway", "chat"] as const).includes(owner as never)) {
       throw new Error("directory ownership owner is invalid");
     }
     const dataClass = item.dataClass;
@@ -138,7 +141,7 @@ export function parseOwnedResource(value: unknown): OwnedResource {
       path, dataClass: dataClass as DirectoryDataClass, ...(metadataRoot ? { metadataRoot } : {}) });
   }
   if (kind === "service-registration") {
-    if (!(["product", "gateway", "chat", "codex"] as const).includes(owner as never)) throw new Error("service owner is invalid");
+    if (!(["product", "gateway", "chat"] as const).includes(owner as never)) throw new Error("service owner is invalid");
     let identity: ServiceRegistrationIdentity | undefined;
     if (item.identity !== undefined) {
       if (!item.identity || typeof item.identity !== "object" || Array.isArray(item.identity)) {
@@ -160,11 +163,13 @@ export function parseOwnedResource(value: unknown): OwnedResource {
       if (platform !== "win32" && definitionPath === undefined) {
         throw new Error(`${platform} service registration identity requires a definition path`);
       }
+      if (value.macBundleProgram !== undefined && (platform !== "darwin" || value.macBundleProgram !== PRODUCT_IDENTIFIERS.macLauncherPath)) throw Error("invalid bundled macOS registration identity");
       identity = Object.freeze({
         platform,
         markerPath: absolutePath(value.markerPath, "service registration marker path"),
         definitionFingerprint: fingerprint,
         ...(definitionPath ? { definitionPath } : {}),
+        ...(value.macBundleProgram === PRODUCT_IDENTIFIERS.macLauncherPath ? { macBundleProgram: value.macBundleProgram } : {}),
       });
     }
     return Object.freeze({ kind, id, owner: owner as "product" | TelaServiceId,
@@ -230,7 +235,17 @@ export function parseOwnershipManifest(value: unknown): OwnershipManifest {
   if (item.version !== 1) throw new Error("unsupported ownership manifest version");
   const resources = item.resources;
   if (!Array.isArray(resources)) throw new Error("ownership manifest resources must be an array");
-  const parsed = resources.map(parseOwnedResource);
+  // Reject the former service before any caller can acquire a mutation owner.
+  // Its own release is the only supported way to remove it safely.
+  if (resources.some(resource => resource?.kind === "service-registration"
+    && (resource.owner === "codex" || resource.id === "codex-service"
+      || ["io.tela.codex", "tela-codex.service", "TelaCodex"].includes(resource.registrationId)))) {
+    throw new CliRefusalError("Use the previous Tela version to uninstall with data kept, then install this version.");
+  }
+  // Two-service installations still have directories recorded under the former
+  // service owner. They are product data, not a service or a new deletion claim.
+  const parsed = resources.map(resource => parseOwnedResource(resource?.kind === "directory" && resource.owner === "codex"
+    ? { ...resource, owner: "product" } : resource));
   const ids = new Set<string>();
   for (const resource of parsed) {
     if (ids.has(resource.id)) throw new Error(`duplicate ownership resource id: ${resource.id}`);
@@ -285,6 +300,8 @@ export function withoutOwnedResource(
 
 export function readOwnershipManifest(path: string): OwnershipManifest | undefined {
   if (!existsSync(path)) return undefined;
+  const stat = lstatSync(path);
+  if (!stat.isFile() || stat.isSymbolicLink()) throw Error("ownership manifest is unsafe");
   return parseOwnershipManifest(JSON.parse(readFileSync(path, "utf8")) as unknown);
 }
 

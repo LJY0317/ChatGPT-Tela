@@ -3,12 +3,13 @@ import { randomUUID } from "node:crypto";
 import { constants, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { WEB_OBSERVATION_DIAGNOSTIC_REASONS } from "./web-observation-error";
+import { PRODUCT_IDENTIFIERS } from "./product-identity";
 
 const LOG_FILE_BYTES = 4 * 1024 * 1024;
 const LOG_TOTAL_BYTES = 32 * 1024 * 1024;
 export const DIAGNOSTIC_LIMITS = Object.freeze({ tailBytes: 4 * 1024 * 1024, scanBytes: 96 * 1024 * 1024, timeline: 128,
-  logFileBytes: LOG_FILE_BYTES, logBytes: LOG_TOTAL_BYTES, logAgeMs: 30 * 86400000,
-  incidentBytes: 16 * 1024 * 1024, incidentAgeMs: 30 * 86400000,
+  logFileBytes: LOG_FILE_BYTES, logBytes: LOG_TOTAL_BYTES, logSegments: 128, logAgeMs: 30 * 86400000,
+  incidentBytes: 16 * 1024 * 1024, incidentCount: 1000, incidentAgeMs: 30 * 86400000,
   privateBytes: 64 * 1024 * 1024, privateFileBytes: 8 * 1024 * 1024, privateAgeMs: 7 * 86400000 });
 // Incident writes are event-driven. Coalesce directory-wide retention/index
 // maintenance across a burst instead of rescanning the whole store per write.
@@ -27,7 +28,7 @@ function scheduleIncidentMaintenance(root: string): void {
     }
   });
 }
-/** Active logs plus owned historical segments, without a file-count retention limit. */
+/** Active logs plus owned historical segments, with bounded retention. */
 export function diagnosticLogPaths(path: string): string[] {
   const name = basename(path), root = dirname(path);
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -41,16 +42,17 @@ export function diagnosticLogPaths(path: string): string[] {
 
 /** One event-driven directory budget shared by the service logs. Active files stay open. */
 export function pruneDiagnosticLogs(path: string, now = Date.now()): void {
-  const root = dirname(path), bases = new Set([basename(path), "update.diagnostics.jsonl", ...["gateway","chat","codex"]
+  const root = dirname(path), bases = new Set([basename(path), "update.diagnostics.jsonl", ...["gateway","chat","web"]
     .flatMap(service => [`${service}.diagnostics.jsonl`, `${service}.log.diagnostics.jsonl`])]);
   const files = [...bases].flatMap(base => diagnosticLogPaths(join(root, base))).flatMap(p => {
     try { const s = lstatSync(p); return s.isFile() && !s.isSymbolicLink() ? [{path:p, size:s.size, time:s.mtimeMs, active:bases.has(basename(p))}] : []; }
     catch { return []; }
   });
   let bytes = files.filter(f=>f.active).reduce((n,f)=>n+f.size,0);
+  let segments = 0;
   for (const file of files.filter(f=>!f.active).sort((a,b)=>b.time-a.time)) {
-    if (now-file.time>DIAGNOSTIC_LIMITS.logAgeMs || bytes+file.size>DIAGNOSTIC_LIMITS.logBytes) rmSync(file.path);
-    else bytes+=file.size;
+    if (now-file.time>DIAGNOSTIC_LIMITS.logAgeMs || bytes+file.size>DIAGNOSTIC_LIMITS.logBytes || segments>=DIAGNOSTIC_LIMITS.logSegments) rmSync(file.path);
+    else { bytes+=file.size; segments++; }
   }
 }
 
@@ -86,8 +88,13 @@ const SAFE_WEB_CONTEXT_PLANNER_SUBSTAGES = new Set<string>(WEB_CONTEXT_PLANNER_S
 export function isWebContextPlannerSubstage(value: unknown): value is WebContextPlannerSubstage {
   return typeof value === "string" && SAFE_WEB_CONTEXT_PLANNER_SUBSTAGES.has(value);
 }
-const STRINGS = new Set(["cancellation_source", "observation_failure", "failure_class", "failure_stage", "service", "capability", "turn_phase", "assistant_phase", "context_mode", "approval_mode", "outcome", "network_kind", "method_class", "resource_class", "reason_class", "first_reason_class", "delivery", "trigger", "state", "phase", "boundary", "mode", "kind", "result_kind", "target_kind", "provider_kind", "platform", "policy", "route_kind", "route_class", "action", "status", "environment", "native_signin", "web_signin", "comparison", "payload_state", "anchor_state", "remote_outcome", "request_ownership", "request_role", "browser_response", "next_action", "probe_kind", "auth_state", "entry_class", "removal_cause", "expiry_class", "domain_class", "storage_state", "observation_source", "accepted_observation_source"]);
+const STRINGS = new Set(["cancellation_source", "observation_failure", "failure_class", "failure_stage", "service", "capability", "turn_phase", "assistant_phase", "context_mode", "approval_mode", "outcome", "network_kind", "method_class", "resource_class", "reason_class", "first_reason_class", "ownership_reason", "delivery", "trigger", "state", "phase", "boundary", "mode", "kind", "result_kind", "target_kind", "provider_kind", "platform", "policy", "route_kind", "route_class", "action", "status", "environment", "native_signin", "web_signin", "comparison", "payload_state", "anchor_state", "remote_outcome", "request_ownership", "request_role", "browser_response", "next_action", "probe_kind", "auth_state", "entry_class", "removal_cause", "expiry_class", "domain_class", "storage_state", "observation_source", "accepted_observation_source"]);
 const PROJECTION_ENUMS: Readonly<Record<string, readonly string[]>> = {
+  author_first_kind: ["at", "letter", "digit", "space", "format", "other"],
+  web_completion_state: ["final_received", "final_observed", "execution_failed", "accepted_terminal_unobserved", "not_observed"],
+  prior_native_status: ["completed", "failed", "interrupted"],
+  native_completion_state: ["failed", "interrupted", "completed", "final_item_observed", "local_final_committed", "not_observed"],
+  delivery_state: ["body_drained", "body_closed_undrained", "supplied_final_committed", "local_final_committed", "not_observed"],
   chat_action_class: ["read", "read_many", "other", "unknown"],
   observation_state: ["probable", "ambiguous"],
   latest_turn: ["managed", "other", "unknown"],
@@ -151,6 +158,16 @@ export function structuralDiagnosticEvent(value: unknown): StructuralDiagnosticE
     if (key === "error_kind" || key === "first_error_kind") {
       if (typeof field === "string" && SAFE_ERROR_KINDS.has(field)) safe[key] = field;
       continue;
+    }
+    if (row.stage === "mac_background_registration_failed" && row.event === "chatgpt_tela_service") {
+      if (key === "error_domain") {
+        if (typeof field === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(field)) safe[key] = field;
+        continue;
+      }
+      if (key === "status_before" || key === "status_after") {
+        if (typeof field === "string" && ["enabled", "requiresApproval", "notRegistered", "notFound", "unknown"].includes(field)) safe[key] = field;
+        continue;
+      }
     }
     if (Object.hasOwn(PROJECTION_ENUMS, key)) {
       if (typeof field === "string" && PROJECTION_ENUMS[key]!.includes(field)) safe[key] = field;
@@ -239,7 +256,7 @@ export function readDiagnosticSources(paths: readonly string[], window?: Diagnos
       const path=join(parent,"diagnostics","test-origins.json");const stat=lstatSync(path);
       if (!stat.isFile() || stat.isSymbolicLink() || stat.size>8192) continue;
       const annotation=JSON.parse(readFileSync(path,"utf8"));
-      if(annotation.owner!=="chatgpt-tela-diagnostics-v1" || !Array.isArray(annotation.instances) || (!Number.isFinite(annotation.expiresAt) || annotation.expiresAt<Date.now() || annotation.expiresAt>Date.now()+30*86400000))continue;
+      if(!isTelaDiagnosticOwner(annotation.owner) || !Array.isArray(annotation.instances) || (!Number.isFinite(annotation.expiresAt) || annotation.expiresAt<Date.now() || annotation.expiresAt>Date.now()+30*86400000))continue;
       for(const instance of annotation.instances.slice(0,32))if(typeof instance==="string" && FINGERPRINT.test(instance))excluded.add(instance);
     } catch { /* Missing annotation is not an origin claim. */ }
   }
@@ -338,7 +355,10 @@ export function analyzeDiagnosticEvents(input: { events: readonly StructuralDiag
   };
 }
 
-const OWNER = "chatgpt-tela-diagnostics-v1";
+const OWNER = PRODUCT_IDENTIFIERS.diagnosticOwner;
+export function isTelaDiagnosticOwner(value: unknown): boolean {
+  return value === OWNER;
+}
 const INCIDENT_NAME = /^incident_[0-9a-f-]{36}\.json$/;
 const ARTIFACT_NAME = /^artifact_[0-9a-f-]{36}\.(?:html|jpg|json|meta\.json)$/;
 function directory(path: string) {
@@ -353,11 +373,11 @@ function atomic(path: string, value: unknown) {
 function ownedRoot(root: string) {
   directory(root);
   const marker = join(root, "ownership.json");
-  try { if (lstatSync(marker).isSymbolicLink() || JSON.parse(readFileSync(marker, "utf8")).owner !== OWNER) throw new Error("diagnostics ownership mismatch"); }
+  try { if (lstatSync(marker).isSymbolicLink() || !isTelaDiagnosticOwner(JSON.parse(readFileSync(marker, "utf8")).owner)) throw new Error("diagnostics ownership mismatch"); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; writeFileSync(marker, JSON.stringify({ owner: OWNER, schemaVersion: 1 })+"\n", { flag: "wx", mode: 0o600 }); }
   directory(join(root, "incidents")); directory(join(root, "private"));
   const guide = join(root, "START-HERE.md");
-  const guideText = `# Tela diagnostics\n\nFirst run \`chatgpt-tela diagnostics list\`. Canonical incidents live in incidents/; INDEX.json is a rebuildable discovery index. Use \`diagnostics inspect --ref <incident>\` before raw events. \`diagnostics record --at <ISO-time> --symptom <kind>\` captures a bounded cross-service timeline. Private HTML/screenshots require explicit \`diagnostics capture --minutes 15\` or \`--mode until-disabled\`; stop with \`--minutes 0\`. Private capture stays local, retains at most 7 days/64 MiB with no file-count limit, and must never be uploaded, returned through model tools or committed. Absence of evidence is not success. No background sampler runs.\n`;
+  const guideText = `# Tela diagnostics\n\nFirst run \`tela diagnostics list\`. Canonical incidents live in incidents/; INDEX.json is a rebuildable discovery index. Use \`diagnostics inspect --ref <incident>\` before raw events. \`diagnostics record --at <ISO-time> --symptom <kind>\` captures a bounded cross-service timeline. Private HTML/screenshots require explicit \`diagnostics capture --minutes 15\` or \`--mode until-disabled\`; stop with \`--minutes 0\`. Private capture stays local, retains at most 7 days/64 MiB with no file-count limit, and must never be uploaded, returned through model tools or committed. Absence of evidence is not success. No background sampler runs.\n`;
   if (!readdirSync(root).includes("START-HERE.md")) writeFileSync(guide, guideText, { flag: "wx", mode: 0o600 });
   else if (lstatSync(guide).isFile() && !lstatSync(guide).isSymbolicLink()) {
     const previous = readFileSync(guide, "utf8");
@@ -380,7 +400,7 @@ function files(root: string, type: "incidents" | "private") {
           proofs.set(proofName, null); return [];
         }
         const parsed = JSON.parse(readFileSync(proofPath,"utf8"));
-        proof = parsed.owner === OWNER ? parsed : null;
+        proof = isTelaDiagnosticOwner(parsed.owner) ? parsed : null;
         proofs.set(proofName, proof);
       }
       if (!proof) return [];
@@ -409,7 +429,7 @@ function prune(root: string, type: "incidents" | "private", now = Date.now(), en
   });
   for (const group of retained) {
     const groupBytes = group.reduce((sum,item) => sum+item.bytes,0);
-    if (now-Math.min(...group.map(item=>item.time)) > age || bytes+groupBytes > maxBytes) {
+    if (now-Math.min(...group.map(item=>item.time)) > age || bytes+groupBytes > maxBytes || (type === "incidents" && kept.size >= DIAGNOSTIC_LIMITS.incidentCount)) {
       for (const item of group) rmSync(join(root,type,item.name), { force: true });
     } else { bytes += groupBytes; for (const item of group) kept.add(item.name); }
   }
@@ -419,7 +439,7 @@ export function listDiagnosticIncidents(root: string, readOnly = false) {
   if (readOnly) {
     try {
       if (!lstatSync(root).isDirectory() || lstatSync(root).isSymbolicLink()
-        || JSON.parse(readFileSync(join(root, "ownership.json"), "utf8")).owner !== OWNER) return [];
+        || !isTelaDiagnosticOwner(JSON.parse(readFileSync(join(root, "ownership.json"), "utf8")).owner)) return [];
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw error;
@@ -434,7 +454,7 @@ export function listDiagnosticIncidents(root: string, readOnly = false) {
   const records = incidents.filter(item => kept.has(item.name)).flatMap(item => {
     if (item.bytes > 128 * 1024) return [];
     try { const record = item.proof;
-      return record.owner === OWNER && record.schemaVersion === 1 ? [{ ref: item.name.replace(/\.json$/,""), recordedAt: record.recordedAt, observedAt: record.observedAt, stage: record.stage, symptom: record.hostReported?.symptom ?? "unknown", privateArtifactCount: record.privateArtifactCount ?? 0, availablePrivateArtifactCount: availablePrivateArtifacts(root, record.privateArtifacts, available).length, occurrences: record.occurrences ?? 1, firstObservedAt: record.firstObservedAt ?? record.observedAt }] : [];
+      return isTelaDiagnosticOwner(record.owner) && record.schemaVersion === 1 ? [{ ref: item.name.replace(/\.json$/,""), recordedAt: record.recordedAt, observedAt: record.observedAt, stage: record.stage, symptom: record.hostReported?.symptom ?? "unknown", privateArtifactCount: record.privateArtifactCount ?? 0, availablePrivateArtifactCount: availablePrivateArtifacts(root, record.privateArtifacts, available).length, occurrences: record.occurrences ?? 1, firstObservedAt: record.firstObservedAt ?? record.observedAt }] : [];
     } catch { return []; }
   });
   if (!readOnly) atomic(join(root,"INDEX.json"), { owner: OWNER, schemaVersion: 1, generatedAt: new Date().toISOString(), entryPoint: "START-HERE.md", retention: DIAGNOSTIC_LIMITS, incidents: records });
@@ -474,7 +494,7 @@ function availablePrivateArtifacts(root: string, references: unknown, inventory?
       if (!payload.isFile() || payload.isSymbolicLink() || payload.size !== item.bytes
         || !meta.isFile() || meta.isSymbolicLink() || meta.size > 4096) return false;
       const proof = JSON.parse(readFileSync(metaPath, "utf8"));
-      return proof.owner === OWNER && proof.kind === item.kind && proof.bytes === item.bytes;
+      return isTelaDiagnosticOwner(proof.owner) && proof.kind === item.kind && proof.bytes === item.bytes;
     } catch { return false; }
   });
 }
@@ -510,7 +530,7 @@ export function writeDiagnosticIncident(root: string, data: ReturnType<typeof an
       const previousPath = join(root,"incidents",ref+".json"), stat = lstatSync(previousPath);
       if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 128*1024) throw new Error("unsafe incident");
       const record = JSON.parse(readFileSync(previousPath,"utf8"));
-      if (record.owner !== OWNER) throw new Error("incident ownership mismatch");
+      if (!isTelaDiagnosticOwner(record.owner)) throw new Error("incident ownership mismatch");
       return record as Record<string,any>;
     }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
@@ -531,7 +551,7 @@ export function writeDiagnosticIncident(root: string, data: ReturnType<typeof an
       const metadataStat = lstatSync(metadataPath);
       if (!metadataStat.isFile() || metadataStat.isSymbolicLink() || metadataStat.size > 4096) continue;
       const metadata = JSON.parse(readFileSync(metadataPath,"utf8"));
-      if (metadata.owner !== OWNER || metadata.privacy !== "private"
+      if (!isTelaDiagnosticOwner(metadata.owner) || metadata.privacy !== "private"
         || !["html","jpg","json"].includes(metadata.kind)
         || !Number.isSafeInteger(metadata.bytes) || metadata.bytes < 0
         || metadata.bytes > DIAGNOSTIC_LIMITS.privateFileBytes) continue;
@@ -559,7 +579,7 @@ export function readDiagnosticIncident(root: string, ref: string): unknown {
   if (!INCIDENT_NAME.test(`${ref}.json`)) throw new Error("invalid incident reference");
   const path = join(root,"incidents",`${ref}.json`);
   const stat = lstatSync(path); if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 128*1024) throw new Error("unsafe incident");
-  const record = JSON.parse(readFileSync(path,"utf8")); if (record.owner !== OWNER) throw new Error("incident ownership mismatch");
+  const record = JSON.parse(readFileSync(path,"utf8")); if (!isTelaDiagnosticOwner(record.owner)) throw new Error("incident ownership mismatch");
   const available = availablePrivateArtifacts(root, record.privateArtifacts);
   return { ...record, availablePrivateArtifactCount: available.length, availablePrivateArtifacts: available };
 }
@@ -583,7 +603,7 @@ export function privateDiagnosticCaptureStatus(root: string): {
     const path = join(root,"capture-policy.json"), stat = lstatSync(path);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024) return off;
     const record = JSON.parse(readFileSync(path,"utf8"));
-    if (record.owner !== OWNER) return off;
+    if (!isTelaDiagnosticOwner(record.owner)) return off;
     if (record.mode === "until-disabled") return record.enabledUntil === 0
       ? { enabled: true, mode: "until-disabled", minutesRemaining: null } : off;
     if (record.mode !== undefined && record.mode !== "timed") return off;

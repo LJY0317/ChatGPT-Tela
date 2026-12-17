@@ -1,2 +1,3 @@
 [test]
 preload = ["./tests/diagnostic-isolation.ts"]
+pathIgnorePatterns = ["**/build/**", "**/dist/**", "**/.build/**", "**/coverage/**"]

@@ -1,12 +1,12 @@
 {
-  "name": "@chatgpt-tela/service-supervisor",
+  "name": "@tela/service-supervisor",
   "version": "0.0.0",
   "private": true,
   "type": "module",
   "exports": "./src/index.ts",
   "dependencies": {
-    "@chatgpt-tela/core": "workspace:*",
-    "@chatgpt-tela/product-lifecycle": "workspace:*",
-    "@chatgpt-tela/service-protocol": "workspace:*"
+    "@tela/core": "workspace:*",
+    "@tela/product-lifecycle": "workspace:*",
+    "@tela/service-protocol": "workspace:*"
   }
 }

@@ -1,16 +1,18 @@
 import { createHmac } from "node:crypto";
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { lstatSync, mkdirSync } from "node:fs";
 import { ChatWorkspaceRegistry } from "./workspaces";
+import { ChatManagedWorktreeManager, type ManagedChatWorktreeConfig } from "./worktrees";
 import { parseChatApprovedRootsConfig } from "./config";
 import { resolveWorkspaceDirectory } from "./paths";
 import { readBoundedProcessState, writeExclusiveProcessState } from "./process-state";
-import { appendProcessOutput, consumeProcessOutput, type ProcessOutputState } from "./process-output";
+import { consumeProcessOutput, type ProcessOutputState } from "./process-output";
 import { ProcessExecutionJournal } from "./process-execution-journal";
 import { startProcessOwnerControl } from "./process-owner";
 import type { ProcessOperationState } from "./processes";
-import { windowsCommandLine } from "./windows-command";
+import { commandInvocation } from "./command-environment";
+import { assertTerminalSupported, commandIdentity, commandInput, commandInputAvailable, spawnCommand, terminalRequested, type CommandChild } from "./command-terminal";
 
 interface Bootstrap {
   readonly version: 1;
@@ -18,9 +20,13 @@ interface Bootstrap {
   readonly storePath: string;
   readonly workspaceStorePath: string;
   readonly approvedRootsPath: string;
+  readonly managedWorktrees?: ManagedChatWorktreeConfig;
   readonly command: string;
   readonly workingDirectory?: string;
   readonly interactive?: boolean;
+  readonly tty?: boolean;
+  readonly columns?: number;
+  readonly rows?: number;
 }
 
 /** Only the freshly spawned, isolated owned-process tree is eligible. */
@@ -63,19 +69,28 @@ export async function runProcessOwnerWorker(): Promise<void> {
     || operation.sessionId >= store.nextSessionId) throw new Error("operation is not reserved for an owner worker");
   const workspace = () => {
     const approved = parseChatApprovedRootsConfig(JSON.parse(readBoundedProcessState(input.approvedRootsPath, 128 * 1024).toString("utf8")));
-    return new ChatWorkspaceRegistry({ allowedRoots: approved.roots, storePath: input.workspaceStorePath }).get(operation.workspaceId);
+    const workspaces = new ChatWorkspaceRegistry({ allowedRoots: approved.roots, storePath: input.workspaceStorePath,
+      ...(input.managedWorktrees ? { managedRoots: [input.managedWorktrees.managedRoot], createManagedRoots: false } : {}) });
+    const opened = workspaces.get(operation.workspaceId);
+    if (opened.kind === "user") return opened;
+    if (!input.managedWorktrees) throw new Error("managed workspace ownership is unavailable");
+    return new ChatManagedWorktreeManager({ ...input.managedWorktrees, workspaces, createManagedRoot: false })
+      .requireActiveWorkspace(opened.id);
   };
   const root = workspace();
   const cwd = resolveWorkspaceDirectory(root.root, input.workingDirectory);
+  const tty = terminalRequested(input);
+  const interactive = !!tty || input.interactive === true;
+  if (tty) assertTerminalSupported();
   const fingerprint = createHmac("sha256", Buffer.from(store.requestKey, "hex"))
-    .update(JSON.stringify(["tela-chat-exec-v1", root.id, cwd, input.command, input.interactive === true])).digest("hex");
+    .update(commandIdentity(root.id, cwd, input.command, interactive, tty)).digest("hex");
   if (fingerprint !== operation.requestFingerprint) throw new Error("worker command does not match reservation");
   const journal = new ProcessExecutionJournal({ root: `${input.storePath}.executions`, key: store.requestKey });
   const claim = journal.reserve({ operationId: operation.operationId, workspaceId: root.id,
     launchingServerId: operation.serverInstanceId, requestFingerprint: fingerprint });
   const secret = createHmac("sha256", store.requestKey).update(`tela-owner-control-v1\0${claim.ownerId}`).digest("hex");
   const output: ProcessOutputState = { chunks: [], outputBytes: 0, baseOffset: 0, readOffset: 0, truncated: false };
-  let state: ProcessOperationState = "starting", child: ChildProcessWithoutNullStreams | undefined;
+  let state: ProcessOperationState = "starting", child: CommandChild | undefined;
   let exitCode: number | undefined, signal: string | undefined, endedAt: string | undefined;
   const completionWaiters = new Set<() => void>();
   const waitForCompletion = (observationSignal?: AbortSignal, duration?: number): Promise<void> => {
@@ -99,7 +114,7 @@ export async function runProcessOwnerWorker(): Promise<void> {
       sessionId: operation.sessionId, state, startedAt: operation.startedAt, updatedAt: endedAt ?? operation.startedAt,
       ...(child?.pid ? { pid: child.pid } : {}), ...(endedAt ? { endedAt } : {}),
       ...(exitCode === undefined ? {} : { exitCode }), ...(signal ? { signal } : {}),
-      ioAvailable: state === "running" && input.interactive === true,
+      ioAvailable: state === "running" && !!child && interactive && commandInputAvailable(child),
       output: collected.output, outputTruncated: collected.truncated, outputRecovered: false };
   };
   const control = await startProcessOwnerControl({ binding: { ownerId: claim.ownerId, operationId: claim.operationId, workspaceId: claim.workspaceId }, secret, authority: {
@@ -114,13 +129,18 @@ export async function runProcessOwnerWorker(): Promise<void> {
     },
     write(chars) {
       workspace(); // Fresh approval and directory identity before new input authority.
-      if (state !== "running" || !child || !input.interactive) throw new Error("worker input is not available");
-      child.stdin.write(chars);
+      if (state !== "running" || !child || !interactive) throw new Error("worker input is not available");
+      commandInput(child, chars);
+    },
+    terminalInput(chars, dimensions) {
+      workspace();
+      if (state !== "running" || !child || !tty) throw new Error("worker terminal input is not available");
+      commandInput(child, chars, dimensions);
     },
     async cancelOwnedExecution() {
       workspace(); // Re-prove the original approved workspace before ending owned work.
       if (state !== "starting" && state !== "running") return snapshot();
-      if (!child?.pid) throw Error("owned execution has no started process");
+      if (!child?.pid || child.exitCode !== null || child.signalCode !== null) throw Error("owned execution has no live started process");
       await terminateOwnedProcessTree(child.pid);
       // Signal delivery is not terminal completion (the child can ignore TERM
       // or keep inherited pipes open). Keep the owner reachable for status.
@@ -151,14 +171,24 @@ export async function runProcessOwnerWorker(): Promise<void> {
   };
   try {
     journal.publishLive(claim, control.descriptor);
-    const executable = process.platform === "win32" ? process.env.ComSpec || "cmd.exe" : "/bin/sh";
-    const args = process.platform === "win32" ? ["/d", "/s", "/c", windowsCommandLine(input.command)] : ["-lc", input.command];
-    child = spawn(executable, args, { cwd, env: process.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32" });
-    child.stdout.on("data", (chunk: Buffer) => appendProcessOutput(output, chunk));
-    child.stderr.on("data", (chunk: Buffer) => appendProcessOutput(output, chunk));
-    if (!input.interactive) child.stdin.end();
+    const invocation = commandInvocation(input.command, { cwd, workspaceRoot: root.root });
+    try {
+      child = spawnCommand(invocation, cwd, { interactive, ...(tty ? { tty } : {}), detached: process.platform !== "win32" }, output);
+    } catch {
+      settle(null, null, true);
+      throw new Error("worker could not start the requested command");
+    }
     child.once("spawn", () => { state = "running"; process.stdout.write("TELA_OPERATION_READY\n"); });
-    child.once("error", () => settle(null, null, true));
+    child.once("error", () => {
+      if (child?.pid === undefined) settle(null, null, true);
+      else {
+        // A PTY observation/close failure after spawn cannot attest a
+        // failed launch. Leave the reservation unresolved, never replay.
+        output.truncated = true;
+        state = "unknown";
+        for (const waiter of [...completionWaiters]) waiter();
+      }
+    });
     child.once("close", (code, terminated) => { if (state === "starting" || state === "running") settle(code, terminated); });
     await waitForCompletion();
   } finally { await control.close(); }

@@ -1,6 +1,6 @@
 import { join } from "node:path";
-import { diagnosticCenter, diagnosticSourcePaths } from "@chatgpt-tela/core";
-import { resolveProductPaths } from "@chatgpt-tela/product-lifecycle";
+import { CliRefusalError, diagnosticCenter, diagnosticSourcePaths } from "@tela/core";
+import { resolveProductPaths } from "@tela/product-lifecycle";
 import { observeTelaDecisions } from "./decision-observation";
 
 const OPTIONS: Readonly<Record<string, readonly string[]>> = {
@@ -19,14 +19,14 @@ export function runPackagedDiagnosticsCommand(args: readonly string[],
   paths: Pick<ReturnType<typeof resolveProductPaths>, "logsRoot"> = resolveProductPaths()): unknown {
   const command = args[1] ?? "list";
   if (args[0] !== "diagnostics" || !Object.hasOwn(OPTIONS, command)) {
-    throw new Error("usage: diagnostics [list|decisions|inspect|record|activity|context|capture|capture-status]");
+    throw new CliRefusalError("usage: diagnostics [list|decisions|inspect|record|activity|context|capture|capture-status]");
   }
   const flags = new Map<string, string>();
   for (let i = 2; i < args.length; i += 2) {
     const name = args[i]!;
     const value = args[i + 1];
     if (!OPTIONS[command]!.includes(name) || !value || value.startsWith("--") || flags.has(name)) {
-      throw new Error("invalid, missing or repeated diagnostic option");
+      throw new CliRefusalError("invalid, missing or repeated diagnostic option");
     }
     flags.set(name, value);
   }

@@ -27,13 +27,13 @@ import { spawnSync } from "node:child_process";
   precondition(tooSmall == Data("[]".utf8))
   let home = URL(fileURLWithPath: CommandLine.arguments[1])
   recordMenuDiagnostic("desktop_open_completed", fields: ["sameApplication": false], home: home)
-  let stored = try Data(contentsOf: home.appendingPathComponent("Library/Logs/ChatGPT Tela/menu-ui-events.json"))
+  let stored = try Data(contentsOf: home.appendingPathComponent("Library/Logs/Tela/menu-ui-events.json"))
   let evidence = try JSONSerialization.jsonObject(with: stored) as! [[String: Any]]
   precondition(evidence.count == 1 && evidence[0]["sameApplication"] as? Bool == false)
   print("retention verified")
  }
 }`);
-    const compile = spawnSync("/usr/bin/xcrun", ["swiftc", "-parse-as-library", resolve("apps/menu-bar-macos/diagnostic-retention.swift"), fixture, "-o", binary], { encoding: "utf8" });
+    const compile = spawnSync("/usr/bin/xcrun", ["swiftc", "-parse-as-library", resolve("apps/menu-bar-macos/localization.swift"), resolve("apps/menu-bar-macos/diagnostic-retention.swift"), fixture, "-o", binary], { encoding: "utf8" });
     expect({ status: compile.status, stderr: compile.stderr }).toEqual({ status: 0, stderr: "" });
     const run = spawnSync(binary, [root], { encoding: "utf8" });
     expect({ status: run.status, stdout: run.stdout, stderr: run.stderr }).toEqual({ status: 0, stdout: "retention verified\n", stderr: "" });

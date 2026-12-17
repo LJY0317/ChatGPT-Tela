@@ -1,3 +1,4 @@
+import { buildPackage } from "../../package-build/src/main";
 
 import { spawnSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
@@ -15,7 +16,7 @@ import {
   CURRENT_PACKAGED_LIFECYCLE,
   readPackagedProductManifest,
   packagedPayloadFingerprint,
-} from "@chatgpt-tela/product-lifecycle";
+} from "@tela/product-lifecycle";
 
 const repoRoot = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 
@@ -52,32 +53,26 @@ function smokeLauncher(path: string): void {
   if (result.error) throw result.error;
   const combined = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
   if (result.status !== 0
-    || !combined.includes("chatgpt-tela install")
-    || !combined.includes("chatgpt-tela uninstall")
-    || !combined.includes("chatgpt-tela cancel-upgrade")
+    || !combined.includes("tela install")
+    || !combined.includes("tela uninstall")
+    || !combined.includes("tela cancel-upgrade")
   ) {
     throw new Error(`packaged launcher did not execute its expected CLI boundary (exit=${result.status ?? -1})`);
   }
 }
 
 async function main(): Promise<void> {
-  const root = mkdtempSync(join(tmpdir(), "chatgpt-tela-package-smoke-"));
-  const output = join(root, process.platform === "darwin" ? "ChatGPT Tela.app" : "payload");
+  const root = mkdtempSync(join(tmpdir(), "tela-package-smoke-"));
 
-  const workspaceFiles = join(repoRoot, "build", "workspace-files-target", "release", executableName("tela-workspace-files"));
   try {
     const arguments_ = [
-      "run",
-      "apps/package-build/src/main.ts",
-      "--output", output,
       "--version", "0.0.0-ci-smoke",
 
-      ...(existsSync(workspaceFiles) ? ["--workspace-files", workspaceFiles] : []),
       ...(process.platform === "darwin" ? ["--mac-codesign-identity", "-", "--build-number", "1",
         "--update-feed-url", "http://127.0.0.1/appcast.xml", "--update-public-key",
         generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "der" }).subarray(-32).toString("base64")] : []),
     ];
-    run(process.execPath, arguments_);
+    const { outputPath: output } = await buildPackage(arguments_, root);
 
     const manifest = readPackagedProductManifest(output);
     if (!manifest.launcher || !manifest.profileRuntime) {
@@ -92,10 +87,9 @@ async function main(): Promise<void> {
 
     const launcherPath = join(output, manifest.launcher.executable);
     regularFile(launcherPath, "packaged launcher");
-    for (const service of ["gateway", "chat", "codex"] as const) {
-      regularFile(join(output, manifest.services[service].executable), `packaged ${service} service`);
+    for (const service of ["gateway", "chat"] as const) {
+      regularFile(join(output, manifest.services[service]!.executable), `packaged ${service} service`);
     }
-    regularFile(join(output, ...manifest.profileRuntime.entrypoint.split("/")), "packaged profile runtime entrypoint");
     if (!manifest.profileRuntime.setupEntrypoint) throw new Error("package is missing the login setup entrypoint");
     regularFile(join(output, ...manifest.profileRuntime.setupEntrypoint.split("/")), "packaged login setup entrypoint");
     regularFile(join(output, ...manifest.profileRuntime.executable.split("/")), "packaged Electron executable");
@@ -112,15 +106,6 @@ async function main(): Promise<void> {
       run("/usr/bin/codesign", ["--verify", "--strict", "--deep", output]);
     } else if (manifest.menuBar) {
       throw new Error("non-macOS package smoke payload unexpectedly contains menu bar metadata");
-    }
-    if (existsSync(workspaceFiles)) {
-      if (!manifest.workspaceFiles || manifest.workspaceFiles.protocolVersion !== 2) throw new Error("package smoke is missing file publisher metadata");
-      const helper = join(output, ...manifest.workspaceFiles.executable.split("/"));
-      regularFile(helper, "packaged file publisher");
-      const probe = spawnSync(helper, ["--protocol-version"], { encoding: "utf8", timeout: 5000, windowsHide: true });
-      if (probe.error || probe.status !== 0 || probe.stdout !== "2\n") throw new Error("packaged file publisher protocol check failed");
-      const exportProbe = spawnSync(helper, ["--export-version"], { encoding: "utf8", timeout: 5000, windowsHide: true });
-      if (exportProbe.error || exportProbe.status !== 0 || exportProbe.stdout !== "1\n") throw new Error("packaged file export protocol check failed");
     }
     smokeLauncher(launcherPath);
     const lifecycleFixture = join(root, executableName("compiled-lifecycle"));
@@ -139,7 +124,6 @@ async function main(): Promise<void> {
       services: manifest.services,
       profileRuntime: manifest.profileRuntime,
       menuBar: manifest.menuBar,
-      workspaceFiles: manifest.workspaceFiles,
       verified: true,
     }, null, 2));
   } finally {

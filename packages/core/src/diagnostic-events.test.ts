@@ -6,12 +6,12 @@ import { join } from "node:path";
 import { diagnosticDurationMs, diagnosticFingerprint, emitDiagnosticEvent } from "./diagnostic-events";
 import { diagnosticLogPaths, listDiagnosticIncidents } from "./diagnostic-store";
 
-const originalDiagnosticFile = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
+const originalDiagnosticFile = process.env.TELA_DIAGNOSTIC_FILE;
 
 afterEach(() => {
-  if (originalDiagnosticFile === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-  else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = originalDiagnosticFile;
-  delete process.env.CHATGPT_TELA_DIAGNOSTIC_MAX_BYTES;
+  if (originalDiagnosticFile === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+  else process.env.TELA_DIAGNOSTIC_FILE = originalDiagnosticFile;
+  delete process.env.TELA_DIAGNOSTIC_MAX_BYTES;
 });
 
 describe("privacy-safe diagnostic events", () => {
@@ -20,11 +20,11 @@ describe("privacy-safe diagnostic events", () => {
     const path=join(root,"events.jsonl"), module=new URL("./diagnostic-events.ts",import.meta.url).href;
     const script=`import { emitDiagnosticEvent } from ${JSON.stringify(module)}; emitDiagnosticEvent('chatgpt_tela_test','single_record');`;
     try {
-      const stored=spawnSync(process.execPath,["--eval",script],{env:{...process.env,CHATGPT_TELA_DIAGNOSTIC_FILE:path}});
+      const stored=spawnSync(process.execPath,["--eval",script],{env:{...process.env,TELA_DIAGNOSTIC_FILE:path}});
       expect(stored.status).toBe(0);
       expect(stored.stderr.toString()).toBe("");
       expect(JSON.parse(readFileSync(path,"utf8").trim()).stage).toBe("single_record");
-      const manual=spawnSync(process.execPath,["--eval",script],{env:{...process.env,CHATGPT_TELA_DIAGNOSTIC_FILE:""}});
+      const manual=spawnSync(process.execPath,["--eval",script],{env:{...process.env,TELA_DIAGNOSTIC_FILE:""}});
       expect(manual.status).toBe(0);
       expect(manual.stderr.toString()).toContain('"stage":"single_record"');
     } finally {rmSync(root,{recursive:true,force:true});}
@@ -37,7 +37,7 @@ describe("privacy-safe diagnostic events", () => {
       const module = new URL("./diagnostic-events.ts", import.meta.url).href;
       const result = spawnSync(process.execPath, ["--eval",
         `import { emitDiagnosticEvent } from ${JSON.stringify(module)}; emitDiagnosticEvent("chatgpt_tela_update", "worker_started");`], {
-        env: { ...process.env, CHATGPT_TELA_DIAGNOSTIC_FILE: path, CHATGPT_TELA_DIAGNOSTIC_MAX_BYTES: "65536" },
+        env: { ...process.env, TELA_DIAGNOSTIC_FILE: path, TELA_DIAGNOSTIC_MAX_BYTES: "65536" },
       });
       expect(result.status).toBe(0);
       expect(JSON.parse(readFileSync(path, "utf8").trim()).stage).toBe("worker_started");
@@ -46,7 +46,7 @@ describe("privacy-safe diagnostic events", () => {
   });
   test("ordinary auth renewal stays in events while destructive removal retains an incident", async () => {
     const root = mkdtempSync(join(tmpdir(), "tela-auth-incident-"));
-    process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = join(root, "events.jsonl");
+    process.env.TELA_DIAGNOSTIC_FILE = join(root, "events.jsonl");
     try {
       emitDiagnosticEvent("chatgpt_tela_web_auth", "auth_entry_removed", { removal_cause: "overwrite", removed: true });
       await new Promise<void>(resolve => setImmediate(resolve));
@@ -71,7 +71,7 @@ describe("privacy-safe diagnostic events", () => {
   test("sensitive field names are rejected without throwing to callers", () => {
     const directory = mkdtempSync(join(tmpdir(), "chatgpt-tela-diagnostics-filter-"));
     const path = join(directory, "diagnostics.jsonl");
-    process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = path;
+    process.env.TELA_DIAGNOSTIC_FILE = path;
     try {
       emitDiagnosticEvent("chatgpt_tela_test", "safe_stage", { status: "ready", count: 2 });
       emitDiagnosticEvent("chatgpt_tela_test", "unsafe_stage", { prompt: "do not log me" });
@@ -93,7 +93,7 @@ describe("privacy-safe diagnostic events", () => {
   test("request lineage failure retains structural proof without payload", () => {
     const directory = mkdtempSync(join(tmpdir(), "tela-lineage-diagnostics-"));
     const path = join(directory, "diagnostics.jsonl");
-    process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = path;
+    process.env.TELA_DIAGNOSTIC_FILE = path;
     try {
       emitDiagnosticEvent("chatgpt_tela_work", "web_turn_identity_rejected", {
         reason_class: "unproven_rekey", parent_user_present: false,
@@ -110,7 +110,7 @@ describe("privacy-safe diagnostic events", () => {
   test("configured JSONL sink receives only normalized safe events", () => {
     const directory = mkdtempSync(join(tmpdir(), "chatgpt-tela-diagnostics-"));
     const path = join(directory, "diagnostics.jsonl");
-    process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = path;
+    process.env.TELA_DIAGNOSTIC_FILE = path;
     emitDiagnosticEvent("chatgpt_tela_test", "persisted", { status: "ready", count: 3 });
     emitDiagnosticEvent("chatgpt_tela_test", "blocked", { secret: "never-write" });
     const stored = readFileSync(path, "utf8");

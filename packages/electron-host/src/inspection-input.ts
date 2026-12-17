@@ -1,6 +1,6 @@
 import { inspectionTargetProbe } from "./inspection-diagnostics";
 import type { ElectronWebContentsLike } from "./page-automation";
-import { diagnosticContext, emitDiagnosticEvent, withDiagnosticContext } from "@chatgpt-tela/core";
+import { diagnosticContext, emitDiagnosticEvent, withDiagnosticContext } from "@tela/core";
 
 type Input = Parameters<NonNullable<ElectronWebContentsLike["sendInputEvent"]>>[0];
 // Closed semantic categories only; actual keys and shortcut combinations are never logged.
@@ -11,7 +11,30 @@ function keyKind(input: any): "modifier" | "navigation" | "editing" | "activatio
   if (["Backspace", "Delete"].includes(input.key) || (typeof input.key === "string" && [...input.key].length === 1)) return "editing";
   return "other";
 }
-type Pending = { sequence: number; revision: number; down: Input; up?: Input; move?: Input };
+type PointerInput = Extract<Input, { readonly x: number }>;
+type Pending = { sequence: number; revision: number; down: PointerInput; up?: PointerInput; move?: PointerInput;
+  manualStop?: true; stopDispatching?: true };
+/** A human may stop the displayed generation without reconstructing its
+ * answer lineage. Only the unique enabled provider composer Stop is eligible. */
+function manualStopButton(hit: Element | null): Element | null {
+  if (!hit || typeof hit.closest !== "function") return null;
+  const button = hit.closest('button[data-testid="stop-button"], button[aria-label="Stop"], button[aria-label="중지"]');
+  if (!button || button.getAttribute('data-testid') !== 'stop-button'
+    && !['Stop', '중지'].includes(button.getAttribute('aria-label') ?? '')) return null;
+  const form = button.closest('form[data-chatgpt-composer], form');
+  if (!form || !form.contains(button) || button.hasAttribute('disabled')
+    || button.getAttribute('aria-disabled') === 'true' || button.closest('[inert]')) return null;
+  const visible = (node: Element) => {
+    const style = getComputedStyle(node);
+    return node.getClientRects().length > 0 && style.display !== 'none'
+      && style.visibility !== 'hidden' && style.opacity !== '0';
+  };
+  if (!visible(button)) return null;
+  const composers = Array.from(document.querySelectorAll('[data-testid="prompt-textarea"], #prompt-textarea, [contenteditable="true"][data-lexical-editor="true"], form[data-chatgpt-composer] [data-composer-markdown][contenteditable="true"][role="textbox"], [data-composer-body] [contenteditable="true"][role="textbox"]')).filter(visible);
+  if (composers.length !== 1 || composers[0]!.closest('form[data-chatgpt-composer], form') !== form) return null;
+  const stops = Array.from(form.querySelectorAll('[data-testid="stop-button"], button[aria-label="Stop"], button[aria-label="중지"]')).filter(visible);
+  return stops.length === 1 && stops[0] === button ? button : null;
+}
 // A frozen renderer must not keep a human's intercepted input pending forever.
 // The event is discarded, not replayed or granted new request authority.
 const DEFAULT_INPUT_CLASSIFICATION_DEADLINE_MS = 5_000;
@@ -23,7 +46,9 @@ type Emitter = ElectronWebContentsLike & {
 
 /** Visibility controls are convenience protection, never request/conversation authority. */
 export class InspectionInput {
-  #observing = false;
+  // Work surfaces start protected, including before the first reveal.
+  // Only the separate profile setup/account lease opts into full input.
+  #observing = true;
   #owned = false;
   #disposed = false;
   #revision = 0;
@@ -41,6 +66,7 @@ export class InspectionInput {
   #classificationCount = 0;
   #pointerSequence = 0;
   #inputAbort = new AbortController();
+  #manualStopAbort = new AbortController();
   #invalidateInput(kind: "pointer" | "modifier" | "navigation" | "editing" | "activation" | "other", sequence = 0): void {
     this.#unownedRevision++;
     if (this.#unownedRevision <= 16) withDiagnosticContext(this.#origin, () =>
@@ -55,6 +81,39 @@ export class InspectionInput {
   }
   observationCurrent() {
     return { revision: this.#observationRevision, available: this.current().available, pending: !!this.#pending };
+  }
+  manualStopCurrent(): AbortSignal { return this.#manualStopAbort.signal; }
+  #dispatchManualStop(pending: Pending): void {
+    const up = pending.up;
+    if (this.#pending !== pending || !pending.manualStop || pending.stopDispatching || !up) return;
+    pending.stopDispatching = true;
+    const near = (input: PointerInput) => typeof input.x === "number" && typeof input.y === "number"
+      && Math.abs(input.x - (pending.down.x ?? NaN)) <= 4 && Math.abs(input.y - (pending.down.y ?? NaN)) <= 4;
+    const finish = () => {
+      if (this.#pending !== pending) return;
+      this.#clearPendingDeadline(); this.#pending = undefined; this.#notifyObservationSettled();
+    };
+    if (!near(up) || up.button !== "left" || pending.move && !near(pending.move)) { finish(); return; }
+    // Recheck after release: a stale click or drag must not hit a new control.
+    const code = `(() => {
+      const target = (${manualStopButton.toString()});
+      const first = target(document.elementFromPoint(${pending.down.x}, ${pending.down.y}));
+      return !!first && first === target(document.elementFromPoint(${up.x}, ${up.y}));
+    })()`;
+    void this.contents.executeJavaScript(code).then(result => {
+      if (result !== true || this.#pending !== pending || pending.revision !== this.#revision
+        || this.#rendererUnresponsive || this.#disposed) return;
+      // Even an uncertain partial dispatch must not become a model final.
+      try { this.send(pending.down); this.send(up); }
+      finally {
+        const previous = this.#manualStopAbort;
+        this.#manualStopAbort = new AbortController();
+        previous.abort(new DOMException("Web generation stopped by user", "AbortError"));
+        withDiagnosticContext(this.#origin, () => emitDiagnosticEvent("chatgpt_tela_browser", "inspection_manual_stop_dispatched", {
+          input_sequence: pending.sequence, user_initiated: true, remote_outcome: "uncertain",
+        }));
+      }
+    }).catch(() => {}).finally(finish);
   }
   #recordInput(kind: "pointer_activation" | "key_activation"): void {
     if (++this.#inputCount > 64) return;
@@ -123,6 +182,12 @@ export class InspectionInput {
     this.#rendererUnresponsive = false;
     this.#notifyObservationSettled();
   };
+  async runOwnedInput(action: () => Promise<void>): Promise<void> {
+    if (this.#disposed) throw new Error("owned browser input is unavailable");
+    const previous = this.#owned;
+    this.#owned = true;
+    try { await action(); } finally { this.#owned = previous; }
+  }
   send = (input: Input): void => {
     if (this.#disposed || !this.contents.sendInputEvent) throw new Error("owned browser input is unavailable");
     const previous = this.#owned;
@@ -156,7 +221,10 @@ export class InspectionInput {
     if (input.type === "mouseUp" && this.#selecting) { this.#selecting = false; return; }
     if (this.#pending) {
       event.preventDefault();
-      if (input.type === "mouseUp") this.#pending.up = input;
+      if (input.type === "mouseUp") {
+        this.#pending.up = input;
+        if (this.#pending.manualStop) this.#dispatchManualStop(this.#pending);
+      }
       if (input.type === "mouseMove") this.#pending.move = input;
       return;
     }
@@ -195,6 +263,7 @@ export class InspectionInput {
         if (!node) return decide(false, 'missing_hit');
         const approval = globalThis[Symbol.for('chatgpt-tela.approval-observations.v1')];
         if (approval?.manualInputTarget?.(node) === true) return decide('manual-consent', 'manual_consent');
+        if ((${manualStopButton.toString()})(node)) return decide('manual-stop', 'manual_stop');
         const button = node.closest('button[aria-expanded]');
         if (button && !button.hasAttribute('aria-haspopup')
           && !button.closest('form,[contenteditable]:not([contenteditable="false"])')) {
@@ -233,10 +302,15 @@ export class InspectionInput {
     let dispatchStarted = false, dispatchedCount = 0;
     const ownershipRevision = this.#unownedRevision;
     void this.contents.executeJavaScript(code).then(value => {
-      const result = value as { allowed: boolean | "manual-consent"; reason?: string;
+      const result = value as { allowed: boolean | "manual-consent" | "manual-stop"; reason?: string;
         nodes?: Record<string, string | number | boolean>[]; probeAvailable?: boolean };
       const allowed = result.allowed;
       if (this.#pending !== pending || pending.revision !== this.#revision || observing !== this.#observing) return;
+      if (allowed === 'manual-stop') {
+        pending.manualStop = true;
+        this.#dispatchManualStop(pending);
+        return;
+      }
       // Unknown/editing interactions still revoke before their first
       // replayed input. 'manual-consent' is recognized by the current
       // renderer and checked against the exact still-visible card on
@@ -282,7 +356,7 @@ export class InspectionInput {
         }));
     })
       .finally(() => {
-        if (this.#pending !== pending) return;
+        if (this.#pending !== pending || pending.manualStop) return;
         this.#clearPendingDeadline();
         this.#pending = undefined;
         // Wake the existing renderer clock even when selection causes no DOM mutation.

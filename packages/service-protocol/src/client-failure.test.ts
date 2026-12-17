@@ -1,18 +1,6 @@
 import {expect,test} from 'bun:test';
-import {observeDiagnosticEvents,structuralDiagnosticEvent} from '@chatgpt-tela/core';
-import {CodexServiceClient,LocalServiceClient,ServiceHttpError,ServiceShutdownNotStartedError} from './client';
-
-test('profile client forwards explicit PID consent once and rejects invalid PIDs before dispatch',async()=>{
- const bodies:unknown[]=[];
- const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){bodies.push(await request.json());return Response.json({slot:2,targetId:'default',targetDisplayName:'ChatGPT',targetState:'running',targetSessionState:'ready',controlState:'running'});}});
- const client=new CodexServiceClient({version:1,service:'codex',instanceId:'fixture',installId:'fixture',pid:process.pid,endpoint:`http://127.0.0.1:${server.port}/`,bearerToken:'fixture',startedAt:new Date().toISOString()});
- try{
-  await expect(client.startProfile(2,undefined,{expectedDesktopProcessId:1234})).resolves.toMatchObject({slot:2,controlState:'running'});
-  await expect(client.startProfile(2)).resolves.toMatchObject({slot:2});
-  for(const pid of [0,-1,1.5,Number.NaN])await expect(client.startProfile(2,undefined,{expectedDesktopProcessId:pid})).rejects.toThrow('positive integer');
-  expect(bodies).toEqual([{expectedDesktopProcessId:1234},{}]);
- }finally{await server.stop(true)}
-});
+import {observeDiagnosticEvents,structuralDiagnosticEvent,withDiagnosticContext} from '@tela/core';
+import {LocalServiceClient,ServiceHttpError,ServiceShutdownNotStartedError} from './client';
 
 test("only an exact shutdown admission receipt proves that no shutdown started", async () => {
  const receipt = { contractVersion: 1, service: "chat", instanceId: "fixture", shutdown: "not-started" };
@@ -53,4 +41,24 @@ test('service boundary preserves HTTP/cancellation/decode evidence without respo
   expect(structuralDiagnosticEvent(events[0])).toEqual(events[0]);
   expect(JSON.stringify(events)).not.toMatch(/PRIVATE_|127\.0\.0\.1|some\/user/);
  }finally{stop?.();await server.stop(true)}
+});
+
+
+test("local service client forwards the exact turn fingerprint across the service boundary", async () => {
+ const scopeFingerprint = "a".repeat(24), turnFingerprint = "b".repeat(24);
+ let received: Headers | undefined;
+ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+  received = new Headers(request.headers);
+  return Response.json({ ok: true });
+ } });
+ class Fixture extends LocalServiceClient {
+  call() { return this.request("v1/fixture", "POST", {}); }
+ }
+ const client = new Fixture({ version: 1, service: "chat", instanceId: "fixture", installId: "fixture", pid: process.pid,
+  endpoint: `http://127.0.0.1:${server.port}/`, bearerToken: "fixture-token", startedAt: new Date().toISOString() });
+ try {
+  await withDiagnosticContext({ scope_fingerprint: scopeFingerprint, turn_fingerprint: turnFingerprint }, () => client.call());
+  expect(received?.get("x-tela-diagnostic-scope")).toBe(scopeFingerprint);
+  expect(received?.get("x-tela-diagnostic-turn")).toBe(turnFingerprint);
+ } finally { await server.stop(true); }
 });

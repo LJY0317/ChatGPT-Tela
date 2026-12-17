@@ -9,6 +9,7 @@ export function createLocalStdioProbeServer(): McpServer {
   server.registerTool(LOCAL_PROBE_TOOL, {
     title: "Tela local stdio probe",
     description: "Return a fixed non-secret value from this local process.",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {},
   }, async () => ({ content: [{ type: "text", text: LOCAL_PROBE_RESULT }] }));
   return server;

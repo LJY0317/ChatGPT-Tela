@@ -1,9 +1,10 @@
 {
-  "name": "@chatgpt-tela/profile-setup",
+  "name": "@tela/profile-setup",
   "version": "0.0.0",
   "private": true,
   "type": "module",
   "dependencies": {
-    "@chatgpt-tela/development-runtime": "workspace:*"
+    "@tela/core": "workspace:*",
+    "@tela/chatgpt-profile": "workspace:*"
   }
 }

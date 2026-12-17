@@ -77,4 +77,70 @@ describe("Tela Chat patch tool", () => {
       expect(readFileSync(join(f.root, "second.txt"), "utf8")).toBe("actual\n");
     } finally { rmSync(f.base, { recursive: true, force: true }); }
   });
+
+  test("accepts bare and prefixed blank context lines and preserves CRLF", () => {
+    const f = fixture();
+    try {
+      const path = join(f.root, "blank.txt");
+      writeFileSync(path, "before\r\n\r\nold\r\n\r\nafter\r\n");
+      f.tool.apply({ workspaceId: f.workspace.id,
+        patch: ["*** Begin Patch", "*** Update File: blank.txt", "@@", " before", "", "-old", "+new", " ", " after", "*** End Patch"].join("\r\n") });
+      expect(readFileSync(path, "utf8")).toBe("before\r\n\r\nnew\r\n\r\nafter\r\n");
+    } finally { rmSync(f.base, { recursive: true, force: true }); }
+  });
+
+  test("EOF selects the final exact match and supports append-only hunks", () => {
+    const f = fixture();
+    try {
+      const path = join(f.root, "end.txt");
+      writeFileSync(path, "repeat\nother\nrepeat\n");
+      f.tool.apply({ workspaceId: f.workspace.id,
+        patch: "*** Begin Patch\n*** Update File: end.txt\n@@\n-repeat\n+last\n*** End of File\n*** End Patch" });
+      expect(readFileSync(path, "utf8")).toBe("repeat\nother\nlast\n");
+      f.tool.apply({ workspaceId: f.workspace.id,
+        patch: "*** Begin Patch\n*** Update File: end.txt\n@@\n+appended\n*** End of File\n*** End Patch" });
+      expect(readFileSync(path, "utf8")).toBe("repeat\nother\nlast\nappended\n");
+    } finally { rmSync(f.base, { recursive: true, force: true }); }
+  });
+
+  test("rejects an exact match away from EOF", () => {
+    const f = fixture();
+    try {
+      const path = join(f.root, "end.txt");
+      writeFileSync(path, "old\nafter\n");
+      expect(() => f.tool.apply({ workspaceId: f.workspace.id,
+        patch: "*** Begin Patch\n*** Update File: end.txt\n@@\n-old\n+new\n*** End of File\n*** End Patch" }))
+        .toThrow("end.txt (hunk 1): exact context at line 1; expected at end of file");
+      expect(readFileSync(path, "utf8")).toBe("old\nafter\n");
+    } finally { rmSync(f.base, { recursive: true, force: true }); }
+  });
+
+  test("reports whitespace-only matches at original line numbers and rolls back earlier hunks", () => {
+    const f = fixture();
+    try {
+      const path = join(f.root, "indent.txt");
+      const original = "before\nseparator\n    old  \nend\n";
+      writeFileSync(path, original);
+      for (const incorrect of ["  old  ", "    old", "\told  "]) {
+        expect(() => f.tool.apply({ workspaceId: f.workspace.id,
+          patch: ["*** Begin Patch", "*** Update File: indent.txt", "@@", " before", "+inserted", "@@", `-${incorrect}`, "+new", " end", "*** End Patch"].join("\n") }))
+          .toThrow("indent.txt (hunk 2): indentation/whitespace mismatch near line 3");
+        expect(readFileSync(path, "utf8")).toBe(original);
+      }
+    } finally { rmSync(f.base, { recursive: true, force: true }); }
+  });
+
+  test("rejects ambiguous exact and whitespace-only matches without edits", () => {
+    const f = fixture();
+    try {
+      const path = join(f.root, "duplicate.txt");
+      const original = "  old\nseparator\n  old\n  old\n";
+      writeFileSync(path, original);
+      const apply = (line: string) => f.tool.apply({ workspaceId: f.workspace.id,
+        patch: `*** Begin Patch\n*** Update File: duplicate.txt\n@@\n-${line}\n+new\n*** End Patch` });
+      expect(() => apply("  old")).toThrow("duplicate.txt (hunk 1): ambiguous exact matches at lines 1 and 3");
+      expect(() => apply("old")).toThrow("duplicate.txt (hunk 1): indentation/whitespace mismatch near lines 1 and 3 (multiple candidates)");
+      expect(readFileSync(path, "utf8")).toBe(original);
+    } finally { rmSync(f.base, { recursive: true, force: true }); }
+  });
 });

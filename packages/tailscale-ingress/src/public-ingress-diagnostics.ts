@@ -1,5 +1,5 @@
 import type { TailscaleCommandRunner } from "./index";
-import { capturePrivateDiagnosticValue, diagnosticFingerprint, emitDiagnosticEvent, withDiagnosticContext } from "@chatgpt-tela/core";
+import { capturePrivateDiagnosticValue, diagnosticFingerprint, emitDiagnosticEvent, withDiagnosticContext } from "@tela/core";
 import { request } from "node:https";
 import { isIP } from "node:net";
 import { performance } from "node:perf_hooks";
@@ -98,10 +98,10 @@ async function ingressCapabilities(runner: TailscaleCommandRunner, signal?: Abor
 }
 
 /** Standard MCP client transport, with DNS pinned while Host/SNI/certificate checks stay intact. */
-function publicFetch(endpoint: URL, address: string, signal: AbortSignal): PublicIngressFetch {
+function publicFetch(endpoint: URL, address: string, signal: AbortSignal, metadataPaths: readonly string[] = []): PublicIngressFetch {
   return async (url, init) => {
     const target = new URL(url);
-    if (target.origin !== endpoint.origin || target.pathname !== endpoint.pathname) throw new Error("public probe destination changed");
+    if (target.origin !== endpoint.origin || (target.pathname !== endpoint.pathname && !metadataPaths.includes(target.pathname))) throw new Error("public probe destination changed");
     const body = init?.body ? Buffer.from(await new Response(init.body).arrayBuffer()) : undefined;
     const headers: Record<string, string> = {};
     new Headers(init?.headers).forEach((value, key) => { headers[key] = value; });
@@ -128,6 +128,7 @@ function publicFetch(endpoint: URL, address: string, signal: AbortSignal): Publi
 export async function diagnosePublicIngress(endpoint: URL, resolverUrl: string, runner?: TailscaleCommandRunner, options: {
   readonly signal?: AbortSignal;
   readonly verify?: (fetch: PublicIngressFetch, signal: AbortSignal) => Promise<{ readonly ready: boolean }>;
+  readonly metadataPaths?: readonly string[];
 } = {}): Promise<Record<string, unknown> & { localIngress?: IngressCounterEvidence }> {
   options.signal?.throwIfAborted();
   const probeFingerprint = diagnosticFingerprint(randomUUID()), networkBefore = networkSnapshot();
@@ -214,7 +215,7 @@ export async function diagnosePublicIngress(endpoint: URL, resolverUrl: string, 
       const address = addresses[relay.index as number]!;
       // MCP initialization and tool discovery span several HTTP exchanges. Use the caller's operation budget.
       const signal = options.signal ?? AbortSignal.timeout(30_000);
-      try { if ((await options.verify(publicFetch(endpoint, address, signal), signal)).ready) mcpContract = "verified"; }
+      try { if ((await options.verify(publicFetch(endpoint, address, signal, options.metadataPaths), signal)).ready) mcpContract = "verified"; }
       catch { /* Other responsive relays can still serve the public MCP contract. */ }
       options.signal?.throwIfAborted();
       if (mcpContract === "verified") break;

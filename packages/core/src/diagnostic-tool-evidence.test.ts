@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { diagnosticToolContract, inspectMcpSessionCalls } from "./diagnostic-tool-evidence";
+import { inspectMcpSessionCalls } from "./diagnostic-tool-evidence";
 import { traceDiagnosticToolCall } from "./diagnostic-trace";
 import { structuralDiagnosticEvent, type StructuralDiagnosticEvent } from "./diagnostic-store";
 
@@ -80,20 +80,9 @@ test("MCP Chat calls join one parent request to the capability result and HTTP c
 });
 
 
-test("contract fingerprints ignore property order, distinguish contracts, and never expose descriptor text", () => {
-  const tool = {wireName:"private-tool@example.com",name:"private",kind:"function" as const,description:"secret-description",observedFrom:["private-source"]};
-  const a=diagnosticToolContract({...tool,inputSchema:{type:"object",properties:{b:{type:"string"},a:{type:"number"}}}});
-  const b=diagnosticToolContract({...tool,inputSchema:{properties:{a:{type:"number"},b:{type:"string"}},type:"object"}});
-  expect(a).toEqual(b);
-  expect(a.schema_fingerprint).not.toBe(diagnosticToolContract({...tool,inputSchema:{type:"array"}}).schema_fingerprint);
-  expect(JSON.stringify(a)).not.toMatch(/private|secret|example/);
-  expect(a.tool_fingerprint).toMatch(/^[a-f0-9]{24}$/);
-  expect(diagnosticToolContract({...tool,inputSchema:{description:"x".repeat(65537)}})).toEqual({contract_observed:false});
-});
-
 test("shared MCP tracing preserves returned and thrown errors and excludes payloads", async () => {
   const root=mkdtempSync(join(tmpdir(),"tela-tool-evidence-"));const file=join(root,"events.jsonl");
-  const prior=process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=file;
+  const prior=process.env.TELA_DIAGNOSTIC_FILE;process.env.TELA_DIAGNOSTIC_FILE=file;
   try {
     const result={isError:true,content:[{type:"text",text:"PRIVATE_RESULT"}]};
     expect(await traceDiagnosticToolCall("private-wire",{text:"PRIVATE_INPUT"},{},async()=>result)).toBe(result);
@@ -107,7 +96,55 @@ test("shared MCP tracing preserves returned and thrown errors and excludes paylo
     expect(errors.every(x=>typeof x.reason_class === "string")).toBe(true);
     expect(rows.filter(x=>x.stage==="tool_settled")).toHaveLength(2);
   }finally{
-    if(prior===undefined)delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=prior;
+    if(prior===undefined)delete process.env.TELA_DIAGNOSTIC_FILE;else process.env.TELA_DIAGNOSTIC_FILE=prior;
     await new Promise(resolve=>setImmediate(resolve));rmSync(root,{recursive:true,force:true});
   }
+});
+
+// Real external hosts can establish three connections for three calls, each
+// with JSON-RPC id 1 and the same MCP scope. Request evidence must survive.
+test("MCP evidence joins reused RPC ids through exact request fingerprints", () => {
+  const scope = "a".repeat(24), rpc = "b".repeat(24);
+  const rows: StructuralDiagnosticEvent[] = [];
+  const add = (event: string, stage: string, fields: Record<string, string | number | boolean>) =>
+    rows.push(structuralDiagnosticEvent({ ts: new Date(Date.UTC(2026,11,6,14,46,5,rows.length)).toISOString(), event, stage, ...fields })!);
+  const requests = ["c", "d", "e"].map(x => x.repeat(24));
+  const connections = ["1", "2", "3"].map(x => x.repeat(24));
+  for (let i=0;i<3;i++) {
+    const request = requests[i]!, connection = connections[i]!;
+    const base = { scope_fingerprint: scope, rpc_fingerprint: rpc, request_fingerprint: request };
+    const kind = i === 2 ? "chat_call" : "chat_inventory";
+    add("chatgpt_tela_mcp", "mcp_rpc_received", { ...base, connection_fingerprint: connection, method_class: "tools_call", kind });
+    add("chatgpt_tela_mcp", "tool_started", base);
+    if (i !== 2) add("chatgpt_tela_mcp", "mcp_chat_inventory_returned", { ...base, query_empty: i === 1, query_word_count: i === 0 ? 27 : 0, count: i === 0 ? 0 : 31 });
+    else {
+      const child = "f".repeat(24);
+      const childBase = { scope_fingerprint: scope, request_fingerprint: child, parent_fingerprint: request };
+      add("chatgpt_tela_chat", "capability_call_start", childBase);
+      add("chatgpt_tela_chat", "capability_call_complete", { ...childBase, result_kind: "object", result_bytes: 22585 });
+      add("chatgpt_tela_http", "http_response_finished", { ...childBase, status: 200, delivery: "socket_write_only" });
+    }
+    add("chatgpt_tela_mcp", "tool_settled", { ...base, outcome: "completed" });
+    add("chatgpt_tela_mcp", "mcp_rpc_emitted", { request_fingerprint: request, connection_fingerprint: connection,
+      rpc_fingerprint: rpc, delivery: "transport_send_returned", error_result: false, result_bytes: i === 1 ? 24162 : i === 2 ? 22821 : 41 });
+    add("chatgpt_tela_http", "http_response_finished", { request_fingerprint: request, status: 200, delivery: "socket_write_only", socket_write_bytes: i === 1 ? 24219 : i === 2 ? 22878 : 98 });
+  }
+  const result = inspectMcpSessionCalls(rows);
+  expect(result).toHaveLength(3);
+  expect(result).toMatchObject([
+    { correlation: "unique_request_rpc", callback: "settled", transport: "send_returned", inventory: { count: 0, outcome: "no_matches", queryWordCount: 27 }, gatewayHttp: { state: "response_finished", socketWriteBytes: 98 }, modelReceipt: "not_observed" },
+    { correlation: "unique_request_rpc", callback: "settled", transport: "send_returned", inventory: { count: 31, outcome: "catalog_returned" }, gatewayHttp: { state: "response_finished", socketWriteBytes: 24219 }, modelReceipt: "not_observed" },
+    { correlation: "unique_request_rpc", callback: "settled", transport: "send_returned", resultBytes: 22821,
+      chatHttp: { correlation: "unique_parent_request", capabilityCall: { state: "completed", result: { bytes: 22585 } } },
+      gatewayHttp: { state: "response_finished", socketWriteBytes: 22878 }, taskAttribution: "not_proven" },
+  ]);
+  // A conflicting identity cannot be made unique by reusing a request hash.
+  const conflict = { ...rows.find(r => r.stage === "tool_started")!, scope_fingerprint: "9".repeat(24) };
+  expect(inspectMcpSessionCalls([...rows, conflict])[0]).toMatchObject({ correlation: "ambiguous_or_missing", callback: "unattributed" });
+  // Legacy callback rows without request IDs cannot be assigned across reused RPC IDs.
+  const legacy = rows.map(row => {
+    if (row.event !== "chatgpt_tela_mcp" || row.stage === "mcp_rpc_received") return row;
+    const { request_fingerprint: _, ...rest } = row; return rest;
+  });
+  expect(inspectMcpSessionCalls(legacy).map(r => r.correlation)).toEqual(Array(3).fill("ambiguous_or_missing"));
 });

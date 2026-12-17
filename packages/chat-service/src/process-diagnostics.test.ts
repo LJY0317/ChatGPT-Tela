@@ -11,7 +11,7 @@ const removeFixture = registerTemporaryFixtureCleanup();
 
 describe("Tela Chat failure-only process diagnostics", () => {
   test("full protected registry reports structural capacity occupancy without command or paths", async () => {
-    const oldDiagnosticFile = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
+    const oldDiagnosticFile = process.env.TELA_DIAGNOSTIC_FILE;
     const base = mkdtempSync(join(tmpdir(), "tela-capacity-diagnostic-"));
     const root = join(base, "project");
     const log = join(base, "safe-events.jsonl");
@@ -28,7 +28,7 @@ describe("Tela Chat failure-only process diagnostics", () => {
       state: "unknown", startedAt: old, updatedAt: old,
     }));
     writeFileSync(storePath, JSON.stringify({ version: 1, nextSessionId: 1025, operations }));
-    process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = log;
+    process.env.TELA_DIAGNOSTIC_FILE = log;
     let manager: ChatProcessManager | undefined;
     try {
       manager = new ChatProcessManager({ workspaces: registry, storePath });
@@ -61,15 +61,15 @@ describe("Tela Chat failure-only process diagnostics", () => {
       expect(output).not.toContain(base);
       expect(output).not.toContain(workspace.id);
     } finally {
-      if (oldDiagnosticFile === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-      else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = oldDiagnosticFile;
+      if (oldDiagnosticFile === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+      else process.env.TELA_DIAGNOSTIC_FILE = oldDiagnosticFile;
       await expect(manager!.close()).rejects.toThrow("unresolved execution");
       removeFixture(base);
     }
   });
 
   test("malformed persisted state emits a fixed read-phase failure and preserves the evidence", () => {
-    const oldDiagnosticFile = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
+    const oldDiagnosticFile = process.env.TELA_DIAGNOSTIC_FILE;
     const base = mkdtempSync(join(tmpdir(), "tela-recovery-diagnostic-"));
     const root = join(base, "project");
     const log = join(base, "safe-events.jsonl");
@@ -80,7 +80,7 @@ describe("Tela Chat failure-only process diagnostics", () => {
     });
     const privateBytes = "not JSON /Users/private/secret-key=123";
     writeFileSync(storePath, privateBytes);
-    process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = log;
+    process.env.TELA_DIAGNOSTIC_FILE = log;
     try {
       expect(() => new ChatProcessManager({ workspaces: registry, storePath })).toThrow();
       const output = readFileSync(log, "utf8");
@@ -89,8 +89,8 @@ describe("Tela Chat failure-only process diagnostics", () => {
       expect(output).not.toContain(privateBytes);
       expect(readFileSync(storePath, "utf8")).toBe(privateBytes);
     } finally {
-      if (oldDiagnosticFile === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-      else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = oldDiagnosticFile;
+      if (oldDiagnosticFile === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+      else process.env.TELA_DIAGNOSTIC_FILE = oldDiagnosticFile;
       removeFixture(base);
     }
   });

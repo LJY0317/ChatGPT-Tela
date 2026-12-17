@@ -1,15 +1,14 @@
-import { createHmac, randomBytes } from "node:crypto";
-import type { NativeToolCatalogEntry } from "./tools";
-import type { DiagnosticScalar } from "./diagnostic-events";
 import type { StructuralDiagnosticEvent } from "./diagnostic-store";
 
 /** One scan of already-sanitized diagnostic-store events. MCP openai/session is
  * not proof of a Native turn or browser conversation's identity. */
 export function inspectMcpSessionCalls(events: readonly StructuralDiagnosticEvent[]) {
   type Group = { received: StructuralDiagnosticEvent[]; emitted: StructuralDiagnosticEvent[];
-    started: StructuralDiagnosticEvent[]; settled: StructuralDiagnosticEvent[]; failed: StructuralDiagnosticEvent[] };
-  const groups = () => ({ received: [], emitted: [], started: [], settled: [], failed: [] } as Group);
-  const byConnection = new Map<string, Group>(), bySession = new Map<string, Group>();
+    started: StructuralDiagnosticEvent[]; settled: StructuralDiagnosticEvent[]; failed: StructuralDiagnosticEvent[];
+    inventory: StructuralDiagnosticEvent[] };
+  const groups = () => ({ received: [], emitted: [], started: [], settled: [], failed: [], inventory: [] } as Group);
+  const byConnection = new Map<string, Group>(), bySession = new Map<string, Group>(), byRequest = new Map<string, Group>();
+  const httpByRequest = new Map<string, StructuralDiagnosticEvent[]>();
   const starts: StructuralDiagnosticEvent[] = [];
   const fp = (value: unknown) => typeof value === "string" && /^[a-f0-9]{24}$/.test(value) ? value : undefined;
   const safeNumber = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -112,9 +111,42 @@ export function inspectMcpSessionCalls(events: readonly StructuralDiagnosticEven
       modelReceipt: "not_observed" as const,
     });
   };
+  const projectGatewayHttp = (request: string) => {
+    const terminals = (httpByRequest.get(request) ?? []).filter(row =>
+      ["http_response_finished", "http_transport_closed", "http_transport_error", "http_request_failed"].includes(row.stage));
+    const terminal = terminals.length === 1 ? terminals[0] : undefined;
+    return Object.freeze({
+      state: terminals.length > 1 ? "ambiguous" as const
+        : terminal?.stage === "http_response_finished" ? "response_finished" as const
+        : terminal?.stage === "http_transport_closed" ? "closed_before_finish" as const
+        : terminal?.stage === "http_transport_error" ? "transport_error" as const
+        : terminal?.stage === "http_request_failed" ? "request_failed" as const : "not_observed" as const,
+      at: terminal?.ts ?? null, status: safeNumber(terminal?.status),
+      socketWriteBytes: safeNumber(terminal?.socket_write_bytes),
+      delivery: terminal?.stage === "http_response_finished" && terminal.delivery === "socket_write_only"
+        ? "socket_write_only" as const : null,
+      modelReceipt: "not_observed" as const,
+    });
+  };
   for (const row of events) {
+    const request = fp(row.request_fingerprint);
+    if (row.event === "chatgpt_tela_http" && request) {
+      const rows = httpByRequest.get(request) ?? [];
+      rows.push(row);
+      httpByRequest.set(request, rows);
+    }
     if (row.event !== "chatgpt_tela_mcp") continue;
     const connection = fp(row.connection_fingerprint), scope = fp(row.scope_fingerprint), rpc = fp(row.rpc_fingerprint);
+    if (request) {
+      const group = byRequest.get(request) ?? groups();
+      byRequest.set(request, group);
+      if (row.stage === "mcp_rpc_received") group.received.push(row);
+      if (row.stage === "mcp_rpc_emitted") group.emitted.push(row);
+      if (row.stage === "tool_started") group.started.push(row);
+      if (row.stage === "tool_settled") group.settled.push(row);
+      if (row.stage === "tool_failed" || row.stage === "tool_error") group.failed.push(row);
+      if (row.stage === "mcp_chat_inventory_returned") group.inventory.push(row);
+    }
     if (connection && rpc) {
       const key = connection + ":" + rpc, group = byConnection.get(key) ?? groups();
       byConnection.set(key, group);
@@ -137,57 +169,59 @@ export function inspectMcpSessionCalls(events: readonly StructuralDiagnosticEven
     const connection = fp(start.connection_fingerprint), rpc = fp(start.rpc_fingerprint)!;
     const transport = connection ? byConnection.get(connection + ":" + rpc) : undefined;
     const session = bySession.get(scope + ":" + rpc)!;
-    // Callbacks lack connection identity; a reused scope+RPC cannot be assigned
-    // to either request, even when connection+RPC uniquely identifies its send.
-    const unique = transport?.received.length === 1 && transport.received[0] === start
+    // JSON-RPC IDs are connection-local and hosts can open a fresh session
+    // for every tool invocation while retaining the same external scope.
+    // Prefer the exact HTTP request fingerprint when its identities agree.
+    // Older logs without callback request IDs may use the original unique
+    // connection/scope fallback, but never borrow a conflicting receipt.
+    const parentRequestFingerprint = fp(start.request_fingerprint);
+    const request = parentRequestFingerprint ? byRequest.get(parentRequestFingerprint) : undefined;
+    const requestCallbacks = request ? [...request.started, ...request.settled, ...request.failed, ...request.inventory] : [];
+    const hasExactEvidence = !!request && (requestCallbacks.length > 0 || request.emitted.length > 0);
+    const uniqueParentIdentity = request?.received.length === 1 && request.received[0] === start;
+    const exact = hasExactEvidence && uniqueParentIdentity && !!connection
+      && request!.started.length <= 1 && request!.settled.length <= 1 && request!.failed.length <= 1
+      && request!.inventory.length <= 1 && request!.emitted.length <= 1
+      && requestCallbacks.every(row => fp(row.scope_fingerprint) === scope && fp(row.rpc_fingerprint) === rpc)
+      && request!.emitted.every(row => fp(row.connection_fingerprint) === connection && fp(row.rpc_fingerprint) === rpc);
+    const legacyRows = [...session.started, ...session.settled, ...session.failed, ...(transport?.emitted ?? [])];
+    const legacy = !hasExactEvidence && (!request || uniqueParentIdentity)
+      && transport?.received.length === 1 && transport.received[0] === start
       && transport.emitted.length <= 1 && session.received.length === 1
       && session.received[0] === start && session.started.length <= 1
-      && session.settled.length <= 1 && session.failed.length <= 1;
-    const emitted = unique ? transport?.emitted[0] : undefined;
-    const parentRequestFingerprint = fp(start.request_fingerprint);
-    const parentRows = parentRequestFingerprint ? events.filter(row => row.event === "chatgpt_tela_mcp"
-      && row.stage === "mcp_rpc_received" && fp(row.request_fingerprint) === parentRequestFingerprint) : [];
-    const uniqueParent = unique && parentRows.length === 1 && parentRows[0] === start;
+      && session.settled.length <= 1 && session.failed.length <= 1
+      && legacyRows.every(row => !fp(row.request_fingerprint) || fp(row.request_fingerprint) === parentRequestFingerprint);
+    const observed = exact ? request : legacy ? session : undefined;
+    const emitted = exact ? request!.emitted[0] : legacy ? transport?.emitted[0] : undefined;
+    const uniqueParent = !!observed && uniqueParentIdentity;
+    const inventory = exact && start.kind === "chat_inventory" ? request!.inventory[0] : undefined;
+    const count = safeNumber(inventory?.count);
+    const queryEmpty = typeof inventory?.query_empty === "boolean" ? inventory.query_empty : null;
     return Object.freeze({
       at: start.ts, scopeFingerprint: scope, connectionFingerprint: connection ?? null, rpcFingerprint: rpc,
-      correlation: unique ? "unique_connection_rpc" as const : "ambiguous_or_missing" as const,
+      correlation: exact ? "unique_request_rpc" as const : legacy ? "unique_connection_rpc" as const : "ambiguous_or_missing" as const,
+      requestFingerprint: parentRequestFingerprint ?? null,
       kind: ["chat_call", "chat_inventory", "codex_call", "codex_inventory"].includes(String(start.kind))
         ? start.kind : "other",
-      callback: unique ? (session.failed.some(row => row.stage === "tool_failed") ? "threw"
-        : session.failed.some(row => row.stage === "tool_error") ? "returned_error"
-        : session.settled.length === 1 ? "settled"
-        : session.started.length === 1 ? "started_without_settlement_observed" : "not_observed") : "unattributed",
-      callbackStartedAt: unique ? session.started[0]?.ts ?? null : null,
-      callbackSettledAt: unique ? session.settled[0]?.ts ?? null : null,
+      callback: observed ? (observed.failed.some(row => row.stage === "tool_failed") ? "threw"
+        : observed.failed.some(row => row.stage === "tool_error") ? "returned_error"
+        : observed.settled.length === 1 ? "settled"
+        : observed.started.length === 1 ? "started_without_settlement_observed" : "not_observed") : "unattributed",
+      callbackStartedAt: observed?.started[0]?.ts ?? null,
+      callbackSettledAt: observed?.settled[0]?.ts ?? null,
       transport: emitted?.delivery === "transport_send_returned" ? "send_returned" : "not_observed",
       errorResult: emitted?.error_result ?? null,
       errorCode: typeof emitted?.error_code === "number" ? emitted.error_code : null,
+      resultBytes: safeNumber(emitted?.result_bytes),
+      ...(uniqueParent && parentRequestFingerprint ? { gatewayHttp: projectGatewayHttp(parentRequestFingerprint) } : {}),
+      ...(inventory ? { inventory: Object.freeze({
+        queryEmpty, queryWordCount: safeNumber(inventory.query_word_count), count,
+        outcome: count === null || queryEmpty === null ? "unknown" as const
+          : count > 0 ? "catalog_returned" as const : queryEmpty ? "empty_catalog" as const : "no_matches" as const,
+      }) } : {}),
       ...(start.kind === "chat_call" ? { chatHttp: projectChatHttp(start, uniqueParent) } : {}),
       modelReceipt: "not_observed" as const,
-      nativeTurnAttribution: "not_proven" as const,
+      taskAttribution: "not_proven" as const,
     });
   });
-}
-
-const key = randomBytes(32);
-/** Contract-only, salted fingerprints. Never hash invocation arguments or result bodies. */
-export function diagnosticToolContract(tool: NativeToolCatalogEntry): Readonly<Record<string, DiagnosticScalar>> {
-  try {
-    let nodes = 0, bytes = 0;
-    const normalize = (value: unknown, depth = 0): unknown => {
-      if (++nodes > 512 || depth > 12) throw Error("diagnostic contract budget");
-      if (typeof value === "string") { bytes += Buffer.byteLength(value); if (bytes > 65536) throw Error("diagnostic contract budget"); return value; }
-      if (value == null || typeof value === "boolean" || typeof value === "number") return value;
-      if (Array.isArray(value)) { if (value.length > 128) throw Error("diagnostic contract budget"); return value.map(entry => normalize(entry, depth + 1)); }
-      if (typeof value === "object") {
-        const keys = Object.keys(value).sort(); if (keys.length > 128) throw Error("diagnostic contract budget");
-        return keys.map(name => [normalize(name, depth + 1), normalize((value as Record<string, unknown>)[name], depth + 1)]);
-      }
-      throw Error("unsupported diagnostic contract");
-    };
-    if (tool.wireName.length > 16384) throw Error("diagnostic identity budget");
-    const fingerprint = (text: string) => createHmac("sha256", key).update(text).digest("hex").slice(0, 24);
-    return { tool_fingerprint: fingerprint(tool.wireName), schema_fingerprint: fingerprint(JSON.stringify(normalize(tool.inputSchema ?? null))),
-      kind: tool.kind, namespace_present: Boolean(tool.namespace), contract_observed: true };
-  } catch { return { contract_observed: false }; }
 }

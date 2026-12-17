@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createOwnershipManifest, prepareOwnedDirectory, registerLocalMarketplace,
-  resolveProductPaths, writeOwnershipManifest, readOwnershipManifest, registerOwnedResource } from "@chatgpt-tela/product-lifecycle";
+  resolveProductPaths, writeOwnershipManifest, readOwnershipManifest, registerOwnedResource } from "@tela/product-lifecycle";
 import { runProductUninstall } from "./index";
 
 test("personal local marketplace registration preserves other entries and resumes owned uninstall", async () => {
@@ -124,5 +124,27 @@ test("user modification to Tela marketplace entry is preserved on uninstall", as
     const applied = await runProductUninstall({ mode: "apply", removeData: true, ...options });
     expect(applied.preservedCount).toBeGreaterThan(0);
     expect(JSON.parse(readFileSync(marketplace, "utf8")).plugins[0].userOption).toBe(true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("standalone Tela catalog uses the current display name and leaves a shared catalog untouched", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-marketplace-name-"));
+  try {
+    const home = join(root, "home"), options = { platform: "linux" as const, home, environment: {} };
+    const paths = resolveProductPaths(options), manifest = createOwnershipManifest("1", new Date(), "fixture");
+    writeOwnershipManifest(paths.installManifest, manifest);
+    const marketplace = join(home, ".agents", "plugins", "marketplace.json");
+    const register = () => registerLocalMarketplace({ manifestPath: paths.installManifest, marketplacePath: marketplace,
+      pluginPath: join(home, "plugin") });
+    expect(await register()).toBe("registered");
+    const generated = JSON.parse(readFileSync(marketplace, "utf8"));
+    expect(generated.interface.displayName).toBe("Tela Local");
+    writeFileSync(marketplace, JSON.stringify({ ...generated, interface: { displayName: "Tela Local Chat" } }));
+    expect(await register()).toBe("already-registered");
+    expect(JSON.parse(readFileSync(marketplace, "utf8"))).toEqual(generated);
+    const shared = { ...generated, interface: { displayName: "My plugins" }, plugins: [...generated.plugins, { name: "other" }] };
+    writeFileSync(marketplace, JSON.stringify(shared));
+    expect(await register()).toBe("already-registered");
+    expect(JSON.parse(readFileSync(marketplace, "utf8"))).toEqual(shared);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

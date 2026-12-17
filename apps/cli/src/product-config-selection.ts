@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { readProductConfig, type ProductConfig } from "@chatgpt-tela/product-config";
-import type { ProductPaths } from "@chatgpt-tela/product-lifecycle";
+import { readProductConfig, type ProductConfig } from "@tela/product-config";
+import type { ProductPaths } from "@tela/product-lifecycle";
 
 export function nativeProductConfigPath(productPaths: ProductPaths): string {
   return join(productPaths.configRoot, "product-v1.json");

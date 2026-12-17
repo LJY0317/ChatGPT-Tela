@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { PRODUCT_IDENTIFIERS, PRODUCT_BRAND } from "@tela/core";
 import {
   PACKAGED_PRODUCT_MANIFEST,
   parsePackagedProductManifest,
@@ -29,22 +30,23 @@ export interface PackagedPayloadBuildServiceInput {
 export interface PackagedPayloadBuildProfileRuntimeInput {
   readonly electronBundleSourcePath: string;
   readonly electronExecutableRelativePath: string;
-  readonly entrypointSourcePath: string;
   readonly setupEntrypointSourcePath?: string;
+  readonly webEntrypointSourcePath?: string;
+  readonly geminiSetupEntrypointSourcePath?: string;
 }
 
 export interface PackagedPayloadBuildInput {
   readonly outputPath: string;
   readonly productVersion: string;
   readonly launcherSourcePath: string;
-  readonly services: Readonly<Record<TelaServiceId, PackagedPayloadBuildServiceInput>>;
-  readonly profileRuntime: PackagedPayloadBuildProfileRuntimeInput;
+  readonly edition?: "chat";
+  readonly services: Readonly<{ chat: PackagedPayloadBuildServiceInput; gateway?: PackagedPayloadBuildServiceInput }>;
+  readonly profileRuntime?: PackagedPayloadBuildProfileRuntimeInput;
   readonly menuBarSourcePath?: string;
   readonly menuBarFrameworkSourcePath?: string;
   readonly menuBarLocalizationSourcePath?: string;
   readonly noticesSourcePath?: string;
   readonly maintenanceUISourcePath?: string;
-  readonly workspaceFilesSourcePath?: string;
   readonly chatProcessStore?: PackagedProductManifest["chatProcessStore"];
   readonly lifecycle?: PackagedProductManifest["lifecycle"];
   readonly finalizeStagedPayload?: (input: {
@@ -151,10 +153,13 @@ function serviceOutputName(service: TelaServiceId, source: string): string {
 
 function launcherOutputName(source: string): string {
   const ext = extname(source).toLowerCase() === ".exe" ? ".exe" : "";
-  return `chatgpt-tela${ext}`;
+  return `${PRODUCT_IDENTIFIERS.cli}${ext}`;
 }
 
 export function buildPackagedPayload(input: PackagedPayloadBuildInput): BuiltPackagedPayload {
+  const chatOnly = input.edition === "chat";
+  if (Object.keys(input.services).sort().join(",") !== "chat,gateway"
+    || (chatOnly ? Boolean(input.profileRuntime || input.menuBarFrameworkSourcePath || input.maintenanceUISourcePath) : !input.profileRuntime)) throw Error("package build inputs do not match the selected edition");
   const outputPath = resolve(input.outputPath);
   assertEmptyOutput(outputPath);
 
@@ -162,9 +167,9 @@ export function buildPackagedPayload(input: PackagedPayloadBuildInput): BuiltPac
   const launcherName = launcherOutputName(launcherSource);
   copyFile(launcherSource, join(outputPath, launcherName));
 
-  const serviceManifest: Record<TelaServiceId, PackagedProductManifestService> = {} as Record<TelaServiceId, PackagedProductManifestService>;
-  for (const service of ["gateway", "chat", "codex"] as const) {
-    const spec = input.services[service];
+  const serviceManifest: Partial<Record<TelaServiceId, PackagedProductManifestService>> = {};
+  for (const service of ["gateway", "chat"] as const) {
+    const spec = input.services[service]!;
     const source = realRegularFile(spec.executableSourcePath, `packaged ${service} source`);
     const relativePath = source === launcherSource ? launcherName : `services/${serviceOutputName(service, source)}`;
     if (source !== launcherSource) copyFile(source, join(outputPath, ...relativePath.split("/")));
@@ -176,48 +181,66 @@ export function buildPackagedPayload(input: PackagedPayloadBuildInput): BuiltPac
   }
 
   if (input.noticesSourcePath) copyBundlePreservingInternalLinks(resolve(input.noticesSourcePath), join(outputPath, "third-party-notices"));
-  const runtimeSource = resolve(input.profileRuntime.electronBundleSourcePath);
-  const runtimeDestination = join(outputPath, "electron");
-  copyBundlePreservingInternalLinks(runtimeSource, runtimeDestination);
-  const electronRelative = portable(input.profileRuntime.electronExecutableRelativePath);
-  if (electronRelative.startsWith("/") || electronRelative.split("/").some(part => !part || part === "." || part === "..")) {
-    throw new Error("profile runtime Electron executable relative path is unsafe");
-  }
-  const installedElectron = join(runtimeDestination, ...electronRelative.split("/"));
-  if (!existsSync(installedElectron) || !lstatSync(installedElectron).isFile() || lstatSync(installedElectron).isSymbolicLink()) {
-    throw new Error("profile runtime Electron executable is missing after bundle staging");
-  }
-  const runtimeEntrypointSource = realRegularFile(input.profileRuntime.entrypointSourcePath, "profile runtime entrypoint source");
-  const runtimeEntrypoint = "runtime/profile-runtime.cjs";
-  copyFile(runtimeEntrypointSource, join(outputPath, ...runtimeEntrypoint.split("/")));
-  const setupEntrypoint = input.profileRuntime.setupEntrypointSourcePath ? "runtime/profile-setup.cjs" : undefined;
-  if (setupEntrypoint) {
-    copyFile(realRegularFile(input.profileRuntime.setupEntrypointSourcePath!, "profile setup entrypoint source"),
-      join(outputPath, ...setupEntrypoint.split("/")));
+  let profileRuntime: PackagedProductManifest["profileRuntime"];
+  if (input.profileRuntime) {
+    const runtimeSource = resolve(input.profileRuntime.electronBundleSourcePath);
+    const runtimeDestination = join(outputPath, "electron");
+    copyBundlePreservingInternalLinks(runtimeSource, runtimeDestination);
+    const electronRelative = portable(input.profileRuntime.electronExecutableRelativePath);
+    if (electronRelative.startsWith("/") || electronRelative.split("/").some(part => !part || part === "." || part === "..")) {
+      throw new Error("profile runtime Electron executable relative path is unsafe");
+    }
+    const installedElectron = join(runtimeDestination, ...electronRelative.split("/"));
+    if (!existsSync(installedElectron) || !lstatSync(installedElectron).isFile() || lstatSync(installedElectron).isSymbolicLink()) {
+      throw new Error("profile runtime Electron executable is missing after bundle staging");
+    }
+    const setupEntrypoint = input.profileRuntime.setupEntrypointSourcePath ? "runtime/profile-setup.cjs" : undefined;
+    if (setupEntrypoint) {
+      copyFile(realRegularFile(input.profileRuntime.setupEntrypointSourcePath!, "profile setup entrypoint source"),
+        join(outputPath, ...setupEntrypoint.split("/")));
+    }
+    const webEntrypoint = input.profileRuntime.webEntrypointSourcePath ? "runtime/web-runtime-main.cjs" : undefined;
+    if (webEntrypoint) {
+      copyFile(realRegularFile(input.profileRuntime.webEntrypointSourcePath!, "Web runtime entrypoint source"),
+        join(outputPath, ...webEntrypoint.split("/")));
+    }
+    const geminiSetupEntrypoint = input.profileRuntime.geminiSetupEntrypointSourcePath ? "runtime/gemini-profile-setup.cjs" : undefined;
+    if (geminiSetupEntrypoint) {
+      copyFile(realRegularFile(input.profileRuntime.geminiSetupEntrypointSourcePath!, "Gemini setup entrypoint source"),
+        join(outputPath, ...geminiSetupEntrypoint.split("/")));
+    }
+
+    profileRuntime = { executable: "electron/" + electronRelative,
+      ...(setupEntrypoint ? { setupEntrypoint } : {}),
+      ...(webEntrypoint ? { webEntrypoint } : {}),
+      ...(geminiSetupEntrypoint ? { geminiSetupEntrypoint } : {}) };
   }
 
-  const menuBarRelative = input.menuBarSourcePath ? "ui/ChatGPT Tela.app/Contents/MacOS/chatgpt-tela-menu-bar" : undefined;
+  const menuBarRelative = input.menuBarSourcePath ? PRODUCT_IDENTIFIERS.macControlCenterExecutable : undefined;
   if (input.menuBarSourcePath && menuBarRelative) {
     copyFile(realRegularFile(input.menuBarSourcePath, "packaged menu bar source"), join(outputPath, ...menuBarRelative.split("/")));
     if (input.menuBarLocalizationSourcePath) {
-      const localization = join(outputPath, "ui/ChatGPT Tela.app/Contents/Resources/TelaLocalizations.bundle");
+      const localization = join(outputPath, `ui/${PRODUCT_IDENTIFIERS.appBundle}/Contents/Resources/TelaLocalizations.bundle`);
       mkdirSync(dirname(localization), { recursive: true });
       copyBundlePreservingInternalLinks(input.menuBarLocalizationSourcePath, localization);
-      const maintenanceLocalization = join(outputPath, "ui/Tela Maintenance.app/Contents/Resources/TelaLocalizations.bundle");
-      mkdirSync(dirname(maintenanceLocalization), { recursive: true });
-      copyBundlePreservingInternalLinks(input.menuBarLocalizationSourcePath, maintenanceLocalization);
+      if (!chatOnly) {
+        const maintenanceLocalization = join(outputPath, `ui/${PRODUCT_IDENTIFIERS.macMaintenanceAppBundle}/Contents/Resources/TelaLocalizations.bundle`);
+        mkdirSync(dirname(maintenanceLocalization), { recursive: true });
+        copyBundlePreservingInternalLinks(input.menuBarLocalizationSourcePath, maintenanceLocalization);
+      }
     }
     if (input.menuBarFrameworkSourcePath) {
-      const frameworks = join(outputPath, "ui/ChatGPT Tela.app/Contents/Frameworks");
+      const frameworks = join(outputPath, `ui/${PRODUCT_IDENTIFIERS.appBundle}/Contents/Frameworks`);
       mkdirSync(frameworks, { recursive: true });
       copyBundlePreservingInternalLinks(input.menuBarFrameworkSourcePath, join(frameworks, "Sparkle.framework"));
     }
-    writeFileSync(join(outputPath, "ui/ChatGPT Tela.app/Contents/Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
+    writeFileSync(join(outputPath, `ui/${PRODUCT_IDENTIFIERS.appBundle}/Contents/Info.plist`), `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>chatgpt-tela-menu-bar</string>
-<key>CFBundleIdentifier</key><string>com.openai.chatgpt-tela.menu-bar</string>
-<key>CFBundleName</key><string>ChatGPT Tela</string>
+<key>CFBundleExecutable</key><string>${PRODUCT_IDENTIFIERS.macMenuBarExecutable}</string>
+<key>CFBundleIdentifier</key><string>${chatOnly ? PRODUCT_IDENTIFIERS.macChatControlCenterBundleId : PRODUCT_IDENTIFIERS.macMenuBarBundleId}</string>
+<key>CFBundleName</key><string>${chatOnly ? PRODUCT_BRAND.chat : PRODUCT_BRAND.name}</string>
+<key>CFBundleDisplayName</key><string>${chatOnly ? PRODUCT_BRAND.chat : PRODUCT_BRAND.name}</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>CFBundleShortVersionString</key><string>1.0</string>
@@ -227,38 +250,26 @@ export function buildPackagedPayload(input: PackagedPayloadBuildInput): BuiltPac
 `);
   }
 
-  const maintenanceExecutable = input.maintenanceUISourcePath ? "ui/Tela Maintenance.app/Contents/MacOS/chatgpt-tela-maintenance" : undefined;
+  const maintenanceExecutable = input.maintenanceUISourcePath ? `ui/${PRODUCT_IDENTIFIERS.macMaintenanceAppBundle}/Contents/MacOS/${PRODUCT_IDENTIFIERS.macMaintenanceExecutable}` : undefined;
   if (maintenanceExecutable) {
     copyFile(realRegularFile(input.maintenanceUISourcePath!, "maintenance UI source"), join(outputPath, maintenanceExecutable));
-    writeFileSync(join(outputPath, "ui/Tela Maintenance.app/Contents/Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
+    writeFileSync(join(outputPath, `ui/${PRODUCT_IDENTIFIERS.macMaintenanceAppBundle}/Contents/Info.plist`), `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>CFBundleExecutable</key><string>chatgpt-tela-maintenance</string>
-<key>CFBundleIdentifier</key><string>com.openai.chatgpt-tela.maintenance</string>
-<key>CFBundleName</key><string>Tela Maintenance</string><key>CFBundlePackageType</key><string>APPL</string>
+<plist version="1.0"><dict><key>CFBundleExecutable</key><string>${PRODUCT_IDENTIFIERS.macMaintenanceExecutable}</string>
+<key>CFBundleIdentifier</key><string>${PRODUCT_IDENTIFIERS.macMaintenanceBundleId}</string>
+<key>CFBundleName</key><string>${PRODUCT_BRAND.maintenance}</string><key>CFBundleDisplayName</key><string>${PRODUCT_BRAND.maintenance}</string><key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string></dict></plist>\n`);
   }
 
-  let workspaceFiles: PackagedProductManifest["workspaceFiles"];
-  if (input.workspaceFilesSourcePath) {
-    const source = realRegularFile(input.workspaceFilesSourcePath, "file publisher source");
-    const executable = `helpers/tela-workspace-files${extname(source).toLowerCase() === ".exe" ? ".exe" : ""}`;
-    copyFile(source, join(outputPath, ...executable.split("/")));
-    workspaceFiles = { executable, protocolVersion: 2 };
-  }
-
   const manifest = parsePackagedProductManifest({
     version: 1,
-    product: "chatgpt-tela",
+    product: PRODUCT_IDENTIFIERS.packageProduct,
     productVersion: oneLine(input.productVersion, "product version"),
     launcher: { executable: launcherName },
-    profileRuntime: {
-      executable: `electron/${electronRelative}`,
-      entrypoint: runtimeEntrypoint,
-      ...(setupEntrypoint ? { setupEntrypoint } : {}),
-    },
+    ...(input.edition ? { edition: input.edition } : {}),
+    ...(profileRuntime ? { profileRuntime } : {}),
     ...(menuBarRelative ? { menuBar: { executable: menuBarRelative, ...(maintenanceExecutable ? { maintenanceExecutable } : {}) } } : {}),
-    ...(workspaceFiles ? { workspaceFiles } : {}),
     ...(input.chatProcessStore ? { chatProcessStore: input.chatProcessStore } : {}),
     ...(input.lifecycle ? { lifecycle: input.lifecycle } : {}),
     services: serviceManifest,

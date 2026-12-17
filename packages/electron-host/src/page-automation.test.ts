@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { createContext, runInContext } from "node:vm";
-import { ElectronWebContentsPageAutomation, type ElectronWebContentsLike } from "./page-automation";
+import { withInputQueueWaitObserver } from "@tela/browser-host";
+import { browserInput, CLICK_DELAY_RANGE_MS } from "./input-pacing";
+import { dispatchOwnedInput, ElectronWebContentsPageAutomation, type ElectronWebContentsLike } from "./page-automation";
+
+const instant = { wait: async () => {} };
 
 class FakeWebContents implements ElectronWebContentsLike {
   destroyed = false;
@@ -57,6 +61,7 @@ class FakeWebContents implements ElectronWebContentsLike {
 
   executeJavaScript(code: string): Promise<unknown> {
     this.calls.push(code);
+    if (code.includes("tela.pointerHit")) return Promise.resolve(true);
     if (code.includes("chatgpt-tela-memory-file-input-v1")) {
       return Promise.resolve({ count: 1, names: ["context.txt"] });
     }
@@ -111,7 +116,7 @@ class FakeWebContents implements ElectronWebContentsLike {
 describe("Electron WebContents page automation", () => {
   test("evaluate serializes caller data instead of interpolating executable input", async () => {
     const webContents = new FakeWebContents();
-    const automation = new ElectronWebContentsPageAutomation(webContents);
+    const automation = new ElectronWebContentsPageAutomation(webContents, undefined, instant);
     const hostile = `\"); globalThis.__chatgpt_tela_pwned = true; //`;
 
     expect(await automation.evaluate<string, string>("function (value) { return value; }", hostile)).toBe("evaluated");
@@ -123,7 +128,7 @@ describe("Electron WebContents page automation", () => {
 
   test("mutation clock returns immediately when a newer renderer revision already exists", async () => {
     const webContents = new FakeWebContents();
-    const automation = new ElectronWebContentsPageAutomation(webContents);
+    const automation = new ElectronWebContentsPageAutomation(webContents, undefined, instant);
 
     expect(await automation.mutationRevision()).toBe(3);
     expect(await automation.waitForDomMutation(2)).toBe(3);
@@ -138,7 +143,7 @@ describe("Electron WebContents page automation", () => {
     const page = new ElectronWebContentsPageAutomation({
       isDestroyed: () => false,
       executeJavaScript: async code => runInContext(code, context),
-    });
+    }, undefined, instant);
     let revision = await page.mutationRevision();
     for (const [target, type] of [[document, "visibilitychange"], [windowEvents, "focus"],
       [document, "transitionend"]] as const) {
@@ -153,9 +158,14 @@ describe("Electron WebContents page automation", () => {
 
   test("pointer click emits one Electron mouse sequence without retry", async () => {
     const webContents = new FakeWebContents();
-    const automation = new ElectronWebContentsPageAutomation(webContents);
+    const delays: number[] = [];
+    const automation = new ElectronWebContentsPageAutomation(webContents, undefined, {
+      random: () => 0,
+      wait: async ms => { delays.push(ms); if (delays.length === 1) expect(webContents.inputEvents).toEqual([]); },
+    });
 
     await automation.pointerClick({ x: 12.4, y: 45.6 });
+    expect(delays).toEqual([CLICK_DELAY_RANGE_MS.min, CLICK_DELAY_RANGE_MS.min]);
     expect(webContents.inputEvents).toEqual([
       { type: "mouseMove", x: 12, y: 46 },
       { type: "mouseDown", x: 12, y: 46, button: "left", clickCount: 1 },
@@ -164,9 +174,43 @@ describe("Electron WebContents page automation", () => {
     await expect(automation.pointerClick({ x: -1, y: 0 })).rejects.toThrow("finite non-negative");
   });
 
+  test("trusted pointer timing reaches the 600ms boundary and revalidates after the wait", async () => {
+    const webContents = new FakeWebContents();
+    const observed: string[] = [];
+    const automation = new ElectronWebContentsPageAutomation(webContents, undefined, {
+      random: () => 0.999999,
+      wait: async ms => { expect(ms).toBe(600); observed.push("wait"); },
+    });
+    await automation.pointerClick({ x: 12, y: 34 }, undefined, async () => {
+      observed.push("proof");
+      expect(webContents.inputEvents).toEqual([]);
+      return true;
+    });
+    expect(observed).toEqual(["wait", "proof", "wait"]);
+    expect(webContents.inputEvents).toHaveLength(3);
+    await expect(automation.pointerClick({ x: 12, y: 34 }, undefined, async () => false))
+      .rejects.toThrow("target changed");
+    expect(webContents.inputEvents).toHaveLength(3);
+  });
+
+  test("abort during trusted pointer delay prevents the entire click sequence", async () => {
+    const webContents = new FakeWebContents();
+    const owner = new AbortController();
+    const automation = new ElectronWebContentsPageAutomation(webContents, undefined, {
+      random: () => 0.5,
+      wait: async (ms, signal) => {
+        expect(ms).toBe(600);
+        expect(signal).toBe(owner.signal);
+        owner.abort();
+      },
+    });
+    await expect(automation.pointerClick({ x: 1, y: 2 }, owner.signal)).rejects.toThrow();
+    expect(webContents.inputEvents).toEqual([]);
+  });
+
   test("focused editable cleanup uses one trusted primary-select-all and Backspace sequence", async () => {
     const webContents = new FakeWebContents();
-    const automation = new ElectronWebContentsPageAutomation(webContents);
+    const automation = new ElectronWebContentsPageAutomation(webContents, undefined, instant);
     const primary = process.platform === "darwin" ? "meta" : "control";
 
     await automation.clearFocusedEditable();
@@ -181,7 +225,7 @@ describe("Electron WebContents page automation", () => {
 
   test("owned browser Search uses one trusted platform primary-K shortcut without clicking or typing into a chat", async () => {
     const wc = new FakeWebContents();
-    const page = new ElectronWebContentsPageAutomation(wc);
+    const page = new ElectronWebContentsPageAutomation(wc, undefined, instant);
     const modifier = process.platform === "darwin" ? "meta" : "control";
     await page.pressPrimaryShortcut("k");
     expect(wc.inputEvents).toEqual([
@@ -194,7 +238,7 @@ describe("Electron WebContents page automation", () => {
 
   test("focused editable typing emits trusted char input in order", async () => {
     const webContents = new FakeWebContents();
-    const automation = new ElectronWebContentsPageAutomation(webContents);
+    const automation = new ElectronWebContentsPageAutomation(webContents, undefined, instant);
 
     await automation.typeFocusedEditable("@Tela");
 
@@ -219,7 +263,7 @@ describe("Electron WebContents page automation", () => {
 
   test("trusted key press emits one keyDown/keyUp pair", async () => {
     const webContents = new FakeWebContents();
-    const automation = new ElectronWebContentsPageAutomation(webContents);
+    const automation = new ElectronWebContentsPageAutomation(webContents, undefined, instant);
 
     await automation.pressKey("ArrowDown");
 
@@ -235,9 +279,33 @@ describe("Electron WebContents page automation", () => {
     ]);
   });
 
+  test("owned renderer typing separates punctuation from navigation and editing virtual keys", async () => {
+    const wc = new FakeWebContents();
+    wc.debugger.attach();
+    const page = new ElectronWebContentsPageAutomation(wc, input => dispatchOwnedInput(wc, input), instant);
+    const text = "@Az09 (a) #$%&'-.b";
+    await page.typeFocusedEditable(text);
+    const expected = [...text].flatMap(key => {
+      const windowsVirtualKeyCode = /^[a-z0-9 ]$/i.test(key) ? key.toUpperCase().charCodeAt(0) : 0;
+      const common = { key, windowsVirtualKeyCode, modifiers: 0,
+        ...(/^[a-z]$/i.test(key) ? { code: "Key" + key.toUpperCase() } : {}) };
+      return [
+        { type: "rawKeyDown", ...common },
+        { type: "char", ...common, text: key, unmodifiedText: key },
+        { type: "keyUp", ...common },
+      ];
+    });
+    expect(wc.debuggerCalls.map(call => call.params)).toEqual(expected);
+    await page.pressKey("ArrowDown");
+    expect(wc.debuggerCalls.slice(-2).map(call => call.params)).toEqual([
+      { type: "rawKeyDown", key: "ArrowDown", windowsVirtualKeyCode: 40, modifiers: 0, code: "ArrowDown" },
+      { type: "keyUp", key: "ArrowDown", windowsVirtualKeyCode: 40, modifiers: 0, code: "ArrowDown" },
+    ]);
+  });
+
   test("memory-backed file input keeps bytes off disk and proves exact filename readback", async () => {
     const webContents = new FakeWebContents();
-    const automation = new ElectronWebContentsPageAutomation(webContents);
+    const automation = new ElectronWebContentsPageAutomation(webContents, undefined, instant);
 
     await automation.setFileInputFiles(
       'form input[type="file"]',
@@ -262,7 +330,11 @@ describe("Electron WebContents page automation", () => {
 
   test("intercepted file chooser keeps payload in memory and targets the exact chooser input", async () => {
     const webContents = new FakeWebContents();
-    const automation = new ElectronWebContentsPageAutomation(webContents);
+    const delays: number[] = [];
+    const automation = new ElectronWebContentsPageAutomation(webContents, undefined, {
+      random: () => 0,
+      wait: async ms => { delays.push(ms); if (delays.length === 1) expect(webContents.inputEvents).toEqual([]); },
+    });
 
     await automation.setFileChooserFiles(
       { x: 22.4, y: 31.6 },
@@ -274,6 +346,7 @@ describe("Electron WebContents page automation", () => {
       { type: "mouseDown", x: 22, y: 32, button: "left", clickCount: 1 },
       { type: "mouseUp", x: 22, y: 32, button: "left", clickCount: 1 },
     ]);
+    expect(delays).toEqual([400, 400, 800, 800]);
     expect(webContents.debuggerCalls.map(call => call.method)).toEqual([
       "Page.enable",
       "Page.setInterceptFileChooserDialog",
@@ -294,7 +367,7 @@ describe("Electron WebContents page automation", () => {
 
   test("mutation wait is event-driven and abort cleans the renderer waiter", async () => {
     const webContents = new FakeWebContents();
-    const automation = new ElectronWebContentsPageAutomation(webContents);
+    const automation = new ElectronWebContentsPageAutomation(webContents, undefined, instant);
     const controller = new AbortController();
     const waiting = automation.waitForDomMutation(3, controller.signal);
     while (!webContents.pendingWait) await Promise.resolve();
@@ -306,7 +379,7 @@ describe("Electron WebContents page automation", () => {
 
   test("a real mutation revision resolves one pending wait without polling", async () => {
     const webContents = new FakeWebContents();
-    const automation = new ElectronWebContentsPageAutomation(webContents);
+    const automation = new ElectronWebContentsPageAutomation(webContents, undefined, instant);
     const waiting = automation.waitForDomMutation(3);
     while (!webContents.pendingWait) await Promise.resolve();
     webContents.mutate();
@@ -316,8 +389,178 @@ describe("Electron WebContents page automation", () => {
   test("destroyed WebContents fail before renderer execution", async () => {
     const webContents = new FakeWebContents();
     webContents.destroyed = true;
-    const automation = new ElectronWebContentsPageAutomation(webContents);
+    const automation = new ElectronWebContentsPageAutomation(webContents, undefined, instant);
     await expect(automation.mutationRevision()).rejects.toThrow("WebContents is destroyed");
     expect(webContents.calls).toEqual([]);
   });
+
+  test("insertFocusedText inserts multiline and >512-char text into contenteditable and textarea in one execCommand", async () => {
+    class FakeTextArea {
+      disabled = false;
+      readOnly = false;
+      getAttribute() { return null; }
+    }
+    class FakeInput {
+      disabled = false;
+      readOnly = false;
+      type = "text";
+      getAttribute() { return null; }
+    }
+    const inserted: Array<{ command: string; showUi: boolean; value: string }> = [];
+    const contentEditable = { isContentEditable: true, getAttribute: (name: string) => name === "contenteditable" ? "true" : null };
+    const textArea = new FakeTextArea();
+    const document = {
+      activeElement: contentEditable as unknown,
+      execCommand(command: string, showUi: boolean, value: string) {
+        inserted.push({ command, showUi, value });
+        return true;
+      },
+    };
+    const context = createContext({ document, HTMLTextAreaElement: FakeTextArea, HTMLInputElement: FakeInput });
+    const automation = new ElectronWebContentsPageAutomation({
+      isDestroyed: () => false,
+      executeJavaScript: async code => runInContext(code, context),
+    }, undefined, instant);
+    const longMultiline = "Line 1\n" + "a".repeat(600) + "\nLine 3";
+
+    await automation.insertFocusedText(longMultiline);
+    document.activeElement = textArea;
+    await automation.insertFocusedText(longMultiline);
+
+    expect(inserted).toEqual([
+      { command: "insertText", showUi: false, value: longMultiline },
+      { command: "insertText", showUi: false, value: longMultiline },
+    ]);
+  });
+
+  test("insertFocusedText fails closed when active element is not editable or rejects insertion", async () => {
+    class FakeTextArea {
+      disabled = false;
+      readOnly = false;
+      getAttribute() { return null; }
+    }
+    class FakeInput {
+      disabled = false;
+      readOnly = false;
+      type = "text";
+      getAttribute() { return null; }
+    }
+    let execCalls = 0;
+    let execResult = true;
+    const document = {
+      activeElement: { isContentEditable: false, getAttribute: () => null } as unknown,
+      execCommand() {
+        execCalls += 1;
+        return execResult;
+      },
+    };
+    const context = createContext({ document, HTMLTextAreaElement: FakeTextArea, HTMLInputElement: FakeInput });
+    const automation = new ElectronWebContentsPageAutomation({
+      isDestroyed: () => false,
+      executeJavaScript: async code => runInContext(code, context),
+    }, undefined, instant);
+
+    await expect(automation.insertFocusedText("hello")).rejects.toThrow("not editable");
+    expect(execCalls).toBe(0);
+
+    const readOnlyArea = new FakeTextArea();
+    readOnlyArea.readOnly = true;
+    document.activeElement = readOnlyArea;
+    await expect(automation.insertFocusedText("hello")).rejects.toThrow("not editable");
+    expect(execCalls).toBe(0);
+
+    document.activeElement = { isContentEditable: true, getAttribute: () => "true" };
+    execResult = false;
+    await expect(automation.insertFocusedText("hello\nworld")).rejects.toThrow("rejected plain-text insertion");
+    expect(execCalls).toBe(1);
+
+    await expect(automation.insertFocusedText("")).rejects.toThrow("non-empty text");
+    await expect(automation.insertFocusedText("bad\u0000text")).rejects.toThrow("NUL");
+  });
+});
+
+test("tabs within one profile serialize gestures through both delays while reads remain available", async () => {
+  const events: string[] = [];
+  const values = [0, 0.999999, 0.999999, 0];
+  const timing = { random: () => values.shift()!, wait: async (ms: number) => { events.push(String(ms)); } };
+  const first = new ElectronWebContentsPageAutomation(new FakeWebContents(), event => { events.push(event.type); }, timing);
+  const second = new ElectronWebContentsPageAutomation(new FakeWebContents(), event => { events.push(event.type); }, timing);
+  await Promise.all([first.pointerClick({ x: 1, y: 1 }, undefined, async () => {
+    expect(await second.evaluate<null, string>("() => true", null)).toBe("evaluated");
+    return true;
+  }), second.pressKey("Enter")]);
+  expect(events).toEqual(["400", "mouseMove", "mouseDown", "mouseUp", "600", "1200", "keyDown", "keyUp", "800"]);
+});
+
+test("a cancelled waiter cannot dispatch and a failed gesture retains its trailing interval", async () => {
+  const controller = new AbortController();
+  const events: string[] = [];
+  const timing = { wait: async () => { events.push("pause"); } };
+  await expect(browserInput(async () => {
+    const queued = browserInput(async () => { events.push("unexpected"); }, controller.signal, timing);
+    controller.abort();
+    await expect(queued).rejects.toThrow();
+    throw Error("interrupted");
+  }, undefined, timing)).rejects.toThrow("interrupted");
+  expect(events).toEqual(["pause", "pause"]);
+});
+
+test("a replacement at the same coordinates during the click delay blocks dispatch", async () => {
+  const wc = new FakeWebContents();
+  const button = () => ({ checkVisibility: () => true, closest: () => null });
+  let target = button();
+  const context = createContext({ document: { elementFromPoint: () => target }, location: { href: "https://example.org" } });
+  wc.executeJavaScript = async code => runInContext(code, context);
+  const page = new ElectronWebContentsPageAutomation(wc, undefined, { wait: async () => { target = button(); } });
+  await expect(page.pointerClick({ x: 1, y: 1 })).rejects.toThrow("target changed");
+  expect(wc.inputEvents).toEqual([]);
+});
+
+test("a blocked profile does not delay other slots or providers", async () => {
+  const events: string[] = [];
+  const run = (profileId: string, action: () => Promise<void>) =>
+    browserInput(action, undefined, { ...instant, profileId });
+  const first = run("chatgpt-1", async () => {
+    await Promise.all(["chatgpt-2", "gemini-1"].map(id => run(id, async () => { events.push(id); })));
+    events.push("first done");
+  });
+  const second = run("chatgpt-1", async () => { events.push("second"); });
+  await Promise.all([first, second]);
+  expect(events).toEqual(["chatgpt-2", "gemini-1", "first done", "second"]);
+});
+
+test("browserInput suspends renderer budget observer during same-profile queue wait and pacing, but resumes during dispatch", async () => {
+  const profileId = "chatgpt-shared-budget";
+  let releaseFirst!: () => void;
+  const firstReady = new Promise<void>(resolve => { releaseFirst = resolve; });
+  const first = browserInput(async () => { await firstReady; }, undefined, { ...instant, profileId });
+
+  let suspended = 0;
+  const states: string[] = [];
+  const observer = {
+    suspend() {
+      suspended += 1;
+      states.push(`suspend:${suspended}`);
+      return () => {
+        suspended -= 1;
+        states.push(`resume:${suspended}`);
+      };
+    },
+  };
+
+  const second = withInputQueueWaitObserver(observer, () => browserInput(async () => {
+    states.push(`dispatch:suspended=${suspended}`);
+    return "ok";
+  }, undefined, {
+    profileId,
+    wait: async () => { states.push(`pause:suspended=${suspended}`); },
+  }));
+
+  await Promise.resolve();
+  releaseFirst();
+  await first;
+  expect(await second).toBe("ok");
+  expect(states).toContain("dispatch:suspended=0");
+  expect(states.filter(s => s === "pause:suspended=1")).toHaveLength(2);
+  expect(suspended).toBe(0);
 });

@@ -2,7 +2,7 @@
 export const WEB_SUBMISSION_PROOF_REASONS = [
   "author_root_missing", "ambiguous_author_root", "author_payload_empty",
   "author_payload_budget", "author_payload_unavailable", "new_author_unavailable",
-  "recorded_send_without_result",
+  "recorded_send_without_result", "terminal_result_unconfirmed",
 ] as const;
 export type WebSubmissionProofReason = typeof WEB_SUBMISSION_PROOF_REASONS[number];
 

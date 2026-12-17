@@ -156,10 +156,7 @@ describe("Tela Chat historical review checkpoints", () => {
       expect(fromOpen.reviewDelta.patch).toContain("-world");
       expect(fromOpen.reviewDelta.patch).toContain("+later");
       expect(fromOpen.reviewDelta.patch).toContain("+later note");
-      const historical = await f.runtime.call("show_review", {
-        workspace_id: workspace.id,
-        review_ref: reviewRef,
-      }) as {
+      const historical = f.runtime.changes.showReview(workspace.id, reviewRef) as {
         historical: boolean;
         patch: string;
         untracked: readonly { path: string; encoding: string; content: string }[];
@@ -177,7 +174,7 @@ describe("Tela Chat historical review checkpoints", () => {
       await f.runtime.close();
       const reopened = createChatToolRuntime({ allowedRoots: [f.root], stateRoot: f.stateRoot });
       try {
-        await reopened.initialize();
+
         await reopened.call("apply_patch", {
           workspace_id: workspace.id,
           patch: `*** Begin Patch\n*** Update File: README.md\n@@\n hello\n-later\n+after restart\n*** End Patch`,
@@ -191,13 +188,10 @@ describe("Tela Chat historical review checkpoints", () => {
         });
         expect(afterRestartDelta.reviewDelta.patch).toContain("-later");
         expect(afterRestartDelta.reviewDelta.patch).toContain("+after restart");
-        const afterRestart = await reopened.call("show_review", {
-          workspace_id: workspace.id,
-          review_ref: reviewRef,
-        }) as { patch: string; historical: boolean };
+        const afterRestart = reopened.changes.showReview(workspace.id, reviewRef) as { patch: string; historical: boolean };
         expect(afterRestart.historical).toBe(true);
         expect(afterRestart.patch).toContain("+tela");
-        const listed = await reopened.call("list_reviews", { workspace_id: workspace.id }) as readonly { reviewRef: string }[];
+        const listed = reopened.changes.listReviews(workspace.id) as readonly { reviewRef: string }[];
         expect(listed.map(item => item.reviewRef)).toContain(reviewRef);
       } finally {
         await reopened.close();

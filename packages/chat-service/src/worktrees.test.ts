@@ -16,7 +16,7 @@ import { join, resolve, sep } from "node:path";
 import {
   readOwnershipManifest,
   unregisterOwnedResource,
-} from "@chatgpt-tela/product-lifecycle";
+} from "@tela/product-lifecycle";
 import { ChatWorkspaceRegistry } from "./workspaces";
 import { createChatToolRuntime } from "./tools";
 import { ChatProcessManager } from "./processes";
@@ -81,6 +81,81 @@ function fixture() {
 }
 
 describe("Tela Chat managed worktree ownership", () => {
+  (process.platform === "win32" ? test.skip : test)("full dispatch creates and reopens only owned worktrees and runs the real owner worker in them", async () => {
+    const f = fixture();
+    const worker = join(f.base, "worker"), runner = join(f.base, "worker.ts");
+    const approvedRootsPath = join(f.state, "approved-roots.json");
+    const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+    writeFileSync(runner, `import { runProcessOwnerWorker } from ${JSON.stringify(join(import.meta.dir, "process-owner-worker.ts"))}; await runProcessOwnerWorker();\n`);
+    writeFileSync(worker, `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(runner)} "$@"\n`, { mode: 0o700 });
+    writeFileSync(approvedRootsPath, JSON.stringify({ version: 1, roots: [f.source] }));
+    const options = {
+      allowedRoots: [f.source], stateRoot: f.state,
+      ownership: { installId: "install-worktree-test", productVersion: "0.0.0", manifestPath: f.ownershipManifest },
+      ownerWorker: { executable: worker, workspaceStorePath: f.workspaceStore, approvedRootsPath },
+    };
+    const runtime = createChatToolRuntime(options);
+    let reopenedRuntime: ReturnType<typeof createChatToolRuntime> | undefined;
+    try {
+      git(f.source, ["tag", "base"]);
+      writeFileSync(join(f.source, "README.md"), "dirty source\n");
+      const args = { path: f.source, mode: "worktree", base_ref: "base" };
+      for (const permission of ["read-only", "files"] as const) {
+        await expect(runtime.call("open_workspace", args, undefined, permission)).rejects.toThrow("local " + permission);
+      }
+      expect(runtime.worktrees!.list()).toEqual([]);
+      await expect(runtime.call("open_workspace", { path: f.source, mode: "invalid" })).rejects.toThrow("mode");
+      await expect(runtime.call("open_workspace", { path: f.source, base_ref: "base" })).rejects.toThrow("base_ref");
+      expect(await runtime.call("open_workspace", { path: f.source })).toMatchObject({
+        id: f.sourceWorkspace.id, kind: "user", mode: "checkout",
+      });
+      const opened = await runtime.call("open_workspace", args) as { id: string; root: string };
+      expect(opened).toMatchObject({
+        workspace_id: opened.id, kind: "managed", mode: "worktree", source_root: realpathSync(f.source),
+        worktree: { path: opened.root, base_ref: "base", base_sha: git(f.source, ["rev-parse", "base"]),
+          dirty_source: true, detached: true, managed: true },
+      });
+      expect(readFileSync(join(opened.root, "README.md"), "utf8")).toBe("base\n");
+      expect(await runtime.call("open_workspace", { path: opened.root })).toMatchObject({ id: opened.id, kind: "managed", mode: "worktree" });
+      expect(runtime.worktrees!.list()).toHaveLength(1);
+      const unowned = join(f.managedRoot, "unowned");
+      git(f.source, ["worktree", "add", "--detach", unowned, "HEAD"]);
+      await expect(runtime.call("open_workspace", { path: unowned })).rejects.toThrow("not registered");
+      expect(runtime.worktrees!.list()).toHaveLength(1);
+
+      const record = runtime.worktrees!.list()[0]!;
+      expect(readOwnershipManifest(f.ownershipManifest)?.resources).toContainEqual({
+        kind: "managed-worktree", id: record.resourceId, owner: "chat",
+        path: opened.root, repositoryIdentity: record.repositoryIdentity,
+      });
+      await runtime.close();
+      reopenedRuntime = createChatToolRuntime(options);
+      expect(await reopenedRuntime.call("open_workspace", { path: opened.root })).toMatchObject({ id: opened.id, kind: "managed", mode: "worktree" });
+      const result = await reopenedRuntime.call("exec_command", {
+        workspace_id: opened.id, cmd: "printf owner-worker > owned.txt", yield_time_ms: 12000,
+      });
+      expect(result).toMatchObject({ workspaceId: opened.id, state: "exited", exitCode: 0 });
+      expect(readFileSync(join(opened.root, "owned.txt"), "utf8")).toBe("owner-worker");
+      expect(existsSync(join(f.source, "owned.txt"))).toBe(false);
+      expect(readFileSync(join(f.source, "README.md"), "utf8")).toBe("dirty source\n");
+      expect((await reopenedRuntime.worktrees!.remove(record.id)).preserved).toBe(true);
+      expect(await reopenedRuntime.call("read", { workspace_id: opened.id, path: "owned.txt" }))
+        .toMatchObject({ content: "1: owner-worker" });
+      await unregisterOwnedResource({
+        path: f.ownershipManifest, installId: options.ownership.installId,
+        productVersion: options.ownership.productVersion, resourceId: record.resourceId,
+      });
+      await expect(reopenedRuntime.call("open_workspace", { path: opened.root })).rejects.toThrow("ownership is not registered");
+      await expect(reopenedRuntime.call("exec_command", {
+        workspace_id: opened.id, cmd: "printf forbidden > denied.txt",
+      })).rejects.toThrow("process owner");
+      expect(existsSync(join(opened.root, "denied.txt"))).toBe(false);
+    } finally {
+      try { await (reopenedRuntime ?? runtime).close(); }
+      finally { rmSync(f.base, { recursive: true, force: true }); }
+    }
+  }, 30000);
+
   test("creates only under Tela state, records exact ownership, and removes a clean base worktree", async () => {
     const f = fixture();
     try {
@@ -309,56 +384,6 @@ describe("Tela Chat managed worktree ownership", () => {
       rmSync(f.base, { recursive: true, force: true });
     }
   });
-});
-
-
-test("public removal preserves live agent work and admits clean terminal cleanup", async () => {
-  const f = fixture();
-  let release!: () => void;
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  const runtime = createChatToolRuntime({ allowedRoots: [f.source], stateRoot: f.state,
-    ownership: { installId: "install-worktree-test", productVersion: "0.0.0", manifestPath: f.ownershipManifest },
-    agentDrivers: [{ id: "fixture", async run() { await gate; return { response: "done" }; } }],
-  });
-  try {
-    await runtime.initialize();
-    const created = await runtime.worktrees!.create({ sourceWorkspaceId: f.sourceWorkspace.id });
-    const agent = await runtime.agents!.start({ workspaceId: created.workspace.id, target: "fixture", prompt: "fixture" });
-    expect(await runtime.call("remove_worktree", { worktree_id: created.worktree.id })).toMatchObject({ removed: false, preserved: true });
-    expect(existsSync(created.worktree.path)).toBe(true);
-    release();
-    expect((await runtime.agents!.wait({ workspaceId: created.workspace.id, agentIds: [agent.id], timeoutMs: 1000 }))[0]!.status).toBe("idle");
-    expect(await runtime.call("remove_worktree", { worktree_id: created.worktree.id })).toMatchObject({ removed: true, preserved: false });
-  } finally { release(); await runtime.close(); rmSync(f.base, { recursive: true, force: true }); }
-});
-
-test("missing driver and retention cannot discard unresolved agent workspace authority", async () => {
-  const f = fixture();
-  const input = { allowedRoots: [f.source], stateRoot: f.state,
-    ownership: { installId: "install-worktree-test", productVersion: "0.0.0", manifestPath: f.ownershipManifest } };
-  const runtime = createChatToolRuntime({ ...input,
-    agentDrivers: [{ id: "fixture", async run() { return { response: "done" }; } }],
-  });
-  try {
-    await runtime.initialize();
-    const created = await runtime.worktrees!.create({ sourceWorkspaceId: f.sourceWorkspace.id });
-    const agent = await runtime.agents!.start({ workspaceId: created.workspace.id, target: "fixture", prompt: "fixture" });
-    await runtime.agents!.wait({ workspaceId: created.workspace.id, agentIds: [agent.id], timeoutMs: 1000 });
-    await runtime.close();
-    const path = join(f.state, "agents-v1.json");
-    const store = JSON.parse(readFileSync(path, "utf8"));
-    store.agents[0].status = "unknown"; store.agents[0].updatedAt = "2000-01-01T00:00:00.000Z";
-    store.turns[0].status = "unknown"; store.turns[0].updatedAt = "2000-01-01T00:00:00.000Z";
-    writeFileSync(path, JSON.stringify(store));
-    const restarted = createChatToolRuntime(input);
-    try {
-      await restarted.initialize();
-      expect(restarted.capabilities).not.toContain("start_agent");
-      expect(await restarted.call("remove_worktree", { worktree_id: created.worktree.id })).toMatchObject({ removed: false, preserved: true });
-      expect(existsSync(created.worktree.path)).toBe(true);
-      expect(JSON.parse(readFileSync(path, "utf8")).agents).toHaveLength(1);
-    } finally { await restarted.close(); }
-  } finally { await runtime.close(); rmSync(f.base, { recursive: true, force: true }); }
 });
 
 

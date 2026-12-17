@@ -2,16 +2,15 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startWebHttpServer } from "@chatgpt-tela/http-host";
-import { diagnosticFingerprint, observeDiagnosticEvents } from "@chatgpt-tela/core";
+import { startWebHttpServer } from "@tela/http-host";
 import { DynamicChatBackend } from "./dynamic-chat-backend";
 
 describe("dynamic Tela Chat backend", () => {
   test("resolves the current Chat descriptor per call and crosses only the private service protocol", async () => {
     const root = mkdtempSync(join(tmpdir(), "tela-gateway-dynamic-chat-"));
     const diagnosticPath = join(root, "gateway-diagnostics.jsonl");
-    const previousDiagnosticPath = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-    process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = diagnosticPath;
+    const previousDiagnosticPath = process.env.TELA_DIAGNOSTIC_FILE;
+    process.env.TELA_DIAGNOSTIC_FILE = diagnosticPath;
     const token = "h".repeat(48);
     const seen: unknown[] = [];
     const server = await startWebHttpServer({
@@ -82,113 +81,9 @@ describe("dynamic Tela Chat backend", () => {
       expect(readFileSync(diagnosticPath, "utf8")).not.toContain("chatws_fixture");
     } finally {
       await server.stop();
-      if (previousDiagnosticPath === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-      else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = previousDiagnosticPath;
+      if (previousDiagnosticPath === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+      else process.env.TELA_DIAGNOSTIC_FILE = previousDiagnosticPath;
       rmSync(root, { recursive: true, force: true });
     }
   });
-});
-
-test("Tela Chat Goal calls forward only original Goal tools without a second state engine", async () => {
-  const calls: unknown[] = [];
-  const bridge = {
-    inventory: () => [
-      { wireName: "functions.update_goal", name: "update_goal", namespace: "functions", kind: "function" as const, description: "Native Goal", observedFrom: ["Native"] },
-      { wireName: "exec_command", name: "exec_command", kind: "function" as const, description: "Work", observedFrom: ["Native"] },
-    ],
-    async invoke(capability: string, invocation: unknown) { calls.push({ capability, invocation }); return { callId: "complete", content: { status: "complete" }, isError: false }; },
-  };
-  const backend = new DynamicChatBackend(() => undefined, bridge);
-  expect(await backend.call("goal_control_inventory", { goal_control: "scoped-control" })).toMatchObject([{ name: "update_goal" }]);
-  await expect(backend.call("goal_control_call", { goal_control: "scoped-control", call_id: "work", wire_name: "exec_command", arguments: {} })).rejects.toThrow("advertised Native Goal tool");
-  expect(calls).toHaveLength(0);
-  expect(await backend.call("goal_control_call", { goal_control: "scoped-control", call_id: "complete", wire_name: "functions.update_goal", arguments: { status: "complete" } })).toMatchObject({ isError: false, content: { status: "complete" } });
-  expect(calls).toEqual([{ capability: "scoped-control", invocation: { callId: "complete", wireName: "functions.update_goal", mode: "structured", arguments: { status: "complete" } } }]);
-});
-
-test("expired Goal control is reported as inventory rejection before Native invocation", async () => {
-  const rows: Array<{ stage: string; [key: string]: unknown }> = [];
-  const stop = observeDiagnosticEvents(event => { if (event.stage === "native_goal_control_inventory_rejected") rows.push(event); });
-  let invoked = 0;
-  const backend = new DynamicChatBackend(() => undefined, {
-    inventory() { throw Error("unknown or retired turn capability"); },
-    async invoke() { invoked++; throw Error("must not invoke Native"); },
-  });
-  try {
-    await expect(backend.call("goal_control_call", {
-      goal_control: "expired-goal-control", call_id: "one",
-      wire_name: "update_goal", arguments: { status: "complete" },
-    })).rejects.toThrow("unknown or retired turn capability");
-    expect(invoked).toBe(0);
-    expect(rows).toEqual([expect.objectContaining({
-      phase: "call", reason_class: "unknown_or_retired_control",
-      control_fingerprint: diagnosticFingerprint("expired-goal-control"),
-    })]);
-    expect(JSON.stringify(rows)).not.toContain("expired-goal-control");
-  } finally { stop?.(); }
-});
-
-test("MCP inventory result rejection remains distinct from a retired Goal control", async () => {
-  const rows: Array<{ stage: string; [key: string]: unknown }> = [];
-  const stop = observeDiagnosticEvents(event => {
-    if (event.stage === "native_goal_control_inventory_rejected") rows.push(event);
-  });
-  const failure = Object.assign(new Error("remote inventory failed"), { code: "tela_native_inventory_rejected" });
-  const backend = new DynamicChatBackend(() => undefined, {
-    inventory() { throw failure; },
-    async invoke() { throw Error("must not invoke Native"); },
-  });
-  try {
-    await expect(backend.call("goal_control_inventory", { goal_control: "scoped-control" })).rejects.toBe(failure);
-    expect(rows).toEqual([expect.objectContaining({
-      phase: "inventory", reason_class: "native_inventory_rejected",
-      control_fingerprint: diagnosticFingerprint("scoped-control"),
-    })]);
-  } finally { stop?.(); }
-});
-
-test("schema-valid but un-fingerprintable Goal controls preserve inventory errors", async () => {
-  for (const [capability, control] of [
-    ["goal_control_inventory", ""],
-    ["goal_control_call", "x".repeat(16_385)],
-  ] as const) {
-    const rows: Array<{ stage: string; [key: string]: unknown }> = [];
-    const stop = observeDiagnosticEvents(event => {
-      if (event.event === "chatgpt_tela_chat" && event.stage.startsWith("native_goal_control_")) rows.push(event);
-    });
-    const failure = new Error("original inventory rejection");
-    let received = "";
-    let invoked = 0;
-    const backend = new DynamicChatBackend(() => undefined, {
-      inventory(value) { received = value; throw failure; },
-      async invoke() { invoked++; throw Error("must not invoke Native"); },
-    });
-    try {
-      const args = capability === "goal_control_inventory" ? { goal_control: control }
-        : { goal_control: control, call_id: "one", wire_name: "update_goal", arguments: { status: "complete" } };
-      await expect(backend.call(capability, args)).rejects.toBe(failure);
-      expect(received).toBe(control);
-      expect(invoked).toBe(0);
-      expect(rows.map(row => row.stage)).toEqual([
-        "native_goal_control_received", "native_goal_control_inventory_rejected",
-      ]);
-      expect(rows.every(row => !("control_fingerprint" in row))).toBe(true);
-      if (control) expect(JSON.stringify(rows)).not.toContain(control);
-    } finally { stop?.(); }
-  }
-});
-
-
-test("Tela Chat history read uses the existing turn transport without inventory or a Native model call", async () => {
-  const calls: unknown[] = [];
-  const backend = new DynamicChatBackend(() => { throw Error("not a workspace operation"); }, {
-    inventory() { throw Error("history reads do not request Native tools"); },
-    async invoke(control, call) { calls.push({ control, call }); return { callId: call.callId, content: { data: [] }, isError: false }; },
-  });
-  expect(await backend.call("read_context_history", { history_control: "selected-history", turn_id: "past" }))
-    .toMatchObject({ isError: false, content: { data: [] } });
-  expect(calls).toEqual([{ control: "selected-history", call: {
-    callId: expect.any(String), wireName: "tela_context_history_page", mode: "structured", arguments: { turn_id: "past" },
-  } }]);
-  await expect(backend.call("read_context_history", { turn_id: "past" })).rejects.toThrow("history control");
 });

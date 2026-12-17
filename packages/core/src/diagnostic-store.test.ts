@@ -8,9 +8,9 @@ import { traceDiagnosticToolCall } from "./diagnostic-trace";
 import { analyzeDiagnosticEvents, DIAGNOSTIC_LIMITS, listDiagnosticIncidents, privateDiagnosticCaptureEnabled, readDiagnosticIncident,
   diagnosticLogPaths, pruneDiagnosticLogs, readDiagnosticSources, readDiagnosticTail, setPrivateDiagnosticCapture, structuralDiagnosticEvent, writeDiagnosticIncident, writePrivateDiagnosticArtifact } from "./diagnostic-store";
 const directories: string[] = [];
-const original = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
+const original = process.env.TELA_DIAGNOSTIC_FILE;
 function fixture() { const root = mkdtempSync(join(tmpdir(),"tela-diagnostics-test-")); directories.push(root); return root; }
-afterEach(async () => { await new Promise<void>(resolve => setImmediate(resolve)); if (original) process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=original; else delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE; for (const root of directories.splice(0)) rmSync(root,{recursive:true,force:true}); });
+afterEach(async () => { await new Promise<void>(resolve => setImmediate(resolve)); if (original) process.env.TELA_DIAGNOSTIC_FILE=original; else delete process.env.TELA_DIAGNOSTIC_FILE; for (const root of directories.splice(0)) rmSync(root,{recursive:true,force:true}); });
 const fp = (value: string) => diagnosticFingerprint(value);
 const event = (stage: string, extra: Record<string,unknown> = {}, at = "2026-10-05T00:00:00.000Z") => structuralDiagnosticEvent({ts:at,event:"chatgpt_tela_test",stage,...extra})!;
 test("Chat read action classification survives structural diagnostic storage with closed values", () => {
@@ -68,7 +68,7 @@ test("canonical evidence survives log rotation with common window, privacy, orig
 });
 test("preparation provenance survives emitted failure and canonical incident inspection", async () => {
   const root = fixture(), file = join(root, "events.jsonl");
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = file;
+  process.env.TELA_DIAGNOSTIC_FILE = file;
   emitDiagnosticEvent("chatgpt_tela_profile_startup", "web_admission_failed", {
     proof_stage: "model-discovery", reason_class: "unknown",
   });
@@ -86,7 +86,7 @@ test("preparation provenance survives emitted failure and canonical incident ins
 });
 test("preparation exception category survives redaction and incident readback", async () => {
   const root = fixture(), file = join(root, "events.jsonl");
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = file;
+  process.env.TELA_DIAGNOSTIC_FILE = file;
   emitDiagnosticEvent("chatgpt_tela_work", "web_preparation_failed", {
     phase: "context_plan", planner_stage: "checkpoint_lookup", planner_substage: "working_checkpoint_publication_read",
     reason_class: "unclassified", error_kind: "type_error",
@@ -121,7 +121,7 @@ test("checkpoint source kinds remain classified and content-free in incident rec
 });
 test("planner substages survive canonical filtering and reject arbitrary strings", async () => {
   const root = fixture(), file = join(root, "events.jsonl");
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = file;
+  process.env.TELA_DIAGNOSTIC_FILE = file;
   emitDiagnosticEvent("chatgpt_tela_work", "web_preparation_failed", {
     phase: "context_plan", planner_stage: "native_continuity", reason_class: "unclassified",
   });
@@ -210,11 +210,11 @@ test("parent transport correlation and report-time process state remain separate
   expect(report.boundaries.processEvidence?.stage).toBe("process_started"); expect(report.boundaries.hostContinuation).toBe("unverified");
   expect(report.boundaries.otherScopeCount).toBe(0);
 });
-test("owned incident retention preserves foreign data and rebuilds discovery without a count cap", () => {
-  const root=fixture(); for (let i=0;i<300;i++) writeDiagnosticIncident(root,{stage:"test_failed",observedAt:new Date().toISOString(),timeline:[event("test_failed")]});
+test("owned incident retention preserves foreign data and rebuilds discovery within the count cap", () => {
+  const root=fixture(); for (let i=0;i<DIAGNOSTIC_LIMITS.incidentCount+1;i++) writeDiagnosticIncident(root,{stage:"test_failed",observedAt:new Date().toISOString(),timeline:[event("test_failed")]});
   const foreign=join(root,"incidents","incident_00000000-0000-0000-0000-000000000000.json"); writeFileSync(foreign,JSON.stringify({owner:"other",secret:"foreign"}));
-  const records=listDiagnosticIncidents(root); expect(records).toHaveLength(300);
-  expect(readFileSync(foreign,"utf8")).toContain("foreign"); expect(readDiagnosticIncident(root,records[0]!.ref)).toMatchObject({owner:"chatgpt-tela-diagnostics-v1"});
+  const records=listDiagnosticIncidents(root); expect(records).toHaveLength(DIAGNOSTIC_LIMITS.incidentCount);
+  expect(readFileSync(foreign,"utf8")).toContain("foreign"); expect(readDiagnosticIncident(root,records[0]!.ref)).toMatchObject({owner:"tela-diagnostics-v1"});
   expect(readFileSync(join(root,"START-HERE.md"),"utf8")).toContain("diagnostics inspect");
   expect(()=>readDiagnosticIncident(root,"../../secret")).toThrow();
 });
@@ -324,7 +324,7 @@ test("ongoing capture refuses malformed or foreign policy and symlink policy fil
   symlinkSync(target,path);expect(privateDiagnosticCaptureEnabled(root)).toBe(false);
 });
 test("concurrent tool calls retain originating request even when abort is delivered elsewhere", async () => {
-  const root=fixture(); const file=join(root,"events.jsonl"); process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=file;
+  const root=fixture(); const file=join(root,"events.jsonl"); process.env.TELA_DIAGNOSTIC_FILE=file;
   const controller=new AbortController(); let finish!: (value:unknown)=>void;
   const first=withDiagnosticContext({request_fingerprint:fp("first")},()=>traceDiagnosticToolCall("read",{secret:"never log"},{signal:controller.signal,requestId:1},()=>new Promise(resolve=>{finish=resolve;})));
   await withDiagnosticContext({request_fingerprint:fp("second")},()=>traceDiagnosticToolCall("read",{}, {},async()=>{controller.abort(); return {isError:true};}));
@@ -338,14 +338,14 @@ test("invalid diagnostic metadata cannot stop primary tools; original exception 
   const error=new Error("primary"); try { await traceDiagnosticToolCall("read",{}, {},async()=>{throw error;}); throw new Error("missing failure"); } catch (caught) { expect(caught).toBe(error); }
 });
 test("failure bursts create a canonical incident asynchronously and coalesce file work", async () => {
-  const root=fixture(); process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=join(root,"events.jsonl");
+  const root=fixture(); process.env.TELA_DIAGNOSTIC_FILE=join(root,"events.jsonl");
   emitDiagnosticEvent("chatgpt_tela_test","turn_failed"); emitDiagnosticEvent("chatgpt_tela_test","turn_failed");
   await new Promise<void>(resolve=>setImmediate(resolve)); const records=listDiagnosticIncidents(join(root,"diagnostics"));
   expect(records).toHaveLength(1); expect(readDiagnosticIncident(join(root,"diagnostics"),records[0]!.ref)).toMatchObject({occurrences:2});
 });
 test("explicit failure incident returns a reference only after the matching file is readable", () => {
   const root = fixture();
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = join(root, "events.jsonl");
+  process.env.TELA_DIAGNOSTIC_FILE = join(root, "events.jsonl");
   const result = emitDiagnosticIncident("chatgpt_tela_codex", "web_delegation_failed", {
     operation_fingerprint: fp("job-1"), failure_class: "unknown", failure_stage: "turn_observe",
     next_action: "reconcile_exact_turn", thread_linked: true, turn_linked: true,
@@ -364,7 +364,7 @@ test("same RPC number on different requests does not join unrelated conversation
   const report=analyzeDiagnosticEvents({events:rows,atMs:Date.parse(rows[0]!.ts),operationFingerprint:operation});expect(report.timeline).toHaveLength(1);
 });
 test("explicit private tool evidence redacts credential fields and never enters structural JSONL",async()=>{
-  const root=fixture();process.env.CHATGPT_TELA_DIAGNOSTIC_FILE=join(root,"events.jsonl");setPrivateDiagnosticCapture(join(root,"diagnostics"),1);
+  const root=fixture();process.env.TELA_DIAGNOSTIC_FILE=join(root,"events.jsonl");setPrivateDiagnosticCapture(join(root,"diagnostics"),1);
   await withDiagnosticContext({request_fingerprint:fp("private-request")},()=>traceDiagnosticToolCall("read",{token:"sensitive-token",text:"private prompt"}, {},async()=>({text:"private result",password:"sensitive-password"})));
   const privateFiles=readdirSync(join(root,"diagnostics","private")).filter(name=>name.endsWith(".json")&&!name.endsWith(".meta.json"));expect(privateFiles).toHaveLength(2);
   const privateText=privateFiles.map(name=>readFileSync(join(root,"diagnostics","private",name),"utf8")).join();
@@ -414,27 +414,27 @@ test("private retention still expires old artifacts and enforces the total byte 
 
 
 test("a burst of more than 32 distinct failures keeps every canonical incident within the byte budget", async () => {
-  const root = fixture(), before = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = join(root, "events.jsonl");
+  const root = fixture(), before = process.env.TELA_DIAGNOSTIC_FILE;
+  process.env.TELA_DIAGNOSTIC_FILE = join(root, "events.jsonl");
   try {
     for (let index = 0; index < 40; index++) withDiagnosticContext({ scope_fingerprint: fp(`burst-${index}`) }, () =>
       emitDiagnosticEvent("chatgpt_tela_work", "burst_failed", { reason_class: "input_rejected" }));
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(listDiagnosticIncidents(join(root, "diagnostics"))).toHaveLength(40);
   } finally {
-    if (before === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-    else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = before;
+    if (before === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+    else process.env.TELA_DIAGNOSTIC_FILE = before;
   }
 });
 
 test("log retention keeps many small segments and shares bytes across services", () => {
   const root=fixture(), current=join(root,"gateway.diagnostics.jsonl"), now=Date.now();
   writeFileSync(current,"active");
-  for(let i=0;i<20;i++) writeFileSync(`${current}.${now}-${i.toString(16)}`,"small");
+  for(let i=0;i<DIAGNOSTIC_LIMITS.logSegments+1;i++) writeFileSync(`${current}.${now}-${i.toString(16)}`,"small");
   const expired=`${current}.0`;writeFileSync(expired,"expired");utimesSync(expired,new Date(now-31*86400000),new Date(now-31*86400000));
   const unrelated=join(root,"personal.txt");writeFileSync(unrelated,"preserve");
   pruneDiagnosticLogs(current,now);
-  expect(diagnosticLogPaths(current).length).toBe(21);
+  expect(diagnosticLogPaths(current).length).toBe(DIAGNOSTIC_LIMITS.logSegments+1);
   expect(readdirSync(root)).not.toContain("gateway.diagnostics.jsonl.0");
   // An archive from another service competes for the same directory byte budget.
   const large=join(root,`chat.diagnostics.jsonl.${now}-abc`);
@@ -463,4 +463,22 @@ test("one long browser operation expires old artifact pairs without erasing its 
   expect(names).toContain(`${latest}.html`);expect(names).toContain(`${latest}.meta.json`);
   expect(names).not.toContain(`${refs[0]}.html`);expect(names).not.toContain(`${refs[0]}.meta.json`);
   expect(names.reduce((sum,name)=>sum+readFileSync(join(root,"private",name)).byteLength,0)).toBeLessThanOrEqual(DIAGNOSTIC_LIMITS.privateBytes);
+});
+
+test("author mismatch structure retains only closed first-character classes and counts", () => {
+  const fields = { ownership_reason: "author_mismatch", author_body_length: 21, author_space_count: 2,
+    author_format_count: 1, author_expected_name_length: 8, author_expected_question_length: 12, author_question_suffix: true };
+  for (const kind of ["at", "letter", "digit", "space", "format", "other"]) {
+    expect(event("web_history_mutation_unproven", { ...fields, author_first_kind: kind, author_body: "PRIVATE_BODY", connector_name: "PRIVATE_NAME" }))
+      .toMatchObject({ ...fields, author_first_kind: kind });
+  }
+  for (const invalid of ["private_name", "A", 1, true, null]) {
+    expect(event("web_history_cleanup_unproven", { ...fields, author_first_kind: invalid })).not.toHaveProperty("author_first_kind");
+  }
+  const path = join(fixture(), "events.jsonl");
+  writeFileSync(path, JSON.stringify({ ts: new Date().toISOString(), event: "chatgpt_tela_work",
+    stage: "web_history_cleanup_unproven", ...fields, author_first_kind: "format", author_body: "PRIVATE_BODY", connector_name: "PRIVATE_NAME" }) + "\n");
+  const stored = readDiagnosticTail(path).events[0]!;
+  expect(stored).toMatchObject({ ...fields, author_first_kind: "format" });
+  expect(JSON.stringify(stored)).not.toContain("PRIVATE_");
 });

@@ -1,3 +1,4 @@
+import { PRODUCT_BRAND } from "@tela/core";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -83,9 +84,9 @@ async function materializeCommit(input: {
     GIT_OBJECT_DIRECTORY: input.objectDirectory,
     GIT_ALTERNATE_OBJECT_DIRECTORIES: input.sourceObjectDirectory,
     GIT_INDEX_FILE: input.indexPath,
-    GIT_AUTHOR_NAME: "ChatGPT Tela",
+    GIT_AUTHOR_NAME: PRODUCT_BRAND.name,
     GIT_AUTHOR_EMAIL: "tela@users.noreply.local",
-    GIT_COMMITTER_NAME: "ChatGPT Tela",
+    GIT_COMMITTER_NAME: PRODUCT_BRAND.name,
     GIT_COMMITTER_EMAIL: "tela@users.noreply.local",
   };
   await git({ cwd: input.workspaceRoot, args: ["read-tree", input.record.head], environment });

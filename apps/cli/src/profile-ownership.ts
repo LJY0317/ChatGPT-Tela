@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import {
   resolveChatGptTelaBrowserProfile,
   type ChatGptTelaBrowserProfile,
-} from "@chatgpt-tela/development-runtime/browser-profile";
+} from "@tela/chatgpt-profile/browser-profile";
 import {
   ensureOwnershipManifest,
   prepareOwnedDirectory,
@@ -11,7 +11,7 @@ import {
   type OwnershipManifest,
   type PrepareOwnedDirectoryResult,
   type ProductPaths,
-} from "@chatgpt-tela/product-lifecycle";
+} from "@tela/product-lifecycle";
 
 export interface ProfileOwnershipPreparation {
   readonly profile: ChatGptTelaBrowserProfile;
@@ -22,7 +22,7 @@ export interface ProfileOwnershipPreparation {
 function directoryResourceId(manifest: OwnershipManifest, legacyId: string, path: string): string {
   const qualifiedId = `${legacyId}:${createHash("sha256").update(path).digest("hex")}`;
   const matching = manifest.resources.find(resource => resource.kind === "directory"
-    && resource.path === path && (resource.id === legacyId || resource.id === qualifiedId));
+    && resource.path === path && (resource.id === legacyId || resource.id.startsWith(legacyId + ":")));
   if (matching) return matching.id;
   const legacy = manifest.resources.find(resource => resource.id === legacyId);
   if (!legacy) return legacyId;
@@ -61,7 +61,7 @@ export async function prepareProfileOwnership(input: {
     resource: {
       kind: "directory",
       id: directoryResourceId(manifest, `browser-profile:${profile.slot}`, profile.userDataDir),
-      owner: "codex",
+      owner: "product",
       path: profile.userDataDir,
       dataClass: "browser-profile",
     },
@@ -73,7 +73,7 @@ export async function prepareProfileOwnership(input: {
     resource: {
       kind: "directory",
       id: directoryResourceId(manifest, "account-bindings", dirname(profile.accountBindingPath)),
-      owner: "codex",
+      owner: "product",
       path: dirname(profile.accountBindingPath),
       dataClass: "state",
     },

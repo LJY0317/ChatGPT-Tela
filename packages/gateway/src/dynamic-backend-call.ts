@@ -1,9 +1,8 @@
-import { diagnosticDurationMs, diagnosticFailureFields, diagnosticSerializedBytes, emitDiagnosticEvent } from "@chatgpt-tela/core";
-import type { BackendServiceId } from "@chatgpt-tela/service-protocol";
+import { diagnosticDurationMs, diagnosticFailureFields, diagnosticSerializedBytes, emitDiagnosticEvent } from "@tela/core";
+import type { BackendServiceId } from "@tela/service-protocol";
 
 const DISPLAY_NAME: Readonly<Record<BackendServiceId, string>> = Object.freeze({
   chat: "Chat",
-  codex: "Codex",
 });
 
 /**

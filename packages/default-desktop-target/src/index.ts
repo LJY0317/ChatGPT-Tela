@@ -1,5 +1,3 @@
 export * from "./doctor";
 export * from "./platform";
 export * from "./route";
-export * from "./provider-configuration";
-export * from "./provider-file";

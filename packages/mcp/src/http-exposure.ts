@@ -1,13 +1,5 @@
-import type { TurnCapabilityResolver } from "@chatgpt-tela/runtime";
-import type { TurnBridgeBackend } from "./turn-bridge";
 import {
   startCustomMcpHttpServer,
-  startCodexBridgeMcpHttpServer,
-  startDevelopmentMcpHttpServer,
-  type CodexBridgeMcpHttpAuthentication,
-  type CodexBridgeMcpHttpServer,
-  type DevelopmentMcpHttpAuthentication,
-  type DevelopmentMcpHttpServer,
   type CustomMcpHttpAuthentication,
   type CustomMcpHttpServer,
   type McpHttpAuthentication,
@@ -17,30 +9,6 @@ import type {
   McpEndpoint,
   McpExposureProvider,
 } from "./exposure";
-
-export interface DevelopmentMcpHttpExposure {
-  readonly kind: "http-exposure";
-  readonly local: DevelopmentMcpHttpServer;
-  readonly publicEndpoint: McpEndpoint;
-  readonly exposureKind: string;
-  close(): Promise<void>;
-}
-
-export type DevelopmentMcpExposureFactory = (
-  local: DevelopmentMcpHttpServer,
-) => McpExposureProvider | Promise<McpExposureProvider>;
-
-export interface CodexBridgeMcpHttpExposure {
-  readonly kind: "http-exposure";
-  readonly local: CodexBridgeMcpHttpServer;
-  readonly publicEndpoint: McpEndpoint;
-  readonly exposureKind: string;
-  close(): Promise<void>;
-}
-
-export type CodexBridgeMcpExposureFactory = (
-  local: CodexBridgeMcpHttpServer,
-) => McpExposureProvider | Promise<McpExposureProvider>;
 
 export type CustomMcpExposureFactory = (
   local: CustomMcpHttpServer,
@@ -55,13 +23,14 @@ export interface CustomMcpHttpExposure {
 }
 
 export async function startCustomMcpHttpExposure(input: {
-  readonly createServer: () => import("@modelcontextprotocol/sdk/server/mcp.js").McpServer;
+  readonly createServer: (initialUrl: URL) => import("@modelcontextprotocol/sdk/server/mcp.js").McpServer;
   readonly label: string;
   readonly exposure: CustomMcpExposureFactory;
   readonly local?: {
     readonly hostname?: string;
     readonly port?: number;
     readonly path?: string;
+    readonly aliases?: readonly string[];
     readonly authentication?: CustomMcpHttpAuthentication;
     readonly maxRequestBodyBytes?: number;
     readonly maxSessions?: number;
@@ -92,72 +61,13 @@ export async function startCustomMcpHttpExposure(input: {
  * return an ExistingHttpsExposure from the factory. A future managed exposure can instead inspect
  * `local.endpointUrl` and create its own route. ChatGPT Tela owns only lifecycles it explicitly starts.
  */
-export async function startDevelopmentMcpHttpExposure(input: {
-  readonly turns: TurnCapabilityResolver;
-  readonly exposure: DevelopmentMcpExposureFactory;
-  readonly local?: {
-    readonly hostname?: string;
-    readonly port?: number;
-    readonly path?: string;
-    readonly authentication?: DevelopmentMcpHttpAuthentication;
-    readonly maxRequestBodyBytes?: number;
-    readonly maxSessions?: number;
-    readonly sessionIdleTimeoutMs?: number;
-  };
-  readonly allowUnauthenticatedPublicEndpoint?: boolean;
-  readonly signal?: AbortSignal;
-}): Promise<DevelopmentMcpHttpExposure> {
-  return startMcpHttpExposure({
-    exposure: input.exposure,
-    ...(input.local ? { local: input.local } : {}),
-    ...(input.allowUnauthenticatedPublicEndpoint !== undefined
-      ? { allowUnauthenticatedPublicEndpoint: input.allowUnauthenticatedPublicEndpoint }
-      : {}),
-    ...(input.signal ? { signal: input.signal } : {}),
-    startLocal: local => startDevelopmentMcpHttpServer({ turns: input.turns, ...local }),
-  });
-}
-
-export async function startCodexBridgeMcpHttpExposure(input: ({
-  readonly turns: TurnCapabilityResolver;
-  readonly bridge?: never;
-} | {
-  readonly bridge: TurnBridgeBackend;
-  readonly turns?: never;
-}) & {
-  readonly exposure: CodexBridgeMcpExposureFactory;
-  readonly local?: {
-    readonly hostname?: string;
-    readonly port?: number;
-    readonly path?: string;
-    readonly authentication?: CodexBridgeMcpHttpAuthentication;
-    readonly maxRequestBodyBytes?: number;
-    readonly maxSessions?: number;
-    readonly sessionIdleTimeoutMs?: number;
-  };
-  readonly allowUnauthenticatedPublicEndpoint?: boolean;
-  readonly signal?: AbortSignal;
-}): Promise<CodexBridgeMcpHttpExposure> {
-  return startMcpHttpExposure({
-    exposure: input.exposure,
-    ...(input.local ? { local: input.local } : {}),
-    ...(input.allowUnauthenticatedPublicEndpoint !== undefined
-      ? { allowUnauthenticatedPublicEndpoint: input.allowUnauthenticatedPublicEndpoint }
-      : {}),
-    ...(input.signal ? { signal: input.signal } : {}),
-    startLocal: local => startCodexBridgeMcpHttpServer({
-      ...(input.bridge ? { bridge: input.bridge } : { turns: input.turns }),
-      ...local,
-    }),
-  });
-}
-
 async function startMcpHttpExposure(input: {
   readonly exposure: (local: McpHttpServer) => McpExposureProvider | Promise<McpExposureProvider>;
   readonly startLocal: (input: {
     readonly hostname?: string;
     readonly port?: number;
     readonly path?: string;
+    readonly aliases?: readonly string[];
     readonly authentication?: McpHttpAuthentication;
     readonly maxRequestBodyBytes?: number;
     readonly maxSessions?: number;
@@ -167,6 +77,7 @@ async function startMcpHttpExposure(input: {
     readonly hostname?: string;
     readonly port?: number;
     readonly path?: string;
+    readonly aliases?: readonly string[];
     readonly authentication?: McpHttpAuthentication;
     readonly maxRequestBodyBytes?: number;
     readonly maxSessions?: number;
@@ -174,11 +85,12 @@ async function startMcpHttpExposure(input: {
   };
   readonly allowUnauthenticatedPublicEndpoint?: boolean;
   readonly signal?: AbortSignal;
-}): Promise<DevelopmentMcpHttpExposure> {
+}): Promise<CustomMcpHttpExposure> {
   const local = await input.startLocal({
     ...(input.local?.hostname ? { hostname: input.local.hostname } : {}),
     ...(input.local?.port !== undefined ? { port: input.local.port } : {}),
     ...(input.local?.path ? { path: input.local.path } : {}),
+    ...(input.local?.aliases ? { aliases: input.local.aliases } : {}),
     ...(input.local?.authentication ? { authentication: input.local.authentication } : {}),
     ...(input.local?.maxRequestBodyBytes !== undefined
       ? { maxRequestBodyBytes: input.local.maxRequestBodyBytes }
@@ -209,6 +121,7 @@ async function startMcpHttpExposure(input: {
     }
 
     let stopping: Promise<void> | undefined;
+    let exposureStopped = false, localStopped = false;
     return Object.freeze({
       kind: "http-exposure" as const,
       local,
@@ -218,8 +131,8 @@ async function startMcpHttpExposure(input: {
         if (stopping) return stopping;
         stopping = (async () => {
           const results = await Promise.allSettled([
-            exposure!.stop(),
-            local.stop(),
+            ...(exposureStopped ? [] : [(async () => { await exposure!.stop(); exposureStopped = true; })()]),
+            ...(localStopped ? [] : [(async () => { await local.stop(); localStopped = true; })()]),
           ]);
           const failures = results
             .filter((result): result is PromiseRejectedResult => result.status === "rejected")
@@ -227,7 +140,7 @@ async function startMcpHttpExposure(input: {
           if (failures.length > 0) {
             throw new AggregateError(failures, "MCP exposure shutdown was incomplete");
           }
-        })();
+        })().catch(error => { stopping = undefined; throw error; });
         return stopping;
       },
     });

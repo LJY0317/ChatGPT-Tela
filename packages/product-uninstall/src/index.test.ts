@@ -1,25 +1,22 @@
-import { retiredCatalogConfig } from "../../../tests/support/retired-catalog";
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   createOwnershipManifest,
   PACKAGED_PAYLOAD_RECEIPT,
   packagedPayloadFingerprint,
   prepareOwnedDirectory,
+  prepareProductServiceDirectories,
   acquireProductActivity, releaseProductActivity, productActivityPath,
   resolveProductPaths,
   writeOwnershipManifest,
   withPackagedTransitionOwner,
   packagedUninstallJournalPath,
   type OwnedResource,
-} from "@chatgpt-tela/product-lifecycle";
+} from "@tela/product-lifecycle";
 import { runProductUninstall } from "./index";
-import { editOfficialCodexProviderFile } from "@chatgpt-tela/default-desktop-target";
-import type { MultiProfileControlClient } from "@chatgpt-tela/setup";
-// Managed profile route retirement uses Plura's public target/session reads.
 import { startUninstallCheckpoint, writeUninstallCheckpoint } from "./coordination";
 
 async function binaryFixture(root: string, externalMetadata = false, installId = "install-uninstall-fixture") {
@@ -51,180 +48,6 @@ async function binaryFixture(root: string, externalMetadata = false, installId =
   return { home, paths, options };
 }
 
-
-for (const slot of [1, 2]) test(`owned Desktop provider ${slot} register, re-register and selected uninstall restore`, async () => {
-  const root = mkdtempSync(join(tmpdir(), "tela-provider-uninstall-"));
-  try {
-    const installId = randomUUID();
-    const { home, paths, options } = await binaryFixture(root, false, installId);
-    const codex = join(home, slot === 1 ? ".codex" : "explicit-profile-config"); mkdirSync(codex);
-    const journal = join(paths.serviceState("codex"), "web-delegations", "preserved.json");
-    mkdirSync(join(journal, ".."), { recursive: true });
-    writeFileSync(journal, "preserved-request-and-result");
-    const configPath = join(codex, "config.toml");
-    const original = 'model_provider = "openai"\nmodel = "user-choice"\n# existing comment\n';
-    writeFileSync(configPath, original, { mode: 0o640 });
-    const capability = "a".repeat(48);
-    const owner = { configPath, installId: "install-uninstall-fixture",
-      baseUrl: `http://127.0.0.1:18744/${capability}/v1` };
-    // The installed ownership fixture uses a non-UUID ID, whereas provider
-    // registration intentionally requires an actual install receipt UUID.
-    const registration = { ...owner, installId };
-    const product = { version: 1, publicMcpAbi: "stable", exposure: {
-      kind: "existing-https", publicUrl: "https://example.test/mcp", localPort: 18743,
-      authentication: "none", allowUnauthenticatedPublicEndpoint: true,
-    }, ...(slot > 1 ? { multiProfile: { launcherCli: "/fixture/plura" } } : {}), appOwnedResponses: [{ slot, port: 18744, capability, ...(slot > 1 ? { desktopConfigPath: configPath } : {}) }] };
-    mkdirSync(paths.configRoot, { recursive: true });
-    writeFileSync(join(paths.configRoot, "product-v1.json"), JSON.stringify(product));
-    expect(editOfficialCodexProviderFile({ ...registration, action: "register", mode: "apply" })).toBe(true);
-    expect(editOfficialCodexProviderFile({ ...registration, action: "register", mode: "apply" })).toBe(false);
-    const registered = readFileSync(configPath, "utf8");
-    const selected = registered;
-    writeFileSync(configPath, selected, { mode: 0o640 });
-    expect((await runProductUninstall({ mode: "dry-run", ...options })).providerRestore)
-      .toMatchObject({ status: "planned" });
-    expect(readFileSync(configPath, "utf8")).toBe(selected);
-    const activityPath = productActivityPath(paths.runtimeRoot, "profile-setup", "1");
-    const activity = acquireProductActivity({ path: activityPath, installId, kind: "profile-setup", scope: "1" });
-    try {
-      const rejected = await runProductUninstall({ mode: "apply", ...options });
-      expect(rejected).toMatchObject({ applied: false, status: "uninstall-blocked", failedCount: 1 });
-      expect(readFileSync(configPath, "utf8")).toBe(selected);
-      expect(existsSync(paths.binaryRoot)).toBe(true);
-    } finally { releaseProductActivity({ path: activityPath, expected: activity }); }
-    const applied = await runProductUninstall({ mode: "apply", ...options });
-    expect(readFileSync(journal, "utf8")).toBe("preserved-request-and-result");
-    expect(applied.providerRestore).toMatchObject({ status: "restored" });
-    expect(readFileSync(configPath, "utf8")).toBe(original);
-    expect((await runProductUninstall({ mode: "apply", ...options })).providerRestore)
-      .toMatchObject({ status: slot === 1 ? "already-absent" : "not-configured" });
-    expect(readFileSync(configPath, "utf8")).toBe(original);
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
-
-test("uninstall detaches and removes the install-owned startup catalog after restoring the Desktop config", async () => {
-  const root = mkdtempSync(join(tmpdir(), "tela-catalog-uninstall-"));
-  try {
-    const installId = randomUUID();
-    const fixture = await binaryFixture(root, false, installId);
-    const catalogDirectory = join(fixture.paths.stateRoot, "install", "desktop-model-catalog");
-    await prepareOwnedDirectory({ manifestPath: fixture.paths.installManifest, installId,
-      productVersion: "1.0.0", resource: { kind: "directory", id: "app-owned-desktop-model-catalog",
-        owner: "product", path: catalogDirectory, dataClass: "config" } });
-    const catalogPath = join(catalogDirectory, "models.json");
-    writeFileSync(catalogPath, JSON.stringify({ models: [{ id: "native" }, { id: "web" }] }), { mode: 0o600 });
-    mkdirSync(join(fixture.home, ".codex"));
-    const configPath = join(fixture.home, ".codex", "config.toml");
-    const original = 'model_provider = "openai"\nmodel = "native-choice"\n# preserve me\n';
-    writeFileSync(configPath, original);
-    const capability = "c".repeat(48);
-    mkdirSync(fixture.paths.configRoot, { recursive: true });
-    writeFileSync(join(fixture.paths.configRoot, "product-v1.json"), JSON.stringify({ version: 1,
-      publicMcpAbi: "stable", exposure: { kind: "existing-https", publicUrl: "https://example.test/mcp",
-        localPort: 18743, authentication: "none", allowUnauthenticatedPublicEndpoint: true },
-      appOwnedResponses: [{ slot: 1, port: 18744, capability }],
-    }));
-    const registration = { configPath, installId, baseUrl: `http://127.0.0.1:18744/${capability}/v1`, catalogPath };
-    expect(editOfficialCodexProviderFile({ ...registration, action: "register", mode: "apply" })).toBe(true);
-    const selected = retiredCatalogConfig(readFileSync(configPath, "utf8"), installId, catalogPath);
-    writeFileSync(configPath, selected);
-    const dry = await runProductUninstall({ mode: "dry-run", removeData: true, ...fixture.options });
-    expect(dry.providerRestore).toMatchObject({ status: "planned", catalogStatus: "removed" });
-    expect(readFileSync(configPath, "utf8")).toBe(selected);
-    expect(existsSync(catalogPath)).toBe(true);
-    const activityPath = productActivityPath(fixture.paths.runtimeRoot, "profile-setup", "1");
-    const activity = acquireProductActivity({ path: activityPath, installId, kind: "profile-setup", scope: "1" });
-    try {
-      const blocked = await runProductUninstall({ mode: "apply", removeData: true, ...fixture.options });
-      expect(blocked).toMatchObject({ applied: false, status: "uninstall-blocked" });
-      expect(readFileSync(configPath, "utf8")).toBe(selected);
-      expect(existsSync(catalogPath)).toBe(true);
-    } finally { releaseProductActivity({ path: activityPath, expected: activity }); }
-    const applied = await runProductUninstall({ mode: "apply", removeData: true, ...fixture.options });
-    expect(applied.providerRestore).toMatchObject({ status: "restored", catalogStatus: "removed" });
-    expect(readFileSync(configPath, "utf8")).toBe(original);
-    expect(existsSync(catalogDirectory)).toBe(false);
-    expect(applied.manifestRemoved).toBe(true);
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
-
-test("uninstall preserves a catalog newly referenced by user edits during the removal plan", async () => {
-  const root = mkdtempSync(join(tmpdir(), "tela-catalog-preserve-"));
-  try {
-    const installId = randomUUID();
-    const fixture = await binaryFixture(root, false, installId);
-    const catalogDirectory = join(fixture.paths.stateRoot, "install", "desktop-model-catalog");
-    await prepareOwnedDirectory({ manifestPath: fixture.paths.installManifest, installId,
-      productVersion: "1.0.0", resource: { kind: "directory", id: "app-owned-desktop-model-catalog",
-        owner: "product", path: catalogDirectory, dataClass: "config" } });
-    const catalogPath = join(catalogDirectory, "models.json");
-    writeFileSync(catalogPath, JSON.stringify({ models: [{ id: "native" }] }));
-    mkdirSync(join(fixture.home, ".codex"));
-    const configPath = join(fixture.home, ".codex", "config.toml");
-    writeFileSync(configPath, 'model_provider = "openai"\n');
-    const capability = "d".repeat(48);
-    mkdirSync(fixture.paths.configRoot, { recursive: true });
-    writeFileSync(join(fixture.paths.configRoot, "product-v1.json"), JSON.stringify({ version: 1,
-      publicMcpAbi: "stable", exposure: { kind: "existing-https", publicUrl: "https://example.test/mcp",
-        localPort: 18743, authentication: "none", allowUnauthenticatedPublicEndpoint: true },
-      appOwnedResponses: [{ slot: 1, port: 18744, capability }],
-    }));
-    editOfficialCodexProviderFile({ configPath, installId,
-      baseUrl: `http://127.0.0.1:18744/${capability}/v1`, action: "register", mode: "apply" });
-    writeFileSync(configPath, retiredCatalogConfig(readFileSync(configPath, "utf8"), installId, catalogPath));
-    const edited = readFileSync(configPath, "utf8").replace(/openai_base_url = "[^"\n]+"/, 'openai_base_url = "https://user.example/v1"');
-    let editedAfterPlan = false;
-    const paths = { ...fixture.paths, serviceState(service: Parameters<typeof fixture.paths.serviceState>[0]) {
-      // The initial provider plan has already read the original config;
-      // mutate it before the removal plan finishes and apply re-observes it.
-      if (!editedAfterPlan) { writeFileSync(configPath, edited); editedAfterPlan = true; }
-      return fixture.paths.serviceState(service);
-    } };
-    const result = await runProductUninstall({ mode: "apply", removeData: true, ...fixture.options, paths });
-    expect(editedAfterPlan).toBe(true);
-    expect(result).toMatchObject({ applied: true, providerRestore: { status: "preserved", selected: false }, manifestRemoved: false });
-    expect(readFileSync(configPath, "utf8")).toBe(edited);
-    expect(existsSync(catalogPath)).toBe(true);
-    expect(existsSync(fixture.paths.installManifest)).toBe(true);
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
-
-test("uninstall preserves edited external provider and installed resources with an exact reason", async () => {
-  const root = mkdtempSync(join(tmpdir(), "tela-provider-preserve-"));
-  try {
-    const installId = randomUUID();
-    const { home, paths, options } = await binaryFixture(root, false, installId);
-    const capability = "b".repeat(48);
-    mkdirSync(join(home, ".codex"));
-    const configPath = join(home, ".codex", "config.toml");
-    writeFileSync(configPath, 'model_provider = "openai"\n');
-    const owner = { configPath, installId,
-      baseUrl: `http://127.0.0.1:18744/${capability}/v1` };
-    editOfficialCodexProviderFile({ ...owner, action: "register", mode: "apply" });
-    writeFileSync(configPath, readFileSync(configPath, "utf8").replace(/openai_base_url = "[^"\n]+"/, 'openai_base_url = "https://user.example/v1"'));
-    mkdirSync(paths.configRoot, { recursive: true });
-    writeFileSync(join(paths.configRoot, "product-v1.json"), JSON.stringify({ version: 1,
-      publicMcpAbi: "stable", exposure: { kind: "existing-https", publicUrl: "https://example.test/mcp",
-        localPort: 18743, authentication: "none", allowUnauthenticatedPublicEndpoint: true },
-      appOwnedResponses: [{ slot: 1, port: 18744, capability }],
-    }));
-    const before = readFileSync(configPath, "utf8");
-    expect((await runProductUninstall({ mode: "dry-run", ...options })).providerRestore)
-      .toMatchObject({ status: "preserved", reason: expect.stringContaining("ownership or contents changed") });
-    const productConfigPath = join(paths.configRoot, "product-v1.json");
-    const productConfig = readFileSync(productConfigPath, "utf8");
-    rmSync(productConfigPath);
-    expect((await runProductUninstall({ mode: "dry-run", ...options })).providerRestore)
-      .toMatchObject({ status: "preserved", reason: expect.stringContaining("configuration is missing") });
-    writeFileSync(productConfigPath, productConfig);
-    const removed = await runProductUninstall({ mode: "apply", removeData: true, ...options });
-    expect(removed).toMatchObject({ applied: true, failedCount: 0, preservedCount: 1,
-      providerRestore: { status: "preserved", selected: false } });
-    expect(readFileSync(configPath, "utf8")).toBe(before);
-    expect(existsSync(paths.binaryRoot)).toBe(false);
-    expect(existsSync(paths.installManifest)).toBe(false);
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
 
 for (const unknown of [false, true]) test(`binary removal owns external metadata and preserves unknown files (${unknown})`, async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-binary-metadata-uninstall-"));
@@ -309,6 +132,8 @@ test("a returned shutdown failure can be resolved without deleting its removal c
     const f = await binaryFixture(root), runtime = f.paths.serviceRuntime("chat");
     mkdirSync(runtime, { recursive: true });
     const descriptor = join(runtime, "descriptor.json"); writeFileSync(descriptor, "unreadable descriptor");
+    expect(await runProductUninstall({ mode: "dry-run", removeData: true, ...f.options }))
+      .toMatchObject({ shutdownBlockers: [expect.stringContaining("Tela chat")] });
     const failed = await runProductUninstall({ mode: "apply", removeData: true, ...f.options });
     expect(failed.shutdownFailures).toMatchObject([{ owner: "chat" }]);
     expect(existsSync(f.paths.binaryRoot)).toBe(true);
@@ -322,8 +147,27 @@ test("a returned shutdown failure can be resolved without deleting its removal c
 
 for (const phase of ["finalizing", "removing"] as const) test(`interrupted uninstall ${phase} completes from current ownership`, async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-uninstall-interrupted-")), home = join(root, "home"); mkdirSync(home);
-  const options = { platform: "linux" as const, home, environment: {} }, paths = resolveProductPaths(options);
+  const options = { platform: phase === "removing" ? "darwin" as const : "linux" as const, home, environment: {} }, paths = resolveProductPaths(options);
   const manifest = createOwnershipManifest("fixture"); writeOwnershipManifest(paths.installManifest, manifest);
+  for (const path of [join(paths.stateRoot, "install", "service-markers"), join(paths.stateRoot, "services"), join(paths.runtimeRoot, "services")]) {
+    mkdirSync(path, { recursive: true });
+  }
+  const menuId = "io.tela.menu-bar";
+  const menuData = paths.macAppLibrary ? [
+    join(paths.macAppLibrary, "Caches", menuId, "sparkle-cache"),
+    join(paths.macAppLibrary, "Caches", "tela-menu-bar", "Cache.db"),
+    join(paths.macAppLibrary, "HTTPStorages", menuId, "http-storage"),
+    join(paths.macAppLibrary, "HTTPStorages", `${menuId}.binarycookies`),
+    join(paths.macAppLibrary, "Preferences", `${menuId}.plist`),
+    join(paths.macAppLibrary, "Preferences", "io.tela.maintenance.plist"),
+  ] : [];
+  for (const path of menuData) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, "Tela menu bar fixture");
+  }
+  const nativePrefs = join(home, "Library", "Preferences", "com.openai.chat.plist");
+  mkdirSync(dirname(nativePrefs), { recursive: true });
+  writeFileSync(nativePrefs, "Native settings");
   const child = Bun.spawn([process.execPath, "--eval", "process.exit(0)"], { stdout: "ignore", stderr: "ignore" });
   expect(await child.exited).toBe(0);
   try {
@@ -339,6 +183,11 @@ for (const phase of ["finalizing", "removing"] as const) test(`interrupted unins
     expect(existsSync(paths.installManifest)).toBe(false);
     expect(existsSync(join(paths.stateRoot, "install", "coordinator"))).toBe(false);
     expect(existsSync(packagedUninstallJournalPath(paths))).toBe(false);
+    expect(existsSync(paths.stateRoot)).toBe(false);
+    expect(existsSync(paths.runtimeRoot)).toBe(false);
+    if (paths.macAppLibrary) expect(existsSync(dirname(paths.stateRoot))).toBe(false);
+    for (const path of menuData) expect(existsSync(path)).toBe(false);
+    expect(readFileSync(nativePrefs, "utf8")).toBe("Native settings");
     expect(serviceCalls).toBe(0);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -370,7 +219,7 @@ describe("shared product uninstall runtime", () => {
       const fixture = await binaryFixture(root);
       let calls = 0;
       await expect(runProductUninstall({ mode: "apply", removeData: true, ...fixture.options,
-        executingBinaryPath: join(realpathSync(fixture.paths.binaryRoot), "chatgpt-tela"),
+        executingBinaryPath: join(realpathSync(fixture.paths.binaryRoot), "tela"),
         serviceRegistrationRunner: { async run() { calls++; throw new Error("service access forbidden"); } },
       })).rejects.toThrow("separately extracted package copy");
       expect(calls).toBe(0);
@@ -412,7 +261,7 @@ describe("shared product uninstall runtime", () => {
     const root = mkdtempSync(join(tmpdir(), "tela-uninstall-self-"));
     try {
       const fixture = await binaryFixture(root);
-      const executingBinaryPath = join(fixture.paths.binaryRoot, "chatgpt-tela");
+      const executingBinaryPath = join(fixture.paths.binaryRoot, "tela");
       await expect(runProductUninstall({
         mode: "apply",
         removeData: true,
@@ -460,4 +309,174 @@ test("Tela removal preserves optional provider and official profile resources", 
     for (const path of external) expect(readFileSync(path, "utf8")).toBe("external-owned-fixture");
     expect(systemCalls).toBe(0);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("uninstall blocks while a web delegation broker activity is active and proceeds once released", async () => {
+  const { acquireProductActivity, productActivityPath, releaseProductActivity } = await import("@tela/product-lifecycle");
+  const root = mkdtempSync(join(tmpdir(), "tela-uninstall-web-broker-"));
+  try {
+    const fixture = await binaryFixture(root);
+    const activityPath = productActivityPath(fixture.paths.runtimeRoot, "web-broker", "gemini-1");
+    const lease = acquireProductActivity({ path: activityPath, installId: "install-uninstall-fixture", kind: "web-broker", scope: "gemini-1" });
+    const dryRun = await runProductUninstall({ mode: "dry-run", removeData: true, ...fixture.options }) as { activityBlockers?: readonly string[] };
+    expect(dryRun.activityBlockers).toEqual([expect.stringContaining("Web broker gemini-1")]);
+    const blocked = await runProductUninstall({ mode: "apply", removeData: true, ...fixture.options });
+    expect(blocked).toMatchObject({
+      applied: false,
+      status: "uninstall-blocked",
+      activityBlockers: [expect.stringContaining("Web broker gemini-1")],
+      removedCount: 0,
+      destructiveActions: 0,
+    });
+    expect(existsSync(fixture.paths.binaryRoot)).toBe(true);
+    expect(existsSync(fixture.paths.installManifest)).toBe(true);
+
+    releaseProductActivity({ path: activityPath, expected: lease });
+    const applied = await runProductUninstall({ mode: "apply", removeData: true, ...fixture.options });
+    expect(applied).toMatchObject({ applied: true, removedCount: 1, failedCount: 0, manifestRemoved: true });
+    expect(existsSync(fixture.paths.binaryRoot)).toBe(false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+describe("ownership-based service data cleanup and safety preservation", () => {
+  async function winChatFixture(root: string, installId = "install-win-chat-fixture") {
+    const home = join(root, "home");
+    const localAppData = join(home, "AppData", "Local");
+    const appData = join(home, "AppData", "Roaming");
+    mkdirSync(localAppData, { recursive: true });
+    mkdirSync(appData, { recursive: true });
+    const options = {
+      platform: "win32" as const,
+      home,
+      environment: { LOCALAPPDATA: localAppData, APPDATA: appData },
+    };
+    const paths = resolveProductPaths(options);
+    const manifest = createOwnershipManifest("1.0.0", new Date("2026-09-29T00:00:00.000Z"), installId);
+    writeOwnershipManifest(paths.installManifest, manifest);
+    const binaryResource: Extract<OwnedResource, { kind: "directory" }> = Object.freeze({
+      kind: "directory",
+      id: "product-binaries",
+      owner: "product",
+      path: paths.binaryRoot,
+      dataClass: "binary",
+    });
+    await prepareOwnedDirectory({
+      manifestPath: paths.installManifest,
+      installId: manifest.installId,
+      productVersion: manifest.productVersion,
+      resource: binaryResource,
+    });
+    const fingerprint = packagedPayloadFingerprint(binaryResource.path, { target: true });
+    writeFileSync(join(binaryResource.path, PACKAGED_PAYLOAD_RECEIPT), JSON.stringify({
+      version: 1, installId, resourceId: binaryResource.id, productVersion: manifest.productVersion,
+      payloadFingerprint: fingerprint,
+    }));
+    return { home, localAppData, appData, paths, options, manifest };
+  }
+
+  test("remove-data cleans owned Windows Chat logs, sqlite state, and empty service directories while keep-data preserves state", async () => {
+    const root = mkdtempSync(join(tmpdir(), "tela-uninstall-win-chat-"));
+    try {
+      const f = await winChatFixture(root);
+      await prepareProductServiceDirectories({
+        paths: f.paths,
+        installId: f.manifest.installId,
+        productVersion: f.manifest.productVersion,
+        services: ["chat"],
+      });
+      await prepareOwnedDirectory({
+        manifestPath: f.paths.installManifest,
+        installId: f.manifest.installId,
+        productVersion: f.manifest.productVersion,
+        resource: { kind: "directory", id: "product-config", owner: "product", path: f.paths.configRoot, dataClass: "config" },
+      });
+      const diagnostics = join(f.paths.logsRoot, "chat.diagnostics.jsonl");
+      const completedDb = join(f.paths.serviceState("chat"), "process-operations-v1.json.completed.sqlite");
+      const managedWorktrees = join(f.paths.serviceState("chat"), "managed-worktrees");
+      const reviews = join(f.paths.serviceState("chat"), "reviews");
+      const approvedRoots = join(f.paths.configRoot, "chat", "approved-roots-v1.json");
+      const external = join(f.home, "outside.txt");
+      writeFileSync(diagnostics, "{\"event\":\"probe\"}\n");
+      writeFileSync(completedDb, "sqlite-fixture");
+      mkdirSync(managedWorktrees, { recursive: true });
+      mkdirSync(reviews, { recursive: true });
+      mkdirSync(dirname(approvedRoots), { recursive: true });
+      writeFileSync(approvedRoots, "{\"version\":1,\"roots\":[]}\n");
+      writeFileSync(external, "keep-me");
+
+      // Without --remove-data: state, config, and ownership manifest remain preserved.
+      const kept = await runProductUninstall({ mode: "apply", removeData: false, ...f.options });
+      expect(kept).toMatchObject({ applied: true, failedCount: 0, manifestRemoved: false });
+      expect(existsSync(f.paths.binaryRoot)).toBe(false);
+      expect(existsSync(f.paths.logsRoot)).toBe(false);
+      expect(existsSync(f.paths.serviceRuntime("chat"))).toBe(false);
+      expect(readFileSync(completedDb, "utf8")).toBe("sqlite-fixture");
+      expect(existsSync(approvedRoots)).toBe(true);
+      expect(existsSync(f.paths.installManifest)).toBe(true);
+
+      // With --remove-data: all owned directories and empty parent roots are removed.
+      const removed = await runProductUninstall({ mode: "apply", removeData: true, ...f.options });
+      expect(removed).toMatchObject({ applied: true, failedCount: 0, preservedCount: 0, manifestRemoved: true });
+      expect(existsSync(join(f.localAppData, "Tela"))).toBe(false);
+      expect(existsSync(join(f.appData, "Tela"))).toBe(false);
+      expect(readFileSync(external, "utf8")).toBe("keep-me");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("remove-data never adopts pre-existing unmarked directories and never recursively deletes unowned root files", async () => {
+    const root = mkdtempSync(join(tmpdir(), "tela-uninstall-unmarked-"));
+    try {
+      const f = await winChatFixture(root);
+      mkdirSync(f.paths.logsRoot, { recursive: true });
+      const preExistingLog = join(f.paths.logsRoot, "user-external.log");
+      writeFileSync(preExistingLog, "pre-existing");
+      const unownedRootFile = join(f.localAppData, "Tela", "user-note.txt");
+      writeFileSync(unownedRootFile, "do-not-delete");
+
+      const prepared = await prepareProductServiceDirectories({
+        paths: f.paths,
+        installId: f.manifest.installId,
+        productVersion: f.manifest.productVersion,
+        services: ["chat"],
+      });
+      expect(prepared.find(item => item.resource.id === "product-logs")?.state).toBe("external-existing");
+      expect(prepared.find(item => item.resource.id === "chat-state")?.state).toBe("created-owned");
+      expect(prepared.find(item => item.resource.id === "chat-runtime")?.state).toBe("created-owned");
+
+      const removed = await runProductUninstall({ mode: "apply", removeData: true, ...f.options });
+      expect(removed).toMatchObject({ applied: true, failedCount: 0, manifestRemoved: true });
+      expect(existsSync(f.paths.serviceState("chat"))).toBe(false);
+      expect(existsSync(f.paths.serviceRuntime("chat"))).toBe(false);
+      expect(readFileSync(preExistingLog, "utf8")).toBe("pre-existing");
+      expect(readFileSync(unownedRootFile, "utf8")).toBe("do-not-delete");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("remove-data preserves chat-state when an unregistered worktree or symlink is present", async () => {
+    const root = mkdtempSync(join(tmpdir(), "tela-uninstall-worktree-symlink-"));
+    try {
+      const f = await winChatFixture(root);
+      await prepareProductServiceDirectories({
+        paths: f.paths,
+        installId: f.manifest.installId,
+        productVersion: f.manifest.productVersion,
+        services: ["chat"],
+      });
+      const untrackedWorktree = join(f.paths.serviceState("chat"), "managed-worktrees", "user-worktree");
+      mkdirSync(untrackedWorktree, { recursive: true });
+      writeFileSync(join(untrackedWorktree, "draft.txt"), "uncommitted user work");
+      const outsideTarget = join(f.home, "target.txt");
+      writeFileSync(outsideTarget, "linked-outside");
+      const logLink = join(f.paths.logsRoot, "external-link");
+      symlinkSync(outsideTarget, logLink);
+
+      const removed = await runProductUninstall({ mode: "apply", removeData: true, ...f.options });
+      expect(removed).toMatchObject({ applied: true, failedCount: 0, preservedCount: 2, manifestRemoved: false });
+      expect(readFileSync(join(untrackedWorktree, "draft.txt"), "utf8")).toBe("uncommitted user work");
+      expect(lstatSync(logLink).isSymbolicLink()).toBe(true);
+      expect(readFileSync(outsideTarget, "utf8")).toBe("linked-outside");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
 });

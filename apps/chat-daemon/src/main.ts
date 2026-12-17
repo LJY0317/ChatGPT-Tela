@@ -1,60 +1,42 @@
-import { diagnosticSourcePaths, emitDiagnosticEvent, observeDaemonUncaughtFailures, reportDaemonFailure } from "@chatgpt-tela/core";
+import { readTelaEnv } from "@tela/core";
+import { emitDiagnosticEvent, observeDaemonUncaughtFailures, reportDaemonFailure } from "@tela/core";
 import { waitForChatShutdown } from "./shutdown";
 import { runProcessOwnerWorker } from "../../../packages/chat-service/src/process-owner-worker";
 import { randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import {
-  createResolvedChatAgentDriverFactories,
   chatApprovedRootsFingerprint,
   createChatToolRuntime,
-  readChatAgentProvidersConfig,
   readChatApprovedRootsConfig,
   startChatService,
-} from "@chatgpt-tela/chat-service";
-import {
-  CredentialOwnershipManager,
-  createPlatformCredentialStore,
-} from "@chatgpt-tela/credential-store";
+} from "@tela/chat-service";
 import {
   readOwnershipManifest,
   ownedPackagedBinaryResource,
   readPackagedProductManifest,
   resolveProductPaths,
-} from "@chatgpt-tela/product-lifecycle";
+} from "@tela/product-lifecycle";
 import {
   removeServiceRuntimeDescriptor,
   writeServiceRuntimeDescriptor,
-} from "@chatgpt-tela/service-protocol";
+} from "@tela/service-protocol";
 
 function required(key: string): string {
-  const value = process.env[key]?.trim();
-  if (!value) throw new Error(`Tela Chat daemon requires ${key}`);
+  const value = readTelaEnv(process.env, key)?.trim();
+  if (!value) throw new Error(`Tela Chat daemon requires TELA_${key}`);
   return value;
 }
 
 async function main(): Promise<void> {
   if (process.argv.length > 2) throw new Error("Tela Chat daemon accepts no command-line arguments");
-  const installId = required("CHATGPT_TELA_INSTALL_ID");
-  const productVersion = process.env.CHATGPT_TELA_PRODUCT_VERSION?.trim() || "0.0.0";
+  const installId = required("INSTALL_ID");
+  const productVersion = readTelaEnv(process.env, "PRODUCT_VERSION")?.trim() || "0.0.0";
   const paths = resolveProductPaths();
   const descriptorPath = join(paths.serviceRuntime("chat"), "descriptor.json");
-  const roots = readChatApprovedRootsConfig(join(paths.configRoot, "chat", "approved-roots-v1.json"));
-  const agentProviders = readChatAgentProvidersConfig(join(paths.configRoot, "chat", "agent-providers-v1.json"));
+  const approvedRootsPath = join(paths.configRoot, "chat", "approved-roots-v1.json");
+  const roots = readChatApprovedRootsConfig(approvedRootsPath);
   const ownership = readOwnershipManifest(paths.installManifest);
-  const credentialStore = createPlatformCredentialStore({ stateRoot: paths.stateRoot });
-  const credentialResolver = ownership?.installId === installId
-    ? new CredentialOwnershipManager({
-        store: credentialStore,
-        manifestPath: paths.installManifest,
-        installId,
-        productVersion: ownership.productVersion,
-      })
-    : undefined;
-  const agentDriverFactories = await createResolvedChatAgentDriverFactories(agentProviders, {
-    environment: process.env,
-    ...(credentialResolver ? { credentials: credentialResolver } : {}),
-  });
   const ownerWorker = ownership?.installId === installId ? (() => {
     const resource = ownedPackagedBinaryResource(ownership);
     if (!resource) throw Error("the Chat owner-worker package is not installed");
@@ -64,28 +46,21 @@ async function main(): Promise<void> {
       throw new Error("the running Chat executable does not match the installed owner-worker package");
     }
     return { executable, workspaceStorePath: join(paths.serviceState("chat"), "workspaces-v1.json"),
-      approvedRootsPath: join(paths.configRoot, "chat", "approved-roots-v1.json") };
+      approvedRootsPath };
   })() : undefined;
-  const tools = roots.roots.length > 0
-    ? createChatToolRuntime({
-        allowedRoots: roots.roots,
-        stateRoot: paths.serviceState("chat"),
-        ...(ownerWorker ? { ownerWorker } : {}),
-        ...(ownership?.installId === installId
-          ? { historicalDiagnosticPaths: diagnosticSourcePaths(paths.logsRoot) } : {}),
-        agentDriverFactories,
-        ...(process.env.CHATGPT_TELA_WORKSPACE_FILES_EXECUTABLE
-          ? { filePublisherExecutable: process.env.CHATGPT_TELA_WORKSPACE_FILES_EXECUTABLE } : {}),
-        ownership: {
-          installId,
-          productVersion,
-          manifestPath: paths.installManifest,
-        },
-      })
-    : undefined;
-  await tools?.initialize();
+  const tools = createChatToolRuntime({
+    allowedRoots: roots.roots,
+    stateRoot: paths.serviceState("chat"),
+    ...(ownerWorker ? { ownerWorker } : {}),
+    ownership: { installId, productVersion, manifestPath: paths.installManifest },
+  });
+  await tools.worktrees?.reconcile();
   const service = await startChatService({ workspacePolicyFingerprint:chatApprovedRootsFingerprint(roots), bearerToken: randomBytes(36).toString("base64url"),
-    ...(tools ? { tools } : {}) });
+    tools, reloadWorkspacePolicy() {
+      const next = readChatApprovedRootsConfig(approvedRootsPath);
+      tools.workspaces.applyApprovedRoots(next.roots);
+      return chatApprovedRootsFingerprint(next);
+    } });
   writeServiceRuntimeDescriptor(descriptorPath, {
     version: 1,
     service: "chat",

@@ -1,4 +1,5 @@
-import { refreshInstalledLocalPlugin } from "./local-plugin";
+import { CliRefusalError } from "@tela/core";
+import { refreshInstalledLocalPlugin, type LocalPluginCommandRunner } from "./local-plugin";
 import { ownedServiceShutdown } from "./service-shutdown";
 import {
   existsSync,
@@ -26,7 +27,7 @@ import {
   planPackagedUpgradeFromPayload,
   type ServiceRegistrationCommandRunner,
   type TelaServiceId,
-} from "@chatgpt-tela/product-lifecycle";
+} from "@tela/product-lifecycle";
 import { payloadRootForLauncherExecutable } from "./runtime";
 
 export type PackagedLifecycleCommand = "install" | "repair" | "upgrade" | "cancel-upgrade";
@@ -44,6 +45,8 @@ export interface PackagedLifecycleOptions {
   readonly home?: string;
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly runner?: ServiceRegistrationCommandRunner;
+  readonly pluginCommandRunner?: LocalPluginCommandRunner;
+  readonly pluginCommandTimeoutMs?: number;
   readonly userId?: number;
   readonly shutdownService?: (service: TelaServiceId) => Promise<void>;
   readonly waitUntilReady?: (service: TelaServiceId, timeoutMs: number) => Promise<void>;
@@ -80,37 +83,37 @@ async function shutdownBlockers(installId: string, blueprint: ShutdownBlueprint,
 
 function oneValue(arguments_: readonly string[], index: number, name: string): string {
   const value = arguments_[index + 1];
-  if (!value || value.startsWith("--")) throw new Error(`${name} requires a value`);
+  if (!value || value.startsWith("--")) throw new CliRefusalError(`${name} requires a value`);
   return value;
 }
 
 export function parsePackagedLifecycleCommand(arguments_: readonly string[]): ParsedPackagedLifecycleCommand {
   const command = arguments_[0];
   if (!(command === "install" || command === "repair" || command === "upgrade" || command === "cancel-upgrade")) {
-    throw new Error("packaged lifecycle command must be install, repair, upgrade, or cancel-upgrade");
+    throw new CliRefusalError("packaged lifecycle command must be install, repair, upgrade, or cancel-upgrade");
   }
   let mode: PackagedLifecycleMode | undefined;
   let payloadSourcePath: string | undefined;
   for (let index = 1; index < arguments_.length; index++) {
     const option = arguments_[index];
     if (option === "--dry-run" || option === "--apply") {
-      if (mode) throw new Error("choose exactly one of --dry-run or --apply");
+      if (mode) throw new CliRefusalError("choose exactly one of --dry-run or --apply");
       mode = option === "--apply" ? "apply" : "dry-run";
     } else if (option === "--payload") {
-      if (payloadSourcePath) throw new Error("--payload may be specified only once");
+      if (payloadSourcePath) throw new CliRefusalError("--payload may be specified only once");
       payloadSourcePath = oneValue(arguments_, index++, option);
-    } else throw new Error(`unknown lifecycle option: ${option}`);
+    } else throw new CliRefusalError(`unknown lifecycle option: ${option}`);
   }
-  if (!mode) throw new Error("choose exactly one of --dry-run or --apply");
-  if (command === "cancel-upgrade" && !payloadSourcePath) throw new Error("cancel-upgrade requires --payload for the retained source package");
+  if (!mode) throw new CliRefusalError("choose exactly one of --dry-run or --apply");
+  if (command === "cancel-upgrade" && !payloadSourcePath) throw new CliRefusalError("cancel-upgrade requires --payload for the retained source package");
   return Object.freeze({ command, mode, ...(payloadSourcePath ? { payloadSourcePath } : {}) });
 }
 
 function realDirectory(path: string, field: string): string {
   const absolute = resolve(path);
-  if (!existsSync(absolute)) throw new Error(`${field} is missing: ${absolute}`);
+  if (!existsSync(absolute)) throw new CliRefusalError(`${field} is missing: ${absolute}`);
   const stat = lstatSync(absolute);
-  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`${field} must be a real directory`);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new CliRefusalError(`${field} must be a real directory`);
   return realpathSync(absolute);
 }
 
@@ -238,13 +241,12 @@ export async function runPackagedLifecycleCommand(
     });
   }
   const services = serviceController(plan.installId, plan.targetBlueprint, options);
-  const upgradeInput = {
+  const result = await applyPackagedUpgradeWithRecovery({
     plan,
     payloadSourcePath,
     services,
     ...environment,
-  };
-  const result = await applyPackagedUpgradeWithRecovery(upgradeInput);
+  });
   const localPlugin = await refreshPlugin(plan.targetBlueprint.payload.resource.path);
   return Object.freeze({ command: parsed.command, mode: parsed.mode, ...result, localPlugin });
 }

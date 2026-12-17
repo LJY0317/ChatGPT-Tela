@@ -1,13 +1,13 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { startWebHttpServer, type WebHttpServer } from "@chatgpt-tela/http-host";
+import { startWebHttpServer, type WebHttpServer } from "@tela/http-host";
 import type {
   BackendServiceId,
   ServiceRuntimeDescriptor,
   ServiceStatus,
-} from "@chatgpt-tela/service-protocol";
+} from "@tela/service-protocol";
 import { IndependentBackendRouter, type GatewayBackendStatus } from "./backend-router";
-import { CodexBackendClient } from "./codex-backend-client";
 import { LoopbackBackendClient } from "./service-client";
+import type { RemoteMcpAccessPolicy, RemoteMcpToolAdmission, RemoteMcpIngressObservation } from "./remote-mcp-access";
 
 export interface GatewayStatus {
   readonly service: ServiceStatus;
@@ -30,6 +30,13 @@ export type GatewayIngressStatusResolver = (
   signal?: AbortSignal,
   options?: { readonly publicTransport: boolean },
 ) => GatewayIngressStatus | Promise<GatewayIngressStatus>;
+
+export interface GatewayRemoteMcpAccess extends Partial<RemoteMcpIngressObservation> {
+  readonly authentication?: "none" | "oauth" | "unconfigured";
+  readonly policy: RemoteMcpAccessPolicy;
+  readonly endpointConfigured: boolean;
+  readonly admission: RemoteMcpToolAdmission;
+}
 
 export interface GatewayService {
   readonly instanceId: string;
@@ -57,15 +64,14 @@ function backendClient(
   descriptor: ServiceRuntimeDescriptor,
 ) {
   if (descriptor.service !== service) throw new Error(`runtime descriptor belongs to ${descriptor.service}, not ${service}`);
-  if (service === "codex") {
-    return new CodexBackendClient({ ...descriptor, service: "codex" });
-  }
-  return new LoopbackBackendClient({ ...descriptor, service: "chat" });
+  return new LoopbackBackendClient({ ...descriptor, service });
 }
 
 export async function startGatewayService(input: {
   readonly resolveBackend: BackendDescriptorResolver;
   readonly resolveIngressStatus?: GatewayIngressStatusResolver;
+  readonly resolveRemoteMcpAccess?: () => GatewayRemoteMcpAccess;
+  readonly applyRemoteMcpAccess?: () => void;
   readonly bearerToken?: string;
   readonly backendTimeoutMs?: number;
 }): Promise<GatewayService> {
@@ -79,7 +85,7 @@ export async function startGatewayService(input: {
   const status = async (signal?: AbortSignal): Promise<GatewayStatus> => {
     const router = new IndependentBackendRouter({ timeoutMs: input.backendTimeoutMs ?? 3_000 });
     const descriptorErrors = new Map<BackendServiceId, string>();
-    for (const service of ["chat", "codex"] as const) {
+    for (const service of ["chat"] as const) {
       try {
         const descriptor = await input.resolveBackend(service);
         if (descriptor) router.mount(backendClient(service, descriptor));
@@ -123,6 +129,14 @@ export async function startGatewayService(input: {
       }
       if (request.method === "GET" && url.pathname === "/v1/backends") {
         return Response.json(await status(request.signal));
+      }
+      const applyRemoteAccess = request.method === "POST" && url.pathname === "/v1/remote-mcp-access/apply";
+      if (applyRemoteAccess || (request.method === "GET" && url.pathname === "/v1/remote-mcp-access")) {
+        if (!input.resolveRemoteMcpAccess || (applyRemoteAccess && !input.applyRemoteMcpAccess)) return new Response(null, { status: 404 });
+        try {
+          if (applyRemoteAccess) input.applyRemoteMcpAccess!();
+          return Response.json({ contractVersion: 1, instanceId, ...input.resolveRemoteMcpAccess() });
+        } catch { return new Response(null, { status: 503 }); }
       }
       if (request.method === "GET" && url.pathname === "/v1/ingress") {
         if (!input.resolveIngressStatus) {

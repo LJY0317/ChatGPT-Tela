@@ -1,5 +1,30 @@
+#if canImport(TelaLocalization)
+import TelaLocalization
+#endif
 import Foundation
 import Darwin
+import AppKit
+
+/// Operate only on the exact running AppKit executable that invoked this helper.
+@MainActor
+func telaChatControlCenterCommand(_ arguments: [String], reopen: Notification.Name) -> Int32? {
+  guard arguments.count == 2, ["--tela-chat-quit", "--tela-chat-reopen"].contains(arguments[0]) else { return nil }
+  guard let pid = Int32(arguments[1]), pid > 0,
+        let app = NSRunningApplication(processIdentifier: pid),
+        let expected = Bundle.main.executableURL?.resolvingSymlinksInPath(),
+        app.executableURL?.resolvingSymlinksInPath() == expected,
+        let bundleID = Bundle.main.bundleIdentifier, app.bundleIdentifier == bundleID else { return 1 }
+  if arguments[0] == "--tela-chat-reopen" {
+    DistributedNotificationCenter.default().post(name: reopen, object: nil)
+    return 0
+  }
+  guard app.terminate() else { return 1 }
+  let deadline = Date().addingTimeInterval(15)
+  while !app.isTerminated && Date() < deadline {
+    RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+  }
+  return app.isTerminated ? 0 : 1
+}
 
 /// One menu bar per login user, shared by installed and development builds.
 /// The OS releases the advisory lock on exit/crash; never unlink a held lock's inode.
@@ -7,7 +32,7 @@ final class TelaMenuBarInstanceLock {
   private var descriptor: Int32 = -1
 
   static var defaultURL: URL {
-    FileManager.default.temporaryDirectory.appendingPathComponent("chatgpt-tela-menu-bar.lock")
+    FileManager.default.temporaryDirectory.appendingPathComponent(ProductIdentity.menuBarLock)
   }
 
   func acquire(at url: URL = TelaMenuBarInstanceLock.defaultURL) throws -> Bool {

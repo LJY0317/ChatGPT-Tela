@@ -9,8 +9,8 @@ struct TelaMaintenanceMain {
     let app = NSApplication.shared
     let menu = NSMenu()
     let applicationItem = NSMenuItem()
-    let applicationMenu = NSMenu(title: telaText("Tela Maintenance"))
-    applicationMenu.addItem(withTitle: telaText("Quit Tela Maintenance"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    let applicationMenu = NSMenu(title: String(format: telaText("%@ Maintenance"), ProductBrand.name))
+    applicationMenu.addItem(withTitle: String(format: telaText("Quit %@ Maintenance"), ProductBrand.name), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     applicationItem.submenu = applicationMenu
     menu.addItem(applicationItem)
     let windowItem = NSMenuItem()

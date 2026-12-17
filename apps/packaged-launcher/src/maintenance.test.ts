@@ -4,11 +4,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { buildPackagedPayload, resolveProductPaths, readOwnershipManifest, prepareOwnedDirectory,
-  readPackagedProductManifest, PackagedServiceShutdownNotStartedError, type ServiceRegistrationCommandRunner } from "@chatgpt-tela/product-lifecycle";
+  readPackagedProductManifest, PackagedServiceShutdownNotStartedError, type ServiceRegistrationCommandRunner } from "@tela/product-lifecycle";
 import { runPackagedLifecycleCommand } from "./lifecycle";
 import { cleanupMaintenanceWindow, runMaintenanceCommand, stageMaintenanceWindow, resolveMaintenanceWindowSource } from "./maintenance";
 import { registerTemporaryFixtureCleanup } from "../../../tests/support/temporary-fixtures";
-import { editOfficialCodexProviderFile } from "@chatgpt-tela/default-desktop-target";
 
 const removeFixture = registerTemporaryFixtureCleanup();
 
@@ -35,7 +34,7 @@ class FakeManager implements ServiceRegistrationCommandRunner {
 function fixture(root: string) {
   const input = join(root, "input"), home = join(root, "home");
   mkdirSync(join(input, "electron", "bin"), { recursive: true }); mkdirSync(home);
-  for (const name of ["launcher", "gateway", "chat", "codex", "menu-bar", "maintenance"]) writeFileSync(join(input, name), name, { mode: 0o755 });
+  for (const name of ["launcher", "gateway", "chat", "menu-bar", "maintenance"]) writeFileSync(join(input, name), name, { mode: 0o755 });
   writeFileSync(join(input, "electron/bin/electron"), "electron", { mode: 0o755 });
   writeFileSync(join(input, "profile.cjs"), "module.exports={};");
 
@@ -44,8 +43,8 @@ function fixture(root: string) {
     buildPackagedPayload({ outputPath: payload, productVersion: version, launcherSourcePath: join(input, "launcher"),
       menuBarSourcePath: join(input, "menu-bar"),
       maintenanceUISourcePath: join(input, "maintenance"),
-      services: { gateway: { executableSourcePath: join(input, "gateway") }, chat: { executableSourcePath: join(input, "chat") }, codex: { executableSourcePath: join(input, "codex") } },
-      profileRuntime: { electronBundleSourcePath: join(input, "electron"), electronExecutableRelativePath: "bin/electron", entrypointSourcePath: join(input, "profile.cjs") },});
+      services: { gateway: { executableSourcePath: join(input, "gateway") }, chat: { executableSourcePath: join(input, "chat") } },
+      profileRuntime: { electronBundleSourcePath: join(input, "electron"), electronExecutableRelativePath: "bin/electron", setupEntrypointSourcePath: join(input, "profile.cjs") },});
     return payload;
   };
   return { home, first: build("1.0.0"), second: build("2.0.0"), runner: new FakeManager(home) };
@@ -76,7 +75,7 @@ test("review -> repair -> keep-data removal uses fake OS manager and preserves u
     expect(readFileSync(damaged, "utf8")).toBe("chat");
     const removal = await runMaintenanceCommand(["maintenance", "review", "uninstall"], options) as any;
     expect(removal.resources.some((r: any) => r.action === "preserve")).toBe(true);
-    await expect(runMaintenanceCommand(["maintenance", "apply", "uninstall", "--review-token", removal.reviewToken], { ...options, executingBinaryPath: join(binary.path, "chatgpt-tela") })).rejects.toThrow("separately extracted");
+    await expect(runMaintenanceCommand(["maintenance", "apply", "uninstall", "--review-token", removal.reviewToken], { ...options, executingBinaryPath: join(binary.path, "tela") })).rejects.toThrow("separately extracted");
     const removed = await runMaintenanceCommand(["maintenance", "apply", "uninstall", "--review-token", removal.reviewToken], options) as any;
     expect(removed.success).toBe(true); expect(removed.preservedCount).toBeGreaterThan(0);
     expect(existsSync(binary.path)).toBe(false); expect(readFileSync(sentinel, "utf8")).toBe("untouched project");
@@ -99,39 +98,6 @@ test("apply requires review and rejects unknown/ambiguous operation arguments", 
   }
 });
 
-test("maintenance reports a selected modified provider as failed and preserves the installation", async () => {
-  const root = mkdtempSync(join(tmpdir(), "tela-maintenance-provider-refusal-"));
-  try {
-    const f = fixture(root), options = { platform: "linux" as const, home: f.home, environment: {}, runner: f.runner,
-      executingBinaryPath: join(root, "external-launcher") };
-    await runPackagedLifecycleCommand(["install", "--apply", "--payload", f.first], options);
-    const paths = resolveProductPaths(options), owner = readOwnershipManifest(paths.installManifest)!;
-    const capability = "c".repeat(48);
-    mkdirSync(paths.configRoot, { recursive: true });
-    writeFileSync(join(paths.configRoot, "product-v1.json"), JSON.stringify({
-      version: 1, publicMcpAbi: "stable", exposure: { kind: "existing-https",
-        publicUrl: "https://example.test/mcp", localPort: 18743,
-        authentication: "none", allowUnauthenticatedPublicEndpoint: true },
-      appOwnedResponses: [{ slot: 1, port: 18744, capability }],
-    }));
-    mkdirSync(join(f.home, ".codex"));
-    const configPath = join(f.home, ".codex", "config.toml");
-    writeFileSync(configPath, 'model_provider = "openai"\n');
-    editOfficialCodexProviderFile({ configPath, action: "register", mode: "apply", installId: owner.installId,
-      baseUrl: `http://127.0.0.1:18744/${capability}/v1` });
-    const selected = readFileSync(configPath, "utf8").replace("# ChatGPT Tela route end:", "# edited route end:");
-    writeFileSync(configPath, selected);
-    const review = await runMaintenanceCommand(["maintenance", "review", "uninstall"], options) as any;
-    const applied = await runMaintenanceCommand(["maintenance", "apply", "uninstall", "--review-token", review.reviewToken], options) as any;
-    expect(applied).toMatchObject({ success: false, failedCount: 1,
-      providerRestore: { status: "preserved", selected: true } });
-    expect(applied.blockers.join(" ")).toContain("ownership or contents changed");
-    expect(readFileSync(configPath, "utf8")).toBe(selected);
-    expect(readOwnershipManifest(paths.installManifest)?.installId).toBe(owner.installId);
-    expect(existsSync(paths.binaryRoot)).toBe(true);
-  } finally { removeFixture(root); }
-});
-
 test("repair refusal leaves running services and damaged files unchanged", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-maintenance-blocked-repair-"));
   try {
@@ -141,17 +107,17 @@ test("repair refusal leaves running services and damaged files unchanged", async
     const binary = owner.resources.find(r => r.kind === "directory" && r.id === "product-binaries")!;
     if (binary.kind !== "directory") throw Error("fixture binaries missing");
     const damaged = join(binary.path, "services/chat"); writeFileSync(damaged, "damaged");
-    f.runner.running.add("chatgpt-tela-chat.service");
+    f.runner.running.add("tela-chat.service");
     let stops = 0;
     const blocked = { ...options,
-      async prepareShutdownService(service: "gateway" | "codex" | "chat") { throw new PackagedServiceShutdownNotStartedError(service); },
+      async prepareShutdownService(service: "gateway" | "chat") { throw new PackagedServiceShutdownNotStartedError(service); },
       async shutdownService() { stops++; },
     };
     const args = ["--payload", f.first];
     const review = await runMaintenanceCommand(["maintenance", "review", "repair", ...args], blocked) as any;
     const result = await runMaintenanceCommand(["maintenance", "apply", "repair", ...args, "--review-token", review.reviewToken], blocked) as any;
     expect(result.success).toBe(false); expect(result.blockers.length).toBeGreaterThan(0);
-    expect(stops).toBe(0); expect(f.runner.running.has("chatgpt-tela-chat.service")).toBe(true);
+    expect(stops).toBe(0); expect(f.runner.running.has("tela-chat.service")).toBe(true);
     expect(readFileSync(damaged, "utf8")).toBe("damaged");
   } finally { removeFixture(root); }
 });
@@ -186,7 +152,7 @@ test("damaged installation stages only a same-version repair source", async () =
     const resolveSource = (payload: string) => resolveMaintenanceWindowSource("unused", "unused", ["--payload", payload, ], options);
     expect((await resolveSource(f.first)).ui).toBe(realpathSync(join(f.first, readPackagedProductManifest(f.first).menuBar!.maintenanceExecutable!)));
     await expect(resolveSource(f.second)).rejects.toThrow();
-    const manifestPath = join(f.first, "chatgpt-tela-package-v1.json");
+    const manifestPath = join(f.first, "tela-package-v1.json");
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8")); delete manifest.menuBar.maintenanceExecutable;
     writeFileSync(manifestPath, JSON.stringify(manifest));
     await expect(resolveSource(f.first)).rejects.toThrow();

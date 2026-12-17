@@ -1,8 +1,8 @@
 import {
   BROWSER_PAGE_AUTOMATION,
   type BrowserSurfaceLease,
-} from "@chatgpt-tela/browser-host";
-import { diagnosticDurationMs, emitDiagnosticEvent } from "@chatgpt-tela/core";
+} from "@tela/browser-host";
+import { diagnosticDurationMs, emitDiagnosticEvent } from "@tela/core";
 
 export interface ChatGptAccountIdentity {
   /** Stable pseudonymous identity; raw user/account ids never leave the ChatGPT page. */
@@ -84,34 +84,6 @@ const ACCOUNT_IDENTITY_PROBE = `async () => {
   }
 }`;
 
-// Separate from the routing identity probe: only an explicit local UI request returns email.
-const ACCOUNT_DISPLAY_PROBE = `async () => {
-  const result = (state, reasonClass, fields = {}) => ({ state, reasonClass, ...fields });
-  if (location.origin !== "https://chatgpt.com") return result("unavailable", "wrong_origin");
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 5000);
-  try {
-    let response;
-    try { response = await fetch("/api/auth/session", { credentials: "same-origin", cache: "no-store", signal: controller.signal }); }
-    catch { return result("unavailable", controller.signal.aborted ? "probe_timeout" : "network_error"); }
-    const url = new URL(response.url);
-    if (url.origin !== "https://chatgpt.com" || url.pathname !== "/api/auth/session") return result("unavailable", "redirected", { httpStatus: response.status });
-    if (response.status === 401) return result("signed-out", "unauthorized", { httpStatus: response.status });
-    if (!response.ok) return result("unavailable", response.status === 403 ? "forbidden"
-      : response.status === 429 ? "rate_limited" : response.status >= 500 ? "server_error" : "http_error",
-      { httpStatus: response.status });
-    let value;
-    try { value = await response.json(); }
-    catch { return result("unavailable", "invalid_response", { httpStatus: response.status }); }
-    if ((${SIGNED_OUT_SESSION})(value)) return result("signed-out", "empty_session", { httpStatus: response.status });
-    if (!value || !value.user || typeof value.user.id !== "string" || !value.user.id) return result("unavailable", "invalid_session_shape", { httpStatus: response.status,
-      userPresent: !!(value && value.user), userIdValid: !!(value && value.user && typeof value.user.id === "string" && value.user.id),
-      accountPresent: !!(value && value.account), accountIdValid: !!(value && value.account && typeof value.account.id === "string" && value.account.id) });
-    const email = value.user.email;
-    return result("signed-in", "verified", { httpStatus: response.status, ...(typeof email === "string" ? { email } : {}) });
-  } finally { clearTimeout(timeout); }
-}`;
-
 const AUTH_REASON_CLASSES = new Set([
   "verified", "wrong_origin", "redirected", "unauthorized", "empty_session", "forbidden",
   "rate_limited", "server_error", "http_error", "network_error", "probe_timeout",
@@ -168,31 +140,6 @@ function probeFailureReason(error: unknown, signal?: AbortSignal): string {
   if (signal?.aborted) return "observation_aborted";
   if (error instanceof Error && error.name === "AbortError") return "observation_aborted";
   return "page_evaluation_failed";
-}
-
-export async function observeChatGptAccountDisplay(surface: BrowserSurfaceLease, signal?: AbortSignal): Promise<{
-  readonly state: "signed-in" | "signed-out";
-  readonly email?: string;
-}> {
-  const page = surface.capability(BROWSER_PAGE_AUTOMATION);
-  const startedAt = Date.now();
-  if (!page) {
-    recordAccountProbe({ kind: "display", state: "unavailable", reasonClass: "page_evaluation_failed", startedAt });
-    throw new Error("browser surface does not expose account display observation");
-  }
-  let row: AuthShapeObservation & { state: string; reasonClass?: string; httpStatus?: number; email?: unknown };
-  try { row = await page.evaluate<null, typeof row>(ACCOUNT_DISPLAY_PROBE, null, signal); }
-  catch (error) {
-    recordAccountProbe({ kind: "display", state: "unavailable", reasonClass: probeFailureReason(error, signal), startedAt });
-    throw new Error("ChatGPT account display observation failed");
-  }
-  const state = ["signed-in", "signed-out"].includes(row.state) ? row.state as "signed-in" | "signed-out" : "unavailable";
-  const reasonClass = typeof row.reasonClass === "string" && AUTH_REASON_CLASSES.has(row.reasonClass) ? row.reasonClass : "page_evaluation_failed";
-  recordAccountProbe({ kind: "display", state, reasonClass, shape: row,
-    ...(typeof row.httpStatus === "number" ? { httpStatus: row.httpStatus } : {}), startedAt });
-  if (state === "unavailable" || (row.email !== undefined && (row.state !== "signed-in" || typeof row.email !== "string" || row.email.length > 254
-      || !/^[^\s@\x00-\x1f\x7f]+@[^\s@\x00-\x1f\x7f]+$/.test(row.email)))) throw new Error("Invalid account display observation");
-  return Object.freeze({ state: row.state as "signed-in" | "signed-out", ...(row.email !== undefined ? { email: row.email as string } : {}) });
 }
 
 export async function observeChatGptAccountIdentity(

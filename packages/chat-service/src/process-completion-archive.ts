@@ -3,6 +3,16 @@ import { chmodSync, existsSync, lstatSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+/** Ignore retired metadata only after authenticating the original payload.
+ * This also normalizes a legacy hot/retirement record during crash recovery.
+ * Existing SQLite rows and nullable columns are not rewritten.
+ */
+function operationRecord<T extends object>(value: T): T {
+  const { scopeFingerprint: _scope, turnFingerprint: _turn, ...record } =
+    value as T & { scopeFingerprint?: unknown; turnFingerprint?: unknown };
+  return record as T;
+}
+
 function sameRecord(left: object, right: object): boolean {
   const canonical = (value: object) => JSON.stringify(Object.entries(value)
     .sort(([a], [b]) => a.localeCompare(b)));
@@ -56,6 +66,9 @@ export class ProcessCompletionArchive<T extends {
       create index if not exists completed_operations_by_age
         on completed_operations(updated_at);
     `);
+    // Retire only the unused lookup index. Legacy nullable columns and signed
+    // payloads remain intact; newly created databases need neither column.
+    this.#database.exec("drop index if exists completed_operations_by_turn");
   }
 
   #sign(payload: string): string {
@@ -78,7 +91,7 @@ export class ProcessCompletionArchive<T extends {
       || !Number.isFinite(Date.parse(result.updatedAt))) {
       throw new Error("completion archive operation is invalid");
     }
-    return result;
+    return operationRecord(result);
   }
 
   count(): number {
@@ -125,7 +138,8 @@ export class ProcessCompletionArchive<T extends {
       const insert = this.#database.prepare(`insert into completed_operations
         (operation_id, session_id, workspace_id, updated_at, payload, signature)
         values (?, ?, ?, ?, ?, ?)`);
-      for (const operation of operations) {
+      for (const input of operations) {
+        const operation = operationRecord(input);
         if (!["exited", "signaled", "spawn_failed"].includes(operation.state)) {
           throw new Error("unresolved execution cannot be archived");
         }
@@ -149,7 +163,7 @@ export class ProcessCompletionArchive<T extends {
 
   remove(operation: T): void {
     const previous = this.get(operation.operationId);
-    if (!previous || !sameRecord(previous, operation)) {
+    if (!previous || !sameRecord(previous, operationRecord(operation))) {
       throw new Error("completion archive reservation changed during retirement");
     }
     const result = this.#database.prepare("delete from completed_operations where operation_id = ?")

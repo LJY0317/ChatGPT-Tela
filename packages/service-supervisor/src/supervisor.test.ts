@@ -3,10 +3,10 @@ import { existsSync, mkdtempSync, rmSync, readFileSync, readdirSync } from "node
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveProductPaths } from "@chatgpt-tela/product-lifecycle";
-import { readServiceRuntimeDescriptor, writeServiceRuntimeDescriptor } from "@chatgpt-tela/service-protocol";
+import { resolveProductPaths } from "@tela/product-lifecycle";
+import { readServiceRuntimeDescriptor, writeServiceRuntimeDescriptor } from "@tela/service-protocol";
 import { LocalServiceSupervisor } from "./index";
-import { listDiagnosticIncidents, readDiagnosticIncident } from "@chatgpt-tela/core";
+import { listDiagnosticIncidents, readDiagnosticIncident } from "@tela/core";
 
 const repoRoot = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 
@@ -17,7 +17,7 @@ function isolatedProductEnvironment(home: string, installId: string): Record<str
       USERPROFILE: home,
       APPDATA: join(home, "AppData", "Roaming"),
       LOCALAPPDATA: join(home, "AppData", "Local"),
-      CHATGPT_TELA_INSTALL_ID: installId,
+      TELA_INSTALL_ID: installId,
     };
   }
   if (process.platform === "linux") {
@@ -28,10 +28,10 @@ function isolatedProductEnvironment(home: string, installId: string): Record<str
       XDG_STATE_HOME: join(home, ".local", "state"),
       XDG_CACHE_HOME: join(home, ".cache"),
       XDG_RUNTIME_DIR: join(home, ".runtime"),
-      CHATGPT_TELA_INSTALL_ID: installId,
+      TELA_INSTALL_ID: installId,
     };
   }
-  return { HOME: home, CHATGPT_TELA_INSTALL_ID: installId };
+  return { HOME: home, TELA_INSTALL_ID: installId };
 }
 
 describe("local service supervisor", () => {
@@ -61,14 +61,14 @@ describe("local service supervisor", () => {
 
   test("uncaught daemon exception keeps a bounded incident without a raw stderr append file", async () => {
     const root=mkdtempSync(join(tmpdir(),"tela-uncaught-service-"));
-    const logPath=join(root,"codex.log"),descriptorPath=join(root,"descriptor.json");
+    const logPath=join(root,"chat.log"),descriptorPath=join(root,"descriptor.json");
     const diagnosticModule=new URL("../../core/src/diagnostic-events.ts",import.meta.url).href;
     const script=`import { observeDaemonUncaughtFailures } from ${JSON.stringify(diagnosticModule)};
       observeDaemonUncaughtFailures('codex');
       setImmediate(()=>{throw new TypeError('private crash details')});`;
     try {
       await expect(new LocalServiceSupervisor({installId:"fixture"}).ensure({
-        service:"codex",descriptorPath,command:[process.execPath,"--eval",script],cwd:repoRoot,
+        service:"chat",descriptorPath,command:[process.execPath,"--eval",script],cwd:repoRoot,
         environment:{},logPath,startTimeoutMs:3000,
       })).rejects.toThrow("inspect its structural diagnostics");
       expect(existsSync(logPath)).toBe(false);
@@ -118,43 +118,22 @@ describe("local service supervisor", () => {
   async function drainFixture(delayMs: number, replacement: boolean | number = false, acknowledgmentDelayMs = 0) {
     const root=mkdtempSync(join(tmpdir(),"tela-owned-drain-")), descriptorPath=join(root,"descriptor.json");
     const installId="drain-install", instanceId="drain-instance", token="d".repeat(48);
-    const replacementValue={version:typeof replacement === "number" ? replacement : 1,service:"codex",installId,instanceId:"replacement",pid:process.pid,endpoint:"http://127.0.0.1:1/",bearerToken:token,startedAt:new Date().toISOString()};
-    const script=`const fs=require('node:fs');const file=process.env.TELA_TEST_DESCRIPTOR;const delay=Number(process.env.TELA_TEST_DELAY);const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){if(req.headers.get('authorization')!=='Bearer '+${JSON.stringify(token)})return new Response(null,{status:401});if(new URL(req.url).pathname==='/v1/status')return Response.json({contractVersion:1,service:'codex',instanceId:${JSON.stringify(instanceId)},state:'ready'});if(req.method==='POST'){await new Promise(resolve=>setTimeout(resolve,Number(process.env.TELA_TEST_ACK_DELAY)));if(process.env.TELA_TEST_REPLACEMENT)fs.writeFileSync(file,process.env.TELA_TEST_REPLACEMENT);else fs.rmSync(file,{force:true});setTimeout(()=>{server.stop(true);process.exit(0);},delay);return Response.json({});}return new Response(null,{status:404});}});console.log(JSON.stringify({port:server.port}));`;
+    const replacementValue={version:typeof replacement === "number" ? replacement : 1,service:"chat",installId,instanceId:"replacement",pid:process.pid,endpoint:"http://127.0.0.1:1/",bearerToken:token,startedAt:new Date().toISOString()};
+    const script=`const fs=require('node:fs');const file=process.env.TELA_TEST_DESCRIPTOR;const delay=Number(process.env.TELA_TEST_DELAY);const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){if(req.headers.get('authorization')!=='Bearer '+${JSON.stringify(token)})return new Response(null,{status:401});if(new URL(req.url).pathname==='/v1/status')return Response.json({contractVersion:1,service:'chat',instanceId:${JSON.stringify(instanceId)},state:'ready'});if(req.method==='POST'){await new Promise(resolve=>setTimeout(resolve,Number(process.env.TELA_TEST_ACK_DELAY)));if(process.env.TELA_TEST_REPLACEMENT)fs.writeFileSync(file,process.env.TELA_TEST_REPLACEMENT);else fs.rmSync(file,{force:true});setTimeout(()=>{server.stop(true);process.exit(0);},delay);return Response.json({});}return new Response(null,{status:404});}});console.log(JSON.stringify({port:server.port}));`;
     const child=Bun.spawn([process.execPath,"-e",script],{env:{...process.env,TELA_TEST_DESCRIPTOR:descriptorPath,TELA_TEST_DELAY:String(delayMs),TELA_TEST_ACK_DELAY:String(acknowledgmentDelayMs),...(replacement?{TELA_TEST_REPLACEMENT:JSON.stringify(replacementValue)}:{})},stdout:"pipe",stderr:"pipe"});
     try {
       const reader=child.stdout.getReader();let text="";
       while(!text.includes("\n")){const chunk=await reader.read();if(chunk.done)throw Error("fixture exited before ready");text+=new TextDecoder().decode(chunk.value);if(text.length>4096)throw Error("fixture readiness exceeds limit");}
       const {port}=JSON.parse(text.trim());reader.releaseLock();
-      writeServiceRuntimeDescriptor(descriptorPath,{version:1,service:"codex",installId,instanceId,pid:child.pid!,endpoint:`http://127.0.0.1:${port}/`,bearerToken:token,startedAt:new Date().toISOString()});
+      writeServiceRuntimeDescriptor(descriptorPath,{version:1,service:"chat",installId,instanceId,pid:child.pid!,endpoint:`http://127.0.0.1:${port}/`,bearerToken:token,startedAt:new Date().toISOString()});
       return {root,descriptorPath,child,supervisor:new LocalServiceSupervisor({installId})};
     }catch(e){child.kill();await child.exited;rmSync(root,{recursive:true,force:true});throw e;}
   }
 
-  test("waits for Codex cleanup acknowledgement beyond the generic HTTP request deadline", async () => {
-    const f = await drainFixture(50, false, 2_300);
-    try {
-      expect(await f.supervisor.shutdown({ service: "codex", descriptorPath: f.descriptorPath })).toBe(true);
-      expect(await f.child.exited).toBe(0);
-    } finally {
-      f.child.kill();
-      await f.child.exited;
-      rmSync(f.root, { recursive: true, force: true });
-    }
-  });
-
-  test("waits beyond 10s for actual owned Codex exit even when its descriptor disappears early", async () => {
-    const f=await drainFixture(11200);
-    try {
-      const at=performance.now();expect(await f.supervisor.shutdown({service:"codex",descriptorPath:f.descriptorPath})).toBe(true);
-      expect(performance.now()-at).toBeGreaterThan(10000);expect(await f.child.exited).toBe(0);
-      expect(existsSync(f.descriptorPath)).toBe(false);
-    }finally{f.child.kill();await f.child.exited;rmSync(f.root,{recursive:true,force:true});}
-  },25000);
-
   test("late old-service exit preserves a replacement service descriptor",async()=>{
     const f=await drainFixture(300,true);
     try {
-      expect(await f.supervisor.shutdown({service:"codex",descriptorPath:f.descriptorPath})).toBe(true);
+      expect(await f.supervisor.shutdown({service:"chat",descriptorPath:f.descriptorPath})).toBe(true);
       expect(await f.child.exited).toBe(0);expect(existsSync(f.descriptorPath)).toBe(true);
     }finally{f.child.kill();await f.child.exited;rmSync(f.root,{recursive:true,force:true});}
   });
@@ -162,7 +141,7 @@ describe("local service supervisor", () => {
   test("completed shutdown does not parse or remove a successor's newer descriptor contract", async () => {
     const f = await drainFixture(50, 2);
     try {
-      expect(await f.supervisor.shutdown({ service: "codex", descriptorPath: f.descriptorPath })).toBe(true);
+      expect(await f.supervisor.shutdown({ service: "chat", descriptorPath: f.descriptorPath })).toBe(true);
       expect(await f.child.exited).toBe(0);
       const replacement = JSON.parse(await Bun.file(f.descriptorPath).text());
       expect(replacement.version).toBe(2);
@@ -210,7 +189,7 @@ describe("local service supervisor", () => {
     const common = isolatedProductEnvironment(home, "supervisor-split-install");
     const paths = resolveProductPaths({ platform: process.platform, home, environment: common });
     const supervisor = new LocalServiceSupervisor({ installId: "supervisor-split-install" });
-    const descriptor = (service: "gateway" | "chat" | "codex") => join(paths.serviceRuntime(service), "descriptor.json");
+    const descriptor = (service: "gateway" | "chat") => join(paths.serviceRuntime(service), "descriptor.json");
     try {
       const chat = await supervisor.ensure({
         service: "chat",
@@ -219,19 +198,6 @@ describe("local service supervisor", () => {
         cwd: repoRoot,
         environment: common,
         logPath: join(paths.logsRoot, "chat-split-test.log"),
-      });
-      const codex = await supervisor.ensure({
-        service: "codex",
-        descriptorPath: descriptor("codex"),
-        command: [process.execPath, resolve(repoRoot, "apps/codex-daemon/src/main.ts")],
-        cwd: repoRoot,
-        environment: {
-          ...common,
-          CHATGPT_TELA_CODEX_MULTI_PROFILE_LAUNCHER_CLI: process.platform === "win32" ? process.execPath : "/bin/true",
-          CHATGPT_TELA_PRODUCT_PROFILE_RUNTIME_EXECUTABLE: process.platform === "win32" ? process.execPath : "/bin/true",
-          CHATGPT_TELA_PRODUCT_PROFILE_RUNTIME_ENTRYPOINT: process.platform === "win32" ? "--version" : "/tmp/tela-unused-profile-runtime",
-        },
-        logPath: join(paths.logsRoot, "codex-split-test.log"),
       });
       const gateway = await supervisor.ensure({
         service: "gateway",
@@ -242,7 +208,6 @@ describe("local service supervisor", () => {
         logPath: join(paths.logsRoot, "gateway-split-test.log"),
       });
       expect(chat.status.state).toBe("ready");
-      expect(codex.status.state).toBe("ready");
       expect(gateway.status.state).toBe("ready");
 
       const backendStatus = async () => {
@@ -254,25 +219,16 @@ describe("local service supervisor", () => {
       };
       expect((await backendStatus()).backends.map(item => [item.service, item.availability])).toEqual([
         ["chat", "ready"],
-        ["codex", "ready"],
-      ]);
+              ]);
 
       await supervisor.shutdown({ service: "chat", descriptorPath: descriptor("chat") });
       expect((await backendStatus()).backends.map(item => [item.service, item.availability])).toEqual([
         ["chat", "unavailable"],
-        ["codex", "ready"],
-      ]);
-      expect((await supervisor.current({ service: "gateway", descriptorPath: descriptor("gateway") }))?.status.state).toBe("ready");
-
-      await supervisor.shutdown({ service: "codex", descriptorPath: descriptor("codex") });
-      expect((await backendStatus()).backends.map(item => [item.service, item.availability])).toEqual([
-        ["chat", "unavailable"],
-        ["codex", "unavailable"],
-      ]);
+              ]);
       expect((await supervisor.current({ service: "gateway", descriptorPath: descriptor("gateway") }))?.status.state).toBe("ready");
       await supervisor.shutdown({ service: "gateway", descriptorPath: descriptor("gateway") });
     } finally {
-      for (const service of ["gateway", "chat", "codex"] as const) {
+      for (const service of ["gateway", "chat"] as const) {
         await supervisor.shutdown({ service, descriptorPath: descriptor(service) }).catch(() => {});
       }
       rmSync(home, { recursive: true, force: true });
@@ -283,7 +239,7 @@ describe("local service supervisor", () => {
 
 describe("OS-started runtime readiness", () => {
   async function fixture(run: (f: {
-    descriptorPath: string; publish: (installId?: string, service?: "chat" | "codex") => void;
+    descriptorPath: string; publish: (installId?: string, service?: "chat" | "gateway") => void;
     supervisor: LocalServiceSupervisor; setState: (state: string) => void;
     setInstance: (id: string) => void; setHttpStatus: (status: number) => void;
     requestCount: () => number;
@@ -296,7 +252,7 @@ describe("OS-started runtime readiness", () => {
       expect(request.headers.get("authorization")).toBe(`Bearer ${"r".repeat(48)}`);
       return Response.json({ contractVersion: 1, service: "chat", instanceId, state }, { status: httpStatus });
     } });
-    const publish = (installId = "ready-install", service: "chat" | "codex" = "chat") =>
+    const publish = (installId = "ready-install", service: "chat" | "gateway" = "chat") =>
       writeServiceRuntimeDescriptor(descriptorPath, { version: 1, service, installId,
         instanceId: "ready-instance", pid: process.pid, endpoint: server.url.href,
         bearerToken: "r".repeat(48), startedAt: new Date().toISOString() });
@@ -328,7 +284,7 @@ describe("OS-started runtime readiness", () => {
   for (const mismatch of ["install", "service", "instance", "authentication"] as const) {
     test(`rejects ${mismatch} mismatch without treating it as startup delay`, async () => {
       await fixture(async f => {
-        f.publish(mismatch === "install" ? "foreign" : "ready-install", mismatch === "service" ? "codex" : "chat");
+        f.publish(mismatch === "install" ? "foreign" : "ready-install", mismatch === "service" ? "gateway" : "chat");
         if (mismatch === "instance") f.setInstance("foreign-instance");
         if (mismatch === "authentication") f.setHttpStatus(401);
         f.setState("ready");

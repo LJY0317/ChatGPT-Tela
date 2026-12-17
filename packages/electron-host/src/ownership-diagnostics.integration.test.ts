@@ -4,17 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { diagnosticFingerprint, emitDiagnosticEvent, listDiagnosticIncidents, observeDiagnosticEvents, readDiagnosticIncident,
   readDiagnosticTail, setPrivateDiagnosticCapture, summarizeContextContinuity, withDiagnosticContext,
-  type StructuralDiagnosticEvent } from "@chatgpt-tela/core";
-import { captureBrowserDiagnosticEvidence } from "@chatgpt-tela/browser-host";
+  type StructuralDiagnosticEvent } from "@tela/core";
+import { BROWSER_NETWORK_POSTS, captureBrowserDiagnosticEvidence } from "@tela/browser-host";
 import { createElectronBrowserHost, type ElectronBrowserWindowLike } from "./host";
 import type { ElectronWebContentsLike } from "./page-automation";
 
 test("production Electron host lease reaches renderer failure attribution through the shared webRequest adapter", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-electron-owned-diagnostic-capture-"));
-  const priorFile = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-  const priorEnvironment = process.env.CHATGPT_TELA_DIAGNOSTIC_ENVIRONMENT;
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = join(root, "events.jsonl");
-  process.env.CHATGPT_TELA_DIAGNOSTIC_ENVIRONMENT = "runtime";
+  const priorFile = process.env.TELA_DIAGNOSTIC_FILE;
+  const priorEnvironment = process.env.TELA_DIAGNOSTIC_ENVIRONMENT;
+  process.env.TELA_DIAGNOSTIC_FILE = join(root, "events.jsonl");
+  process.env.TELA_DIAGNOSTIC_ENVIRONMENT = "runtime";
   const diagnosticRoot = join(root, "diagnostics");
   setPrivateDiagnosticCapture(diagnosticRoot, "until-disabled");
   let sent: ((details: any) => void) | undefined;
@@ -75,6 +75,8 @@ test("production Electron host lease reaches renderer failure attribution throug
     expect(typeof sent).toBe("function");
     expect(typeof response).toBe("function");
     expect(typeof failed).toBe("function");
+    const postWindow = surface.capability(BROWSER_NETWORK_POSTS)?.begin();
+    expect(postWindow).toBeDefined();
 
     withDiagnosticContext({ scope_fingerprint: scope, turn_fingerprint: turn, request_fingerprint: request,
       operation_fingerprint: operation, lease_fingerprint: diagnosticFingerprint(surface.leaseId) }, () => {
@@ -85,6 +87,11 @@ test("production Electron host lease reaches renderer failure attribution throug
     sent!(details);
     response!({ ...details, timestamp: 1100, statusCode: 200,
       responseHeaders: { "content-type": ["text/event-stream; charset=utf-8"] } });
+    expect(postWindow?.snapshot()).toMatchObject({ overflowed: false, events: [
+      { requestId: 91, stage: "sent", timestampMs: 1000, conversationPost: true },
+      { requestId: 91, stage: "response", timestampMs: 1100, conversationPost: true, streamCandidate: true, httpStatus: 200 },
+    ] });
+    postWindow?.close();
     failed!({ ...details, timestamp: 1200, statusCode: 200,
       responseHeaders: { "content-type": ["text/event-stream; charset=utf-8"] }, error: "net::ERR_ABORTED" });
     await withDiagnosticContext({ scope_fingerprint: scope, turn_fingerprint: turn, request_fingerprint: request,
@@ -130,10 +137,10 @@ test("production Electron host lease reaches renderer failure attribution throug
     if (leaseId) await host.release(leaseId);
     await host.close();
     stop?.();
-    if (priorFile === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-    else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = priorFile;
-    if (priorEnvironment === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_ENVIRONMENT;
-    else process.env.CHATGPT_TELA_DIAGNOSTIC_ENVIRONMENT = priorEnvironment;
+    if (priorFile === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+    else process.env.TELA_DIAGNOSTIC_FILE = priorFile;
+    if (priorEnvironment === undefined) delete process.env.TELA_DIAGNOSTIC_ENVIRONMENT;
+    else process.env.TELA_DIAGNOSTIC_ENVIRONMENT = priorEnvironment;
     rmSync(root, { recursive: true, force: true });
   }
 });

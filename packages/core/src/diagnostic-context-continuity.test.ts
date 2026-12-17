@@ -49,6 +49,29 @@ test("context reuse links only to an exact locally committed predecessor without
   expect(changed.turns[1].plans[0].retentionLink).toBe("unmatched_local_link");
 });
 
+test("supplied delivery and actual bytes join only the exact request; a projected Goal head is not its canonical commit head", () => {
+  const commitHead = "a".repeat(24), nextRequest = "b".repeat(24), nextOp = "c".repeat(24);
+  const current = { request_fingerprint: nextRequest, turn_fingerprint: turn2, operation_fingerprint: nextOp };
+  const rows = [plan("full", { request_fingerprint: request, commit_head_revision_fingerprint: commitHead }),
+    settled({ request_fingerprint: request, head_revision_fingerprint: commitHead }),
+    plan("retained-delta", { ...current, base_revision_fingerprint: commitHead,
+      retained_input_head_fingerprint: commitHead, head_revision_fingerprint: "d".repeat(24), commit_head_revision_fingerprint: "e".repeat(24) }),
+    event("web_send_activation_started", { ...current, composer_wire_bytes: 123 }),
+    event("web_send_activation_started", { ...current, request_fingerprint: "f".repeat(24), composer_wire_bytes: 999 }),
+    settled({ ...current, request_fingerprint: "f".repeat(24), head_revision_fingerprint: "e".repeat(24) }),
+    event("provider_input_response_committed", { ...current, request_fingerprint: "f".repeat(24), outcome: "final" }),
+  ];
+  const before = summarizeContextContinuity({ events: rows, atMs: 5000, scope }).turns[1];
+  expect(before.plans[0]).toMatchObject({ retentionLink: "verified_local_link", settlement: "not_observed",
+    observedSendCount: 1, observedComposerBytes: 123, suppliedFinalCommitted: false });
+  rows.push(settled({ ...current, head_revision_fingerprint: "e".repeat(24) }),
+    event("provider_input_response_committed", { ...current, outcome: "final" }));
+  const after = summarizeContextContinuity({ events: rows, atMs: 5000, scope }).turns[1];
+  expect(after.plans[0]).toMatchObject({ settlement: "locally_committed", suppliedFinalCommitted: true });
+  expect(after.completionEvidence).toBe("not_observed");
+  expect(after.suppliedCompletionEvidence).toBe("provider_commit_event");
+});
+
 test("early checkpoint and reconnect transport evidence join through an unambiguous request only", () => {
   const early = event("native_visible_prefix_checkpoint_started", { request_fingerprint: request, source_bytes: 1098833, fragment_count: 5 });
   delete (early as any).scope_fingerprint; delete (early as any).turn_fingerprint;
@@ -138,6 +161,21 @@ test('a bounded terminal receipt survives missing raw final without pretending i
 test('previous cycle summary cannot mark a newly started cycle complete',()=>{
  const r=summarizeContextContinuity({events:[event('native_cycle_summary',{contract_version:1,state:'completed',local_final_committed:true,summary_complete:true}),event('native_cycle_observation_started')],atMs:100000});
  expect(r.turns[0].completionEvidence).toBe('not_observed');expect(r.turns[0].summary.state).toBe('in_progress');
+});
+test('late supplied final and receipt cannot complete a different steered request in the same turn',()=>{
+ const successor='a'.repeat(24);
+ const rows=[
+  event('native_cycle_observation_started',{request_fingerprint:request,route_kind:'supplied'}),
+  event('web_authorized_successor_wait',{request_fingerprint:successor,reason_class:'stored_steering_input',prior_request_fingerprint:request}),
+  event('native_cycle_observation_started',{request_fingerprint:successor,route_kind:'supplied'}),
+  event('provider_input_response_committed',{request_fingerprint:request,operation_fingerprint:operation,outcome:'final'}),
+  event('native_cycle_summary',{request_fingerprint:request,contract_version:1,state:'supplied_final_committed',supplied_final_committed:true}),
+ ];
+ const [turn]=summarizeContextContinuity({events:rows,atMs:100000,scope}).turns;
+ expect(turn.summary.state).toBe('in_progress');
+ expect(turn.suppliedCompletionEvidence).toBe('not_observed');
+ expect(turn.steeringAdmissions).toMatchObject([{requestFingerprint:successor,priorRequestFingerprint:request,
+  storedSteeringVerified:true,dispatchObserved:false,semanticApplication:'not_evaluated'}]);
 });
 test('one Native turn exposes distinct request dispatches without counting progress as inference',()=>{
  const another='a'.repeat(24), secondOperation='b'.repeat(24);

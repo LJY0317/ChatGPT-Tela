@@ -7,16 +7,16 @@ import { diagnosticFingerprint } from "./diagnostic-events";
 import { withDiagnosticContext } from "./diagnostic-context";
 import { traceDiagnosticToolCall } from "./diagnostic-trace";
 import { readDiagnosticTail, setPrivateDiagnosticCapture } from "./diagnostic-store";
-const original = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
+const original = process.env.TELA_DIAGNOSTIC_FILE;
 const roots: string[] = [];
 afterEach(() => {
-  if (original === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-  else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = original;
+  if (original === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+  else process.env.TELA_DIAGNOSTIC_FILE = original;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 function fixture(enabled = true) {
   const root = mkdtempSync(join(tmpdir(), "tela-capture-boundary-")); roots.push(root);
-  const file = join(root, "events.jsonl"); process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = file;
+  const file = join(root, "events.jsonl"); process.env.TELA_DIAGNOSTIC_FILE = file;
   const center = join(root, "diagnostics"); setPrivateDiagnosticCapture(center, enabled ? 1 : 0);
   return { root, file, center };
 }

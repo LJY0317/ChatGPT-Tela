@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createOwnershipManifest, writeOwnershipManifest, readOwnershipManifest } from "./ownership";
 import {
   applyPackagedInstall,
@@ -13,7 +13,7 @@ import {
   planPackagedInstallFromPayload,
   windowsCommandLineArgument,
 } from "./packaged-install";
-import { PACKAGED_PRODUCT_MANIFEST } from "./packaged-manifest";
+import { PACKAGED_PRODUCT_MANIFEST, packagedProductManifestPath } from "./packaged-manifest";
 import { packagedRepairJournalPath, packagedUpgradeJournalPath } from "./packaged-transition";
 import { packagedUninstallJournalPath } from "./packaged-transition";
 import { withPackagedTransitionOwner } from "./transition-owner";
@@ -104,10 +104,11 @@ function fixture(root: string) {
   const source = join(root, "payload");
   mkdirSync(source, { recursive: true });
   writeFileSync(join(source, "tela"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  writeFileSync(join(source, PACKAGED_PRODUCT_MANIFEST), JSON.stringify({ version: 1, product: "tela", productVersion: "1.2.3", services: Object.fromEntries(["gateway", "chat"].map(service => [service, { executable: "tela", arguments: ["service", service] }])) }));
   return {
     productVersion: "1.2.3",
     payloadSourcePath: source,
-    services: (["gateway", "chat", "codex"] as const).map(service => ({
+    services: (["gateway", "chat"] as const).map(service => ({
       service,
       executableRelativePath: "tela",
       arguments: ["service", service],
@@ -149,9 +150,9 @@ describe("packaged product install", () => {
     writeFileSync(join(payload, "tela"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     const packageManifest = {
       version: 1,
-      product: "chatgpt-tela",
+      product: "tela",
       productVersion: "1.2.3",
-      services: Object.fromEntries((["gateway", "chat", "codex"] as const).map(service => [service,
+      services: Object.fromEntries((["gateway", "chat"] as const).map(service => [service,
         { executable: "tela", arguments: ["service", service] }])),
     };
     writeFileSync(join(payload, PACKAGED_PRODUCT_MANIFEST), `${JSON.stringify(packageManifest)}\n`);
@@ -159,7 +160,7 @@ describe("packaged product install", () => {
     try {
       const planned = await planPackagedInstallFromPayload({ payloadSourcePath: payload, platform: "linux",
         home, environment: {}, runner });
-      expect(planned.plan.createCount).toBe(4);
+      expect(planned.plan.createCount).toBe(3);
       const applied = await applyPackagedInstallFromPayload({ planned, payloadSourcePath: payload, platform: "linux",
         home, environment: {}, runner });
       expect(applied.verify.ready).toBe(true);
@@ -178,9 +179,9 @@ describe("packaged product install", () => {
     const manifestPath = join(payload, PACKAGED_PRODUCT_MANIFEST);
     const packageManifest = {
       version: 1,
-      product: "chatgpt-tela",
+      product: "tela",
       productVersion: "1.2.3",
-      services: Object.fromEntries((["gateway", "chat", "codex"] as const).map(service => [service,
+      services: Object.fromEntries((["gateway", "chat"] as const).map(service => [service,
         { executable: "tela", arguments: ["service", service] }])),
     };
     writeFileSync(manifestPath, `${JSON.stringify(packageManifest)}\n`);
@@ -198,7 +199,7 @@ describe("packaged product install", () => {
     }
   });
 
-  test("dry plan is non-mutating, apply creates exact payload plus three dormant user services, verify is ready", async () => {
+  test("dry plan is non-mutating, apply creates exact payload plus two dormant user services, verify is ready", async () => {
     const root = mkdtempSync(join(tmpdir(), "tela-packaged-install-"));
     const home = join(root, "home");
     mkdirSync(home);
@@ -206,24 +207,24 @@ describe("packaged product install", () => {
     const runner = new SystemdFixtureRunner(home);
     try {
       const planned = await planPackagedInstall({ spec, platform: "linux", home, environment: {}, runner });
-      expect(planned.plan.createCount).toBe(4);
+      expect(planned.plan.createCount).toBe(3);
       expect(planned.plan.keepCount).toBe(0);
       expect(existsSync(planned.blueprint.paths.installManifest)).toBe(false);
       expect(existsSync(planned.blueprint.paths.binaryRoot)).toBe(false);
       expect(planned.blueprint.services.every(service => !existsSync(service.resource.identity!.definitionPath!))).toBe(true);
 
       const applied = await applyPackagedInstall({ planned, spec, platform: "linux", home, environment: {}, runner });
-      expect(applied.apply.createdCount).toBe(4);
+      expect(applied.apply.createdCount).toBe(3);
       expect(applied.apply.failedCount).toBe(0);
       expect(applied.verify.ready).toBe(true);
       const owned = readOwnershipManifest(planned.blueprint.paths.installManifest)!.resources;
-      expect(owned.filter(resource => resource.id !== "transition-coordinator")).toHaveLength(4);
+      expect(owned.filter(resource => resource.id !== "transition-coordinator")).toHaveLength(3);
       expect(owned.find(resource => resource.id === "transition-coordinator")).toMatchObject({ kind: "directory", owner: "product", dataClass: "state" });
       expect(runner.calls.some(([, args]) => args.includes("enable") && !args.includes("--now"))).toBe(true);
       expect(runner.calls.some(([, args]) => args.includes("start") || args.includes("--now"))).toBe(false);
 
       const second = await planPackagedInstall({ spec, platform: "linux", home, environment: {}, runner });
-      expect(second.plan.keepCount).toBe(4);
+      expect(second.plan.keepCount).toBe(3);
       expect(second.plan.createCount).toBe(0);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -261,7 +262,7 @@ describe("packaged product install", () => {
       const planned = await planPackagedInstall({ spec, platform: "linux", home, environment: {}, runner });
       expect(planned.plan.steps.find(step => step.resourceId === "chat-service")?.action).toBe("preserve");
       const applied = await applyPackagedInstall({ planned, spec, platform: "linux", home, environment: {}, runner });
-      expect(applied.apply.createdCount).toBe(3);
+      expect(applied.apply.createdCount).toBe(2);
       expect(applied.apply.preservedCount).toBe(1);
       expect(applied.verify.ready).toBe(false);
       expect(readFileSync(chat.resource.identity!.definitionPath!, "utf8")).toBe("foreign unit\n");
@@ -301,7 +302,7 @@ describe("packaged product install", () => {
     const spec = {
       productVersion: "1.2.3",
       payloadSourcePath: source,
-      services: (["gateway", "chat", "codex"] as const).map(service => ({
+      services: (["gateway", "chat"] as const).map(service => ({
         service,
         executableRelativePath: "tela.exe",
         arguments: ["service", service, "space value"],
@@ -322,7 +323,7 @@ describe("packaged product install", () => {
         productVersion: "1.2.3",
         payloadSourcePath: macSource,
         menuBar: { executableRelativePath: "tela", arguments: ["menu-bar"] },
-        services: (["gateway", "chat", "codex"] as const).map(service => ({
+        services: (["gateway", "chat"] as const).map(service => ({
           service,
           executableRelativePath: "tela",
           arguments: ["service", service, "a&b"],
@@ -338,7 +339,7 @@ describe("packaged product install", () => {
       expect(mac.menuBar?.resource).toMatchObject({
         kind: "service-registration",
         owner: "product",
-        registrationId: "com.openai.chatgpt-tela.menu-bar",
+        registrationId: "io.tela.menu-bar",
       });
       const menuPlist = (mac.menuBar!.definition as { content: string }).content;
       expect(menuPlist).toContain("<key>RunAtLoad</key>\n    <true/>");
@@ -351,7 +352,7 @@ describe("packaged product install", () => {
     }
   });
 
-  darwinLifecycleTest("macOS install owns and bootstraps the menu bar LaunchAgent separately from three backend services", async () => {
+  darwinLifecycleTest("macOS install owns and bootstraps the menu bar LaunchAgent separately from two backend services", async () => {
     const root = mkdtempSync(join(tmpdir(), "tela-packaged-menu-bar-install-"));
     const home = join(root, "home");
     const source = join(root, "payload");
@@ -363,7 +364,7 @@ describe("packaged product install", () => {
       productVersion: "1.2.3",
       payloadSourcePath: source,
       menuBar: { executableRelativePath: "menu-bar" },
-      services: (["gateway", "chat", "codex"] as const).map(service => ({
+      services: (["gateway", "chat"] as const).map(service => ({
         service,
         executableRelativePath: "tela",
         arguments: ["service", service],
@@ -372,23 +373,23 @@ describe("packaged product install", () => {
     const runner = new LaunchctlFixtureRunner();
     try {
       const planned = await planPackagedInstall({ spec, platform: "darwin", home, environment: {}, runner });
-      expect(planned.plan.createCount).toBe(5);
+      expect(planned.plan.createCount).toBe(4);
       expect(planned.blueprint.menuBar?.resource.owner).toBe("product");
       const applied = await applyPackagedInstall({ planned, spec, platform: "darwin", home, environment: {}, runner });
-      expect(applied.apply.createdCount).toBe(5);
+      expect(applied.apply.createdCount).toBe(4);
       expect(applied.verify.ready).toBe(true);
       expect(readOwnershipManifest(planned.blueprint.paths.installManifest)?.resources)
         .toEqual(expect.arrayContaining([expect.objectContaining({
           id: "menu-bar-registration",
           owner: "product",
-          registrationId: "com.openai.chatgpt-tela.menu-bar",
+          registrationId: "io.tela.menu-bar",
         })]));
       expect(runner.calls.some(([command, args]) => command === "/bin/launchctl"
         && args[0] === "bootstrap"
-        && args[2]?.endsWith("com.openai.chatgpt-tela.menu-bar.plist"))).toBe(true);
+        && args[2]?.endsWith("io.tela.menu-bar.plist"))).toBe(true);
       expect(runner.calls.some(([command, args]) => command === "/bin/launchctl"
         && args[0] === "kickstart"
-        && args[1]?.endsWith("/com.openai.chatgpt-tela.menu-bar"))).toBe(false);
+        && args[1]?.endsWith("/io.tela.menu-bar"))).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -400,16 +401,19 @@ describe("packaged product install", () => {
     mkdirSync(home);
     writeFileSync(join(source, "Contents", "MacOS", "tela"), "launcher", { mode: 0o755 });
     writeFileSync(join(source, "Contents", "Info.plist"), "<plist/>");
-    writeFileSync(join(source, "Contents", "MacOS", "chatgpt-tela-menu-bar"), "menu", { mode: 0o755 });
+    writeFileSync(join(source, "Contents", "MacOS", "tela-menu-bar"), "menu", { mode: 0o755 });
     const spec = { productVersion: "1.2.3", payloadSourcePath: source,
-      menuBar: { executableRelativePath: "Contents/MacOS/chatgpt-tela-menu-bar" },
-      services: (["gateway", "chat", "codex"] as const).map(service => ({ service, executableRelativePath: "Contents/MacOS/tela" })) };
+      menuBar: { executableRelativePath: "Contents/MacOS/tela-menu-bar" },
+      services: (["gateway", "chat"] as const).map(service => ({ service, executableRelativePath: "Contents/MacOS/tela" })) };
+    const manifestPath = packagedProductManifestPath(source);
+    mkdirSync(dirname(manifestPath), { recursive: true });
+    writeFileSync(manifestPath, JSON.stringify({ version: 1, product: "tela", productVersion: "1.2.3", services: Object.fromEntries(["gateway", "chat"].map(service => [service, { executable: "Contents/MacOS/tela", arguments: ["service", service] }])) }));
     const runner = new LaunchctlFixtureRunner();
     try {
       const options = { spec, platform: "darwin" as const, home, environment: {}, runner };
       const planned = await planPackagedInstall(options);
-      expect(planned.plan.createCount).toBe(5);
-      const appPath = join(home, "Applications", "ChatGPT Tela.app");
+      expect(planned.plan.createCount).toBe(4);
+      const appPath = join(home, "Applications", "Tela.app");
       expect((planned.blueprint.menuBar!.definition as { content: string }).content)
         .toContain(`<string>${planned.blueprint.paths.binaryRoot}</string>`);
       const applied = await applyPackagedInstall({ ...options, planned });

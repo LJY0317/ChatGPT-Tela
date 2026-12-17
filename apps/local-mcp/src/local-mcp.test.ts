@@ -6,10 +6,12 @@ import { spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { createChatToolRuntime, startChatService } from "@chatgpt-tela/chat-service";
-import { createOwnershipManifest, resolveProductPaths, writeOwnershipManifest, prepareOwnedDirectory } from "@chatgpt-tela/product-lifecycle";
+import { chatCapabilityCatalog, createChatToolRuntime, startChatService, TELA_CHAT_CAPABILITIES } from "@tela/chat-service";
+import { createPublicMcpServer, DynamicChatBackend } from "@tela/gateway";
+import { createOwnershipManifest, resolveProductPaths, writeOwnershipManifest, prepareOwnedDirectory } from "@tela/product-lifecycle";
 import { validateOwnedLocalChatPlugin, prepareLocalChatPlugin, refreshOwnedLocalChatPlugin } from "./plugin-package";
-import { writeServiceRuntimeDescriptor } from "@chatgpt-tela/service-protocol";
+import { allowsLocalChatCapability, chatCapabilityAnnotations, isStandardChatToolCapability, STANDARD_CHAT_TOOL_CAPABILITIES, writeServiceRuntimeDescriptor } from "@tela/service-protocol";
+import { ChatServiceClient } from "@tela/service-protocol/client";
 import { createDeviceLocalChatMcpServer } from "./main";
 
 async function ownedPluginRoot(home: string) {
@@ -23,6 +25,125 @@ async function ownedPluginRoot(home: string) {
     installId: owner.installId, productVersion: owner.productVersion, resource })).state).toBe("created-owned");
   return { paths, root };
 }
+
+test("standard named tools preserve canonical schemas and core-surface annotation parity", async () => {
+  const catalog = chatCapabilityCatalog(TELA_CHAT_CAPABILITIES);
+  const chat = { inventory: () => catalog, async call() { throw Error("unexpected capability execution"); } };
+  const standard = createPublicMcpServer({ chat, transport: "local" });
+  const workspace = createPublicMcpServer({ chat, transport: "remote" });
+  const clients = [new Client({ name: "standard", version: "1" }), new Client({ name: "workspace", version: "1" })];
+  try {
+    for (const [index, server] of [standard, workspace].entries()) {
+      const [s, c] = InMemoryTransport.createLinkedPair();
+      await server.connect(s);
+      await clients[index]!.connect(c);
+    }
+    expect(clients[0]!.getServerVersion()).toMatchObject({ name: "tela-local", title: "Tela Local" });
+    expect(clients[1]!.getServerVersion()).toMatchObject({ name: "tela-remote", title: "Tela Remote" });
+    const named = (await clients[0]!.listTools()).tools;
+    expect(named).toHaveLength(STANDARD_CHAT_TOOL_CAPABILITIES.length);
+    const expectedCatalog = catalog.filter(contract => isStandardChatToolCapability(contract.capability));
+    for (const contract of expectedCatalog) {
+      const tool = named.find(item => item.name === contract.capability)!;
+      expect(tool.inputSchema as unknown).toEqual(contract.inputSchema);
+      expect(tool.annotations).toEqual(chatCapabilityAnnotations(contract.capability, contract.semantics));
+    }
+    const fileTools = (await clients[1]!.listTools()).tools;
+    expect(fileTools).toEqual(named);
+    for (const tool of fileTools) expect(named.find(item => item.name === tool.name)?.annotations).toEqual(tool.annotations);
+    expect(named).toHaveLength(11);
+    expect(Buffer.byteLength(JSON.stringify({ tools: named }))).toBeLessThan(8_000);
+    expect(Buffer.byteLength(JSON.stringify(clients[0]!.getInstructions()))).toBeLessThan(1_257);
+  } finally {
+    await Promise.all(clients.map(client => client.close()));
+    await Promise.all([standard.close(), workspace.close()]);
+  }
+});
+
+test("restricted local permission is enforced by the same Chat dispatcher across all stdio views", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tela-local-permission-"));
+  const root = join(home, "workspace");
+  mkdirSync(root);
+  writeFileSync(join(root, "sample.txt"), "original");
+  const paths = resolveProductPaths({ home, environment: {} });
+  const owned = createOwnershipManifest("test", new Date(), "local-permission");
+  writeOwnershipManifest(paths.installManifest, owned);
+  const tools = createChatToolRuntime({ allowedRoots: [root], stateRoot: join(home, "state") });
+  const service = await startChatService({ bearerToken: "p".repeat(48), tools });
+  const descriptor = { version: 1 as const, service: "chat" as const, instanceId: service.instanceId, installId: owned.installId,
+    pid: process.pid, endpoint: service.endpoint.href, bearerToken: service.bearerToken, startedAt: new Date().toISOString() };
+  writeServiceRuntimeDescriptor(join(paths.serviceRuntime("chat"), "descriptor.json"), descriptor);
+  const clients: Client[] = [];
+  const servers: Array<ReturnType<typeof createDeviceLocalChatMcpServer>> = [];
+  try {
+    const fullCatalog = await new ChatServiceClient(descriptor).capabilityCatalog();
+    for (const mode of ["read-only", "files"] as const) {
+      const expected = fullCatalog.filter(item => allowsLocalChatCapability(mode, item.capability, item.semantics))
+        .map(item => item.capability).sort();
+      {
+        const server = createDeviceLocalChatMcpServer(paths, mode);
+        servers.push(server);
+        const [s, c] = InMemoryTransport.createLinkedPair();
+        const client = new Client({ name: mode, version: "1" });
+        clients.push(client);
+        await server.connect(s);
+        await client.connect(c);
+        expect(client.getInstructions()).toContain("Local permission: " + mode);
+        const names = (await client.listTools()).tools.map(tool => tool.name).sort();
+        expect(names).toEqual(expected.filter(name => isStandardChatToolCapability(name)));
+        expect(names).toHaveLength(mode === "files" ? 8 : 7);
+        const call = (capability: string, args: Record<string, unknown>) =>
+          client.callTool({ name: capability, arguments: args });
+        const opened = await call("open_workspace", { path: root });
+        expect(opened.isError).not.toBe(true);
+        const workspace = JSON.parse((opened.content as { text: string }[])[0]!.text);
+        expect(workspace.reviewBaseline.available).toBe(false);
+        expect((await call("read", { workspace_id: workspace.id, path: "sample.txt" })).isError).not.toBe(true);
+        const file = mode + ".txt";
+        const patch = await call("apply_patch", { workspace_id: workspace.id,
+          patch: `*** Begin Patch\n*** Add File: ${file}\n+created\n*** End Patch` });
+        if (mode === "read-only") {
+          expect(patch.isError).toBe(true);
+          expect(JSON.parse((patch.content as { text: string }[])[0]!.text)).toMatchObject({ code: "local_permission_denied", permissionMode: mode });
+          expect(existsSync(join(root, file))).toBe(false);
+        } else {
+          expect(patch.isError).not.toBe(true);
+          expect(readFileSync(join(root, file), "utf8")).toContain("created");
+        }
+        {
+          const denied = await call("exec_command", { workspace_id: workspace.id, cmd: "echo forbidden > denied.txt" });
+          expect(denied.isError).toBe(true);
+          expect(JSON.parse((denied.content as { text: string }[])[0]!.text)).toMatchObject({ code: "local_permission_denied", permissionMode: mode });
+          expect((await call("show_changes", { workspace_id: workspace.id })).isError).toBe(true);
+          expect(existsSync(join(root, "denied.txt"))).toBe(false);
+        }
+      }
+    }
+    // The independently configured remote standard backend retains its
+    // existing authority even while restricted stdio sessions are active.
+    const remote = createPublicMcpServer({ transport: "remote", chat: new DynamicChatBackend(() => descriptor) });
+    servers.push(remote);
+    const [s, c] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "remote", version: "1" });
+    clients.push(client);
+    await remote.connect(s);
+    await client.connect(c);
+    expect((await client.listTools()).tools.map(tool => tool.name).sort())
+      .toEqual(fullCatalog.filter(item => isStandardChatToolCapability(item.capability)).map(item => item.capability).sort());
+    const opened = await client.callTool({ name: "open_workspace", arguments: { path: root } });
+    const workspace = JSON.parse((opened.content as { text: string }[])[0]!.text);
+    const result = await client.callTool({ name: "exec_command", arguments: {
+      workspace_id: workspace.id, cmd: "echo full-authority", yield_time_ms: 1000,
+    } });
+    expect(result.isError).not.toBe(true);
+    expect(JSON.stringify(result.content)).toContain("full-authority");
+  } finally {
+    await Promise.all(clients.map(client => client.close()));
+    await Promise.all(servers.map(server => server.close()));
+    await service.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test("current source validation preserves an external plugin reached through a symlink", async () => {
   const home = mkdtempSync(join(tmpdir(), "tela-local-plugin-link-"));
@@ -74,7 +195,7 @@ test("regenerating a launcher plugin removes old bundles and preserves unrelated
     const config = JSON.parse(readFileSync(join(plugin, ".mcp.json"), "utf8"));
     expect(config.mcpServers["tela-local-chat"]).toEqual({ type: "stdio", command: basename(process.execPath),
       env: { PATH: dirname(process.execPath) },
-      args: ["local-mcp"], cwd: "${PLUGIN_ROOT}" });
+      args: ["local-mcp"] });
     expect(readdirSync(plugin).sort()).toEqual([".codex-plugin", ".mcp.json", "keep.txt"]);
   } finally { rmSync(destination, { recursive: true, force: true }); }
 });
@@ -105,9 +226,24 @@ test("Chat-only MCP isolates two explicit device installations and never falls b
   const root = mkdtempSync(join(tmpdir(), "tela-local-chat-"));
   const instances = [];
   const clients: Client[] = [];
+  const workspaceClients: Client[] = [];
   const workspaces: { id: string }[] = [];
   const stopped = new Set<string>();
   try {
+    // A Chat-only public server must not be mistaken for the device-local entry point.
+    const publicServer = createPublicMcpServer({ transport: "remote", chat: { inventory: () => [], call: async () => ({}) } });
+    const [publicServerTransport, publicClientTransport] = InMemoryTransport.createLinkedPair();
+    const publicClient = new Client({ name: "public", version: "1" }, { capabilities: {} });
+    const publicTools = await (async () => {
+      try {
+        await publicServer.connect(publicServerTransport);
+        await publicClient.connect(publicClientTransport);
+        return (await publicClient.listTools()).tools;
+      } finally { await publicClient.close(); await publicServer.close(); }
+    })();
+    expect(JSON.stringify(publicTools)).not.toContain("read-delegation-result");
+    expect(JSON.stringify(publicTools)).not.toContain("read-open-web-tabs");
+    expect(JSON.stringify(publicTools)).not.toContain("Contents/MacOS/chatgpt-tela");
     for (const label of ["one", "two"]) {
       const home = join(root, label);
       const allowed = join(home, "workspace");
@@ -115,9 +251,9 @@ test("Chat-only MCP isolates two explicit device installations and never falls b
       mkdirSync(allowed, { recursive: true });
       writeFileSync(join(allowed, "sample.txt"), label);
       const tools = createChatToolRuntime({ allowedRoots: [allowed], stateRoot: join(home, "state") });
-      await tools.initialize();
+
       const service = await startChatService({ bearerToken: label.repeat(48), tools });
-      const paths = resolveProductPaths({ home, environment: {} });
+      const paths = resolveProductPaths({ platform: label === "one" ? "darwin" : "win32", home, environment: {} });
       const owned = createOwnershipManifest("test", new Date(), label);
       writeOwnershipManifest(paths.installManifest, owned);
       writeServiceRuntimeDescriptor(join(paths.serviceRuntime("chat"), "descriptor.json"), {
@@ -133,47 +269,89 @@ test("Chat-only MCP isolates two explicit device installations and never falls b
       const client = new Client({ name: "local", version: "0.0.1" }, { capabilities: {} });
       await client.connect(clientTransport);
       clients.push(client);
-      expect(client.getInstructions()?.slice(0, 512)).toContain("do not discover or call Tela Chat or DevSpace work tools");
-      expect((await client.listTools()).tools.map(x => x.name).sort()).toEqual([
-        "chatgpt_tela_chat_capability_call", "chatgpt_tela_chat_capability_inventory"
-      ]);
-      const result = await client.callTool({ name: "chatgpt_tela_chat_capability_call",
-        arguments: { capability: "open_workspace", arguments: { path: instance.allowed } } });
+      expect(client.getInstructions()).toContain("Open an approved workspace");
+      expect(client.getInstructions()).not.toContain("DevSpace");
+      expect(client.getServerVersion()).toMatchObject({ name: "tela-local", title: "Tela Local" });
+      const listed = (await client.listTools()).tools;
+      expect(listed.map(x => x.name).sort()).toEqual(
+        STANDARD_CHAT_TOOL_CAPABILITIES.map(item => item).sort(),
+      );
+      expect(listed.some(tool => tool.name.startsWith("chatgpt_tela_"))).toBe(false);
+      expect(publicTools.some(tool => tool.name === "chatgpt_tela_chat_capability_call")).toBe(false);
+      const result = await client.callTool({ name: "open_workspace",
+        arguments: { path: instance.allowed } });
       const workspace = JSON.parse(((result as { content: readonly { text: string }[] }).content[0]!).text) as { id: string };
       workspaces.push(workspace);
-      const read = await client.callTool({ name: "chatgpt_tela_chat_capability_call",
-        arguments: { capability: "read", arguments: { workspace_id: workspace.id, path: "sample.txt" } } });
+      const read = await client.callTool({ name: "read",
+        arguments: { workspace_id: workspace.id, path: "sample.txt" } });
       expect(JSON.stringify((read as { content: unknown }).content)).toContain(instance.label);
+      const fileServer = createDeviceLocalChatMcpServer(instance.paths);
+      const [fileServerTransport, fileClientTransport] = InMemoryTransport.createLinkedPair();
+      await fileServer.connect(fileServerTransport);
+      const fileClient = new Client({ name: "generic-local", version: "1" }, { capabilities: {} });
+      workspaceClients.push(fileClient);
+      await fileClient.connect(fileClientTransport);
+      expect((await fileClient.listTools()).tools).toEqual(listed);
+      const opened = await fileClient.callTool({ name: "open_workspace", arguments: { path: instance.allowed } });
+      expect(JSON.parse((opened.content as { text: string }[])[0]!.text).id).toBe(workspace.id);
+      expect((await fileClient.callTool({ name: "apply_patch", arguments: { workspace_id: workspace.id,
+        patch: `*** Begin Patch\n*** Add File: local.txt\n+${instance.label}\n*** End Patch` } })).isError).not.toBe(true);
+      expect(readFileSync(join(instance.allowed, "local.txt"), "utf8").trim()).toBe(instance.label);
     }
     for (const index of [0, 1]) {
-      const cross = await clients[index]!.callTool({ name: "chatgpt_tela_chat_capability_call",
-        arguments: { capability: "read", arguments: { workspace_id: workspaces[1 - index]!.id, path: "sample.txt" } } });
+      const outside = await clients[index]!.callTool({ name: "open_workspace",
+        arguments: { path: instances[1 - index]!.allowed } });
+      expect(outside.isError).toBe(true);
+      expect(JSON.stringify(outside.content)).toContain("outside locally approved roots");
+      const cross = await clients[index]!.callTool({ name: "read",
+        arguments: { workspace_id: workspaces[1 - index]!.id, path: "sample.txt" } });
       expect(cross.isError).toBe(true);
-      const crossWrite = await clients[index]!.callTool({ name: "chatgpt_tela_chat_capability_call",
-        arguments: { capability: "apply_patch", arguments: { workspace_id: workspaces[1 - index]!.id,
-          patch: `*** Begin Patch\n*** Update File: sample.txt\n@@\n-${instances[1 - index]!.label}\n+cross-write\n*** End Patch` } } });
+      const crossWrite = await clients[index]!.callTool({ name: "apply_patch",
+        arguments: { workspace_id: workspaces[1 - index]!.id,
+          patch: `*** Begin Patch\n*** Update File: sample.txt\n@@\n-${instances[1 - index]!.label}\n+cross-write\n*** End Patch` } });
       expect(crossWrite.isError).toBe(true);
+      const crossScope = { workspace_id: workspaces[1 - index]!.id };
+      expect((await workspaceClients[index]!.callTool({ name: "open_workspace",
+        arguments: { path: instances[1 - index]!.allowed } })).isError).toBe(true);
+      expect((await workspaceClients[index]!.callTool({ name: "read",
+        arguments: { ...crossScope, path: "local.txt" } })).isError).toBe(true);
+      expect((await workspaceClients[index]!.callTool({ name: "apply_patch",
+        arguments: { ...crossScope, patch: "*** Begin Patch\n*** Delete File: local.txt\n*** End Patch" } })).isError).toBe(true);
+      expect(readFileSync(join(instances[1 - index]!.allowed, "local.txt"), "utf8").trim()).toBe(instances[1 - index]!.label);
       expect(readFileSync(join(instances[1 - index]!.allowed, "sample.txt"), "utf8")).toBe(instances[1 - index]!.label);
     }
+    // A live service descriptor from a different installation must never be
+    // selected, even when it points to an otherwise working local endpoint.
+    const firstDescriptor = join(instances[0]!.paths.serviceRuntime("chat"), "descriptor.json");
+    const secondDescriptor = join(instances[1]!.paths.serviceRuntime("chat"), "descriptor.json");
+    const original = readFileSync(firstDescriptor);
+    try {
+      writeFileSync(firstDescriptor, readFileSync(secondDescriptor));
+      expect((await clients[0]!.listTools()).tools).toEqual([]);
+      const denied = await clients[0]!.callTool({ name: "read",
+        arguments: { workspace_id: workspaces[1]!.id, path: "sample.txt" } });
+      expect(denied.isError).toBe(true);
+      expect(JSON.stringify(denied.content)).toContain("Tela Chat backend is unavailable");
+    } finally { writeFileSync(firstDescriptor, original); }
     await instances[0]!.service.close(); stopped.add(instances[0]!.label);
-    const unavailable = await clients[0]!.callTool({ name: "chatgpt_tela_chat_capability_inventory", arguments: {} });
-    expect(unavailable.isError).toBe(true);
-    const available = await clients[1]!.callTool({ name: "chatgpt_tela_chat_capability_call",
-      arguments: { capability: "read", arguments: { workspace_id: workspaces[1]!.id, path: "sample.txt" } } });
+    expect((await clients[0]!.listTools()).tools).toEqual([]);
+    const available = await clients[1]!.callTool({ name: "read",
+      arguments: { workspace_id: workspaces[1]!.id, path: "sample.txt" } });
     expect(available.isError).not.toBe(true);
     expect(JSON.stringify(available.content)).toContain("two");
     // Even a still-running local stdio connection cannot keep accessing a
     // service after its installation ownership was removed or replaced.
     rmSync(instances[1]!.paths.installManifest);
-    const removed = await clients[1]!.callTool({ name: "chatgpt_tela_chat_capability_inventory", arguments: {} });
-    expect(removed.isError).toBe(true);
+    expect((await clients[1]!.listTools()).tools).toEqual([]);
     writeOwnershipManifest(instances[1]!.paths.installManifest,
       createOwnershipManifest("test", new Date(), "replacement"));
-    const replaced = await clients[1]!.callTool({ name: "chatgpt_tela_chat_capability_call",
-      arguments: { capability: "read", arguments: { workspace_id: workspaces[1]!.id, path: "sample.txt" } } });
+    const replaced = await clients[1]!.callTool({ name: "read",
+      arguments: { workspace_id: workspaces[1]!.id, path: "sample.txt" } });
     expect(replaced.isError).toBe(true);
+    expect((await workspaceClients[1]!.callTool({ name: "read", arguments: { workspace_id: workspaces[1]!.id, path: "local.txt" } })).isError).toBe(true);
     expect(readFileSync(join(instances[1]!.allowed, "sample.txt"), "utf8")).toBe("two");
   } finally {
+    await Promise.all(workspaceClients.map(client => client.close()));
     await Promise.all(clients.map(client => client.close()));
     await Promise.all(instances.filter(i => !stopped.has(i.label)).map(i => i.service.close()));
     rmSync(root, { recursive: true, force: true });
@@ -195,17 +373,32 @@ test("generated refresh adds no hooks and preserves custom plugin and MCP settin
     const launcher = join(root, "tela"), { plugin } = prepareLocalChatPlugin(root, launcher);
     const path = join(plugin, ".codex-plugin/plugin.json");
     const next = JSON.parse(readFileSync(path, "utf8"));
-    const previous = { ...next, version: "0.0.2" };
+    expect(next.interface.displayName).toBe("Tela Local");
+    expect(next.mcpServers).toBe("./.mcp.json");
+    const previous = { $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+      name: "tela-local-chat", version: "0.0.3", description: "Device-local Tela Chat MCP" };
     expect(next.hooks).toBeUndefined();
+    const mcpPath = join(plugin, ".mcp.json");
+    const currentMcp = JSON.parse(readFileSync(mcpPath, "utf8"));
+    const previousMcp = structuredClone(currentMcp);
+    previousMcp.mcpServers["tela-local-chat"].cwd = "${PLUGIN_ROOT}";
     writeFileSync(path, JSON.stringify(previous));
-    refreshOwnedLocalChatPlugin(root, launcher);
+    writeFileSync(mcpPath, JSON.stringify(previousMcp));
+    expect(refreshOwnedLocalChatPlugin(root, launcher)).toBe("updated");
     expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(next);
+    expect(JSON.parse(readFileSync(mcpPath, "utf8"))).toEqual(currentMcp);
+    writeFileSync(path, JSON.stringify(previous)); // Interrupted after the MCP file replacement.
+    expect(refreshOwnedLocalChatPlugin(root, launcher)).toBe("updated");
+    expect(refreshOwnedLocalChatPlugin(root, launcher, "Tela Local (Fixture PC)")).toBe("updated");
+    expect(JSON.parse(readFileSync(path, "utf8")).interface.displayName).toBe("Tela Local (Fixture PC)");
+    expect(refreshOwnedLocalChatPlugin(root, launcher, "Tela Local (Fixture PC)")).toBe("current");
+    expect(refreshOwnedLocalChatPlugin(root, launcher)).toBe("updated");
     const edited = JSON.stringify({ ...next, description: "user customization" });
     writeFileSync(path, edited);
     refreshOwnedLocalChatPlugin(root, launcher);
     expect(readFileSync(path, "utf8")).toBe(edited);
     writeFileSync(path, JSON.stringify(previous));
-    const mcpPath = join(plugin, ".mcp.json"), mcp = JSON.parse(readFileSync(mcpPath, "utf8"));
+    const mcp = JSON.parse(readFileSync(mcpPath, "utf8"));
     mcp.mcpServers["tela-local-chat"].args = ["custom-server"];
     writeFileSync(mcpPath, JSON.stringify(mcp));
     expect(refreshOwnedLocalChatPlugin(root, launcher)).toBe("customized");

@@ -12,7 +12,7 @@ import { spawnSync } from "node:child_process";
   let holder: ReturnType<typeof Bun.spawn> | undefined;
   try {
     writeFileSync(harness, `import Foundation\nimport Darwin\n@main struct Probe { static func main() {\nlet lock = TelaMenuBarInstanceLock()\ndo { guard try lock.acquire(at: URL(fileURLWithPath: CommandLine.arguments[1])) else { exit(2) }\nprint("acquired"); fflush(stdout)\nwithExtendedLifetime(lock) { if CommandLine.arguments.count > 2 { _ = readLine() } }\n} catch { exit(3) }\n} }`);
-    const compile = spawnSync("/usr/bin/xcrun", ["swiftc", "-parse-as-library", resolve("apps/menu-bar-macos/single-instance.swift"), harness, "-o", executable], { encoding: "utf8" });
+    const compile = spawnSync("/usr/bin/xcrun", ["swiftc", "-parse-as-library", resolve("apps/menu-bar-macos/localization.swift"), resolve("apps/menu-bar-macos/single-instance.swift"), harness, "-o", executable], { encoding: "utf8" });
     expect(compile.status).toBe(0);
     holder = Bun.spawn([executable, path, "hold"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     const first = await (holder.stdout as ReadableStream<Uint8Array>).getReader().read();

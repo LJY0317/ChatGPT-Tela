@@ -1,0 +1,13 @@
+{
+  "name": "@tela/provider-gemini-web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@tela/browser-host": "workspace:*",
+    "@tela/chatgpt": "workspace:*",
+    "@tela/core": "workspace:*",
+    "@tela/web-delegation-core": "workspace:*"
+  }
+}

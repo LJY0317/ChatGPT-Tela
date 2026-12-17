@@ -1,14 +1,77 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { observeDiagnosticEvents } from "@chatgpt-tela/core";
-import { resolveProductPaths, PackagedServiceShutdownNotStartedError } from "@chatgpt-tela/product-lifecycle";
-import { startChatService, createChatToolRuntime } from "@chatgpt-tela/chat-service";
-import { writeServiceRuntimeDescriptor } from "@chatgpt-tela/service-protocol";
-import { startCodexServiceHttpServer, type CodexService } from "@chatgpt-tela/codex-service";
-import { settleOwnedUpdateWork, ownedServiceShutdown } from "./service-shutdown";
-import { ChatServiceClient, descriptorForService } from "@chatgpt-tela/service-protocol/client";
+import { resolveProductPaths, PackagedServiceShutdownNotStartedError } from "@tela/product-lifecycle";
+import { startChatService, createChatToolRuntime } from "@tela/chat-service";
+import { writeServiceRuntimeDescriptor } from "@tela/service-protocol";
+import { ownedServiceShutdown } from "./service-shutdown";
+import { settleOwnedUpdateWork } from "./update-work";
+import { ChatServiceClient, descriptorForService } from "@tela/service-protocol/client";
+import { ChatWorkspaceRegistry } from "../../../packages/chat-service/src/workspaces";
+import { ProcessExecutionJournal } from "../../../packages/chat-service/src/process-execution-journal";
+import { CHAT_PROCESS_STORE_FILENAME } from "@tela/product-lifecycle/chat-process-storage";
+
+(process.platform === "darwin" ? test : test.skip)("packaged Chat shutdown and update wait honor recovered preboot owner evidence", async () => {
+  for (const state of ["starting", "running", "unknown", "claimed-starting"] as const) {
+    const home = mkdtempSync(join(tmpdir(), "tela-packaged-chat-recovery-"));
+    const paths = resolveProductPaths({ platform: "darwin", home, environment: {} });
+    const stateRoot = paths.serviceState("chat"), storePath = join(stateRoot, CHAT_PROCESS_STORE_FILENAME);
+    const registry = new ChatWorkspaceRegistry({ allowedRoots: [home],
+      storePath: join(stateRoot, "workspaces-v1.json") });
+    const workspace = registry.open(home), operationId = randomUUID(), serverInstanceId = randomUUID();
+    const requestKey = randomBytes(32).toString("hex"), requestFingerprint = randomBytes(32).toString("hex");
+    const timestamp = "2000-01-01T00:00:00.000Z";
+    writeFileSync(storePath, JSON.stringify({ version: 2, requestKey, nextSessionId: 2, operations: [{
+      operationId, serverInstanceId, workspaceId: workspace.id, sessionId: 1,
+      state: state === "claimed-starting" ? "starting" : state,
+      executionMode: "owned-worker-v1", requestFingerprint, startedAt: timestamp, updatedAt: timestamp,
+    }] }), { mode: 0o600 });
+    const journal = new ProcessExecutionJournal({ root: `${storePath}.executions`, key: requestKey });
+    const claimFor = () => journal.reserve({ operationId, workspaceId: workspace.id,
+      launchingServerId: serverInstanceId, requestFingerprint });
+    let claim = state === "claimed-starting" ? claimFor() : undefined;
+    const tools = createChatToolRuntime({ allowedRoots: [home], stateRoot });
+    const service = await startChatService({ bearerToken: randomBytes(36).toString("hex"), tools });
+    const descriptor = { version: 1 as const, service: "chat" as const, instanceId: service.instanceId,
+      installId: "fixture", pid: process.pid, endpoint: service.endpoint.href,
+      bearerToken: service.bearerToken, startedAt: new Date().toISOString() };
+    mkdirSync(paths.serviceRuntime("chat"), { recursive: true });
+    writeServiceRuntimeDescriptor(join(paths.serviceRuntime("chat"), "descriptor.json"), descriptor);
+    const update = ownedServiceShutdown("fixture", paths);
+    const request = (path: string, init: RequestInit = {}) => fetch(new URL(path, service.endpoint), {
+      ...init, headers: { authorization: `Bearer ${service.bearerToken}` },
+    });
+    const unclaimed = state === "starting";
+    try {
+      const readback = await (await request("v1/status?shutdown-readiness=1")).json();
+      expect(readback).toMatchObject({ state: "ready", shutdownReadiness: unclaimed ? "ready" : "blocked" });
+      if (unclaimed) {
+        expect(await new ChatServiceClient(descriptorForService(descriptor, "chat")).maintenanceProcesses()).toEqual([]);
+        await update.prepare("chat");
+        await update.wait("chat");
+        expect((await request("v1/shutdown", { method: "POST" })).status).toBe(200);
+        await service.shutdownRequested;
+        expect(service.status().state).toBe("stopping");
+      } else {
+        await expect(update.prepare("chat")).rejects.toBeInstanceOf(PackagedServiceShutdownNotStartedError);
+        await expect(update.wait("chat")).rejects.toMatchObject({ httpStatus: 409 });
+        const refused = await request("v1/shutdown", { method: "POST" });
+        expect(refused.status).toBe(409);
+        expect(await refused.json()).toMatchObject({ shutdown: "not-started" });
+        await expect(service.close()).rejects.toThrow("unresolved execution");
+        expect(service.status().state).toBe("ready");
+      }
+    } finally {
+      if (!unclaimed) {
+        claim ??= claimFor();
+        journal.publishCompletion(claim, { state: "spawn_failed", endedAt: new Date().toISOString() });
+      }
+      try { await service.close(); } finally { rmSync(home, { recursive: true, force: true }); }
+    }
+  }
+});
 
 test("explicit maintenance cancellation is followed by observed shutdown readiness", async () => {
   const home = mkdtempSync(join(tmpdir(), "tela-update-cancel-path-"));
@@ -38,9 +101,7 @@ test("explicit maintenance cancellation is followed by observed shutdown readine
     await expect(owner.prepare("chat")).rejects.toBeInstanceOf(PackagedServiceShutdownNotStartedError);
     const client = new ChatServiceClient(descriptorForService(descriptor, "chat"));
     expect(await client.maintenanceProcesses()).toEqual([entry]);
-    await settleOwnedUpdateWork("fixture", paths, ["chat"], "close-chatgpt");
-    expect(cancellations).toBe(0);
-    await settleOwnedUpdateWork("fixture", paths, ["chat"], "interrupt-work");
+    await settleOwnedUpdateWork("fixture", paths, ["chat"]);
     expect(cancellations).toBe(1);
     expect(await client.maintenanceProcesses()).toEqual([]);
     await owner.prepare("chat");
@@ -103,128 +164,4 @@ test("foreign install runtime identity is preserved instead of authorizing shutd
     expect(service.status().state).toBe("ready");
     expect((await fetch(new URL("v1/status", service.endpoint), { headers: { authorization: `Bearer ${service.bearerToken}` } })).status).toBe(200);
   } finally { await service.close(); rmSync(home, { recursive: true, force: true }); }
-});
-
-
-test("Codex activity is checked before any shutdown request", async () => {
-  const home = mkdtempSync(join(tmpdir(), "tela-codex-preflight-"));
-  const paths = resolveProductPaths({ platform: "linux", home, environment: {} });
-  let blocked = true, shutdownCalls = 0, observations = 0;
-  let observed!: () => void, release!: () => void;
-  const observing = new Promise<void>(resolve => { observed = resolve; });
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  const service = {
-    serviceStatus: () => ({ contractVersion: 1, service: "codex", instanceId: "fixture-codex", state: "ready" }),
-    shutdownReadiness: async () => {
-      if (observations++ === 0) await Bun.sleep(1_600); // Exceeds the ordinary status budget, not the lifecycle budget.
-      return blocked ? "blocked" : "ready";
-    },
-    waitForShutdownReadiness: async () => { observed(); await gate; },
-    close: async () => { shutdownCalls++; },
-  } as unknown as CodexService;
-  const http = await startCodexServiceHttpServer({ service });
-  try {
-    mkdirSync(paths.serviceRuntime("codex"), { recursive: true });
-    writeServiceRuntimeDescriptor(join(paths.serviceRuntime("codex"), "descriptor.json"), {
-      version: 1, service: "codex", instanceId: "fixture-codex", installId: "fixture", pid: process.pid,
-      endpoint: http.endpoint.href, bearerToken: http.bearerToken, startedAt: new Date().toISOString(),
-    });
-    const shutdown = ownedServiceShutdown("fixture", paths);
-    await expect(shutdown.prepare("codex")).rejects.toBeInstanceOf(PackagedServiceShutdownNotStartedError);
-    expect(shutdownCalls).toBe(0);
-    const wait = shutdown.wait("codex");
-    await observing;
-    expect(blocked).toBe(true); expect(shutdownCalls).toBe(0);
-    blocked = false; release(); await wait;
-    await shutdown.prepare("codex");
-    expect(shutdownCalls).toBe(0);
-  } finally { await http.close(); rmSync(home, { recursive: true, force: true }); }
-});
-
-test("orphaned update wait aborts the Codex readiness request without shutdown", async () => {
-  const home = mkdtempSync(join(tmpdir(), "tela-orphaned-update-wait-"));
-  const paths = resolveProductPaths({ platform: "linux", home, environment: {} });
-  let entered!: () => void, release!: () => void;
-  const admitted = new Promise<void>(resolve => { entered = resolve; });
-  let shutdownCalls = 0;
-  const waiting = new Promise<void>(resolve => { release = resolve; });
-  const service = {
-    serviceStatus: () => ({ contractVersion: 1, service: "codex", instanceId: "fixture-orphan", state: "ready" }),
-    shutdownReadiness: async () => "blocked",
-    async waitForShutdownReadiness() {
-      entered();
-      await waiting;
-    },
-    close: async () => { shutdownCalls++; },
-  } as unknown as CodexService;
-  const http = await startCodexServiceHttpServer({ service });
-  try {
-    mkdirSync(paths.serviceRuntime("codex"), { recursive: true });
-    writeServiceRuntimeDescriptor(join(paths.serviceRuntime("codex"), "descriptor.json"), {
-      version: 1, service: "codex", instanceId: "fixture-orphan", installId: "fixture",
-      pid: process.pid, endpoint: http.endpoint.href, bearerToken: http.bearerToken,
-      startedAt: new Date().toISOString(),
-    });
-    const owner = new AbortController();
-    const observation = ownedServiceShutdown("fixture", paths).wait("codex", owner.signal);
-    await admitted;
-    owner.abort();
-    await expect(observation).rejects.toThrow();
-    // No task cancellation or service shutdown is authorized by dropping the observer.
-    expect(shutdownCalls).toBe(0);
-    expect(service.serviceStatus().state).toBe("ready");
-    // The fetch abort is observable at the client. The remote HTTP server's
-    // request.signal may be delivered later; this fixture does not claim that
-    // the server also released its handler before task completion.
-  } finally { release(); await http.close(); rmSync(home, { recursive: true, force: true }); }
-});
-
-test("consented update closes official apps then drains Web work without a Native terminal", async () => {
-  const home = mkdtempSync(join(tmpdir(), "tela-update-interrupt-web-"));
-  const paths = resolveProductPaths({ platform: "linux", home, environment: {} });
-  const closed: number[] = [], interrupted: number[] = [];
-  const service = {
-    serviceStatus: () => ({ contractVersion: 1, service: "codex", instanceId: "fixture-interrupt", state: "ready" }),
-    profiles: async () => [1, 2, 3].map(slot => ({ slot, targetId: `profile-${slot}`, targetDisplayName: `Profile ${slot}`,
-      targetState: "independent", targetSessionState: "independent", controlState: "running" })),
-    async interruptWebWork(slot: number) { if (slot < 3) expect(closed).toContain(slot); interrupted.push(slot); return 1; },
-    async terminalSession() { throw Error("Retired external Native terminal must not be used"); },
-  } as unknown as CodexService;
-  const desktop = {
-    async resolve(slot: number) { return { target: { slot, id: `profile-${slot}`, adapterKind: slot === 1 ? "default-desktop" as const : "multi-profile" as const,
-      displayName: `Profile ${slot}`, state: "running", managed: slot > 1 },
-      session: { targetId: `profile-${slot}`, state: slot === 3 ? "available" : "restart-required", ...(slot === 3 ? {} : { desktopProcessId: slot * 123 }) } }; },
-    async quit(id: string) { closed.push(Number(id.split("-")[1])); return { targetId: id, state: "available" }; },
-  };
-  const http = await startCodexServiceHttpServer({ service });
-  try {
-    mkdirSync(paths.serviceRuntime("codex"), { recursive: true });
-    writeServiceRuntimeDescriptor(join(paths.serviceRuntime("codex"), "descriptor.json"), {
-      version: 1, service: "codex", instanceId: "fixture-interrupt", installId: "fixture", pid: process.pid,
-      endpoint: http.endpoint.href, bearerToken: http.bearerToken, startedAt: new Date().toISOString(),
-    });
-    const closeEvents: Record<string, unknown>[] = [];
-    const stopObserving = observeDiagnosticEvents(row => {
-      if (row.stage === "desktop_close_started" || row.stage === "desktop_close_finished") closeEvents.push(row);
-    });
-    try {
-      await settleOwnedUpdateWork("fixture", paths, ["codex"], "close-chatgpt", desktop);
-    } finally { stopObserving?.(); }
-    expect(closeEvents).toMatchObject([
-      { stage: "desktop_close_started", slot: 1, desktop_pid: 123 },
-      { stage: "desktop_close_finished", slot: 1, desktop_pid: 123, outcome: "completed" },
-    ]);
-    expect(closed).toEqual([1]); expect(interrupted).toEqual([]);
-    closed.length = 0;
-    await settleOwnedUpdateWork("fixture", paths, ["codex"], "interrupt-work", desktop);
-    expect(closed).toEqual([1, 2]); expect(interrupted).toEqual([1, 2, 3]);
-    interrupted.length = 0;
-    await expect(settleOwnedUpdateWork("fixture", paths, ["codex"], "interrupt-work", { ...desktop,
-      async quit() { throw Error("normal quit refused"); },
-    })).rejects.toThrow("normal quit refused");
-    expect(interrupted).toEqual([]);
-    await expect(settleOwnedUpdateWork("fixture", paths, ["codex"], "interrupt-work", { ...desktop,
-      async resolve(slot) { const r = await desktop.resolve(slot); return { ...r, target: { ...r.target, id: "replaced" } }; },
-    })).rejects.toThrow("ChatGPT profile changed");
-  } finally { await http.close(); rmSync(home, { recursive: true, force: true }); }
 });

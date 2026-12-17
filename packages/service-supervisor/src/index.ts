@@ -1,26 +1,22 @@
 import { spawn } from "node:child_process";
 import { mkdir, rm, stat } from "node:fs/promises";
 import { dirname } from "node:path";
-import { diagnosticDurationMs, emitDiagnosticEvent } from "@chatgpt-tela/core";
+import { diagnosticDurationMs, emitDiagnosticEvent } from "@tela/core";
 import {
   readServiceRuntimeDescriptor,
   type ServiceRuntimeDescriptor,
   type ServiceStatus,
   type TelaServiceId,
-} from "@chatgpt-tela/service-protocol";
+} from "@tela/service-protocol";
 import {
   LocalServiceClient,
   ServiceHttpError,
   ServiceStatusValidationError,
   descriptorForService,
-} from "@chatgpt-tela/service-protocol/client";
+} from "@tela/service-protocol/client";
 
 const DEFAULT_START_TIMEOUT_MS = 15_000;
 const DEFAULT_STOP_TIMEOUT_MS = 10_000;
-// Codex closes owned Desktop/profile runtimes through their normal OS lifecycle.
-// A single Desktop quit can take 15s and its profile child can take 20s more;
-// the service supervisor must not declare failure while that safe drain runs.
-const DEFAULT_CODEX_STOP_TIMEOUT_MS = 60_000;
 const START_LOCK_STALE_MS = 30_000;
 
 function sleep(ms: number): Promise<void> {
@@ -196,7 +192,7 @@ export class LocalServiceSupervisor {
         env: {
           ...process.env,
           ...input.environment,
-          CHATGPT_TELA_DIAGNOSTIC_FILE: diagnosticLogPath,
+          TELA_DIAGNOSTIC_FILE: diagnosticLogPath,
         },
       });
       child.unref();
@@ -248,7 +244,7 @@ export class LocalServiceSupervisor {
     readonly stopTimeoutMs?: number;
   }): Promise<boolean> {
     const startedAt = Date.now();
-    const budget = input.stopTimeoutMs ?? (input.service === "codex" ? DEFAULT_CODEX_STOP_TIMEOUT_MS : DEFAULT_STOP_TIMEOUT_MS);
+    const budget = input.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
     if (!Number.isSafeInteger(budget) || budget <= 0) throw new Error("service shutdown budget is invalid");
     const deadline = startedAt + budget;
     const running = await this.current({ service: input.service, descriptorPath: input.descriptorPath });
@@ -258,8 +254,7 @@ export class LocalServiceSupervisor {
     }
     emitDiagnosticEvent("chatgpt_tela_service", "shutdown_start", { service: input.service });
     if (Date.now() >= deadline) throw new Error("service shutdown deadline expired before request");
-    const requestDeadline = deadlineSignal(input.service === "codex"
-      ? deadline - Date.now() : Math.min(2_000, deadline - Date.now()));
+    const requestDeadline = deadlineSignal(Math.min(2_000, deadline - Date.now()));
     try {
       await new LocalServiceClient(running.descriptor).shutdown(requestDeadline.signal);
     } finally {

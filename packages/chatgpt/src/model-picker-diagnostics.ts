@@ -1,5 +1,5 @@
-import { BROWSER_DOCUMENT_LIFETIME, BROWSER_INPUT_OWNERSHIP, BROWSER_PAGE_AUTOMATION, captureBrowserDiagnosticEvidence, type BrowserPageAutomation, type BrowserSurfaceLease } from "@chatgpt-tela/browser-host";
-import { capturePrivateDiagnosticValue, diagnosticFailureFields, diagnosticFingerprint, emitDiagnosticEvent, withDiagnosticContext } from "@chatgpt-tela/core";
+import { BROWSER_DOCUMENT_LIFETIME, BROWSER_INPUT_OWNERSHIP, BROWSER_PAGE_AUTOMATION, captureBrowserDiagnosticEvidence, type BrowserPageAutomation, type BrowserSurfaceLease } from "@tela/browser-host";
+import { capturePrivateDiagnosticValue, diagnosticFailureFields, diagnosticFingerprint, emitDiagnosticEvent, withDiagnosticContext } from "@tela/core";
 
 /** Match only Tela-owned error vocabulary; exception prose stays in opt-in private evidence. */
 export function modelPickerFailureReason(error: unknown): string {
@@ -22,14 +22,12 @@ export function modelPickerFailureReason(error: unknown): string {
       "ChatGPT model discovery original effort is unsupported": "original_effort_unsupported",
       "ChatGPT model family label must be non-empty": "family_label_empty",
       "Web model discovery is incomplete": "catalog_empty",
-      "ChatGPT model picker has no current family/effort selection": "current_selection_missing",
-      "ChatGPT model picker current effort is outside the supported semantic range": "current_effort_unsupported",
       "ChatGPT model family/effort readback did not converge on the requested Web route": "selection_readback_mismatch",
-      "ChatGPT model selection canary restoration readback did not match the original mode": "canary_restoration_mismatch",
-      "ChatGPT model selection canary could not prove the original family/effort in the live catalog": "canary_original_unproven",
       "browser surface does not expose page automation for ChatGPT model selection": "page_automation_missing",
     };
     if (Object.hasOwn(exact, message)) return exact[message]!;
+    const pointerRefusal = message.match(/^ChatGPT model picker trusted pointer target is unproven \((different-action|target-unproven|target-changed|route-changed|composer-count|control-count|menu-count|menu-missing|menu-changed|advanced-count|family-count|effort-index|effort-changed|target-missing|target-hidden|no point)\)$/);
+    if (pointerRefusal) return pointerRefusal[1]!.replace(" ", "-");
     if (/^ChatGPT model picker activation failed \([a-z-]+(?::\d+)?\)$/.test(message)) return "activation_rejected";
     if (/^ChatGPT model picker timed out waiting for [a-z-]+$/.test(message)) return "picker_wait_timeout";
     if (/^ChatGPT effort slider did not move exactly one step toward (?:low|medium|high|xhigh|max)$/.test(message)) return "effort_step_uncommitted";
@@ -48,7 +46,7 @@ interface Snapshot {
   readonly controlPoint?: unknown; readonly advancedPoint?: unknown; readonly view?: string;
   readonly structure?: { composerCount: number; composerFormPresent: boolean; globalControlCount: number; formButtonCount: number };
   readonly families: readonly { label: string; checked: boolean; disabled: boolean; point?: unknown }[];
-  readonly slider?: { min: number; max: number; value: number; power: boolean; ticks: readonly { locked: boolean | null; selected: boolean }[] };
+  readonly slider?: { min: number; max: number; value: number; power: boolean; ownerKind?: string; ticks: readonly { locked: boolean | null; selected: boolean }[] };
   readonly diagnostic?: Readonly<Record<string, number | boolean>>;
 }
 
@@ -88,7 +86,7 @@ export class ModelPickerDiagnostics {
       disabled_family_count: snapshot.families.filter(row => row.disabled).length,
       duplicate_family_count: labels.length - new Set(labels).size,
       slider_present: Boolean(slider),
-      ...(slider ? { slider_min: slider.min, slider_max: slider.max, slider_value: slider.value, slider_power: slider.power,
+      ...(slider ? { slider_min: slider.min, slider_max: slider.max, slider_value: slider.value, slider_power: slider.power, ...(slider.ownerKind ? { slider_owner_kind: slider.ownerKind } : {}),
         tick_count: slider.ticks.length, selected_tick_count: slider.ticks.filter(tick => tick.selected).length,
         locked_tick_count: slider.ticks.filter(tick => tick.locked === true).length,
         unknown_tick_count: slider.ticks.filter(tick => tick.locked === null).length } : {}),
@@ -140,7 +138,7 @@ export class ModelPickerDiagnostics {
   }
 }
 
-export async function runModelPickerOperation<T>(surface: BrowserSurfaceLease, kind: "discovery" | "selection" | "canary",
+export async function runModelPickerOperation<T>(surface: BrowserSurfaceLease, kind: "discovery" | "selection",
   invoke: (trace: ModelPickerDiagnostics) => Promise<T>): Promise<T> {
   const operation = diagnosticFingerprint([surface.taskId, surface.epochId, kind].join("\n"));
   return withDiagnosticContext({ operation_fingerprint: operation, surface_fingerprint: diagnosticFingerprint(surface.leaseId) }, async () => {

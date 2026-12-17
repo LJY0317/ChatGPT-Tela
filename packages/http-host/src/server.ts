@@ -1,6 +1,6 @@
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
-import { classifyNetworkFailure, diagnosticContext, diagnosticDurationMs, diagnosticFingerprint, emitDiagnosticEvent, withDiagnosticContext } from "@chatgpt-tela/core";
+import { classifyNetworkFailure, diagnosticContext, diagnosticDurationMs, diagnosticFingerprint, emitDiagnosticEvent, withDiagnosticContext } from "@tela/core";
 import {
   createServer,
   type IncomingHttpHeaders,
@@ -16,6 +16,8 @@ export interface WebHttpServer {
 }
 
 export interface WebHttpResponseLifecycle {
+  /** Socket-owned signal for handlers that reconstruct the Fetch request. */
+  readonly signal: AbortSignal;
   /** Settles once, including for late subscribers: true on finish, false on disconnect. */
   readonly responseFinished: Promise<boolean>;
 }
@@ -116,6 +118,7 @@ export async function startWebHttpServer(input: {
     request_fingerprint: diagnosticFingerprint(randomUUID()),
     ...(typeof incoming.headers["x-tela-diagnostic-parent"] === "string" ? { parent_fingerprint: incoming.headers["x-tela-diagnostic-parent"] } : {}),
     ...(typeof incoming.headers["x-tela-diagnostic-scope"] === "string" ? { scope_fingerprint: incoming.headers["x-tela-diagnostic-scope"] } : {}),
+    ...(typeof incoming.headers["x-tela-diagnostic-turn"] === "string" ? { turn_fingerprint: incoming.headers["x-tela-diagnostic-turn"] } : {}),
   }, async () => {
     const startedAt = Date.now();
     const responseFinished = new Promise<boolean>(resolve => {
@@ -200,7 +203,7 @@ export async function startWebHttpServer(input: {
         signal: controller.signal,
         ...(requestBodyInit ? { body: requestBodyInit } : {}),
       });
-      const response = await input.fetch(request, { responseFinished });
+      const response = await input.fetch(request, { responseFinished, signal: controller.signal });
       responseReadyMs = diagnosticDurationMs(startedAt);
       // Final receipt includes readiness duration for ordinary successful replies.
       // Streaming keeps the early-ready boundary; failures are always recorded.

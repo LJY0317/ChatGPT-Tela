@@ -3,12 +3,27 @@ import { startWebHttpServer } from "./server";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { structuralDiagnosticEvent } from "@chatgpt-tela/core";
+import { diagnosticContext, structuralDiagnosticEvent } from "@tela/core";
+
+test("HTTP service boundary restores the exact Native turn fingerprint", async () => {
+  const scopeFingerprint = "a".repeat(24), turnFingerprint = "b".repeat(24);
+  let observed: ReturnType<typeof diagnosticContext> | undefined;
+  const server = await startWebHttpServer({ hostname: "127.0.0.1", maxRequestBodyBytes: 1024,
+    fetch() { observed = diagnosticContext(); return Response.json({ ok: true }); } });
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.port}/turn-context`, { headers: {
+      "x-tela-diagnostic-scope": scopeFingerprint,
+      "x-tela-diagnostic-turn": turnFingerprint,
+    } });
+    expect(await response.json()).toEqual({ ok: true });
+    expect(observed).toMatchObject({ scope_fingerprint: scopeFingerprint, turn_fingerprint: turnFingerprint });
+  } finally { await server.stop(); }
+});
 
 test("stream disconnect preserves last local write and cancellation origin without copying payloads", async () => {
   const directory = mkdtempSync(join(tmpdir(), "tela-http-last-write-"));
-  const file = join(directory, "events.jsonl"), previous = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = file;
+  const file = join(directory, "events.jsonl"), previous = process.env.TELA_DIAGNOSTIC_FILE;
+  process.env.TELA_DIAGNOSTIC_FILE = file;
   const controller = new AbortController();
   const payload = "private-stream-payload";
   const server = await startWebHttpServer({ hostname: "127.0.0.1", maxRequestBodyBytes: 1024,
@@ -31,7 +46,7 @@ test("stream disconnect preserves last local write and cancellation origin witho
     expect(readFileSync(file, "utf8")).not.toContain("private");
   } finally {
     controller.abort(); await server.stop();
-    if (previous === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE; else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = previous;
+    if (previous === undefined) delete process.env.TELA_DIAGNOSTIC_FILE; else process.env.TELA_DIAGNOSTIC_FILE = previous;
     rmSync(directory, { recursive: true, force: true });
   }
 });
@@ -39,8 +54,8 @@ test("stream disconnect preserves last local write and cancellation origin witho
 test("client closure before response headers records the transport boundary and preserves peer service", async () => {
   const directory = mkdtempSync(join(tmpdir(), "tela-http-close-evidence-"));
   const file = join(directory, "events.jsonl");
-  const previous = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = file;
+  const previous = process.env.TELA_DIAGNOSTIC_FILE;
+  process.env.TELA_DIAGNOSTIC_FILE = file;
   let entered!: () => void;
   const started = new Promise<void>(resolve => { entered = resolve; });
   const server = await startWebHttpServer({ hostname: "127.0.0.1", maxRequestBodyBytes: 1024,
@@ -69,8 +84,8 @@ test("client closure before response headers records the transport boundary and 
     await Bun.sleep(0);
   } finally {
     abort.abort(); await server.stop();
-    if (previous === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-    else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = previous;
+    if (previous === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
+    else process.env.TELA_DIAGNOSTIC_FILE = previous;
     rmSync(directory, { recursive: true, force: true });
   }
 });

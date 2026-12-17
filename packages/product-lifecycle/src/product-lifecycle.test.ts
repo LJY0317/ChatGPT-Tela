@@ -18,7 +18,7 @@ describe("product lifecycle ownership", () => {
     // fixture nor the product should operate on real app/profile paths.
     const root = mkdtempSync(join(tmpdir(), "tela-separate-products-"));
     try {
-      const tela = join(root, "ChatGPT Tela", "state");
+      const tela = join(root, "Tela", "state");
       const plura = join(root, "PluraDesktop", "profiles");
       const originalDesktop = join(root, "ChatGPT.app");
       const originalNative = join(root, ".codex");
@@ -28,7 +28,7 @@ describe("product lifecycle ownership", () => {
       }
       let manifest = createOwnershipManifest("tela-fixture");
       manifest = withOwnedResource(manifest, {
-        kind: "directory", id: "tela-state", owner: "codex", path: tela, dataClass: "state",
+        kind: "directory", id: "tela-state", owner: "product", path: tela, dataClass: "state",
       });
       writeOwnershipMarker(tela, manifest, "tela-state");
       const owner = new FilesystemOwnershipObserver();
@@ -67,16 +67,16 @@ describe("product lifecycle ownership", () => {
   test("uses platform-native roots while keeping service state separate", () => {
     const mac = resolveProductPaths({ platform: "darwin", home: "/Users/test", environment: {} });
     const macHome = resolve("/Users/test");
-    expect(mac.binaryRoot).toBe(join(macHome, "Library", "Application Support", "ChatGPT Tela", "bin"));
-    expect(mac.stateRoot).toBe(join(macHome, "Library", "Application Support", "ChatGPT Tela", "state"));
-    expect(mac.cacheRoot).toBe(join(macHome, "Library", "Caches", "ChatGPT Tela"));
-    expect(mac.serviceState("chat")).not.toBe(mac.serviceState("codex"));
+    expect(mac.binaryRoot).toBe(join(macHome, "Library", "Application Support", "Tela", "bin"));
+    expect(mac.stateRoot).toBe(join(macHome, "Library", "Application Support", "Tela", "state"));
+    expect(mac.cacheRoot).toBe(join(macHome, "Library", "Caches", "Tela"));
+    expect(mac.serviceState("chat")).not.toBe(mac.serviceState("gateway"));
 
     const linux = resolveProductPaths({ platform: "linux", home: "/home/test", environment: {} });
     const linuxHome = resolve("/home/test");
-    expect(linux.binaryRoot).toBe(join(linuxHome, ".local", "share", "chatgpt-tela", "bin"));
-    expect(linux.configRoot).toBe(join(linuxHome, ".config", "chatgpt-tela"));
-    expect(linux.stateRoot).toBe(join(linuxHome, ".local", "state", "chatgpt-tela"));
+    expect(linux.binaryRoot).toBe(join(linuxHome, ".local", "share", "tela", "bin"));
+    expect(linux.configRoot).toBe(join(linuxHome, ".config", "tela"));
+    expect(linux.stateRoot).toBe(join(linuxHome, ".local", "state", "tela"));
   });
 
   test("uninstall removes only directories whose marker proves exact install ownership", async () => {
@@ -89,7 +89,7 @@ describe("product lifecycle ownership", () => {
         kind: "directory", id: "chat-state", owner: "chat", path: owned, dataClass: "state",
       });
       manifest = withOwnedResource(manifest, {
-        kind: "directory", id: "codex-state", owner: "codex", path: drifted, dataClass: "state",
+        kind: "directory", id: "codex-state", owner: "product", path: drifted, dataClass: "state",
       });
       writeOwnershipMarker(owned, manifest, "chat-state");
       rmSync(drifted, { recursive: true, force: true });
@@ -205,9 +205,9 @@ describe("product lifecycle ownership", () => {
     });
     manifest = withOwnedResource(manifest, {
       kind: "service-registration",
-      id: "codex-service",
-      owner: "codex",
-      registrationId: "codex.fixture",
+      id: "gateway-service",
+      owner: "gateway",
+      registrationId: "gateway.fixture",
     });
     const observer = {
       async observe() { observations += 1; return "owned" as const; },
@@ -223,10 +223,10 @@ describe("product lifecycle ownership", () => {
       },
     });
     expect(result.steps).toEqual([
+      { resourceId: "gateway-service", owner: "gateway", resourceKind: "service-registration", outcome: "removed",
+        detail: "gateway-service removed" },
       { resourceId: "chat-service", owner: "chat", resourceKind: "service-registration", outcome: "preserved",
         detail: "chat service did not stop cleanly; owned resource was preserved" },
-      { resourceId: "codex-service", owner: "codex", resourceKind: "service-registration", outcome: "removed",
-        detail: "codex-service removed" },
     ]);
     expect(removals).toBe(1);
     expect(observations).toBe(3);
@@ -284,9 +284,9 @@ describe("product lifecycle ownership", () => {
 });
 
 test("each refused service shutdown preserves shared product dependencies without blocking other service resources", async () => {
-  for (const blocked of ["gateway", "chat", "codex"] as const) {
+  for (const blocked of ["gateway", "chat"] as const) {
     let manifest = createOwnershipManifest("fixture-shutdown");
-    for (const owner of ["product", "gateway", "chat", "codex"] as const) {
+    for (const owner of ["product", "gateway", "chat"] as const) {
       manifest = withOwnedResource(manifest, { kind: "directory", id: `${owner}-resource`, owner,
         path: join(tmpdir(), `synthetic-${owner}`), dataClass: owner === "product" ? "binary" : "state" });
     }
@@ -300,6 +300,6 @@ test("each refused service shutdown preserves shared product dependencies withou
     expect(result.steps.find(step => step.resourceId === "product-resource")?.outcome).toBe("preserved");
     expect(result.steps.find(step => step.resourceId === "shared-recovery-ui")?.outcome).toBe("preserved");
     expect(result.steps.find(step => step.resourceId === `${blocked}-resource`)?.outcome).toBe("preserved");
-    expect(removed.sort()).toEqual(["gateway", "chat", "codex"].filter(owner => owner !== blocked).map(owner => `${owner}-resource`).sort());
+    expect(removed.sort()).toEqual(["gateway", "chat"].filter(owner => owner !== blocked).map(owner => `${owner}-resource`).sort());
   }
 });

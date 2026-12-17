@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { writeProductConfig } from "@chatgpt-tela/product-config";
+import { writeProductConfig } from "@tela/product-config";
 import {
   applyPackagedInstallFromPayload,
   buildPackagedPayload,
@@ -15,7 +15,7 @@ import {
   observeInstalledPackagedPayload,
   type ServiceRegistrationCommandResult,
   type ServiceRegistrationCommandRunner,
-} from "@chatgpt-tela/product-lifecycle";
+} from "@tela/product-lifecycle";
 import { payloadRootForLauncherExecutable, resolvePackagedServiceLaunch } from "./runtime";
 import { runPackagedServicesCommand } from "./services";
 import { registerTemporaryFixtureCleanup } from "../../../tests/support/temporary-fixtures";
@@ -52,31 +52,29 @@ class SystemdFixtureRunner implements ServiceRegistrationCommandRunner {
   }
 }
 
-function buildFixture(root: string, withFilePublisher = false) {
+function buildFixture(root: string) {
   const input = join(root, "input");
   const payload = join(root, "payload");
   mkdirSync(join(input, "electron", "bin"), { recursive: true });
   writeFileSync(join(input, "launcher"), "launcher\n", { mode: 0o755 });
-  for (const service of ["gateway", "chat", "codex"] as const) {
+  for (const service of ["gateway", "chat"] as const) {
     writeFileSync(join(input, service), `${service}\n`, { mode: 0o755 });
   }
-  writeFileSync(join(input, "profile-runtime.cjs"), "module.exports = {};\n");
+  writeFileSync(join(input, "setup.cjs"), "module.exports = {};\n");
   writeFileSync(join(input, "electron", "bin", "electron"), "electron\n", { mode: 0o755 });
 
   buildPackagedPayload({
     outputPath: payload,
     productVersion: "1.2.3",
     launcherSourcePath: join(input, "launcher"),
-    ...(withFilePublisher ? { workspaceFilesSourcePath: join(input, "chat") } : {}),
     services: {
       gateway: { executableSourcePath: join(input, "gateway") },
       chat: { executableSourcePath: join(input, "chat") },
-      codex: { executableSourcePath: join(input, "codex") },
     },
     profileRuntime: {
       electronBundleSourcePath: join(input, "electron"),
       electronExecutableRelativePath: "bin/electron",
-      entrypointSourcePath: join(input, "profile-runtime.cjs"),
+      setupEntrypointSourcePath: join(input, "setup.cjs"),
     },
   });
   return { payload };
@@ -98,15 +96,14 @@ test("a failed service stop leaves later peers alone and restores only acknowled
         payloadRoot: resolveProductPaths(pathOptions).binaryRoot, pathOptions, runner,
         async shutdownService(service) {
           calls.push(`stop:${service}`);
-          if (service === "codex") throw Error("private quit failure detail");
+          if (service === "chat") throw Error("private quit failure detail");
           runner.running.delete(units[service]!);
         },
         async waitUntilReady(service) { calls.push(`restore:${service}`); if (restoreFails) throw Error("private readiness failure detail"); },
       });
       expect(result.success).toBe(false);
-      expect(calls).toEqual(gatewayRunning ? ["stop:gateway", "stop:codex", "restore:gateway"] : ["stop:codex"]);
+      expect(calls).toEqual(gatewayRunning ? ["stop:gateway", "stop:chat", "restore:gateway"] : ["stop:chat"]);
       expect(runner.running.has(units.chat!)).toBe(true);
-      expect(runner.running.has(units.codex!)).toBe(true);
       expect(result).toMatchObject({ restoredServices: gatewayRunning && !restoreFails ? ["gateway"] : [],
         restoreFailures: restoreFails ? ["gateway"] : [] });
       expect(result.services.find(row => row.service === "gateway")?.state)
@@ -121,7 +118,7 @@ test("launcher discovers one app root from a real macOS executable and its exter
   try {
     const app = join(root, "Tela.app"), directory = join(app, "Contents/MacOS");
     mkdirSync(directory, { recursive: true });
-    const executable = join(directory, "chatgpt-tela"), link = join(root, "launcher");
+    const executable = join(directory, "tela"), link = join(root, "launcher");
     writeFileSync(executable, "launcher"); symlinkSync(executable, link);
     expect(payloadRootForLauncherExecutable(executable)).toBe(realpathSync(app));
     expect(payloadRootForLauncherExecutable(link)).toBe(realpathSync(app));
@@ -141,14 +138,14 @@ describe("packaged service launcher", () => {
       if (resource.kind !== "directory") throw new Error("fixture binary resource missing");
       const observed = observeInstalledPackagedPayload(resource, ownership);
       if (observed.state !== "owned") throw new Error("fixture payload not owned");
-      const config = { version: 1 as const, publicMcpAbi: "stable" as const, exposure: { kind: "existing-https" as const,
+      const config = { version: 1 as const, exposure: { kind: "existing-https" as const,
         publicUrl: "https://example.test/tela", localPort: 18743, authentication: "none" as const,
         allowUnauthenticatedPublicEndpoint: true as const } };
       const launch = (service: "chat" | "gateway") => resolvePackagedServiceLaunch({ service, payloadRoot: paths.binaryRoot,
         pathOptions, productConfig: config });
       const upgrade = { version: 1, installId: ownership.installId, fromVersion: "1.0.0", toVersion: ownership.productVersion,
         sourcePayloadFingerprint: "a".repeat(64), targetPayloadFingerprint: observed.receipt.payloadFingerprint,
-        phase: "manifest-updated", resumeServices: ["chat"], quiescedServices: ["gateway", "codex", "chat"], resumedServices: [] };
+        phase: "manifest-updated", resumeServices: ["chat"], quiescedServices: ["gateway", "chat"], resumedServices: [] };
       const saveUpgrade = (changes: object = {}) => writeFileSync(packagedUpgradeJournalPath(paths), JSON.stringify({ ...upgrade, ...changes }));
       for (const phase of ["prepared", "quiescing", "quiesced", "payload-replacing", "payload-installed"]) {
         saveUpgrade({ phase }); expect(() => launch("chat")).toThrow("transition journal");
@@ -190,7 +187,7 @@ describe("packaged service launcher", () => {
     const root = mkdtempSync(join(tmpdir(), "tela-packaged-launcher-"));
     const home = join(root, "home");
     mkdirSync(home);
-    const { payload } = buildFixture(root, true);
+    const { payload } = buildFixture(root);
     const runner = new SystemdFixtureRunner(home);
     const pathOptions = { platform: "linux" as const, home, environment: {} };
     try {
@@ -212,13 +209,10 @@ describe("packaged service launcher", () => {
       const paths = resolveProductPaths(pathOptions);
       // The local Chat service does not consume a public endpoint or first-use HTTPS settings.
       const local = resolvePackagedServiceLaunch({ service: "chat", payloadRoot: paths.binaryRoot, pathOptions });
-      expect(local.environment.CHATGPT_TELA_WORKSPACE_FILES_EXECUTABLE).toBeDefined();
-      expect(local.environment.CHATGPT_TELA_GATEWAY_PUBLIC_MCP_URL).toBeUndefined();
+      expect(local.environment.TELA_GATEWAY_PUBLIC_MCP_URL).toBeUndefined();
       expect(() => resolvePackagedServiceLaunch({ service: "gateway", payloadRoot: paths.binaryRoot, pathOptions })).toThrow("config is missing");
       writeProductConfig({
         version: 1,
-        multiProfile: { launcherCli: join(root, "optional-plura-cli") },
-        publicMcpAbi: "stable",
         exposure: {
           kind: "existing-https",
           publicUrl: "https://example.test/chatgpt-tela",
@@ -231,44 +225,27 @@ describe("packaged service launcher", () => {
       const gateway = resolvePackagedServiceLaunch({
         service: "gateway",
         payloadRoot: paths.binaryRoot,
-        launcherExecutablePath: join(paths.binaryRoot, "chatgpt-tela"),
+        launcherExecutablePath: join(paths.binaryRoot, "tela"),
         pathOptions,
       });
       const installedRoot = realpathSync(paths.binaryRoot);
       expect(gateway.executable).toBe(join(installedRoot, "services", "gateway"));
       expect(gateway.arguments).toEqual([]);
       expect(gateway.environment).toMatchObject({
-        CHATGPT_TELA_PRODUCT_VERSION: "1.2.3",
-        CHATGPT_TELA_GATEWAY_PUBLIC_MCP_URL: "https://example.test/chatgpt-tela",
-        CHATGPT_TELA_GATEWAY_LOCAL_MCP_PORT: "18743",
-        CHATGPT_TELA_GATEWAY_PUBLIC_MCP_ABI: "stable",
+        TELA_PRODUCT_VERSION: "1.2.3",
+        TELA_GATEWAY_PUBLIC_MCP_URL: "https://example.test/chatgpt-tela",
+        TELA_GATEWAY_LOCAL_MCP_PORT: "18743",
       });
-      expect(gateway.environment.CHATGPT_TELA_DIAGNOSTIC_FILE)
+      expect(gateway.environment.TELA_DIAGNOSTIC_FILE)
         .toBe(join(paths.logsRoot, "gateway.diagnostics.jsonl"));
 
       const chat = resolvePackagedServiceLaunch({ service: "chat", payloadRoot: paths.binaryRoot, pathOptions });
-      expect(chat.environment.CHATGPT_TELA_WORKSPACE_FILES_EXECUTABLE).toBe(join(installedRoot, "helpers", `tela-workspace-files${process.platform === "win32" ? ".exe" : ""}`));
-      expect(gateway.environment.CHATGPT_TELA_WORKSPACE_FILES_EXECUTABLE).toBeUndefined();
-
-      const codex = resolvePackagedServiceLaunch({
-        service: "codex",
-        payloadRoot: paths.binaryRoot,
-        launcherExecutablePath: join(paths.binaryRoot, "chatgpt-tela"),
-        pathOptions,
-      });
-      expect(codex.executable).toBe(join(installedRoot, "services", "codex"));
-      expect(codex.environment.CHATGPT_TELA_INSTALL_ID).toBe(readOwnershipManifest(paths.installManifest)!.installId);
-      expect(codex.environment.CHATGPT_TELA_PRODUCT_PROFILE_RUNTIME_EXECUTABLE)
-        .toBe(join(installedRoot, "electron", "bin", "electron"));
-      expect(codex.environment.CHATGPT_TELA_PRODUCT_PROFILE_RUNTIME_ENTRYPOINT)
-        .toBe(join(installedRoot, "runtime", "profile-runtime.cjs"));
-      expect(codex.environment.CHATGPT_TELA_PRODUCT_PUBLIC_MCP_ABI).toBe("stable");
-      expect(codex.environment.CHATGPT_TELA_CODEX_MULTI_PROFILE_LAUNCHER_CLI)
-        .toBe(join(root, "optional-plura-cli"));
+      expect(chat.executable).toBe(join(installedRoot, "services", "chat"));
+      expect(chat.environment.TELA_INSTALL_ID).toBe(readOwnershipManifest(paths.installManifest)!.installId);
+      expect(chat.environment.TELA_DIAGNOSTIC_FILE).toBe(join(paths.logsRoot, "chat.diagnostics.jsonl"));
       mkdirSync(paths.serviceState("chat"), { recursive: true });
       writeFileSync(join(paths.serviceState("chat"), "process-operations-v1.json"), JSON.stringify({ version: 2, operations: [] }));
       expect(() => resolvePackagedServiceLaunch({ service: "chat", payloadRoot: paths.binaryRoot, pathOptions })).toThrow("cannot read");
-      expect(() => resolvePackagedServiceLaunch({ service: "codex", payloadRoot: paths.binaryRoot, pathOptions })).not.toThrow();
       expect(() => resolvePackagedServiceLaunch({ service: "gateway", payloadRoot: paths.binaryRoot, pathOptions })).not.toThrow();
     } finally {
       removeFixture(root);
@@ -291,12 +268,11 @@ describe("packaged service launcher", () => {
       await applyPackagedInstallFromPayload({ planned, payloadSourcePath: payload, ...pathOptions, runner });
       const paths = resolveProductPaths(pathOptions);
       const localChat = resolvePackagedServiceLaunch({ service: "chat", payloadRoot: paths.binaryRoot, pathOptions });
-      expect(localChat.environment.CHATGPT_TELA_WORKSPACE_FILES_EXECUTABLE).toBeDefined();
-      expect(localChat.environment.CHATGPT_TELA_GATEWAY_PUBLIC_MCP_URL).toBeUndefined();
+      expect(localChat.environment.TELA_GATEWAY_PUBLIC_MCP_URL).toBeUndefined();
       expect(() => resolvePackagedServiceLaunch({ service: "gateway", payloadRoot: paths.binaryRoot, pathOptions })).toThrow("config is missing");
       writeProductConfig({
         version: 1,
-        publicMcpAbi: "stable",
+
         exposure: { kind: "existing-https", publicUrl: "https://example.test/mcp", localPort: 18743,
           authentication: "none", allowUnauthenticatedPublicEndpoint: true },
       }, join(paths.configRoot, "product-v1.json"));
@@ -330,7 +306,7 @@ describe("packaged service launcher", () => {
       expect(() => resolvePackagedServiceLaunch({
         service: "gateway",
         payloadRoot: paths.binaryRoot,
-        launcherExecutablePath: join(paths.binaryRoot, "chatgpt-tela"),
+        launcherExecutablePath: join(paths.binaryRoot, "tela"),
         pathOptions,
       })).toThrow("transition journal");
       rmSync(packagedRepairJournalPath(paths));
@@ -338,7 +314,7 @@ describe("packaged service launcher", () => {
       expect(() => resolvePackagedServiceLaunch({
         service: "gateway",
         payloadRoot: paths.binaryRoot,
-        launcherExecutablePath: join(paths.binaryRoot, "chatgpt-tela"),
+        launcherExecutablePath: join(paths.binaryRoot, "tela"),
         pathOptions,
       })).toThrow("transition journal");
     } finally {

@@ -1,8 +1,12 @@
 import { randomBytes } from "node:crypto";
-import type { BrowserMemoryFile, BrowserPageAutomation } from "@chatgpt-tela/browser-host";
+import { BrowserPointerTargetChangedError, observePageTransition, type BrowserMemoryFile, type BrowserPageAutomation,
+  type BrowserPageInspection, type BrowserPageNavigation, type BrowserPageTransitionOptions } from "@tela/browser-host";
+import { browserInput, type InputTiming } from "./input-pacing";
 
 export interface ElectronWebContentsLike {
   executeJavaScript(code: string, userGesture?: boolean): Promise<unknown>;
+  readonly mainFrame?: { executeJavaScript(code: string, userGesture?: boolean): Promise<unknown> };
+  isLoadingMainFrame?(): boolean;
   sendInputEvent?(event:
     | {
         readonly type: "mouseMove" | "mouseDown" | "mouseUp";
@@ -16,8 +20,10 @@ export interface ElectronWebContentsLike {
         readonly keyCode: string;
         readonly modifiers?: readonly string[];
       }): void;
-  capturePage?(): Promise<{
+  capturePage?(rect?: undefined, options?: { stayHidden?: boolean }): Promise<{
     toJPEG(quality: number): Uint8Array;
+    getSize?(): { width: number; height: number };
+    crop?(rectangle: { x: number; y: number; width: number; height: number }): { toJPEG(quality: number): Uint8Array };
   }>;
   debugger?: {
     attach(protocolVersion?: string): void;
@@ -28,6 +34,58 @@ export interface ElectronWebContentsLike {
     removeListener(event: "message", listener: (event: unknown, method: string, params: Record<string, unknown>) => void): void;
   };
   isDestroyed(): boolean;
+}
+
+type NativeInput = Parameters<NonNullable<ElectronWebContentsLike["sendInputEvent"]>>[0];
+
+/** Prepare the exact WebContents target for trusted automated input, regardless
+ * of OS window focus. The profile input gate owns this short DevTools scope;
+ * passive observation never changes renderer focus or window visibility. */
+export async function prepareOwnedInput(contents: ElectronWebContentsLike): Promise<() => Promise<void>> {
+  const debuggerClient = contents.debugger;
+  if (!debuggerClient) throw Error("Hidden browser surface has no renderer input channel");
+  if (debuggerClient.isAttached()) throw Error("Hidden browser renderer already has a DevTools input owner");
+  debuggerClient.attach("1.3");
+  try { await debuggerClient.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true }); }
+  catch (error) { if (debuggerClient.isAttached()) debuggerClient.detach(); throw error; }
+  return async () => {
+    if (contents.isDestroyed() || !debuggerClient.isAttached()) return;
+    try { await debuggerClient.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: false }); }
+    finally { if (debuggerClient.isAttached()) debuggerClient.detach(); }
+  };
+}
+
+/** Dispatch trusted browser input to the exact renderer, not global OS focus. */
+export async function dispatchOwnedInput(contents: ElectronWebContentsLike, input: NativeInput): Promise<void> {
+  const debuggerClient = contents.debugger;
+  if (!debuggerClient?.isAttached()) throw Error("Hidden browser input was not prepared");
+  if ("x" in input) {
+    const type = input.type === "mouseDown" ? "mousePressed" : input.type === "mouseUp" ? "mouseReleased" : "mouseMoved";
+    await debuggerClient.sendCommand("Input.dispatchMouseEvent", {
+      type, x: input.x, y: input.y, button: input.button ?? "none", buttons: input.type === "mouseDown" ? 1 : 0,
+      ...(input.clickCount === undefined ? {} : { clickCount: input.clickCount }),
+    });
+    return;
+  }
+  const special: Record<string, [string, number]> = {
+    enter: ["Enter", 13], escape: ["Escape", 27], backspace: ["Backspace", 8], tab: ["Tab", 9],
+    arrowleft: ["ArrowLeft", 37], arrowup: ["ArrowUp", 38], arrowright: ["ArrowRight", 39], arrowdown: ["ArrowDown", 40],
+  };
+  const mapped = special[input.keyCode.toLowerCase()];
+  const key = mapped?.[0] ?? input.keyCode;
+  // Character codes are not virtual key codes: e.g. "(" is VK_DOWN (40).
+  // Keep the trusted key/char sequence, but let char carry punctuation.
+  const windowsVirtualKeyCode = mapped?.[1] ?? (/^[a-z0-9 ]$/i.test(key) ? key.toUpperCase().charCodeAt(0) : 0);
+  const modifiers = (input.modifiers ?? []).reduce((mask, m) => mask | ({ alt: 1, control: 2, meta: 4, shift: 8 }[m] ?? 0), 0);
+  await debuggerClient.sendCommand("Input.dispatchKeyEvent", {
+    type: input.type === "keyDown" ? "rawKeyDown" : input.type, key, windowsVirtualKeyCode, modifiers,
+    ...(input.type === "char" ? { text: key, unmodifiedText: key } : {}),
+    ...(mapped || /^[a-z]$/i.test(key) ? { code: mapped?.[0] ?? "Key" + key.toUpperCase() } : {}),
+    // Chromium's hidden input channel does not run the native macOS
+    // Select All accelerator. Preserve the explicit editing command.
+    ...(input.type === "keyDown" && key.toLowerCase() === "a"
+      && (modifiers === 2 || modifiers === 4) ? { commands: ["selectAll"] } : {}),
+  });
 }
 
 const MUTATION_CLOCK_KEY = "__chatgpt_tela_dom_mutation_clock_v1__";
@@ -90,6 +148,37 @@ const SET_EXACT_FILE_CHOOSER_INPUT_FILES = String.raw`function (argument) {
   this.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
   this.dispatchEvent(new Event("change", { bubbles: true }));
   return assigned;
+}`;
+
+const INSERT_FOCUSED_TEXT = String.raw`function (argument) {
+  const marker = "chatgpt-tela-focused-insert-text-v1"; void marker;
+  let active = document.activeElement;
+  while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+    active = active.shadowRoot.activeElement;
+  }
+  const isTextInput = typeof HTMLInputElement === "function"
+    && active instanceof HTMLInputElement
+    && !active.disabled
+    && !active.readOnly
+    && !["button", "checkbox", "color", "file", "hidden", "image", "radio", "range", "reset", "submit"].includes(active.type);
+  const isTextArea = typeof HTMLTextAreaElement === "function"
+    && active instanceof HTMLTextAreaElement
+    && !active.disabled
+    && !active.readOnly;
+  const contentEditableAttr = active && typeof active.getAttribute === "function"
+    ? active.getAttribute("contenteditable")
+    : null;
+  const isContentEditable = Boolean(active)
+    && (active.isContentEditable === true
+      || contentEditableAttr === ""
+      || contentEditableAttr === "true"
+      || contentEditableAttr === "plaintext-only");
+  if (!isTextArea && !isTextInput && !isContentEditable) {
+    throw new Error("focused browser element is not editable");
+  }
+  if (typeof document.execCommand !== "function" || !document.execCommand("insertText", false, argument.text)) {
+    throw new Error("focused browser editable rejected plain-text insertion");
+  }
 }`;
 
 function abortError(): DOMException {
@@ -242,6 +331,21 @@ function mutationClockBootstrap(): string {
   })()`;
 }
 
+// Providers without a semantic recheck must still hit the same visible node
+// after waiting. Keep only one weak reference in the current document.
+const POINTER_HIT = String.raw`({ x, y, token, recheck }) => {
+  const hit = document.elementFromPoint(x, y);
+  if (!hit || !hit.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+    || hit.closest(":disabled,[aria-disabled=true],[inert]")) return false;
+  const key = Symbol.for("tela.pointerHit");
+  if (recheck) {
+    const prior = document[key];
+    return prior?.token === token && prior.node.deref() === hit && prior.url === location.href;
+  }
+  document[key] = { token, node: new WeakRef(hit), url: location.href };
+  return true;
+}`;
+
 /**
  * Electron implementation of ChatGPT Tela's generic page-automation capability.
  *
@@ -249,55 +353,92 @@ function mutationClockBootstrap(): string {
  * The check and waiter registration run in one renderer task, with no polling or lost wakeup.
  */
 export class ElectronWebContentsPageAutomation implements BrowserPageAutomation {
-  constructor(readonly webContents: ElectronWebContentsLike, readonly dispatchInput?: NonNullable<ElectronWebContentsLike["sendInputEvent"]>) {}
+  constructor(readonly webContents: ElectronWebContentsLike, readonly dispatchInput?: (input: NativeInput) => void | Promise<void>,
+    private readonly timing: InputTiming = {}, private readonly navigation?: BrowserPageNavigation) {}
+
+  // A committed, DOM-ready document is observable even if a subresource is
+  // still loading. WebContents.executeJavaScript waits for did-stop-loading.
+  // Use the frame API only for this explicitly read-only transition observer;
+  // consequential evaluate/input operations retain their existing semantics.
+  waitForReadOnlyTransition<T>(inspect: BrowserPageInspection<T>, options: BrowserPageTransitionOptions,
+    signal: AbortSignal): Promise<T> {
+    const execute = (code: string) => {
+      const frame = this.webContents.mainFrame;
+      return frame ? frame.executeJavaScript(code, false) : this.webContents.executeJavaScript(code, false);
+    };
+    return observePageTransition({
+      evaluate: <A, R>(source: string, argument: A, owner?: AbortSignal) => this.evaluateWith<A, R>(source, argument, owner, execute),
+      mutationRevision: owner => this.mutationRevisionWith(owner, execute),
+      waitForDomMutation: (revision, owner) => this.waitForDomMutationWith(revision, owner, execute),
+    }, inspect, options, signal, this.navigation);
+  }
 
   async evaluate<Argument, Result>(
     functionSource: string,
     argument: Argument,
     signal?: AbortSignal,
+    effect?: "input" | "click",
   ): Promise<Result> {
+    if (effect) {
+      // executeJavaScript cannot be interrupted. Keep ownership until it settles.
+      return browserInput(() => this.evaluateWith<Argument, Result>(functionSource, argument, undefined,
+        code => this.webContents.executeJavaScript(code, false)), signal, this.timing, effect);
+    }
+    return this.evaluateWith(functionSource, argument, signal, code => this.webContents.executeJavaScript(code, false));
+  }
+
+  private async evaluateWith<Argument, Result>(functionSource: string, argument: Argument,
+    signal: AbortSignal | undefined, execute: (code: string) => Promise<unknown>): Promise<Result> {
     if (!functionSource.trim()) throw new Error("browser page function source must be non-empty");
     assertActive(this.webContents);
     if (signal?.aborted) throw abortError();
     const code = `Promise.resolve((${functionSource})(${argumentExpression(argument)}))`;
-    const operation = this.webContents.executeJavaScript(code, false) as Promise<Result>;
     // Electron cannot cancel an executeJavaScript call that is already inside the renderer. ChatGPT Tela's
     // consequential Web actions are nevertheless never retried automatically after an abort/error.
-    return withAbort(operation, signal);
+    return withAbort(execute(code) as Promise<Result>, signal);
+  }
+
+  async pointerMove(point: { readonly x: number; readonly y: number }, signal?: AbortSignal): Promise<void> {
+    await browserInput(async () => {
+      assertActive(this.webContents);
+      const sendInputEvent = this.dispatchInput ?? this.webContents.sendInputEvent?.bind(this.webContents);
+      if (!sendInputEvent) throw new Error("Electron WebContents does not expose trusted pointer input");
+      await sendInputEvent({ type: "mouseMove", x: Math.round(point.x), y: Math.round(point.y) });
+    }, signal, this.timing);
   }
 
   async pointerClick(
     point: { readonly x: number; readonly y: number },
     signal?: AbortSignal,
+    revalidate?: () => Promise<boolean>,
   ): Promise<void> {
     if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || point.x < 0 || point.y < 0) {
       throw new Error("browser pointer coordinates must be finite non-negative numbers");
     }
-    assertActive(this.webContents);
-    if (signal?.aborted) throw abortError();
-    const sendInputEvent = this.dispatchInput ?? this.webContents.sendInputEvent?.bind(this.webContents);
-    if (!sendInputEvent) {
-      throw new Error("Electron WebContents does not expose trusted pointer input");
-    }
     const x = Math.round(point.x);
     const y = Math.round(point.y);
-    sendInputEvent({ type: "mouseMove", x, y });
-    sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 });
-    sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: 1 });
+    const token = randomBytes(12).toString("hex");
+    const hit = (recheck: boolean) => this.evaluate<unknown, boolean>(POINTER_HIT, { x, y, token, recheck }, signal);
+    if (!revalidate && !await hit(false)) throw new BrowserPointerTargetChangedError();
+    await browserInput(async () => {
+      assertActive(this.webContents);
+      if (signal?.aborted) throw abortError();
+      const sendInputEvent = this.dispatchInput ?? this.webContents.sendInputEvent?.bind(this.webContents);
+      if (!sendInputEvent) {
+        throw new Error("Electron WebContents does not expose trusted pointer input");
+      }
+      if (!await (revalidate ? revalidate() : hit(true))) throw new BrowserPointerTargetChangedError();
+      if (signal?.aborted) throw abortError();
+      assertActive(this.webContents);
+      await sendInputEvent({ type: "mouseMove", x, y });
+      await sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 });
+      await sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: 1 });
+    }, signal, this.timing, "click");
   }
 
   async clearFocusedEditable(signal?: AbortSignal): Promise<void> {
-    assertActive(this.webContents);
-    if (signal?.aborted) throw abortError();
-    const sendInputEvent = this.dispatchInput ?? this.webContents.sendInputEvent?.bind(this.webContents);
-    if (!sendInputEvent) {
-      throw new Error("Electron WebContents does not expose trusted keyboard input");
-    }
-    const primaryModifier = process.platform === "darwin" ? "meta" : "control";
-    sendInputEvent({ type: "keyDown", keyCode: "A", modifiers: [primaryModifier] });
-    sendInputEvent({ type: "keyUp", keyCode: "A", modifiers: [primaryModifier] });
-    sendInputEvent({ type: "keyDown", keyCode: "Backspace" });
-    sendInputEvent({ type: "keyUp", keyCode: "Backspace" });
+    await this.keyStroke("A", signal, true);
+    await this.pressKey("Backspace", signal);
   }
 
   async setFileInputFiles(
@@ -312,7 +453,7 @@ export class ElectronWebContentsPageAutomation implements BrowserPageAutomation 
     const result = await this.evaluate<
       { readonly selector: string; readonly files: readonly { name: string; mimeType: string; base64: string }[] },
       { readonly count: number; readonly names: readonly string[] }
-    >(SET_FILE_INPUT_FILES, { selector, files: serialized }, signal);
+    >(SET_FILE_INPUT_FILES, { selector, files: serialized }, signal, "input");
     assertFileReadback(result, files);
   }
 
@@ -328,8 +469,6 @@ export class ElectronWebContentsPageAutomation implements BrowserPageAutomation 
     const serialized = validateFiles(files);
     assertActive(this.webContents);
     if (signal?.aborted) throw abortError();
-    const sendInputEvent = this.dispatchInput ?? this.webContents.sendInputEvent?.bind(this.webContents);
-    if (!sendInputEvent) throw new Error("Electron WebContents does not expose trusted pointer input");
     const debuggerClient = this.webContents.debugger;
     if (!debuggerClient) throw new Error("Electron WebContents does not expose DevTools file chooser interception");
 
@@ -351,8 +490,9 @@ export class ElectronWebContentsPageAutomation implements BrowserPageAutomation 
       resolveChooser = resolve;
       rejectChooser = reject;
     });
-    const abort = () => rejectChooser(abortError());
-    if (signal) signal.addEventListener("abort", abort, { once: true });
+    // A chooser event may arrive before the trusted click promise settles.
+    // Attach a rejection handler immediately; the awaited result still carries the error.
+    void chooser.catch(() => {});
     listener = (_event, method, params) => {
       if (method !== "Page.fileChooserOpened") return;
       const backendNodeId = params.backendNodeId;
@@ -368,13 +508,9 @@ export class ElectronWebContentsPageAutomation implements BrowserPageAutomation 
     try {
       await debuggerClient.sendCommand("Page.enable", { enableFileChooserOpenedEvent: true });
       await debuggerClient.sendCommand("Page.setInterceptFileChooserDialog", { enabled: true });
-      const x = Math.round(triggerPoint.x);
-      const y = Math.round(triggerPoint.y);
-      sendInputEvent({ type: "mouseMove", x, y });
-      sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 });
-      sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: 1 });
+      await this.pointerClick(triggerPoint, signal);
 
-      const opened = await withAbort(chooser, signal, abort);
+      const opened = await withAbort(chooser, signal);
       if (files.length > 1 && opened.mode !== "selectMultiple") {
         throw new Error("ChatGPT file chooser does not allow the requested multiple files");
       }
@@ -386,19 +522,18 @@ export class ElectronWebContentsPageAutomation implements BrowserPageAutomation 
       if (typeof objectId !== "string" || !objectId) {
         throw new Error("intercepted browser file chooser input could not be resolved");
       }
-      const call = await debuggerClient.sendCommand("Runtime.callFunctionOn", {
+      const call = await browserInput(() => debuggerClient.sendCommand("Runtime.callFunctionOn", {
         objectId,
         functionDeclaration: SET_EXACT_FILE_CHOOSER_INPUT_FILES,
         arguments: [{ value: { files: serialized } }],
         returnByValue: true,
         awaitPromise: true,
-      }) as { result?: { value?: unknown }; exceptionDetails?: unknown };
+      }), signal, this.timing) as { result?: { value?: unknown }; exceptionDetails?: unknown };
       if (call.exceptionDetails) {
         throw new Error("memory-backed file chooser injection failed inside the renderer");
       }
       assertFileReadback(call.result?.value, files);
     } finally {
-      if (signal) signal.removeEventListener("abort", abort);
       if (listener) debuggerClient.removeListener("message", listener);
       await debuggerClient.sendCommand("Page.setInterceptFileChooserDialog", { enabled: false }).catch(() => {});
       await debuggerClient.sendCommand("Runtime.releaseObjectGroup", { objectGroup: "chatgpt-tela-file-chooser" }).catch(() => {});
@@ -412,51 +547,68 @@ export class ElectronWebContentsPageAutomation implements BrowserPageAutomation 
     if (!text || text.length > 512 || /[\u0000\r\n]/.test(text)) {
       throw new Error("trusted browser typing requires 1-512 visible single-line characters");
     }
-    assertActive(this.webContents);
-    if (signal?.aborted) throw abortError();
-    const sendInputEvent = this.dispatchInput ?? this.webContents.sendInputEvent?.bind(this.webContents);
-    if (!sendInputEvent) {
-      throw new Error("Electron WebContents does not expose trusted keyboard input");
-    }
-    for (const character of text) {
+    await browserInput(async () => {
+      assertActive(this.webContents);
       if (signal?.aborted) throw abortError();
-      sendInputEvent({ type: "keyDown", keyCode: character });
-      sendInputEvent({ type: "char", keyCode: character });
-      sendInputEvent({ type: "keyUp", keyCode: character });
-      await new Promise(resolvePromise => setTimeout(resolvePromise, 25));
-    }
+      const sendInputEvent = this.dispatchInput ?? this.webContents.sendInputEvent?.bind(this.webContents);
+      if (!sendInputEvent) {
+        throw new Error("Electron WebContents does not expose trusted keyboard input");
+      }
+      for (const character of text) {
+        if (signal?.aborted) throw abortError();
+        await sendInputEvent({ type: "keyDown", keyCode: character });
+        await sendInputEvent({ type: "char", keyCode: character });
+        await sendInputEvent({ type: "keyUp", keyCode: character });
+        await new Promise(resolvePromise => setTimeout(resolvePromise, 25));
+      }
+    }, signal, this.timing);
   }
 
-  async pressKey(keyCode: string, signal?: AbortSignal): Promise<void> {
+  async insertFocusedText(text: string, signal?: AbortSignal): Promise<void> {
+    if (!text || text.includes("\u0000")) {
+      throw new Error("browser focused text insertion requires non-empty text without NUL characters");
+    }
+    await this.evaluate<{ readonly text: string }, void>(INSERT_FOCUSED_TEXT, { text }, signal, "input");
+  }
+
+  async pressKey(keyCode: string, signal?: AbortSignal, revalidate?: () => Promise<boolean>): Promise<void> {
     if (!/^[A-Za-z0-9@ _+\-]{1,32}$/.test(keyCode)
       && !["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Enter", "Escape", "Tab", "Backspace"].includes(keyCode)) {
       throw new Error("trusted browser key is invalid");
     }
-    assertActive(this.webContents);
-    if (signal?.aborted) throw abortError();
-    const sendInputEvent = this.dispatchInput ?? this.webContents.sendInputEvent?.bind(this.webContents);
-    if (!sendInputEvent) throw new Error("Electron WebContents does not expose trusted keyboard input");
-    sendInputEvent({ type: "keyDown", keyCode });
-    sendInputEvent({ type: "keyUp", keyCode });
+    await this.keyStroke(keyCode, signal, false, revalidate);
   }
 
   async pressPrimaryShortcut(keyCode: "k", signal?: AbortSignal): Promise<void> {
     if (keyCode !== "k") throw new Error("unsupported owned-browser primary shortcut");
-    assertActive(this.webContents);
-    if (signal?.aborted) throw abortError();
-    const sendInputEvent = this.dispatchInput ?? this.webContents.sendInputEvent?.bind(this.webContents);
-    if (!sendInputEvent) throw new Error("Electron WebContents does not expose trusted keyboard input");
-    const primary = process.platform === "darwin" ? "meta" : "control";
-    sendInputEvent({ type: "keyDown", keyCode: "K", modifiers: [primary] });
-    sendInputEvent({ type: "keyUp", keyCode: "K", modifiers: [primary] });
+    await this.keyStroke("K", signal, true);
+  }
+
+  private async keyStroke(keyCode: string, signal?: AbortSignal, primary = false, revalidate?: () => Promise<boolean>): Promise<void> {
+    await browserInput(async () => {
+      assertActive(this.webContents);
+      const sendInputEvent = this.dispatchInput ?? this.webContents.sendInputEvent?.bind(this.webContents);
+      if (!sendInputEvent) throw new Error("Electron WebContents does not expose trusted keyboard input");
+      if (revalidate && !await revalidate()) throw Error("keyboard_target_changed");
+      signal?.throwIfAborted();
+      assertActive(this.webContents);
+      const modifier = process.platform === "darwin" ? "meta" : "control";
+      const key = primary ? { keyCode, modifiers: [modifier] } : { keyCode };
+      await sendInputEvent({ type: "keyDown", ...key });
+      await sendInputEvent({ type: "keyUp", ...key });
+    }, signal, this.timing);
   }
 
   async mutationRevision(signal?: AbortSignal): Promise<number> {
+    return this.mutationRevisionWith(signal, code => this.webContents.executeJavaScript(code, false));
+  }
+
+  private async mutationRevisionWith(signal: AbortSignal | undefined, execute: (code: string) => Promise<unknown>): Promise<number> {
     assertActive(this.webContents);
     if (signal?.aborted) throw abortError();
     const code = `(() => { const state = ${mutationClockBootstrap()}; return state.revision; })()`;
     const revision = await withAbort(
-      this.webContents.executeJavaScript(code, false) as Promise<unknown>,
+      execute(code),
       signal,
     );
     if (!Number.isSafeInteger(revision) || (revision as number) < 0) {
@@ -466,6 +618,11 @@ export class ElectronWebContentsPageAutomation implements BrowserPageAutomation 
   }
 
   async waitForDomMutation(afterRevision: number, signal?: AbortSignal): Promise<number> {
+    return this.waitForDomMutationWith(afterRevision, signal, code => this.webContents.executeJavaScript(code, false));
+  }
+
+  private async waitForDomMutationWith(afterRevision: number, signal: AbortSignal | undefined,
+    execute: (code: string) => Promise<unknown>): Promise<number> {
     if (!Number.isSafeInteger(afterRevision) || afterRevision < 0) {
       throw new Error("DOM mutation afterRevision must be a non-negative safe integer");
     }
@@ -477,10 +634,10 @@ export class ElectronWebContentsPageAutomation implements BrowserPageAutomation 
     const cleanup = () => {
       if (this.webContents.isDestroyed()) return;
       const cleanupCode = `(() => { const state = globalThis[${JSON.stringify(MUTATION_CLOCK_KEY)}]; return state ? state.cancel(${waitIdLiteral}) : false; })()`;
-      void this.webContents.executeJavaScript(cleanupCode, false).catch(() => {});
+      try { void execute(cleanupCode).catch(() => {}); } catch { /* The old renderer may already be gone. */ }
     };
     const revision = await withAbort(
-      this.webContents.executeJavaScript(code, false) as Promise<unknown>,
+      execute(code),
       signal,
       cleanup,
     );

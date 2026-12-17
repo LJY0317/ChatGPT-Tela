@@ -5,22 +5,20 @@ import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import {
-  assertNoActivePackagedTransition, createPackagedInstallBlueprint, FilesystemOwnershipObserver, installPackagedMenuBarRegistration,
+  assertNoActivePackagedTransition, createPackagedInstallBlueprint, convergeMacBundleRegistrations, FilesystemOwnershipObserver, installPackagedMenuBarRegistration,
   macApplicationUpdatePath, mutateOwnershipManifest, packagedInstallSpecFromPayload, packagedPayloadFingerprint,
   PackagedPlatformServiceController, PackagedServiceShutdownNotStartedError, readMacApplicationUpdate,
   readOwnershipManifest, readPackagedPayloadReceipt, readPackagedProductManifest, recordInstalledApplicationPayload, resolveProductPaths, ServiceRegistrationInstaller,
-  withPackagedTransitionOwner, type MacApplicationUpdate, type TelaServiceId,
-} from "@chatgpt-tela/product-lifecycle";
-import { settleOwnedUpdateWork, ownedServiceShutdown, type UpdateWorkAction } from "./service-shutdown";
+  retireRemovedPackagedResources, webBrokerActivityBlockers, withPackagedTransitionOwner, type MacApplicationUpdate, type TelaServiceId,
+} from "@tela/product-lifecycle";
+import { ownedServiceShutdown } from "./service-shutdown";
+import { settleOwnedUpdateWork } from "./update-work";
 import type { PackagedLifecycleOptions } from "./lifecycle";
 import { verifyInstalledPackage } from "./runtime";
-import { emitDiagnosticEvent } from "@chatgpt-tela/core";
-import { readProductConfig, readProductPreferences, resolveProductPreferencesPath } from "@chatgpt-tela/product-config";
-import { MultiProfileNativeTargetAdapter, optionalNativeTargetProfiles, type CodexNativeTargetAdapter } from "../../../packages/codex-service/src/native-target";
-import { prepareProductConfiguration } from "./bootstrap";
+import { emitDiagnosticEvent } from "@tela/core";
 
-const stopOrder: readonly TelaServiceId[] = ["gateway", "codex", "chat"];
-const startOrder: readonly TelaServiceId[] = ["chat", "codex", "gateway"];
+const stopOrder: readonly TelaServiceId[] = ["gateway", "chat"];
+const startOrder: readonly TelaServiceId[] = ["chat", "gateway"];
 
 function isNewerBuild(target: string, source: string): boolean {
   const numericBuild = /^\d+(\.\d+){0,2}$/;
@@ -63,6 +61,7 @@ type RecoverySourceInput = {
 function inspectMissingApplicationSource(input: RecoverySourceInput) {
   const options = input.options ?? {};
   const paths = resolveProductPaths(options);
+  const owner = readOwnershipManifest(paths.installManifest);
   const update = readMacApplicationUpdate(paths);
   if (!update || update.phase !== "ready" || update.pendingStop) {
     throw Error("no prepared update for the missing Tela application");
@@ -76,7 +75,6 @@ function inspectMissingApplicationSource(input: RecoverySourceInput) {
   if (lstatSync(applicationPath, { throwIfNoEntry: false })) {
     throw Error("the installed app path is occupied");
   }
-  const owner = readOwnershipManifest(paths.installManifest);
   if (blueprint.platform !== "darwin" || !resource.metadataRoot
     || !owner || owner.installId !== update.installId || owner.productVersion !== update.sourceVersion
     || JSON.stringify(owner.resources.find(item => item.id === resource.id)) !== JSON.stringify(resource)
@@ -107,6 +105,7 @@ export function reviewMissingApplicationSource(input: RecoverySourceInput) {
 
 export async function restoreMissingApplicationSource(input: RecoverySourceInput) {
   const paths = resolveProductPaths(input.options ?? {});
+  readOwnershipManifest(paths.installManifest);
   const pending = readMacApplicationUpdate(paths);
   if (!pending) throw Error("no prepared update for the missing Tela application");
   return withPackagedTransitionOwner({ paths, installId: pending.installId }, async () => {
@@ -134,15 +133,21 @@ export async function restoreMissingApplicationSource(input: RecoverySourceInput
   });
 }
 
+/** A failed finish with an exact, persisted service-restoration journal. */
+export class ApplicationUpdateRecoveryError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : "application update recovery failed", { cause });
+  }
+}
+
 /** Sparkle replaces the app. This command only settles existing Tela service ownership. */
 export async function runApplicationUpdate(action: "wait" | "prepare" | "finish" | "cancel", input: {
-  payloadRoot: string; targetBuild?: string; workAction?: UpdateWorkAction; options?: PackagedLifecycleOptions;
+  payloadRoot: string; targetBuild?: string; workAction?: "interrupt-work"; options?: PackagedLifecycleOptions;
   verifySignature?: (path: string) => void;
   readBuild?: (path: string) => string;
   waitForShutdownService?: (service: TelaServiceId, signal?: AbortSignal) => Promise<void>;
   waitSignal?: AbortSignal;
   readBootSession?: () => string | undefined;
-  multiProfileTargetAdapter?: Pick<CodexNativeTargetAdapter, "profiles" | "resolve">;
 }) {
   const options = input.options ?? {}, paths = resolveProductPaths(options);
   const step = async <T>(phase: string, run: () => T | Promise<T>, service?: TelaServiceId): Promise<T> => {
@@ -159,11 +164,11 @@ export async function runApplicationUpdate(action: "wait" | "prepare" | "finish"
         { ...fields, outcome: completed ? "completed" : "failed", duration_ms: Math.round(performance.now() - started) });
     }
   };
+  const owner = readOwnershipManifest(paths.installManifest);
   const root = realpathSync(input.payloadRoot), spec = packagedInstallSpecFromPayload(root);
   const blueprint = createPackagedInstallBlueprint({ spec, ...options });
   if (blueprint.platform !== "darwin" || !blueprint.payload.resource.metadataRoot
     || realpathSync(blueprint.payload.resource.path) !== root) throw Error("application update requires the installed complete macOS app");
-  const owner = readOwnershipManifest(paths.installManifest);
   if (!owner || new FilesystemOwnershipObserver().observe(blueprint.payload.resource, owner) !== "owned"
     || JSON.stringify(owner.resources.find(item => item.id === "product-binaries")) !== JSON.stringify(blueprint.payload.resource)) {
     throw Error("application update ownership does not match this installed app");
@@ -176,10 +181,10 @@ export async function runApplicationUpdate(action: "wait" | "prepare" | "finish"
     waitUntilReady: options.waitUntilReady ?? (options.shutdownService ? undefined : shutdown.ready),
     ...(options.runner ? { runner: options.runner } : {}), ...(options.userId === undefined ? {} : { userId: options.userId }),
   });
+  const activeServices = (order: readonly TelaServiceId[]) => order.filter(service => blueprint.services.some(entry => entry.service === service));
   // Observation precedes the mutation lock and creates no transition journal.
-  // Native completion precedes detached Chat work it may have launched.
   if (action === "wait") {
-    for (const service of ["codex", "chat", "gateway"] as const) {
+    for (const service of activeServices(["chat", "gateway"])) {
       input.waitSignal?.throwIfAborted();
       if (await step("service_inspect", () => controller.inspect(service), service) !== "running") continue;
       await step("work_completion", () => (input.waitForShutdownService ?? shutdown.wait)(service, input.waitSignal), service);
@@ -201,6 +206,10 @@ export async function runApplicationUpdate(action: "wait" | "prepare" | "finish"
     return state;
   };
   return step("transition", () => withPackagedTransitionOwner({ paths, installId: owner.installId }, async () => {
+    if (action === "prepare" || action === "finish") {
+      const blockers = webBrokerActivityBlockers(paths, owner.installId);
+      if (blockers.length) throw Error("Application update postponed: " + blockers.join("; ") + ". Finish active Web delegations first.");
+    }
     const previous = readMacApplicationUpdate(paths);
     if (previous && previous.installId !== owner.installId) throw Error("application update belongs to another installation");
     if (action === "cancel" && !previous) return { ready: true, productVersion: spec.productVersion };
@@ -212,10 +221,16 @@ export async function runApplicationUpdate(action: "wait" | "prepare" | "finish"
       : verifyInstalledPackage({ payloadRoot: root, pathOptions: options, menuBar: action === "finish" }).receipt.payloadFingerprint);
     const installer = new ServiceRegistrationInstaller({ platform: "darwin", ...(options.runner ? { runner: options.runner } : {}) });
     const finish = async (state: MacApplicationUpdate) => {
+      const restoredSource = fingerprint === state.sourceFingerprint && build === state.sourceBuild;
+      // A failed restoration must not pin the install to a broken payload.
+      // Only the exact signed source or a strictly newer signed build may
+      // replace the resume fingerprint; a same-build mutation is not recovery.
+      const newerRecovery = state.phase === "resuming" && isNewerBuild(build, state.targetBuild);
       if (state.installId !== owner.installId || state.applicationPath !== root
-        || (build !== state.targetBuild && fingerprint !== state.sourceFingerprint)
-        || (state.pendingStop && fingerprint !== state.sourceFingerprint)) throw Error("installed app does not match the prepared update or its source");
-      if (state.phase === "resuming" && (state.resumeVersion !== spec.productVersion || state.resumeFingerprint !== fingerprint)) {
+        || (!restoredSource && build !== state.targetBuild && !newerRecovery)
+        || (state.pendingStop && !restoredSource)) throw Error("installed app does not match the prepared update or its source");
+      if (state.phase === "resuming" && !restoredSource && !newerRecovery
+        && (state.resumeVersion !== spec.productVersion || state.resumeFingerprint !== fingerprint)) {
         throw Error("application changed during service restoration");
       }
       if (state.pendingStop) {
@@ -232,40 +247,27 @@ export async function runApplicationUpdate(action: "wait" | "prepare" | "finish"
       const current = readOwnershipManifest(paths.installManifest);
       if (!current || current.installId !== state.installId
         || ![state.sourceVersion, state.resumeVersion].includes(current.productVersion)) throw Error("application update ledger changed");
-      state = save({ ...state, phase: "resuming", resumeVersion: spec.productVersion, resumeFingerprint: fingerprint });
+      state = save({ ...state, phase: "resuming", ...(newerRecovery ? { targetBuild: build } : {}),
+        resumeVersion: spec.productVersion, resumeFingerprint: fingerprint,
+        ...(newerRecovery || restoredSource ? { resumedServices: [] } : {}) });
       await step("payload_record", () => recordInstalledApplicationPayload(blueprint.payload.resource, current, spec.productVersion, fingerprint));
       let manifest = await step("ownership_record", () => mutateOwnershipManifest({ path: paths.installManifest, installId: current.installId,
         productVersion: spec.productVersion, mutate(value) { return { ...value, productVersion: spec.productVersion, updatedAt: new Date().toISOString() }; } }));
-      // Prepare the engine-free routes inside the existing transition, before
-      // any service can consume the old Native-first configuration. Registration
-      // and official Desktop model selection remain separate user actions.
-      const configPath = join(paths.configRoot, "product-v1.json");
-      if (!readPackagedProductManifest(root).nativeEngine && existsSync(configPath)) {
-        await step("configuration_prepare", async () => {
-          const config = readProductConfig(configPath);
-          const identities = readProductPreferences(resolveProductPreferencesPath(options)).workProfileConnections ?? [];
-          const adapter = config.multiProfile && identities.some(id => id !== "default")
-            ? input.multiProfileTargetAdapter ?? new MultiProfileNativeTargetAdapter(config.multiProfile) : undefined;
-          const slots = [1, ...(await optionalNativeTargetProfiles(adapter))
-            .filter(({ target }) => target.slot > 1 && target.managed && identities.includes(target.id))
-            .map(({ target }) => target.slot)];
-          for (const slot of slots) {
-            const currentConfig = readProductConfig(configPath);
-            if (currentConfig.appOwnedResponses?.some(route => route.slot === slot)) continue;
-            await prepareProductConfiguration({ config: currentConfig, paths, ownership: manifest,
-              enableAppOwnedSlot: slot, ...(adapter ? { multiProfileTargetAdapter: adapter } : {}) });
-          }
-          manifest = readOwnershipManifest(paths.installManifest)!;
-        });
-      }
       const localPlugin = await step("local_plugin_refresh", () => refreshInstalledLocalPluginOwned({ ...options, launcherExecutablePath: join(blueprint.payload.resource.path, readPackagedProductManifest(root).launcher!.executable) }));
       // Unknown stop settlement never authorizes replacing a service owner. Restore only acknowledged peers.
-      const admitted = state.pendingStop ? state.stoppedServices : startOrder;
+      if (fingerprint !== state.sourceFingerprint) manifest = await step("registration_convergence", () => convergeMacBundleRegistrations({ blueprint, manifest, ...(options.runner ? { runner: options.runner } : {}) }));
+      if (fingerprint !== state.sourceFingerprint) manifest = await step("registration_retirement", () => retireRemovedPackagedResources({
+        blueprint, manifest, ...(options.runner ? { runner: options.runner } : {}), ...(options.userId === undefined ? {} : { userId: options.userId }),
+      }));
+      const activeStartOrder = activeServices(startOrder);
+      const admitted = state.pendingStop
+        ? state.stoppedServices.filter(service => blueprint.services.some(entry => entry.service === service))
+        : activeStartOrder;
       for (const service of admitted) {
         const entry = blueprint.services.find(entry => entry.service === service)!;
         await step("registration_install", () => installer.install({ manifestPath: paths.installManifest, manifest, resource: entry.resource, definition: entry.definition }), service);
       }
-      for (const service of startOrder) {
+      for (const service of activeStartOrder) {
         if (!state.runningServices.includes(service)
           || state.pendingStop && !state.stoppedServices.includes(service)) continue;
         // A prior resume receipt is not proof the service is still ready after
@@ -276,7 +278,10 @@ export async function runApplicationUpdate(action: "wait" | "prepare" | "finish"
         }
       }
       if (state.pendingStop) throw Error(`application update is postponed: ${state.pendingStop} shutdown has not been settled; acknowledged peers were restored`);
-      if (fingerprint !== state.sourceFingerprint) await step("menu_registration", () => installPackagedMenuBarRegistration({ blueprint, manifest, ...(options.runner ? { runner: options.runner } : {}) }));
+      if (fingerprint !== state.sourceFingerprint || blueprint.menuBar?.resource.identity?.macBundleProgram) {
+        await step("menu_registration", () => installPackagedMenuBarRegistration({ blueprint, manifest,
+          ...(options.runner ? { runner: options.runner } : {}), ...(options.userId === undefined ? {} : { userId: options.userId }) }));
+      }
       rmSync(path);
       return { ready: true, restored: true, productVersion: spec.productVersion, buildVersion: build, localPlugin,
         ...(fingerprint === state.sourceFingerprint ? { sourceRestoredFor: state.targetBuild } : {}) };
@@ -303,11 +308,12 @@ export async function runApplicationUpdate(action: "wait" | "prepare" | "finish"
     assertNoActivePackagedTransition(paths, "application update");
     if (!input.targetBuild || !isNewerBuild(input.targetBuild, build)) throw Error("a newer numeric build is required for the update");
     const running: TelaServiceId[] = [];
-    for (const service of stopOrder) if (await step("service_inspect", () => controller.inspect(service), service) === "running") running.push(service);
+    const activeStopOrder = activeServices(stopOrder);
+    for (const service of activeStopOrder) if (await step("service_inspect", () => controller.inspect(service), service) === "running") running.push(service);
     const workAction = input.workAction;
-    if (workAction) await step(workAction === "interrupt-work" ? "work_interruption" : "desktop_close",
-      () => settleOwnedUpdateWork(owner.installId, paths, running, workAction));
-    await step("services_prepare", () => controller.prepare(stopOrder));
+    if (workAction) await step("work_interruption",
+      () => settleOwnedUpdateWork(owner.installId, paths, running));
+    await step("services_prepare", () => controller.prepare(activeStopOrder));
     const sourceBootSession = (input.readBootSession ?? readMacBootSession)();
     let state = save({ version: 1, installId: owner.installId, sourceVersion: owner.productVersion, sourceBuild: build,
       ...(sourceBootSession ? { sourceBootSession } : {}), targetBuild: input.targetBuild, applicationPath: root, sourceFingerprint: fingerprint, phase: "quiescing",
@@ -324,6 +330,7 @@ export async function runApplicationUpdate(action: "wait" | "prepare" | "finish"
       }
       // Unload registered jobs before Sparkle changes signed executable bytes; no cached launchd code identity survives.
       for (const entry of blueprint.services) await step("registration_unload", () => installer.unloadForPayloadReplacement({ manifestPath: paths.installManifest, manifest: owner, resource: entry.resource, definition: entry.definition }), entry.service);
+      if (blueprint.menuBar?.resource.identity?.macBundleProgram) await step("menu_registration_unload", () => installer.unloadForPayloadReplacement({ manifestPath: paths.installManifest, manifest: owner, resource: blueprint.menuBar!.resource, definition: blueprint.menuBar!.definition }));
       state = save({ ...state, phase: "ready" });
       return { prepared: true, targetBuild: state.targetBuild };
     } catch (error) {
@@ -334,5 +341,14 @@ export async function runApplicationUpdate(action: "wait" | "prepare" | "finish"
       catch (recovery) { throw new AggregateError([error, recovery], "application update was postponed and needs service settlement"); }
       throw error;
     }
-  }));
+  })).catch(error => {
+    if (action === "finish") {
+      let pending: MacApplicationUpdate | undefined;
+      try { pending = readMacApplicationUpdate(paths); } catch { /* Preserve the original failure. */ }
+      if (pending?.phase === "resuming" && pending.installId === owner.installId && pending.applicationPath === root) {
+        throw new ApplicationUpdateRecoveryError(error);
+      }
+    }
+    throw error;
+  });
 }

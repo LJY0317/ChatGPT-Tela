@@ -5,7 +5,7 @@ import { Readable } from "node:stream";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { observeDiagnosticEvents, listDiagnosticIncidents, readDiagnosticIncident, setPrivateDiagnosticCapture } from "@chatgpt-tela/core";
+import { observeDiagnosticEvents, listDiagnosticIncidents, readDiagnosticIncident, setPrivateDiagnosticCapture } from "@tela/core";
 import { diagnosePublicIngress } from "./public-ingress-diagnostics";
 
 test("on-demand ingress snapshot keeps only structural local state and never gates DNS evidence", async () => {
@@ -44,8 +44,8 @@ test("on-demand ingress snapshot keeps only structural local state and never gat
 
 test("public failure retains TLS cause and aggregate incident; mixed relays and MCP are separate evidence", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-public-diagnostic-"));
-  const previous = process.env.CHATGPT_TELA_DIAGNOSTIC_FILE;
-  process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = join(root, "gateway.diagnostics.jsonl");
+  const previous = process.env.TELA_DIAGNOSTIC_FILE;
+  process.env.TELA_DIAGNOSTIC_FILE = join(root, "gateway.diagnostics.jsonl");
   const dns = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => Response.json({ Status: 0, Answer: [
     { type: 1, data: "192.0.2.1" }, { type: 1, data: "192.0.2.2" },
   ] }), { preconnect: globalThis.fetch.preconnect }));
@@ -88,7 +88,7 @@ test("public failure retains TLS cause and aggregate incident; mixed relays and 
       capabilityState: { netmap_observed: true, netmap_cached: false, ingress_peer_count: 1,
         ingress_unsigned_peer_count: 1, ingress_jailed_peer_count: 1, filter_observed: true, ingress_capability_count: 1 } });
     await new Promise(resolve => setImmediate(resolve));
-    const persisted = readFileSync(process.env.CHATGPT_TELA_DIAGNOSTIC_FILE!, "utf8");
+    const persisted = readFileSync(process.env.TELA_DIAGNOSTIC_FILE!, "utf8");
     expect(persisted).toContain('"failure_class":"err_socket_closed"');
     expect(persisted).toContain('"stage":"public_ingress_probe_failed"');
     expect(persisted).toContain('"stage":"public_ingress_capability_snapshot"');
@@ -143,7 +143,7 @@ test("public failure retains TLS cause and aggregate incident; mixed relays and 
     expect(JSON.stringify(debugUnavailable)).not.toContain("private-debug-failure");
   } finally {
     mock.mockRestore(); dns.mockRestore();
-    if (previous === undefined) delete process.env.CHATGPT_TELA_DIAGNOSTIC_FILE; else process.env.CHATGPT_TELA_DIAGNOSTIC_FILE = previous;
+    if (previous === undefined) delete process.env.TELA_DIAGNOSTIC_FILE; else process.env.TELA_DIAGNOSTIC_FILE = previous;
     // Deferred incident writes must finish before removing the isolated store.
     await new Promise(resolve => setImmediate(resolve));
     rmSync(root, { recursive: true, force: true });

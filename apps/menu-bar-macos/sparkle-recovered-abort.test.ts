@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 // Tiny public-API-shaped Sparkle stub: exercise the production Swift delegate
 // without downloading a framework, showing real UI or installing an update.
 (process.platform === "darwin" ? test : test.skip)(
-  "a new Sparkle session abort cannot cancel a prepared handoff owned by the previous UI process",
+  "Sparkle postpones ambiguous updates and recovers only its owned handoff",
   async () => {
     const root = mkdtempSync(join(tmpdir(), "tela-sparkle-recovered-abort-"));
     const app = join(root, "Probe.app"), mac = join(app, "Contents/MacOS");
@@ -15,33 +15,7 @@ import { spawnSync } from "node:child_process";
     try {
       mkdirSync(mac, { recursive: true });
       mkdirSync(framework, { recursive: true });
-      const stub = join(root, "sparkle-stub.swift");
-      writeFileSync(stub, `
-@MainActor public protocol SPUUpdaterDelegate: AnyObject {}
-@MainActor public protocol SPUStandardUserDriverDelegate: AnyObject {}
-@MainActor public final class SPUUpdater {
-  public var automaticallyChecksForUpdates = false
-  public var canCheckForUpdates = true
-  public var sessionInProgress = false
-  public init() {}
-  public func start() throws {}
-}
-@MainActor public final class SPUStandardUpdaterController {
-  public let updater = SPUUpdater()
-  public init(startingUpdater: Bool, updaterDelegate: (any SPUUpdaterDelegate)?,
-              userDriverDelegate: (any SPUStandardUserDriverDelegate)?) {}
-  public func checkForUpdates(_ sender: Any?) {}
-}
-public final class SUAppcastItem {
-  public let versionString: String
-  public let displayVersionString: String
-  public init(versionString: String) {
-    self.versionString = versionString
-    self.displayVersionString = versionString
-  }
-}
-public final class SPUUserUpdateState {}
-`);
+      const stub = resolve("apps/menu-bar-macos/sparkle-test-stub.swift");
       const library = join(root, "libSparkle.dylib");
       const stubBuild = spawnSync("/usr/bin/xcrun", [
         "swiftc", "-emit-library", "-emit-module", "-module-name", "Sparkle",
@@ -58,12 +32,27 @@ public final class SPUUserUpdateState {}
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSUIElement</key><true/>
 </dict></plist>`);
-      writeFileSync(join(mac, "chatgpt-tela"), `#!/bin/sh
+      writeFileSync(join(mac, "tela"), `#!/bin/sh
 case "$2" in
-finish) if [ -f "$TELA_SPARKLE_ABORT_EFFECTS.restored" ]; then
+finish) if [ -n "$TELA_SPARKLE_RECOVERY_EFFECTS" ]; then
+  printf '%s\\n' "$@" >> "$TELA_SPARKLE_RECOVERY_EFFECTS"
+  if [ "$(wc -l < "$TELA_SPARKLE_RECOVERY_EFFECTS")" -lt 12 ]; then
+    printf '{"ready":false,"recoveryPending":true}'; exit 1
+  fi
+  printf '{"ready":true,"restored":true}'
+  elif [ -f "$TELA_SPARKLE_ABORT_EFFECTS.restored" ]; then
   printf '{"ready":true,"restored":true,"sourceRestoredFor":"2"}'
   else printf '{"ready":false,"prepared":true}'; fi ;;
 cancel) printf 'cancel\\n' >> "$TELA_SPARKLE_ABORT_EFFECTS"; printf '{"ready":true,"restored":true}\\n' ;;
+wait) printf '%s\\n' "$@" >> "$TELA_SPARKLE_PREPARE_EFFECTS"; printf '{"ready":true}' ;;
+prepare)
+  printf '%s\\n' "$@" >> "$TELA_SPARKLE_PREPARE_EFFECTS"
+  if [ -f "$TELA_SPARKLE_PREPARE_EFFECTS.first" ]; then printf '{"prepared":true}'; exit 0; fi
+  touch "$TELA_SPARKLE_PREPARE_EFFECTS.first"
+  case "$TELA_SPARKLE_BLOCKED_REASON" in
+  work_not_ready) printf '{"prepared":false,"blockedService":"chat","blockedReason":"work_not_ready"}' ;;
+  *) exit 4 ;;
+  esac ;;
 *) exit 3 ;;
 esac
 `, { mode: 0o755 });
@@ -71,12 +60,126 @@ esac
       writeFileSync(probe, `
 import AppKit
 import Sparkle
+import ObjectiveC
+
+// Run the production AppKit termination delegate against the disposable launcher.
+// Intercept only modal presentation so the fixture never needs user input.
+extension NSAlert {
+  @objc func telaFixtureRunModal() -> NSApplication.ModalResponse {
+    let probe = NSApp.delegate as! BlockedProbe
+    return probe.respond(to: self)
+  }
+}
+@MainActor final class BlockedProbe: NSObject, NSApplicationDelegate {
+  let tela = TelaSparkleUpdater()
+  let source = SPUUpdater()
+  let reason = ProcessInfo.processInfo.environment["TELA_SPARKLE_BLOCKED_REASON"]!
+  var choices: [SPUUserUpdateChoice] = []
+  var alerts = 0
+  func applicationDidFinishLaunching(_ note: Notification) {
+    SPUUpdater.latestUserDriver!.showReady(toInstallAndRelaunch: { self.choices.append($0) })
+    precondition(tela.updater(source, shouldPostponeRelaunchForUpdate: SUAppcastItem(versionString: "2")) {
+      DispatchQueue.main.async { self.attempt() }
+    })
+    precondition(tela.preparationStatus == telaText("Waiting to update…") && !tela.canCheck)
+    precondition(tela.applicationShouldTerminate(NSApp) == .terminateCancel)
+  }
+  func attempt() {
+    tela.updater(source, willInstallUpdate: SUAppcastItem(versionString: "2"))
+    NSApp.terminate(nil)
+  }
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    let reply = tela.applicationShouldTerminate(sender)
+    precondition(reply == .terminateLater)
+    return reply
+  }
+  func respond(to alert: NSAlert) -> NSApplication.ModalResponse {
+    alerts += 1
+    precondition(alerts == 1, "unexpected repeated confirmation")
+    precondition(alert.messageText == telaText("Update postponed"))
+    precondition(alert.buttons.map(\\.title) == [telaText("OK")])
+    precondition(alert.informativeText == TelaUpdateBlocked.workNotReady.localizedDescription)
+    precondition(choices == [.skip], "postponement must cancel the staged installer once")
+    precondition(tela.preparationStatus == nil && tela.canCheck, "a blocked update must allow a later attempt")
+    DispatchQueue.main.async { self.attempt() }
+    return .alertFirstButtonReturn
+  }
+  func applicationWillTerminate(_ note: Notification) {
+    precondition(alerts == 1)
+  }
+}
 @main struct Probe {
   @MainActor static func main() async {
-    precondition(TelaUpdateBlocked.nativeActivityUnobservable.localizedDescription ==
-      telaText("Tela can’t check for running work while ChatGPT is open."))
+    if ProcessInfo.processInfo.environment["TELA_SPARKLE_RECOVERY_EFFECTS"] != nil {
+      let externalHome = ProcessInfo.processInfo.environment["TELA_SPARKLE_EXTERNAL_RECOVERY"]
+      let tela = TelaSparkleUpdater(homeDirectory: URL(fileURLWithPath: externalHome ?? NSTemporaryDirectory()))
+      var completions = 0
+      var busy = false
+      tela.recoveryCompleted = { completions += 1 }
+      tela.changed = {
+        if tela.preparationStatus == telaText("Recovering Tela…") {
+          precondition(!tela.canResumeRecovery && !tela.canCheck)
+          busy = true
+        }
+      }
+      let ordinaryStartup = await tela.start()
+      precondition(!ordinaryStartup && tela.needsUpdateRecovery && tela.canResumeRecovery && !tela.canCheck)
+      precondition(tela.problem == telaText("Resume recovery to restore Tela services."))
+      if let externalHome {
+        let journal = URL(fileURLWithPath: externalHome).appendingPathComponent(ProductIdentity.applicationSupportPath)
+          .appendingPathComponent("state/install/application-update-v1.json")
+        try! FileManager.default.createDirectory(at: journal.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! Data(#"{"phase":"resuming"}"#.utf8).write(to: journal)
+        var changes = 0
+        tela.changed = { changes += 1 }
+        tela.refreshRecoveryState()
+        precondition(tela.needsUpdateRecovery && tela.canResumeRecovery && !tela.canCheck)
+        precondition(tela.problem == telaText("Resume recovery to restore Tela services."))
+        precondition(changes == 0 && completions == 0 && SPUUpdater.startCount == 0)
+        // Simulate successful external finish removing the persisted journal.
+        try! FileManager.default.removeItem(at: journal)
+        tela.refreshRecoveryState()
+        precondition(!tela.needsUpdateRecovery && !tela.canResumeRecovery && tela.canCheck && tela.problem == nil)
+        precondition(changes > 0 && completions == 1 && SPUUpdater.startCount == 1)
+        let settledChanges = changes
+        tela.refreshRecoveryState()
+        await tela.resumeRecovery()
+        precondition(changes == settledChanges && completions == 1 && SPUUpdater.startCount == 1)
+        return
+      }
+      await tela.resumeRecovery()
+      precondition(tela.needsUpdateRecovery && tela.canResumeRecovery && !tela.canCheck && completions == 0)
+      await tela.resumeRecovery()
+      precondition(!tela.needsUpdateRecovery && !tela.canResumeRecovery && tela.canCheck && tela.problem == nil)
+      precondition(busy && completions == 1)
+      await tela.resumeRecovery()
+      precondition(completions == 1)
+      return
+    }
+    if ProcessInfo.processInfo.environment["TELA_SPARKLE_BLOCKED_REASON"] != nil {
+      let app = NSApplication.shared
+      app.setActivationPolicy(.prohibited)
+      method_exchangeImplementations(
+        class_getInstanceMethod(NSAlert.self, #selector(NSAlert.runModal))!,
+        class_getInstanceMethod(NSAlert.self, #selector(NSAlert.telaFixtureRunModal))!)
+      let probe = BlockedProbe()
+      app.delegate = probe
+      withExtendedLifetime(probe) { app.run() }
+      return
+    }
+    let stagedDriver = TelaSparkleUserDriver(hostBundle: .main, delegate: nil)
+    var choices: [SPUUserUpdateChoice] = []
+    stagedDriver.showReady(toInstallAndRelaunch: { choices.append($0) })
+    stagedDriver.cancelStagedInstallation()
+    stagedDriver.cancelStagedInstallation()
+    precondition(choices == [.skip], "Later must cancel the staged installer exactly once")
+    let item = SUAppcastItem(versionString: "2")
+    stagedDriver.showUpdateFound(with: item, state: SPUUserUpdateState(stage: .installing)) { choices.append($0) }
+    stagedDriver.dismissUpdateInstallation()
+    stagedDriver.cancelStagedInstallation()
+    precondition(choices == [.skip], "an ended Sparkle session must not retain a cancellation callback")
     precondition(TelaUpdateBlocked.workNotReady.localizedDescription ==
-      telaText("Running work may be interrupted. ChatGPT may close."))
+      telaText("Tela could not prepare its services for updating. Check service status and try again. Your conversations are kept."))
     let appsRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: appsRoot) }
     let standard = appsRoot.appendingPathComponent("Applications/ChatGPT.app")
@@ -86,59 +189,6 @@ import Sparkle
     precondition(resolved == standard, "shared bundle ID must not select the profile clone")
     precondition(telaDefaultDesktopApplicationURL( applicationDirectories: [],
       registeredApplications: { _ in [clone, standard] }) == nil, "ambiguous installation must not open the wrong profile")
-    let restore = TelaSparkleUpdater()
-    let first = TelaDesktopProfile(slot: 1, targetId: "default")
-    let second = TelaDesktopProfile(slot: 2, targetId: "fixture.second")
-    restore.runningDesktopProfiles = { [first] }
-    var opened: [TelaDesktopProfile] = []
-    restore.reopenDesktop = { value, completion in opened.append(value); completion(nil) }
-    restore.preserveDesktopApps(targetBuild: "1")
-    restore.runningDesktopProfiles = { [] }
-    restore.restoreDesktopApps()
-    restore.restoreDesktopApps()
-    precondition(opened == [first], "restore must reopen the pre-update profile once")
-    await Task.yield()
-    restore.runningDesktopProfiles = { [first, second] }
-    restore.preserveDesktopApps(targetBuild: "1")
-    restore.runningDesktopProfiles = { [] }
-    restore.restoreDesktopApps()
-    precondition(opened == [first, first, second], "optional profiles must restore by provider identity")
-    await Task.yield()
-    restore.runningDesktopProfiles = { [first, second] }
-    restore.preserveDesktopApps(targetBuild: "2")
-    restore.restoreDesktopApps()
-    precondition(opened.count == 3 && UserDefaults.standard.dictionary(forKey: "TelaUpdateDesktopProfiles") != nil,
-      "source build must not consume a future update snapshot")
-    restore.runningDesktopProfiles = { [second] }
-    restore.restoreDesktopApps(forBuild: "2")
-    precondition(opened.count == 4 && opened.last == first,
-      "an aborted attempt must restore the app it closed without reopening the app that refused to quit")
-    await Task.yield()
-    restore.runningDesktopProfiles = { [first, second] }
-    restore.preserveDesktopApps(targetBuild: "1")
-    restore.runningDesktopProfiles = { [] }
-    opened.removeAll()
-    restore.reopenDesktop = { profile, completion in
-      opened.append(profile)
-      completion(profile == first ? NSError(domain: "NSOSStatusErrorDomain", code: -10814) : nil)
-    }
-    restore.restoreDesktopApps()
-    await Task.yield()
-    precondition(opened == [first, second] && restore.canRetryDesktopRestore,
-      "an unavailable original app needs explicit recovery")
-    let restarted = TelaSparkleUpdater()
-    restarted.runningDesktopProfiles = { throw NSError(domain: "TestInventory", code: 1) }
-    restarted.reopenDesktop = { profile, completion in opened.append(profile); completion(nil) }
-    restarted.restoreDesktopApps()
-    restarted.retryDesktopRestore()
-    precondition(opened == [first, second] && restarted.canRetryDesktopRestore,
-      "startup and unavailable inventory must not cause a second launch")
-    restarted.runningDesktopProfiles = { [] }
-    restarted.retryDesktopRestore()
-    restarted.retryDesktopRestore()
-    await Task.yield()
-    precondition(opened == [first, second, first], "retry must target only the failed profile once")
-    precondition(!restarted.needsDesktopRestore, "successful recovery must clear the pending profile")
     let prior = TelaSparkleUpdater()
     let couldStart = await prior.start()
     precondition(!couldStart, "a source-build prepared handoff must block ordinary startup")
@@ -159,17 +209,9 @@ import Sparkle
     precondition(!FileManager.default.fileExists(atPath: path), "selection without preparation invoked cancel")
 
     let restored = TelaSparkleUpdater()
-    restored.runningDesktopProfiles = { [first, second] }
-    restored.preserveDesktopApps(targetBuild: "2")
-    restored.runningDesktopProfiles = { [second] }
-    opened.removeAll()
-    restored.reopenDesktop = { profile, completion in opened.append(profile); completion(nil) }
     try! Data().write(to: URL(fileURLWithPath: path + ".restored"))
     let startAfterRestoration = await restored.start()
     precondition(!startAfterRestoration, "normal service startup would override the restored selection")
-    precondition(opened == [first], "a restored source must reopen the aborted target's saved profiles")
-    await Task.yield()
-    precondition(!restored.needsDesktopRestore, "successful recovery must clear the saved profiles")
   }
 }
 `);
@@ -186,8 +228,41 @@ import Sparkle
       });
       expect(run.status, run.stderr).toBe(0);
       expect(existsSync(effects)).toBe(false);
+      const recoveryCalls = join(root, "recovery-calls");
+      const recovery = spawnSync(join(mac, "probe"), [], {
+        env: { ...process.env, CFFIXED_USER_HOME: root, TELA_SPARKLE_ABORT_EFFECTS: effects, TELA_SPARKLE_RECOVERY_EFFECTS: recoveryCalls },
+        encoding: "utf8", timeout: 10_000,
+      });
+      expect(recovery.status, recovery.stderr).toBe(0);
+      const finish = ["application-update", "finish", "--payload", app];
+      expect(readFileSync(recoveryCalls, "utf8").trimEnd().split("\n")).toEqual([...finish, ...finish, ...finish]);
+      const externalRecoveryCalls = join(root, "external-recovery-calls");
+      const externalRecovery = spawnSync(join(mac, "probe"), [], {
+        env: { ...process.env, CFFIXED_USER_HOME: root, TELA_SPARKLE_ABORT_EFFECTS: effects,
+          TELA_SPARKLE_RECOVERY_EFFECTS: externalRecoveryCalls, TELA_SPARKLE_EXTERNAL_RECOVERY: root },
+        encoding: "utf8", timeout: 10_000,
+      });
+      expect(externalRecovery.status, externalRecovery.stderr).toBe(0);
+      expect(readFileSync(externalRecoveryCalls, "utf8").trimEnd().split("\n")).toEqual(finish);
+      for (const reason of ["work_not_ready"]) {
+        const calls = join(root, reason);
+        const blocked = spawnSync(join(mac, "probe"), [], {
+          env: { ...process.env, CFFIXED_USER_HOME: root, TELA_SPARKLE_ABORT_EFFECTS: effects,
+            TELA_SPARKLE_BLOCKED_REASON: reason, TELA_SPARKLE_PREPARE_EFFECTS: calls },
+          encoding: "utf8", timeout: 10_000,
+        });
+        expect(blocked.status, blocked.stderr).toBe(0);
+        const args = readFileSync(calls, "utf8").trimEnd().split("\n");
+        const wait = ["application-update", "wait", "--payload", app];
+        expect(args.splice(0, wait.length)).toEqual(wait);
+        const prepare = ["application-update", "prepare", "--target-build", "2", "--payload", app];
+        expect(args.slice(0, prepare.length)).toEqual(prepare);
+        expect(args).not.toContain("--interrupt-work");
+        const retry = args.slice(prepare.length);
+        expect(retry).toEqual(prepare);
+      }
+      expect(existsSync(effects)).toBe(false);
     } finally {
-      spawnSync("/usr/bin/defaults", ["delete", "org.chatgpt-tela.disposable.recovered-abort", "TelaUpdateDesktopProfiles"]);
       rmSync(root, { recursive: true, force: true });
     }
   }, 30_000,

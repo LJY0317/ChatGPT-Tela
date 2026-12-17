@@ -1,8 +1,9 @@
 import {
   bindChatGptTelaAccount, configureProductBrowserStorage, loadElectronProfileSetupConfig,
-  resolveChatGptTelaBrowserProfile, startElectronProfileSetupRuntime,
-} from "@chatgpt-tela/development-runtime";
+  ProfileBrowserInUseError, resolveChatGptTelaBrowserProfile, startElectronProfileSetupRuntime,
+} from "@tela/chatgpt-profile";
 import { app, BrowserWindow, dialog, Menu } from "electron";
+import { PRODUCT_BRAND } from "@tela/core";
 import { createSetupCompletion } from "./completion";
 
 async function main(): Promise<void> {
@@ -11,16 +12,6 @@ async function main(): Promise<void> {
   const profile = resolveChatGptTelaBrowserProfile({ slot: config.slot, profileRoot: config.profileRoot });
   const runtime = await startElectronProfileSetupRuntime(config);
   try {
-    if (config.runContextCanary) {
-      const canary = await runtime.probeChatGptContextAttachment(AbortSignal.timeout(150_000));
-      bindChatGptTelaAccount(profile, canary.account.accountFingerprint);
-      process.stdout.write(`${JSON.stringify({ stage: "profile-setup-context-canary", slot: config.slot,
-        profileId: config.profileId, accountBinding: "verified", readiness: "proven",
-        attachmentBytes: canary.attachmentBytes, receiptVerified: canary.receiptVerified })}\n`);
-      await runtime.stop();
-      app.quit();
-      return;
-    }
     const surface = await runtime.openProfileSetupSurface({ reveal: config.revealWhenReady });
     const verify = async () => {
       const observed = await surface.probeChatGptProfile(AbortSignal.timeout(30_000));
@@ -60,7 +51,7 @@ async function main(): Promise<void> {
       });
     };
     Menu.setApplicationMenu(Menu.buildFromTemplate([
-      { label: "ChatGPT Tela Setup", submenu: [
+      { label: `${PRODUCT_BRAND.name} Setup`, submenu: [
         { label: "Finish setup", accelerator: "CmdOrCtrl+Return", click: () => perform(completion.finish) },
         { label: "Cancel setup", click: () => perform(completion.cancel) },
         { type: "separator" }, { role: "quit" },
@@ -75,11 +66,16 @@ async function main(): Promise<void> {
     process.once("SIGINT", () => perform(completion.finish));
     process.once("SIGTERM", () => perform(completion.cancel));
     process.stdout.write(`${JSON.stringify({ stage: "profile-setup", slot: config.slot, setupBrowser: "visible",
-      next: "Sign in, create the ChatGPT Tela Plugin, then choose Finish setup or close this window." })}\n`);
+      next: `Sign in, create the ${PRODUCT_BRAND.remoteMcp} Plugin, then choose Finish setup or close this window.` })}\n`);
   } catch (error) {
     await runtime.stop();
     throw error;
   }
 }
 
-void main().catch(() => { app.exit(1); });
+void main().catch(error => {
+  if (error instanceof ProfileBrowserInUseError) {
+    console.error(error.message);
+    app.exit(ProfileBrowserInUseError.exitCode);
+  } else app.exit(1);
+});

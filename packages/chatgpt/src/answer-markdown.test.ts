@@ -99,6 +99,17 @@ describe("owned assistant Markdown", () => {
     (restyled.childNodes[0] as Element).childNodes[0] = text(words.join(" \n").replace("token24", "changed"));
     expect(identity(restyled)).not.toBe(identity(original));
   });
+  test("hydrated Python Run widget with a bare pre excludes the language and Run control", () => {
+    const source = "print('author code')\n";
+    const original = node("div", node("pre", node("code", text(source))));
+    const widget = (value: string) => node("div", new Element("div", [
+      node("div", text("Python"), node("button", text("실행"))),
+      node("pre", text(value)),
+    ], { "data-code-block": "" }));
+    expect(identity(widget(source))).toBe(identity(original));
+    expect(markdown(widget(source))).toBe(markdown(original));
+    expect(identity(widget("Python실행" + source))).not.toBe(identity(original));
+  });
   test("retained identity preserves meaningful whitespace inside inline code", () => {
     const literal = (value: string) => identity(node("div", node("code", text(value))));
     expect(literal('"a  b"')).not.toBe(literal('"a b"'));

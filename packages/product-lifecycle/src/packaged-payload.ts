@@ -1,3 +1,4 @@
+import { PRODUCT_IDENTIFIERS } from "@tela/core";
 import { createHash } from "node:crypto";
 import { physicalFs } from "./physical-fs";
 const {
@@ -21,16 +22,17 @@ const {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { prepareOwnedDirectory } from "./directory-registration";
 import {
-  OWNERSHIP_MARKER,
+  OWNERSHIP_MARKERS,
   readOwnershipManifest,
   type OwnedResource,
   type OwnershipManifest,
 } from "./ownership";
-import { FilesystemOwnershipObserver, type OwnershipObservation, type UninstallObserver } from "./uninstall";
+import { FilesystemOwnershipObserver, type OwnershipObservation } from "./uninstall";
 
-export const PACKAGED_PAYLOAD_RECEIPT = ".chatgpt-tela-payload-v1.json";
+export const PACKAGED_PAYLOAD_RECEIPT = PRODUCT_IDENTIFIERS.payloadReceipt;
+export const PACKAGED_PAYLOAD_RECEIPTS = [PACKAGED_PAYLOAD_RECEIPT] as const;
 // Reserved by the v1 receipt hash format for installed packages predating native-only signing.
-const PACKAGED_PAYLOAD_SIGNATURE = "chatgpt-tela-package-signature-v1.json";
+const PACKAGED_PAYLOAD_SIGNATURES: readonly string[] = [PRODUCT_IDENTIFIERS.payloadSignature];
 
 type DirectoryResource = Extract<OwnedResource, { readonly kind: "directory" }>;
 
@@ -105,7 +107,7 @@ function walkPayload(root: string, reservedPolicy: "reject" | "skip" = "reject")
     for (const entry of entries) {
       const absolutePath = join(directory, entry.name);
       const relativePath = portableRelative(root, absolutePath);
-      if (relativePath === OWNERSHIP_MARKER || relativePath === PACKAGED_PAYLOAD_RECEIPT) {
+      if ((OWNERSHIP_MARKERS as readonly string[]).includes(relativePath) || (PACKAGED_PAYLOAD_RECEIPTS as readonly string[]).includes(relativePath)) {
         if (reservedPolicy === "skip") continue;
         throw new Error(`packaged payload source uses reserved path: ${relativePath}`);
       }
@@ -132,7 +134,7 @@ export function packagedPayloadFingerprint(root: string, input: { readonly targe
   const hash = createHash("sha256");
   const buffer = Buffer.allocUnsafe(1024 * 1024);
   for (const item of walkPayload(root, input.target === true ? "skip" : "reject")) {
-    if (item.relativePath === PACKAGED_PAYLOAD_SIGNATURE) continue;
+    if (PACKAGED_PAYLOAD_SIGNATURES.includes(item.relativePath)) continue;
     hash.update(item.kind === "directory" ? "d\0" : item.kind === "file" ? "f\0" : "l\0");
     hash.update(item.relativePath);
     hash.update("\0");
@@ -252,7 +254,7 @@ export function recordInstalledApplicationPayload(resource: DirectoryResource, m
 
 function clearIncompletePayload(resource: DirectoryResource): void {
   for (const entry of readdirSync(resource.path, { withFileTypes: true })) {
-    if (entry.name === OWNERSHIP_MARKER) continue;
+    if ((OWNERSHIP_MARKERS as readonly string[]).includes(entry.name)) continue;
     rmSync(join(resource.path, entry.name), { recursive: true, force: true });
   }
 }
@@ -409,13 +411,5 @@ export class PackagedPayloadManager {
     }));
     if (this.observeRepair(refreshed) !== "owned") throw new Error("packaged payload verification failed after repair");
     return Object.freeze({ repaired: true, detail: "exact owned packaged payload repaired and verified" });
-  }
-}
-
-export class PackagedPayloadOwnershipObserver implements UninstallObserver {
-  readonly #manager: PackagedPayloadManager;
-  constructor(manager: PackagedPayloadManager) { this.#manager = manager; }
-  observe(resource: OwnedResource, manifest: OwnershipManifest): OwnershipObservation {
-    return resource.id === this.#manager.resource.id ? this.#manager.observe(manifest) : "unknown";
   }
 }

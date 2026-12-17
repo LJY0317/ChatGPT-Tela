@@ -1,49 +1,99 @@
-# Selective integration and refactoring guardrails
+# Refactoring and nonregression guardrails
 
-This tracked review contract applies to material Tela patches, refactors and branch consolidation. The goal is useful completed work without regressions in correctness, recovery, context reuse, cost, or maintenance complexity. It complements `AGENTS.md`, `architecture.md` and `token-efficiency.md`.
+Prefer the smallest change that resolves the proven problem. Delete
+superseded paths, compatibility branches, redundant checks and obsolete
+tests before adding another abstraction. Retain tests for distinct,
+reachable behavior and safety invariants.
 
-## Before integration
+## Select changes by behavior
 
-1. Compare candidate behavior with **current main** and its recent fixes. Patch-unique commits do not prove unique needed functionality; never wholesale-merge an old tree to restore obsolete assumptions.
-2. Classify every candidate as already implemented, minimally useful, unproven, or harmful. Absorb only the smallest verified behavior into the current shared owner or adapter. Preserve unmerged dirty work and its exact provenance.
-3. Identify the affected consumers and one authoritative invariant. Reuse existing capabilities and recovery state; when a route is unavailable or has a technical failure, another suitable route may complete the same user goal under its own authorization. Avoid redundant fallback chains and incident-specific exception rules.
+- Compare a candidate with the current main and its recent corrections.
+  A patch-unique commit is not proof of a unique required behavior.
+- Classify changes as already implemented, necessary, unproven or harmful.
+  Integrate only the necessary behavior into its current owner.
+- Identify actual callers before deleting or moving an interface.
+  Do not reintroduce the old implementation wholesale to fix one case.
+- Keep one writer per physical checkout and preserve unrelated dirty work.
+- Do not introduce shims, parallel ownership models or migration tools
+  just to support an unneeded removed route.
 
-## Nonregression contracts
+## Authority and recovery
 
-- Keep one writer per physical checkout and exact account, profile and Native turn authority. Failure labels are diagnostics, not independent settlement authority.
-- A checkpoint or uncertain operation is settled from its actual effects. Another tool or route may continue the same goal after a failure; inspect prior effects first when a write or send may have completed, and do not claim unobserved success.
-- Reuse proven Web sessions, canonical suffixes, completed checkpoint receipts and unchanged source fragments. Presentation failure or deterministic preflight refusal must not cause an unnecessary new browser, cold reconstruction, model call or duplicate transfer.
-- Keep archived lineage, bounded working context and resident Web occupancy distinct. Require the [long-history lifecycle gates](context-continuity-contract.md#implementation-sequence-and-acceptance): bounded fresh/maintenance input with growing archives, no ordinary whole-history reconstruction and no rotation solely for checkpoint maintenance. Reject stale/ambiguous context without weakening proof or adding category-specific retries.
-- Retain independent Tela Chat, Tela Codex and Plura state/lifecycle, and avoid idle polling, hidden extra model work, and unnecessary persistent configuration.
+Use the exact current identity at each boundary: install, service,
+workspace, operation, provider, account, slot, session or Task. A
+display name, filename, PID or matching text is not an ownership proof.
 
-## Evidence required for material changes
+An uncertain accepted operation is reconciled from its actual effects.
+Do not convert a failed observation into a second send, command or
+destructive action. A different authorized tool may continue the same
+goal after a technical refusal and appropriate effect verification.
 
-Before/after review must report: (a) reproducible behavior and affected workflows; (b) `git diff --stat` and `--numstat`, including any new state machine, dependency, retry or duplicate logic; (c) typecheck, focused tests and full regressions where cross-cutting; (d) ownership, physical release, durable journal, retired-owner and successor recovery where relevant; (e) counted cold, retained, repeat, append, edit and recovery model calls, reused receipts, transfer estimates and useful final delivery; and (f) latency, CPU or idle cost where the change affects these. Mark unmeasured values as unknown, not improved.
+Official Desktop and Native work remain independent of Tela.
+Keep the Local and Remote MCP authority boundaries distinct.
+Do not broaden approved roots, operation scopes, account consent or
+provider approval to bypass a failure.
 
-Missing optional `build/` verification reports are not a blocker: use current official operation status, Git state and actual artifacts as the available evidence, without regenerating already settled reports. Preserve identifiers for running or uncertain operations (including operation, thread and turn identity) until their ownership and outcome are settled.
+For the relevant implementation rules see:
 
-Favor **deletion-first, destructive refactoring** over additive hardening. Before adding any guard, fallback, state, adapter or test, remove superseded ones; retain a test only when it exercises a distinct, reachable behavior or regression not already covered. Keep operation identity and actual effect verification while allowing alternate routes to continue failed tasks. Do not treat presentation-format differences or optional diagnostic failures as task failures. Do not impose an arbitrary line ceiling: necessary fixes can grow code, while unexplained growth needs concrete justification. Passing tests alone does not establish Web-model task success or cost parity.
+- [architecture](architecture.md);
+- [product lifecycle](product-lifecycle.md) and [upgrade recovery](upgrade-recovery.md);
+- [Web execution and cleanup](multi-provider-web-delegation.md);
+- [MCP discovery and permissions](chat-capability-discovery.md).
 
+## Evidence-driven improvement
+
+Investigate existing bounded diagnostics before modifying execution.
+Identify the first abnormal boundary and distinguish it from later
+symptoms. Report unavailable evidence as unknown.
+
+Generalize a verified correction in its existing owner or provider
+adapter. Do not special-case an incident ID, account, machine path or
+current display label. A new retry, fallback, store or poller needs an
+actual unresolved requirement; it must not duplicate existing authority.
+
+For an affected workflow, test normal operation and a conflicting or
+uncertain case. Cover downstream consumers of shared logic. Verify both
+result delivery and the intended effects; a completed task response does
+not establish that all requested work was completed.
+
+A provider page can work for a reason the code does not state. Before
+refusing an action that currently succeeds, establish from live evidence what
+it actually does and keep a proven path to the same result. Make the fixture
+reproduce the live structure; a fixture that only models the assumption
+passes while the real page fails. After installing a provider-page change,
+ask every affected provider first, including a connector whose name contains
+punctuation.
+
+Check admission and retirement, active-work protection, interruption,
+lost delivery and restart recovery where the change affects them.
+Keep exact receipts until their ownership and outcome are settled.
+
+## Review
+
+For material changes report:
+
+- affected workflows, reproduction and verified behavior;
+- actual caller/dependency changes and diff size;
+- typecheck, focused tests and broader regressions where affected;
+- ownership, active work, persistence and recovery evidence;
+- new or removed state, commands, dependencies and automatic work;
+- measured latency, model calls, resource usage or context transfer
+  when they change; unknown measurements remain unknown.
+
+Use the [efficiency regression gate](token-efficiency.md#standing-continuity-and-efficiency-regression-gate)
+for context, reuse and recovery changes.
+
+Passing source tests is not proof of installed or real provider
+acceptance. Keep those acceptance levels separate.
+Do not reinstall or restart the product without separate authorization.
 
 ## Completion
 
-Integrate only verified minimal changes to clean `main`; record deferred work and remaining uncertainty in the local `STATE.md`. Do not delete worktrees, branches, Agent Workspace data, conversations, checkpoints or signed rollback assets until exact ownership and safe retirement are proved. Once consolidation is complete, verify `main` and use the official signed installation and restore procedure. Distinguish source tests, installed readiness and actual model acceptance.
+Leave the approved branch in a recoverable state. Record remaining
+work and unresolved operations in the appropriate private handoff
+without adding a duplicate repository roadmap. Preserve user projects,
+conversations, active jobs, credentials and needed rollback resources.
 
-## Rolling-context integration gates (2026-10-17 source)
-
-The working-set projection has one shared selector (`native-working-context.ts`),
-one existing durable stage execution journal (extended only with published
-derived pointers), one disposable cache and one per-physical-generation usage
-estimate. Reject a second ledger, independent compaction retry path, implicit
-Web capacity inferred from Native metadata or checkpoint-triggered Web reset.
-Existing stage receipt identities and pending-send fencing must remain intact.
-
-Require zero new model calls on compatible journal-published checkpoint reuse,
-including after disposable cache loss. Edited ancestry or changed route/effort
-must invalidate reuse by source/route scope. Test updates during a retained Web
-page and multiple physical rollovers, without preload/ACK. Large exact active
-work must fail before spending checkpoint model calls. Keep counted requests,
-transfer estimates and source-only fixture results distinct from unmeasured
-provider billing and partially failed/unowned OS windows. Successfully acquired
-task, summary and account/probe/setup surfaces are counted at the same existing
-Electron BrowserHost lifecycle without a second journal or retry mechanism.
+Before integrating, inspect the final diff and confirm that the
+implementation has not expanded beyond the requested problem.
+See [development and release](agent-workflow.md).

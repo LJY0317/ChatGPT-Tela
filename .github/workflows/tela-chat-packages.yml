@@ -1,0 +1,87 @@
+name: Tela Chat preview packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Preview package version (for example, 0.1.0-preview.1)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      TELA_PACKAGE_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Validate package version
+        shell: bash
+        run: |
+          if [[ ! "$TELA_PACKAGE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]]; then
+            echo "Use a version such as 0.1.0-preview.1." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Assemble Tela Chat without Work or Electron
+        id: package
+        shell: bash
+        run: |
+          target="$(bun -e 'process.stdout.write(process.platform + "-" + process.arch)')"
+          extension=tar.gz
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            extension=zip
+          fi
+          name="Tela-Chat-$TELA_PACKAGE_VERSION-$target"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "directory=build/packages/$TELA_PACKAGE_VERSION/chat-$target" >> "$GITHUB_OUTPUT"
+          echo "archive=$name.$extension" >> "$GITHUB_OUTPUT"
+          echo "TELA_ARCHIVE=$name.$extension" >> "$GITHUB_ENV"
+          bun run package:build --edition chat \
+            --version "$TELA_PACKAGE_VERSION"
+      - name: Archive and extract Unix preview
+        if: runner.os != 'Windows'
+        shell: bash
+        working-directory: ${{ steps.package.outputs.directory }}
+        run: |
+          tar -czf "$TELA_ARCHIVE" Tela-Chat
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            shasum -a 256 "$TELA_ARCHIVE" > SHA256SUMS.txt
+          else
+            sha256sum "$TELA_ARCHIVE" > SHA256SUMS.txt
+          fi
+          mkdir extracted
+          tar -xzf "$TELA_ARCHIVE" -C extracted
+          echo "TELA_CHAT_SMOKE_PACKAGE=$PWD/extracted/Tela-Chat" >> "$GITHUB_ENV"
+      - name: Archive and extract Windows preview
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: ${{ steps.package.outputs.directory }}
+        run: |
+          & "$env:SystemRoot\System32\tar.exe" -a -cf $env:TELA_ARCHIVE Tela-Chat
+          if ($LASTEXITCODE -ne 0) { throw 'Archive creation failed' }
+          $hash = (Get-FileHash -LiteralPath $env:TELA_ARCHIVE -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $env:TELA_ARCHIVE" | Set-Content -Encoding utf8NoBOM SHA256SUMS.txt
+          New-Item -ItemType Directory -Path extracted -ErrorAction Stop | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -xf $env:TELA_ARCHIVE -C extracted
+          if ($LASTEXITCODE -ne 0) { throw 'Archive extraction failed' }
+          "TELA_CHAT_SMOKE_PACKAGE=$(Join-Path (Get-Location) 'extracted\Tela-Chat')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Verify extracted preview in an isolated home
+        run: bun test apps/packaged-launcher/src/entrypoint.test.ts -t "compiled Tela Chat"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: |
+            ${{ steps.package.outputs.directory }}/${{ steps.package.outputs.archive }}
+            ${{ steps.package.outputs.directory }}/SHA256SUMS.txt
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error

@@ -8,9 +8,8 @@ A source without the cancellation lifecycle protocol is refused before shutdown.
 ## Recovery storage
 
 One registered state directory contains fixed `source`, `previous` and `pending`
-slots. A bundle holds clean payload bytes, a receipt bound to the install and
-source fingerprint. Older snapshots may retain an inert public-key file; recovery uses the
-owned receipt and exact payload bytes. No development checkout or agent workspace is needed for restoration.
+slots. A bundle holds clean payload bytes and a receipt bound to the install and
+source fingerprint. Recovery uses the owned receipt and exact payload bytes. No development checkout or agent workspace is needed for restoration.
 Data-preserving removal retains these receipts; complete removal owns their cleanup.
 
 Snapshot publication uses verified bytes and same-filesystem renames. Interrupted
@@ -48,9 +47,9 @@ transition journal is still reconciled by the recovery boundary, never
 removed or replayed merely because the lock became available. The coordination
 directory is registered in the install manifest and follows normal data-preserving
 or complete removal policy. This does not serialize external platform commands or
-original ChatGPT actions; there is no OS watchdog.
+original host actions; there is no OS watchdog.
 
-## Removal and finalization
+## Removal finalization
 
 A removal checkpoint protects the namespace before shutdown/resource changes and
 remains visible while the coordinator database closes, its directory is removed
@@ -74,248 +73,99 @@ successful update and complete removal while preserving external synthetic data.
 On macOS the compiled fixture uses the same normal ad-hoc signing/verification
 procedure as package smoke; no security setting or existing app is changed.
 
-## Real macOS upgrade recovery observation (2026-10-18)
+## Readiness and stop evidence
 
-On an owner-verified signed local upgrade, the first official apply
-stopped Gateway and Codex, then received an authenticated Chat
-`shutdown: not-started` (HTTP 409). The Chat daemon logged
-`reason_class=unresolved_work` with `active_calls=0`. An
-independent authenticated archive later proved a previously accepted
-Chat command had remained unfinished at that moment. The lifecycle
-returned `source-restored` as a **failed** target upgrade and
-restarted the originally running services; the old signed installed
-version remained intact, with no lingering transition journal.
+Use the lifecycle readiness/stop rules in
+[product lifecycle](product-lifecycle.md#readiness-and-stop). Read-only
+readiness is not a future stop authorization. Active commands and
+unverified reservations can block maintenance; reconcile them with exact
+process evidence.
 
-After that command completed, a second ordinary `upgrade --apply`
-quiesced all three services, installed the verified signed target,
-restarted all three and exited successfully. Independent signature,
-owner, version, service, profile, retained-feature and journal checks
-confirmed the target installation. The source rollback was retained
-in the official product-owned recovery slot; the temporary duplicate
-build and clean-source copies were later removed.
+The journal records stop intent before sending a normal shutdown and clears
+it only after acknowledgement/settlement. Descriptor disappearance is not
+process exit. A previous process exiting cannot remove a replacement's
+descriptor. A new coordinator can resume an acknowledged boundary but
+cannot infer settlement from an empty process-local map, elapsed timeout,
+or a new process using the old PID. Do not send another quit while
+settling the earlier one.
 
-This observation validates **one real macOS refusal, restoration
-and subsequent successful upgrade**. A read-only shutdown-readiness
-snapshot is advisory, not an admission lease: work can start before
-the actual authenticated shutdown RPC. A Chat capability used to
-inspect its own shutdown readiness can itself count as active work.
-The safe approach is an independent maintenance runner, exact
-process-reservation settlement and the real owner-authenticated
-shutdown; do not loosen `assertCanClose`, stop by signal, drop
-reservations or retry an uncertain quit. It is not an across-OS,
-power-loss or arbitrary concurrent-work acceptance claim.
+## CLI upgrade and repair
 
-## Start completion
+Use the matching edition. The user-facing commands and apply locations are
+in [installation](consumer-installation.md#repair-update-and-removal).
 
-Update, repair, cancellation and installed service start share one completion boundary:
-normal OS start followed by authenticated `ready` status from the expected install,
-service and instance. An already running registration still requires this status proof.
-Descriptor publication and endpoint startup may lag OS process creation; one bounded
-observation budget covers both stages without issuing another start. Invalid ownership,
-status identity or authentication fails immediately. A timeout keeps the existing
-transition checkpoint outstanding; it does not report a completed restoration.
-This observer runs only during an explicit lifecycle operation and adds no idle polling.
-Service readiness does not prove that every profile's Web model has completed a request.
+Before replacement, a verified source restoration may be possible using
+`cancel-upgrade --dry-run|--apply --payload <source-package-directory>`.
+The required source is the exact retained verified package; its declared
+protocol and store compatibility must match. Unknown shutdown effects
+remain a settlement problem. A cancellation cannot undo replacement.
 
-## Stop evidence
+After replacement, finish the target lifecycle rather than restoring
+arbitrary older binaries. Repair uses the verified matching installed
+package. A failure in restoration is an update failure even if the prior
+services subsequently become ready.
 
-Maintenance admission reads current loaded-thread activity without requesting historical
-turn pages. An active thread blocks maintenance regardless of its history format;
-only explicit interruption needs an exact indexed turn identity. Profile shutdown
-stops at the first failure, restores profiles it already closed through the normal
-start path, and preserves the refused profile's owner. Failure diagnostics identify
-the profile and stop phase without recording conversation text.
+## macOS Sparkle updates
 
-The default Desktop target settles canonically proven active Native turns through the public
-app-server protocol before asking Desktop to quit or closing its proxy/backend. Unproven active
-history stops before the first app quit. Backend draining alone is insufficient: it can retain
-the old conversation writer and leave a reopened app reporting ownership by another app.
-Service shutdown and explicit replacement also request this same work settlement for owned
-multi-profile targets. A replacement Desktop never inherits the previous process ownership.
+The full macOS app uses Sparkle for discovery, download, EdDSA verification,
+extraction, replacement and relaunch. Tela does not perform a second
+payload replacement or read Sparkle's private cache. Its independent
+maintenance UI handles repair/removal. Developer ID signing and
+notarization are required for ordinary trusted distribution; an ad-hoc
+signature alone is not publisher trust.
 
-Codex profile shutdown first obtains a successful, authenticated cleanup receipt
-bound to the exact profile and Responses route. Only then may the controller
-unmount the route, release supervision, and require a successful child exit.
-Cleanup refusal leaves the control endpoint and owner available; it does not
-acknowledge daemon shutdown. Concurrent requests share the same cleanup, and a
-lost acknowledgement can read its completed receipt without repeating quit.
-The Codex HTTP acknowledgement consumes the existing service shutdown budget.
+Use the normal updater UI. The launcher coordinates authenticated
+shutdown/readiness and its transition owner:
 
-On macOS, the LaunchServices `open -W` process is a launcher, not the app.
-Normal quit waits for the exact owned application PID to disappear and preserves
-replacement processes. A normal Desktop quit timeout fails instead of escalating
-to a forced quit. An owned Native backend receives at most one stop signal, with
-no forced-exit escalation on retry; POSIX engines may drain after that signal.
-Windows backend termination follows Node's process contract and does not prove
-POSIX-style draining. Startup rollback is a separate cleanup path. These source
-contracts require installed, real-OS acceptance before release claims.
+- `wait` observes readiness without claiming mutation authority.
+  Leaving that observation does not cancel existing work.
+- `prepare --target-build N` verifies the newer build and source,
+  checks current Web activity, saves the previous running service
+  selection, and requests normal shutdown. The saved handoff reserves
+  service startup while Sparkle replaces the app. Active/uncertain work
+  must not be forced to stop just to make an update pass.
+- `finish` verifies the installed signed target and prepared build,
+  updates the external receipt/ownership, reinstates exact registrations,
+  and restores the previously running services. Interrupted readiness
+  can resume without another stop or duplicate start.
+- `cancel` settles a prepared handoff only while the original signed
+  source is still present. A refused preparation or cancelled installer
+  does not authorize replacement later on an unrelated process exit.
 
-Supervisor admission, stop request and process-exit wait consume one deadline.
-Descriptor loss is not process exit. An old process exiting cannot remove a
-replacement instance's descriptor. The journal writes a service stop intent before sending it, and clears that
-intent only after the controller acknowledges completion. A fresh coordinator can
-restore at an acknowledged boundary without replaying quit. A pending or older
-unproven intent still requires actual stop settlement; an empty process-local map,
-service descriptor disappearance or elapsed deadline cannot authorize restoration.
-The controller observes exact requested registrations within their original budgets.
-No new quit request is sent during settlement.
+Do not quit or reopen the original ChatGPT Desktop as a condition for
+updating Tela. The official host remains independent. If a user chooses
+to interrupt a Tela command, that is a separate explicit action, not
+implicit consent from opening the updater.
 
-JXA zero-argument Objective-C calls are property evaluations. Exactly one
-`app.terminate` produces the Boolean request receipt. Parentheses can invoke
-quit and then throw a TypeError. Request acceptance does not prove app exit or
-permission to accept the app's active-chat warning. Late user choices involving
-an original external app are not automatically resolved or cancelled.
+A relaunch or a ready reply alone does not establish completed upgrade:
+verify target build, external receipt, ownership version, exact restored
+instances and the settled journal. Missing source or target evidence
+remains recoverable/blocked rather than rewritten.
 
-## Verification and rollout gates
+### Missing installed app
 
-Synthetic installations use a fake service-registration runner. Cases
-cover restoration, unknown settlement, mismatched source, post-replacement
-failure and interrupted restoration without a second stop. Benign real child
-process tests prove slow exit and replacement-descriptor preservation. A
-synthetic Objective-C object tests the actual macOS bridge without app actions.
-Decision observations distinguish unavailable, empty and stale evidence.
+An interrupted system app replacement can leave the installed bundle absent.
+Do not copy an arbitrary app into its place. The external launcher's
+read-only `application-update review-source --payload <previous-app>`
+checks the original signature and exact saved receipt/fingerprint and
+reports the recorded location and build identifiers.
 
-Source tests are not a real installed upgrade acceptance. Before rollout,
-combine the current owner's source and diagnostic patches, preserve drafts and
-active work and verify independent installed recovery. Previously intended profiles,
-Native/Web readiness and account binding require separate receipts after restoration. A remaining user
-popup must never be automatically clicked to satisfy an installation gate.
-The proactive Web reconnect notice is now a modeless owned AppKit window;
-an unanswered notice does not enter a modal run loop. Exact button/close events
-record one accepted/deferred decision, and only an explicit accepted decision
-calls the existing PID-bound reopen path. This does not observe or approve an
-external ChatGPT Quit warning. Modeless-window live acceptance and consented
-external-popup observation remain separate work. Windows/Linux OS-level live restoration is not proven by fake
-platform runners on macOS.
+The source must match the prepared handoff. Source review does not prove
+the system installer is no longer running. A known prior boot and absent
+destination may allow the owned restore-source path; conflicting files,
+unknown ownership or an unsettled installer remain protected. Open the
+verified original through the supported restore action and settle its
+recorded handoff. Never remove the transition record to force startup.
 
-## Included failure diagnostics
+See [development and release](agent-workflow.md#build-packages) for build
+flags and signing, and [diagnostics](diagnostics.md#maintenance-and-update)
+for evidence when an update does not finish.
 
-The candidate combines Native capacity/HTTP200 streamed failure diagnostics,
-model route/picker proof, bounded tool refusal signals and incident-window evidence.
-Provider codes classify overload, usage and rate limits; provider retry hints are
-recorded only when actually supplied. Unknown codes, absent receipts and external
-host failures remain unproven. No automatic model resend or switch is introduced.
-See [diagnostics](diagnostics.md) for bounded capture and privacy rules. These
-source changes are not evidence that the installed client emitted the new events.
+## Verification
 
-### macOS updates through Sparkle
-
-The macOS package is one signed `ChatGPT Tela.app`. It contains the launcher,
-Gateway/Chat/Codex services, Electron runtime, menu UI, an independent maintenance
-app and Sparkle 2.10.1. Mutable ownership markers, payload receipts, settings and
-update coordination stay outside the signed bundle. If the app is removed manually,
-reinstallation or owned removal settles its remaining external records without
-adopting another installation's metadata. The old staged-update cache,
-cache watcher, extracted-package update picker and local-latest installation script
-are removed. The old whole-payload upgrade operator rejects macOS before reading
-source files or stopping services; Windows/Linux retain their platform lifecycle.
-
-Menu **Check for Updates…** and Settings **Updates** use Sparkle's standard user
-interface and automatic-check preference. Sparkle owns discovery, downloads,
-EdDSA verification, extraction, app replacement and relaunch. Tela neither reads
-Sparkle's private cache nor performs a second payload replacement. Repair and
-removal stay in the small independent maintenance app. Unused sandbox XPC services
-are removed from the copied Sparkle framework; its remaining helpers and framework
-are signed inside out using Sparkle's documented distribution procedure.
-
-Tela's `application-update` command coordinates services through the existing
-mutation owner and authenticated shutdown/readiness contracts:
-
-- `wait` observes existing Native status broadcasts, Web preparation and detached Chat
-  completion before Sparkle's postponed relaunch continues. It holds no mutation lock,
-  creates no transition journal, polls nothing and never interrupts work. Cancelling
-  Sparkle detaches only this observer. Readiness remains advisory: termination admission
-  still runs if observation fails or new work arrives afterwards.
-- `prepare --target-build N` requires a newer numeric build and checks active work before stopping participants,
-  records the previously running services, and unloads their exact launchd jobs.
-  An AppKit termination veto prevents Sparkle from proceeding when preparation
-  fails. A partial refusal restores acknowledged peers without repeating shutdown.
-  If Tela cannot observe Native work, **Close and Update** asks the default
-  ChatGPT app to quit normally and checks readiness again. Tela task cancellation
-  requires the separate **Stop and Update** confirmation.
-- `finish` verifies the installed app signature and prepared build, updates only
-  external ownership/receipt metadata, reinstalls service registrations and restores
-  the previously running services. Interrupted readiness resumes without another
-  stop or duplicate start. The settlement result decides ordinary service startup.
-  If Sparkle cannot start, Tela reports update availability separately and preserves
-  both that service decision and any pending handoff.
-- `cancel` restores services only while the signed source app is still present.
-  After a Sparkle abort, Tela cancels only a handoff acknowledged by that install
-  attempt. If preparation is still running, Tela settles its result first.
-  Unknown shutdown effects remain pending rather than authorizing replacement.
-
-A disposable Sparkle experiment replaced and relaunched a host from build 1 to 2
-with all 281 Tela payload files matching. Simulated active work prevented replacement;
-a one-byte archive modification failed EdDSA verification. Separate production-path
-checks cover external receipt storage with real codesign, refused/partial shutdown,
-abort and interrupted service restoration with a synthetic launchd manager. The
-package smoke builds the complete app, verifies its signature and launches its CLI;
-it does not operate real services or user conversations.
-
-Builds require an increasing numeric `--build-number`, `--update-feed-url`,
-`--update-public-key`; `--mac-codesign-identity` defaults to ad hoc (`-`). Only HTTPS
-and loopback test feeds are accepted. Published updates need an actual feed and
-EdDSA-signed archive. Developer ID signing and notarization provide Apple-trusted
-distribution but are not prerequisites for Sparkle updates. Smoke tests use disposable
-public keys and ad-hoc signatures. No production feed or private signing key is supplied here.
-
-Installed migration and existing user-profile restoration through the actual
-product UI remain unverified. The previous split-payload installation
-must be removed through its owned keep-data lifecycle before installing the new
-app; do not apply its legacy whole-payload updater to the new bundle. No compatibility
-shim or second macOS updater is retained to convert the old format automatically.
-A disposable integration check used the production Swift termination adapter and lifecycle,
-real Sparkle replacement/relaunch, actual packaged daemons and real launchd registrations.
-All three daemons stopped through authenticated shutdown and returned ready with new
-process identities; the target ledger was promoted and the transition cleared. The fixture
-translated registration names/definition paths and supplied an isolated home; its UI and
-lifecycle command transport were test adapters. User profiles were not opened. All test
-registrations and processes were removed. A separate synthetic split-payload keep-data
-removal/install check preserved settings and install identity. These checks do not establish
-existing user-profile restoration or first-run Gatekeeper acceptance of a downloaded app.
-
-A later isolated 2026112104 to 2026112105 check substituted the verified signed bundle
-at the prepared path, then killed the Tela restoration worker after the packaged Chat
-daemon reported ready. A new worker completed the saved transition without restarting
-Chat. Gateway and Codex stayed stopped, and the installation identity and configuration
-were unchanged. The test used real launchd with separate job labels and removed those
-jobs afterward. Sparkle's own replacement step was represented by a directory swap.
-
-For the same signed pair, a separate driver compiled the pinned Sparkle 2.10.1 plain
-installer and file manager without source changes. It exited by SIGKILL at the progress
-callbacks immediately before and after the same-volume atomic swap. The first run
-left the original app at the installed path. The second left the target there and
-the original at the staging path. Code signatures and the directory identities proved
-both outcomes. The driver did not exercise the updater's UI or XPC lifecycle.
-
-A second isolated driver tested signed builds 2026112105 and 2026112106 with only
-the atomic swap forced to return `ENOTSUP`. Sparkle used its real two-move path.
-Killing the driver between moves left no bundle at the installed path. The old
-bundle remained signed in Sparkle's replacement directory and the new bundle
-remained signed in staging. After the second move, the new bundle was present at
-the installed path.
-
-An isolated launchd run then restored the exact original bundle after the installer
-exited. The signed bundle matched the recorded source fingerprint. Once back at its
-installed path, the normal lifecycle cancellation resumed Chat once and preserved
-the stopped Gateway and Codex selection, configuration, and install identity.
-The launcher from a trusted package can review a candidate while the installed
-app is missing. Run `chatgpt-tela application-update review-source --payload <previous-app>`.
-It checks the original signature and exact receipt/journal fingerprint and returns
-the installed location and both build numbers without changing anything. Review
-does not determine whether Sparkle's installer is still running. Once the installer
-has stopped, the restored launcher's `application-update cancel` can settle the
-handoff. New preparation records also identify their macOS boot session. When a
-verified original bundle is put back after reboot, opening it finishes recovery
-and restores the recorded profiles. The same or an unknown boot session leaves
-the handoff pending for explicit settlement. Opening the exact previous app from
-Finder offers **Restore and Open**. The launcher checks the recorded boot session
-again, stages a signed copy, and publishes it with an exclusive rename. Anything
-already at the installed path stays in place. Opening the restored app uses the
-existing startup settlement. Recovery requires a copy of the exact previous app
-and a same-volume system temporary directory.
-
-References: [Sparkle setup](https://sparkle-project.org/documentation/),
-[updater delegate](https://sparkle-project.org/documentation/api-reference/Protocols/SPUUpdaterDelegate.html),
-[package tradeoffs](https://sparkle-project.org/documentation/package-updates/),
-[signing and optional XPC removal](https://sparkle-project.org/documentation/sandboxing/).
+Fixture acceptance covers the exact source, refusal, pre-replacement
+settlement, target replacement and interrupted restoration boundaries.
+Separate real platform-service tests from a synthetic registration manager,
+and signed isolated replacement from an installed consumer's actual
+updater interaction. Do not reuse a historical measurement as proof of the
+current installed version.

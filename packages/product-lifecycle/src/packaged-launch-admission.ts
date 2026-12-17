@@ -7,11 +7,16 @@ import { readPackagedRepairJournal } from "./packaged-repair";
 import { macApplicationUpdatePath, readMacApplicationUpdate, assertNoPackagedUninstall, packagedRepairJournalPath, packagedUpgradeJournalPath } from "./packaged-transition";
 
 /** Called only after the physical installed payload/receipt has been re-proven. */
+export class ApplicationUpdateAdmissionError extends Error {
+  constructor() { super("application update has not admitted this service restart"); }
+}
+
 export function assertPackagedLaunchAdmission(input: {
   readonly paths: ProductPaths;
   readonly ownership: OwnershipManifest;
   readonly receipt: PackagedPayloadReceipt;
   readonly service?: TelaServiceId;
+  readonly declaredServices?: readonly TelaServiceId[];
   readonly menuBar?: boolean;
 }): void {
   assertNoPackagedUninstall(input.paths);
@@ -22,7 +27,7 @@ export function assertPackagedLaunchAdmission(input: {
     if (upgradeExists || repairExists || !journal || journal.phase !== "resuming" || !input.service
       || journal.installId !== input.ownership.installId || journal.resumeVersion !== input.ownership.productVersion
       || journal.resumeFingerprint !== input.receipt.payloadFingerprint || !journal.runningServices.includes(input.service)) {
-      throw Error("application update has not admitted this service restart");
+      throw new ApplicationUpdateAdmissionError();
     }
     return;
   }
@@ -40,7 +45,7 @@ export function assertPackagedLaunchAdmission(input: {
       if (journal.fromVersion !== ownership.productVersion || journal.sourcePayloadFingerprint !== receipt.payloadFingerprint) return refuse();
     } else if (journal.phase !== "manifest-updated" || journal.toVersion !== ownership.productVersion
       || journal.targetPayloadFingerprint !== receipt.payloadFingerprint
-      || !(["gateway", "codex", "chat"] as const).every(id => journal.quiescedServices.includes(id))) return refuse();
+      || !(input.declaredServices ?? ["gateway", "chat"]).every(id => journal.quiescedServices.includes(id))) return refuse();
     return;
   }
   let journal;
