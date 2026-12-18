@@ -1329,6 +1329,86 @@ test("web-runtime records structured rename eligibility skips and unexpected ren
   } finally { stop?.(); await broker.close(); f.cleanup(); }
 }, 10000);
 
+test("web-runtime admits eligible Tela-created Gemini follow-ups for missing-prefix repair without failing ask delivery or touching non-created conversations", async () => {
+  const f = profileFixture();
+  const scope = { providerId: "gemini", profileSlot: 1 } as const;
+  const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
+  const config = () => parseWebDelegationConfig({ providers: { gemini: { enabled: true } }, conversationPolicy: { cleanup: "manual" } });
+  const convId = "0123456789abcdef";
+  const convFp = historyConversationFingerprint("gemini", convId)!;
+  let renameCalls = 0;
+  let throwOnRepair = false;
+  const events: StructuralDiagnosticEvent[] = [];
+  const stop = observeDiagnosticEvents(event => events.push(event));
+  const broker = await serveProfileBroker({
+    scope, archive, config, idleMilliseconds: 1000,
+    runtime: () => async () => {
+      let turn: DelegationTurn;
+      const provider: WebDelegationProvider = {
+        id: "gemini",
+        async getCapabilities() { return { modes: ["chat"], connectors: false, approvals: false, models: [] }; },
+        async openSession(input) {
+          return {
+            ...input, id: randomUUID(), providerId: "gemini", status: "ready",
+            conversationId: input.conversationId ?? convId,
+            kind: input.kind ?? "saved", createdAt: now(), updatedAt: now(),
+          };
+        },
+        async submitTurn(session, input) {
+          return turn = {
+            id: randomUUID(), sessionId: session.id, prompt: input.prompt,
+            answer: "done", completedAt: now(),
+            status: "completed", submissionState: "submitted", createdAt: now(), updatedAt: now(),
+          };
+        },
+        async observeTurn() { return turn; },
+        async closeSession() {},
+        async renameCreatedConversation() {
+          renameCalls++;
+          if (throwOnRepair) throw new DOMException("Unexpected repair failure", "TimeoutError");
+        },
+      };
+      return { provider, async close() {} };
+    },
+    close: async () => {},
+  });
+  const invoke = (message: BrokerRequest) => invokeProfileBroker(scope, message, async () => { throw Error("unexpected broker start"); });
+  try {
+    // 1. First turn + eligible Tela-created Gemini follow-up both reach renameCreatedConversation.
+    const first = await invoke({ kind: "ask", request: { ...scope, mode: "chat", prompt: "turn one" } }) as { session: { id: string } };
+    expect(renameCalls).toBe(1);
+    events.length = 0;
+    const second = await invoke({ kind: "ask", request: { ...scope, mode: "chat", sessionId: first.session.id, followUp: true, prompt: "turn two" } });
+    expect(second).toMatchObject({ turn: { status: "completed", answer: "done" } });
+    expect(renameCalls).toBe(2);
+    expect(events.filter(e => e.stage === "web_history_rename_skipped")).toHaveLength(0);
+
+    // 2. Unexpected error during follow-up repair never fails ask delivery.
+    events.length = 0;
+    throwOnRepair = true;
+    const third = await invoke({ kind: "ask", request: { ...scope, mode: "chat", sessionId: first.session.id, followUp: true, prompt: "turn three" } });
+    expect(third).toMatchObject({ turn: { status: "completed", answer: "done" } });
+    expect(renameCalls).toBe(3);
+    expect(events.find(e => e.stage === "web_history_mutation_unproven")).toMatchObject({
+      action: "rename", phase: "eligibility", provider_kind: "gemini", reason_class: "timeout", conversation_fingerprint: convFp,
+    });
+    throwOnRepair = false;
+
+    // 3. Reused Gemini conversation whose ownership is not "created" is skipped without invoking renameCreatedConversation.
+    const saved = archive.read(first.session.id)!;
+    const adopted = archive.save({
+      session: { ...saved.session, id: "adopted-gemini-session", ownership: "adopted" },
+      turns: saved.turns.map(t => ({ ...t, sessionId: "adopted-gemini-session" })),
+    });
+    events.length = 0;
+    await invoke({ kind: "ask", request: { ...scope, mode: "chat", sessionId: adopted.session.id, followUp: true, prompt: "turn on adopted" } });
+    expect(renameCalls).toBe(3);
+    expect(events.find(e => e.stage === "web_history_rename_skipped")).toMatchObject({
+      phase: "eligibility", provider_kind: "gemini", skip_reason: "reused_conversation", conversation_fingerprint: convFp,
+    });
+  } finally { stop?.(); await broker.close(); f.cleanup(); }
+}, 10000);
+
 test("broker admission rejects a disabled provider cleanly as not_submitted without starting a runtime", async () => {
   const f = profileFixture();
   const scope = { providerId: "chatgpt", profileSlot: 1 } as const;

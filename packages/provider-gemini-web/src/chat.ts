@@ -49,9 +49,13 @@ import {
   geminiAccountFingerprintFromEmail,
   observeGeminiHistoryPrefix,
   observeGeminiHistoryTitle,
+  observeGeminiHistoryTitleProbe,
   observeGeminiSidebarLinkCount,
   readGeminiAccountEmail,
+  readableGeminiHistoryTitle,
   waitForGeminiHistoryTitle,
+  type GeminiHistoryTitleProbe,
+  type GeminiRenameCommitResult,
 } from "./history-ui";
 
 export const GEMINI_WEB_ENTRYPOINT = "https://gemini.google.com/";
@@ -203,6 +207,7 @@ export interface GeminiWebChatProviderOptions {
   readonly model?: string;
   readonly effort?: string;
   readonly entrypoint?: string;
+  readonly reopenVerifyTimeoutMs?: number;
 }
 
 export interface GeminiSubmitTurnInput extends SubmitDelegationTurnInput {
@@ -1461,7 +1466,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     if (steered && !validGeminiSteeringCheckpoints(steered)) {
       throw new Error("Gemini Task steering checkpoint conflicts with the observed history");
     }
-    if (!steering && state.createdHere && !state.turns.size && state.session.accountFingerprint) {
+    if (!steering && !state.turns.size && state.session.accountFingerprint) {
       state.renameFence = new HistoryRenameFence(state.surface, state.controller.signal);
     }
     submissionStarted = true;
@@ -2162,15 +2167,17 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
   async inspectConversation(
     active: DelegationSession,
     record: ArchivedDelegationTranscript,
+    signal?: AbortSignal,
   ): Promise<"owned" | "user_continued" | "unproven"> {
     const state = this.requireSession(active);
     const { session } = record;
     if (!hasRemoteCleanupReceipt(record) || session.providerId !== this.id || session.profileSlot !== this.options.profileSlot
       || !session.accountFingerprint || !session.conversationId || state.conversationId !== session.conversationId
       || state.closing || record.turns.some(unresolvedDelegationTurn)) return "unproven";
-    const signal = state.controller.signal;
+    const ownerSignal = signal ? AbortSignal.any([state.controller.signal, signal]) : state.controller.signal;
+    ownerSignal.throwIfAborted();
     try {
-      const snapshot = await this.observe(state);
+      const snapshot = await this.observe(state, ownerSignal);
       const account = geminiAccountFingerprintFromEmail(snapshot.accountEmail);
       const ownership = account && account === session.accountFingerprint
         ? this.inspectSnapshotOwnership(record, snapshot, account) : "unproven";
@@ -2192,12 +2199,14 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       }
       return ownership;
     } catch (error) {
-      if (signal.aborted) throw error;
+      if (ownerSignal.aborted) throw error;
       return "unproven";
     }
   }
 
-  /** One best-effort prefix attempt on the original completed first-turn lease. */
+  /** One best-effort prefix attempt on an eligible Tela-created saved lease
+   * (original completed first turn, or follow-up repair when the prefix is missing),
+   * followed by one bounded reopen readback to verify durability. */
   async renameCreatedConversation(record: ArchivedDelegationTranscript): Promise<void> {
     const id = record.session.conversationId;
     const conversationFingerprint = historyConversationFingerprint("gemini", id);
@@ -2210,35 +2219,73 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     };
     if (record.session.providerId !== this.id) { skip("provider_mismatch"); return; }
     if (record.session.kind === "temporary") { skip("temporary_chat"); return; }
-    if (record.session.usage?.submittedTurns !== 1 || record.turns.length !== 1) { skip("not_first_turn"); return; }
-    if (record.turns[0]?.status !== "completed") { skip("turn_not_completed", { status: record.turns[0]?.status ?? "unknown" }); return; }
-    if (!hasRemoteCleanupReceipt(record) || !id) { skip("receipt_missing"); return; }
+    if (record.session.kind !== "saved" || record.session.ownership !== "created") { skip("ownership_not_created"); return; }
+    const latestTurn = record.turns.at(-1);
+    if (!latestTurn || latestTurn.status !== "completed") { skip("turn_not_completed", { status: latestTurn?.status ?? "unknown" }); return; }
+    if (record.turns.some(unresolvedDelegationTurn)) { skip("unresolved_turn"); return; }
+    if (!hasRemoteCleanupReceipt(record) || !id || record.session.profileSlot !== this.options.profileSlot) { skip("receipt_missing"); return; }
+    const isFirstTurn = record.session.usage?.submittedTurns === 1 && record.turns.length === 1;
+    const isRepair = !isFirstTurn;
     // Task archives have a logical ID distinct from the live provider lease.
     const byConversation = [...this.sessions.values()].filter(s => s.conversationId === id);
-    if (byConversation.length === 0) { skip("lease_missing"); return; }
-    const createdHere = byConversation.filter(s => s.createdHere);
-    if (createdHere.length === 0) { skip("lease_not_created_here"); return; }
-    const open = createdHere.filter(s => !s.closing);
-    if (open.length === 0) { skip("lease_closing"); return; }
-    const matchingTurn = open.filter(s => s.turns.size === 1 && s.turns.has(record.turns[0]!.id));
-    if (matchingTurn.length === 0) { skip("lease_turn_mismatch"); return; }
-    const matches = matchingTurn.filter(s => s.renameFence);
-    if (matches.length === 0) { skip("fence_missing"); return; }
-    if (matches.length > 1) { skip("lease_ambiguous", { lease_count: matches.length }); return; }
-    const state = matches[0]!;
+    if (byConversation.length === 0) { skip("lease_missing", ...(isRepair ? [{ repair: true }] : [])); return; }
+    const eligibleLease = isFirstTurn ? byConversation.filter(s => s.createdHere) : byConversation;
+    if (eligibleLease.length === 0) { skip("lease_not_created_here"); return; }
+    const open = eligibleLease.filter(s => !s.closing);
+    if (open.length === 0) { skip("lease_closing", ...(isRepair ? [{ repair: true }] : [])); return; }
+    const matchingTurn = open.filter(s => s.turns.size === 1 && s.turns.has(latestTurn.id));
+    if (matchingTurn.length === 0) { skip("lease_turn_mismatch", ...(isRepair ? [{ repair: true }] : [])); return; }
+    if (matchingTurn.length > 1) { skip("lease_ambiguous", { lease_count: matchingTurn.length, ...(isRepair ? { repair: true } : {}) }); return; }
+    const state = matchingTurn[0]!;
     const fence = state.renameFence;
     delete state.renameFence;
-    if (!fence) { skip("fence_missing"); return; }
-    const turn = state.turns.get(record.turns[0]!.id);
-    const signal = AbortSignal.any([state.controller.signal, AbortSignal.timeout(20000)]);
+    if (!fence) { skip("fence_missing", ...(isRepair ? [{ repair: true }] : [])); return; }
+    const turn = state.turns.get(latestTurn.id);
+    const signal = AbortSignal.any([state.controller.signal, AbortSignal.timeout(25000)]);
     const fencedSignal = fence.inputSignal ? AbortSignal.any([signal, fence.inputSignal]) : signal;
     try {
       if (!fence.intact()) {
         geminiDiagnostic("web_history_mutation_unproven", {
           action: "rename", phase: "title", reason_class: "input_ownership_unproven",
+          ...(isRepair ? { repair: true } : {}),
           ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
         });
         return;
+      }
+      if (isRepair) {
+        const currentPrefix = await observeGeminiHistoryPrefix(state.surface, id, this.entrypoint, fencedSignal);
+        if (!fence.intact()) {
+          geminiDiagnostic("web_history_mutation_unproven", {
+            action: "rename", phase: "title", reason_class: "input_ownership_unproven", repair: true,
+            ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+          });
+          return;
+        }
+        if (currentPrefix.state === "present") {
+          skip("already_prefixed", {
+            phase: "title",
+            prefix_state: "present",
+            repair: true,
+            ...(currentPrefix.titleLength !== undefined ? { title_length: currentPrefix.titleLength } : {}),
+          });
+          return;
+        }
+        const ownership = await this.inspectConversation(state.session, record, fencedSignal);
+        if (ownership !== "owned") {
+          geminiDiagnostic("web_history_mutation_unproven", {
+            action: "rename", phase: "title", reason_class: "ownership_unproven",
+            ownership_reason: ownership, repair: true,
+            ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+          });
+          return;
+        }
+        if (!fence.intact()) {
+          geminiDiagnostic("web_history_mutation_unproven", {
+            action: "rename", phase: "title", reason_class: "input_ownership_unproven", repair: true,
+            ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+          });
+          return;
+        }
       }
       const title = await waitForGeminiHistoryTitle(
         state.surface,
@@ -2248,31 +2295,175 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
         fencedSignal,
         true,
         undefined,
-        { prompt: turn?.prompt ?? record.turns[0]!.prompt, ...(turn?.selectedConnector ? { selectedConnector: turn.selectedConnector } : {}) },
+        isRepair ? undefined : { prompt: turn?.prompt ?? latestTurn.prompt, ...(turn?.selectedConnector ? { selectedConnector: turn.selectedConnector } : {}) },
       );
       if (!title) return;
       if (hasAgentHistoryPrefix(title)) {
-        skip("already_prefixed", { phase: "title", prefix_state: "present", title_length: title.length });
+        skip("already_prefixed", {
+          phase: "title", prefix_state: "present", title_length: title.length,
+          ...(isRepair ? { repair: true } : {}),
+        });
         return;
       }
       let ownershipReason: string | undefined;
+      let committedRename: GeminiRenameCommitResult | undefined;
       await mutateGeminiHistory(state.surface, id, "rename", title, this.entrypoint, async () => {
         ownershipReason = undefined;
         if (!fence.intact()) { ownershipReason = "input_ownership_unproven"; return false; }
-        const ownership = await this.inspectConversation(state.session, record);
+        const ownership = await this.inspectConversation(state.session, record, fencedSignal);
         if (ownership !== "owned") {
           ownershipReason = ownership;
           return false;
         }
         if (!fence.intact()) { ownershipReason = "input_ownership_unproven"; return false; }
         return true;
-      }, fencedSignal, () => ownershipReason);
+      }, fencedSignal, () => ownershipReason, committed => { committedRename = committed; });
+      if (committedRename) {
+        await this.verifyDurableRename(state, record, id, fence, fencedSignal, committedRename, isRepair);
+      }
     } catch (error) {
       geminiDiagnostic("web_history_mutation_unproven", {
         action: "rename", phase: "title",
-        reason_class: geminiFailureReason(error, "title"),
+        reason_class: !fence.intact() ? "input_ownership_unproven" : geminiFailureReason(error, "title"),
+        ...(isRepair ? { repair: true } : {}),
         ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
       });
+    }
+  }
+
+  /** One bounded reopen/readback after an immediate DOM rename readback.
+   * Never repeats rename, never uses blind sleeps, and never fails ask delivery. */
+  private async verifyDurableRename(
+    state: GeminiSessionState,
+    record: ArchivedDelegationTranscript,
+    id: string,
+    fence: HistoryRenameFence,
+    fencedSignal: AbortSignal,
+    committed: GeminiRenameCommitResult,
+    isRepair: boolean,
+  ): Promise<void> {
+    const conversationFingerprint = historyConversationFingerprint("gemini", id);
+    const emitUnproven = (reasonClass: string, extra: Record<string, string | number | boolean> = {}) => {
+      geminiDiagnostic("web_history_mutation_unproven", {
+        action: "rename",
+        phase: "reopen_readback",
+        verification_scope: "durable_reopen_readback",
+        reason_class: reasonClass,
+        repair: isRepair,
+        renamed_length: committed.renamedLength,
+        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+        ...extra,
+      });
+    };
+    const targetUrl = record.session.conversationUrl ?? state.conversationUrl ?? legacyConversationUrl(this.entrypoint, id, record.session.mode);
+    if (!validGeminiConversationUrl(targetUrl, this.entrypoint)) {
+      emitUnproven("route_unproven", { prefix_state: "unobserved" });
+      return;
+    }
+    if (!fence.intact() || state.closing) {
+      emitUnproven("input_ownership_unproven", { prefix_state: "unobserved" });
+      return;
+    }
+    const reopenController = new AbortController();
+    const reopenTimer = setTimeout(
+      () => reopenController.abort(new DOMException("Gemini reopen title verification timed out", "TimeoutError")),
+      this.options.reopenVerifyTimeoutMs ?? 8000,
+    );
+    const deadline = AbortSignal.any([fencedSignal, reopenController.signal]);
+    try {
+      // One programmatic loadURL to the exact hashless route replaces the
+      // main-frame document; only a hashed route needs an intermediate leave.
+      if (new URL(targetUrl).hash.length > 0) {
+        await state.surface.navigate(this.entrypoint, deadline);
+        if (!fence.intact() || state.closing) {
+          emitUnproven("input_ownership_unproven", { prefix_state: "unobserved" });
+          return;
+        }
+      }
+      await state.surface.navigate(targetUrl, deadline);
+
+      let ownership: "owned" | "user_continued" | "unproven" = "unproven";
+      while (fence.intact() && !state.closing && !deadline.aborted) {
+        const revision = await state.page.mutationRevision(deadline);
+        ownership = await this.inspectConversation(state.session, record, deadline);
+        if (ownership === "owned" || ownership === "user_continued") break;
+        try { await waitForDomMutationOrRecheck(state.page, revision, deadline); } catch { break; }
+      }
+      if (!fence.intact() || state.closing) {
+        emitUnproven("input_ownership_unproven", { prefix_state: "unobserved" });
+        return;
+      }
+      if (ownership !== "owned") {
+        emitUnproven("ownership_unproven", { ownership_reason: ownership, prefix_state: "unobserved" });
+        return;
+      }
+
+      let lastProbe: GeminiHistoryTitleProbe | null | undefined;
+      while (fence.intact() && !state.closing && !deadline.aborted) {
+        const revision = await state.page.mutationRevision(deadline);
+        lastProbe = await observeGeminiHistoryTitleProbe(state.surface, id, this.entrypoint, deadline);
+        const readable = readableGeminiHistoryTitle(lastProbe);
+        if (readable) {
+          if (!fence.intact() || state.closing) {
+            emitUnproven("input_ownership_unproven", { prefix_state: "unobserved" });
+            return;
+          }
+          const linkCount = lastProbe?.visibleLinkCount ?? lastProbe?.linkCount ?? 1;
+          if (!hasAgentHistoryPrefix(readable)) {
+            emitUnproven("prefix_lost_on_reopen", {
+              prefix_state: "absent",
+              link_count: linkCount,
+              title_length: readable.length,
+            });
+            return;
+          }
+          geminiDiagnostic("web_history_mutation_verified", {
+            action: "rename",
+            verified: true,
+            verification_scope: "durable_reopen_readback",
+            prefix_state: "present",
+            exact_match: readable === committed.renamedTitle,
+            editor_mode: committed.editorMode,
+            title_length: readable.length,
+            renamed_length: committed.renamedLength,
+            truncated: committed.truncated,
+            repair: isRepair,
+            ...(committed.editorMaxLength !== undefined ? { editor_max_length: committed.editorMaxLength } : {}),
+            ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+          });
+          return;
+        }
+        if ((lastProbe?.visibleLinkCount ?? 0) > 1) {
+          emitUnproven("target_ambiguous", {
+            prefix_state: "unobserved",
+            link_count: lastProbe!.visibleLinkCount!,
+          });
+          return;
+        }
+        const transient = !lastProbe
+          || (!lastProbe.titleRejection && (lastProbe.visibleLinkCount ?? lastProbe.linkCount ?? 0) === 0)
+          || lastProbe.titleRejection === "empty"
+          || lastProbe.titleRejection === "default_title";
+        if (!transient) break;
+        try { await waitForDomMutationOrRecheck(state.page, revision, deadline); } catch { break; }
+      }
+      if (!fence.intact() || state.closing) {
+        emitUnproven("input_ownership_unproven", { prefix_state: "unobserved" });
+        return;
+      }
+      emitUnproven(lastProbe?.titleRejection ?? (deadline.aborted ? "timeout" : "entry_unproven"), {
+        prefix_state: "unobserved",
+        ...(lastProbe?.visibleLinkCount !== undefined ? { link_count: lastProbe.visibleLinkCount } : {}),
+        ...(lastProbe?.titleLength !== undefined ? { title_length: lastProbe.titleLength } : {}),
+      });
+    } catch (error) {
+      if (!fence.intact() || state.closing) {
+        emitUnproven("input_ownership_unproven", { prefix_state: "unobserved" });
+        return;
+      }
+      emitUnproven(geminiFailureReason(error, "reopen_readback"), { prefix_state: "unobserved" });
+    } finally {
+      clearTimeout(reopenTimer);
     }
   }
 
@@ -2450,9 +2641,12 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     return "owned";
   }
 
-  private async observe(state: Pick<GeminiSessionState, "page" | "controller">): Promise<GeminiPageSnapshot> {
+  private async observe(
+    state: Pick<GeminiSessionState, "page" | "controller">,
+    signal: AbortSignal = state.controller.signal,
+  ): Promise<GeminiPageSnapshot> {
     return state.page.evaluate<undefined, GeminiPageSnapshot>(
-      observeGeminiPageSource, undefined, state.controller.signal,
+      observeGeminiPageSource, undefined, signal,
     );
   }
 

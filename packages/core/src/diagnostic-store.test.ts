@@ -495,13 +495,13 @@ test("web history title diagnostics retain only closed vocabularies, counts, and
     editor_match: "whitespace",
     target_state: "moved",
     editor_mode: "dialog",
-    verification_scope: "immediate_dom_readback",
+    verification_scope: "durable_reopen_readback",
     prefix_state: "present",
     observation_context: "follow_up_reopen",
     settle_outcome: "deadline_fallback",
     provisional_kind: "both",
     trigger_state: "trigger_occluded_external",
-    skip_reason: "already_prefixed",
+    skip_reason: "ownership_not_created",
     hover_dispatched: true,
     link_count: 1,
     visible_trigger_count: 1,
@@ -513,6 +513,9 @@ test("web history title diagnostics retain only closed vocabularies, counts, and
     url: "https://chatgpt.com/c/55555555-1111-4111-8111-111111111111",
     prompt: "SECRET_PROMPT",
     account_id: "owner@example.com",
+  });
+  expect(event("web_history_rename_skipped", { skip_reason: "unresolved_turn" })).toMatchObject({
+    skip_reason: "unresolved_turn",
   });
   expect(projected).toMatchObject(validFields);
   expect(JSON.stringify(projected)).not.toContain("SECRET_");

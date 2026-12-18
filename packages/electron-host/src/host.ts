@@ -644,11 +644,30 @@ export function createElectronBrowserHost(input: {
         return () => { labelListeners.delete(listener); };
       },
       displayName: () => currentTitle,
-      async navigate(url: string) {
+      async navigate(url: string, signal?: AbortSignal) {
         if (closed || window.isDestroyed()) throw new Error("Electron browser surface is closed");
-        mainFrameHttpStatus = undefined;
+        signal?.throwIfAborted();
         const href = supportedNavigation(url).href;
-        await browserInput(() => window.loadURL(href), undefined, timing);
+        await browserInput(async () => {
+          if (closed || window.isDestroyed()) throw new Error("Electron browser surface is closed");
+          signal?.throwIfAborted();
+          mainFrameHttpStatus = undefined;
+          const stopLoad = () => {
+            if (!closed && !window.isDestroyed() && !window.webContents.isDestroyed()) {
+              window.webContents.stop?.();
+            }
+          };
+          signal?.addEventListener("abort", stopLoad, { once: true });
+          try {
+            await window.loadURL(href);
+          } catch (error) {
+            if (signal?.aborted) throw signal.reason;
+            throw error;
+          } finally {
+            signal?.removeEventListener("abort", stopLoad);
+          }
+          signal?.throwIfAborted();
+        }, signal, timing);
       },
       async reveal() {
         if (closed || window.isDestroyed()) throw new Error("Electron browser surface is closed");

@@ -8,7 +8,7 @@ import type {
 export interface BrowserSurfaceController {
   displayName?(): string;
   onLabelChange?(listener: () => void): () => void;
-  navigate(url: string): Promise<void>;
+  navigate(url: string, signal?: AbortSignal): Promise<void>;
   reveal(): Promise<void>;
   hide(): Promise<void>;
   close(): Promise<void>;
@@ -116,7 +116,7 @@ export class ControlledBrowserHost implements BrowserHost {
       leaseId: id,
       taskId: input.taskId,
       epochId: input.epochId,
-      navigate: (url: string) => controller.navigate(url),
+      navigate: (url: string, signal?: AbortSignal) => controller.navigate(url, signal),
       reveal: () => controller.reveal(),
       hide: () => controller.hide(),
       capability: <T>(capability: BrowserSurfaceCapability<T>) => controller.capability?.(capability),

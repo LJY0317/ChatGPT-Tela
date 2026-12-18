@@ -112,7 +112,7 @@ const PROJECTION_ENUMS: Readonly<Record<string, readonly string[]>> = {
   editor_match: ["missing", "exact", "whitespace", "prefix", "different"],
   target_state: ["moved", "missing"],
   editor_mode: ["inline", "dialog"],
-  verification_scope: ["immediate_dom_readback", "delete_settled_dom", "reopen_route_absence"],
+  verification_scope: ["immediate_dom_readback", "durable_reopen_readback", "delete_settled_dom", "reopen_route_absence"],
   prefix_state: ["present", "absent", "unobserved"],
   observation_context: ["rename_readback", "follow_up_reopen", "cleanup_reopen"],
   settle_outcome: ["immediate", "settled_after_wait", "deadline_fallback", "already_prefixed", "aborted_by_input", "unproven"],
@@ -127,9 +127,9 @@ const PROJECTION_ENUMS: Readonly<Record<string, readonly string[]>> = {
   skip_reason: [
     "temporary_chat", "turn_not_completed", "transcript_missing", "reused_conversation",
     "conversation_policy_unproven", "archive_error", "observation_error", "provider_unsupported",
-    "provider_mismatch", "receipt_missing", "not_first_turn", "lease_missing",
-    "lease_not_created_here", "lease_closing", "lease_turn_mismatch", "fence_missing",
-    "lease_ambiguous", "already_prefixed",
+    "provider_mismatch", "ownership_not_created", "unresolved_turn", "receipt_missing",
+    "not_first_turn", "lease_missing", "lease_not_created_here", "lease_closing",
+    "lease_turn_mismatch", "fence_missing", "lease_ambiguous", "already_prefixed",
   ],
 };
 /** Never copies unclassified text, identifiers or payloads from a raw diagnostic file. */

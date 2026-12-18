@@ -14,7 +14,7 @@ export interface BrowserSurfaceLease {
   readonly leaseId: string;
   readonly taskId: string;
   readonly epochId: string;
-  navigate(url: string): Promise<void>;
+  navigate(url: string, signal?: AbortSignal): Promise<void>;
   reveal(): Promise<void>;
   hide(): Promise<void>;
   capability<T>(capability: BrowserSurfaceCapability<T>): T | undefined;

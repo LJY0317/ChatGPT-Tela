@@ -7,6 +7,7 @@ export interface ElectronWebContentsLike {
   executeJavaScript(code: string, userGesture?: boolean): Promise<unknown>;
   readonly mainFrame?: { executeJavaScript(code: string, userGesture?: boolean): Promise<unknown> };
   isLoadingMainFrame?(): boolean;
+  stop?(): void;
   sendInputEvent?(event:
     | {
         readonly type: "mouseMove" | "mouseDown" | "mouseUp";

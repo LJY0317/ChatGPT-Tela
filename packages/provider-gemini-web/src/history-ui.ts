@@ -61,7 +61,22 @@ function classifyProvisionalGeminiHistoryTitle(title: string, settle?: GeminiHis
 
 type Point = { readonly x: number; readonly y: number };
 type GeminiHistoryStage = "title" | "reveal" | "trigger" | "menu" | "editor" | "dialog" | "deleteSettled" | "sidebarPresence";
-type GeminiHistoryDiagnosticPhase = "title" | "reveal" | "trigger" | "menu" | "editor" | "dialog" | "readback" | "delete_settled";
+type GeminiHistoryDiagnosticPhase = "title" | "reveal" | "trigger" | "menu" | "editor" | "dialog" | "readback" | "reopen_readback" | "delete_settled";
+export interface GeminiHistoryTitleProbe {
+  readonly title?: string;
+  readonly titleLength?: number;
+  readonly titleRejection?: string;
+  readonly linkCount?: number;
+  readonly visibleLinkCount?: number;
+}
+export interface GeminiRenameCommitResult {
+  readonly renamedTitle: string;
+  readonly titleLength: number;
+  readonly renamedLength: number;
+  readonly truncated: boolean;
+  readonly editorMode: "dialog" | "inline";
+  readonly editorMaxLength?: number;
+}
 type HistoryScroll = { readonly top: number; readonly height: number; readonly distance: number };
 type GeminiHistoryProbe = {
   readonly title?: string;
@@ -403,6 +418,20 @@ export async function observeGeminiHistoryTitle(
     ...(result?.linkCount !== undefined ? { link_count: result.linkCount } : {}), ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}) });
 }
 
+export async function observeGeminiHistoryTitleProbe(
+  surface: BrowserSurfaceLease,
+  id: string,
+  entrypoint: string,
+  signal?: AbortSignal,
+): Promise<GeminiHistoryTitleProbe | null | undefined> {
+  const expectedOrigin = new URL(entrypoint).origin;
+  return surface.capability(BROWSER_PAGE_AUTOMATION)?.evaluate<unknown, GeminiHistoryProbe | null>(
+    GEMINI_HISTORY_ACTION,
+    { id, stage: "title", expectedOrigin },
+    signal,
+  );
+}
+
 /** Single-shot, read-only sidebar prefix check reusing GEMINI_HISTORY_ACTION stage="title"
  * so natural reopen diagnostics inspect the exact same sidebar row and title as rename/cleanup. */
 export async function observeGeminiHistoryPrefix(
@@ -411,12 +440,7 @@ export async function observeGeminiHistoryPrefix(
   entrypoint: string,
   signal?: AbortSignal,
 ): Promise<ObservedHistoryPrefix> {
-  const expectedOrigin = new URL(entrypoint).origin;
-  const result = await surface.capability(BROWSER_PAGE_AUTOMATION)?.evaluate<unknown, GeminiHistoryProbe | null>(
-    GEMINI_HISTORY_ACTION,
-    { id, stage: "title", expectedOrigin },
-    signal,
-  );
+  const result = await observeGeminiHistoryTitleProbe(surface, id, entrypoint, signal);
   const linkCount = typeof result?.visibleLinkCount === "number" ? result.visibleLinkCount : 0;
   if (typeof result?.title === "string" && result.title.length > 0 && result.title.length <= HISTORY_TITLE_READ_LIMIT) {
     return { state: historyPrefixState(result.title), linkCount: linkCount || 1, titleLength: result.title.length };
@@ -424,7 +448,7 @@ export async function observeGeminiHistoryPrefix(
   return { state: "unobserved", linkCount };
 }
 
-function readableGeminiHistoryTitle(probe: GeminiHistoryProbe | null | undefined): string | undefined {
+export function readableGeminiHistoryTitle(probe: GeminiHistoryTitleProbe | null | undefined): string | undefined {
   return typeof probe?.title === "string" && probe.title.length > 0 && probe.title.length <= HISTORY_TITLE_READ_LIMIT
     ? probe.title
     : undefined;
@@ -579,6 +603,7 @@ export async function mutateGeminiHistory(
   prove: () => Promise<boolean>,
   signal: AbortSignal,
   ownershipDiagnostic?: () => string | undefined,
+  onRenameCommitted?: (committed: GeminiRenameCommitResult) => void,
 ): Promise<boolean> {
   const page = surface.capability(BROWSER_PAGE_AUTOMATION);
   const docLifetime = surface.capability(BROWSER_DOCUMENT_LIFETIME)?.current();
@@ -747,18 +772,28 @@ export async function mutateGeminiHistory(
           return intact() && editor?.value === renamed && editor.focused === true && !editor.inDialog;
         });
       }
-      await wait("title", value => value.title === renamed.normalize("NFKC").replace(/\s+/g, " ").trim(), null, "readback");
+      const normalizedRenamed = renamed.normalize("NFKC").replace(/\s+/g, " ").trim();
+      await wait("title", value => value.title === normalizedRenamed, null, "readback");
+      const editorMode = current.inDialog ? "dialog" : "inline";
       geminiDiagnostic("web_history_mutation_verified", {
         action,
         verified: true,
         verification_scope: "immediate_dom_readback",
         prefix_state: "present",
-        editor_mode: current.inDialog ? "dialog" : "inline",
+        editor_mode: editorMode,
         title_length: title.length,
         renamed_length: renamed.length,
         truncated,
         ...(current.maxLength !== undefined ? { editor_max_length: current.maxLength } : {}),
         ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+      });
+      onRenameCommitted?.({
+        renamedTitle: normalizedRenamed,
+        titleLength: title.length,
+        renamedLength: renamed.length,
+        truncated,
+        editorMode,
+        ...(current.maxLength !== undefined ? { editorMaxLength: current.maxLength } : {}),
       });
       return true;
     }

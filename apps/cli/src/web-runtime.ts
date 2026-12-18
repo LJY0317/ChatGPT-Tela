@@ -1228,12 +1228,20 @@ export async function runWebAsk(request: WebAskRequest, options: WebExecutionOpt
       const conversationFingerprint = selection.providerId === "chatgpt" || selection.providerId === "gemini"
         ? historyConversationFingerprint(selection.providerId, conversationId)
         : undefined;
+      const isContinuingFollowUp = selection.mode === "task"
+        ? request.followUp === true && Boolean(prompt.trim())
+        : Boolean(prompt.trim());
+      const canRepairReusedTitle = selection.providerId === "gemini"
+        && result.conversationPolicy?.reused === true
+        && isContinuingFollowUp
+        && result.transcript?.session.kind === "saved"
+        && result.transcript.session.ownership === "created";
       const renameSkipReason =
         result.session.kind === "temporary" ? "temporary_chat"
         : result.turn.status !== "completed" ? "turn_not_completed"
         : !result.transcript ? "transcript_missing"
-        : result.conversationPolicy?.reused === true ? "reused_conversation"
-        : result.conversationPolicy?.reused !== false ? "conversation_policy_unproven"
+        : result.conversationPolicy?.reused === true && !canRepairReusedTitle ? "reused_conversation"
+        : result.conversationPolicy?.reused !== true && result.conversationPolicy?.reused !== false ? "conversation_policy_unproven"
         : result.archiveError ? "archive_error"
         : result.observationError ? "observation_error"
         : !runtime.provider.renameCreatedConversation ? "provider_unsupported"
@@ -1250,8 +1258,8 @@ export async function runWebAsk(request: WebAskRequest, options: WebExecutionOpt
           ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
         });
       } else {
-        // Best effort, on the original first-turn lease only. A title/UI problem
-        // must never turn a successful delegation into a failed result.
+        // Best effort on an eligible Tela-created lease (first turn, or Gemini
+        // follow-up prefix repair). A title/UI problem must never fail ask delivery.
         try { await runtime.provider.renameCreatedConversation!(result.transcript!); } catch (error) {
           emitDiagnosticEvent("chatgpt_tela_work", "web_history_mutation_unproven", {
             action: "rename", phase: "eligibility", provider_kind: selection.providerId, mode: selection.mode,

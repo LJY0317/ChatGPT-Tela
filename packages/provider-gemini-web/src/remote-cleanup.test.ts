@@ -80,7 +80,11 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
   readonly maxLength?: number; readonly clipPrefix?: boolean; readonly changeConfirm?: boolean;
   readonly editorValueOnOpen?: (title: string) => string;
   readonly triggerFailure?: GeminiTriggerFailureMode;
-  readonly readbackStalls?: boolean } = {}) {
+  readonly readbackStalls?: boolean;
+  readonly revertTitleOnReopen?: boolean;
+  readonly reopenVerifyTimeoutMs?: number;
+  readonly onNavigate?: (next: string, state: { setTitle: (value: string) => void; humanInput: () => void; setDuplicateLinks: () => void; signal?: AbortSignal }) => Promise<void> | void;
+  readonly onObserve?: (signal?: AbortSignal) => Promise<void> | void } = {}) {
   const locale = options.locale ?? "en";
   const renameMode = options.renameMode ?? "dialog";
   let route = ENTRYPOINT;
@@ -114,6 +118,7 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
   let titleProbeCount = 0;
   let failTitleProbe = false;
   let listTop = 0, listHeight = 2400, targetTop = 1200, scrollWrites = 0;
+  let preRenameTitle: string | undefined;
   const scrollEffects: (string | undefined)[] = [];
   const boundary = new AbortController();
   let inputRevision = 0, replacements = 0, confirmations = 0;
@@ -141,7 +146,8 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
       };
 
   const page = {
-    async evaluate<Argument, Result>(source: string, argument: Argument, _signal?: AbortSignal, effect?: "input" | "click"): Promise<Result> {
+    async evaluate<Argument, Result>(source: string, argument: Argument, signal?: AbortSignal, effect?: "input" | "click"): Promise<Result> {
+      signal?.throwIfAborted();
       if (source.includes("const { id, stage, action, title, expectedOrigin } = request")) {
         const req = argument as { stage?: string } | null;
         if (req?.stage === "title") {
@@ -297,6 +303,8 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
           selectedConnectors: connectorSelected ? [options.selectedConnector] : [] } as Result;
       }
       // observeGeminiPageSource
+      await options.onObserve?.(signal);
+      signal?.throwIfAborted();
       const active = route === CONV_URL && !removed && !http404 && !notice && !rendering;
       return {
         url: route,
@@ -345,7 +353,8 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
       } else if (point.x === 50 && (phase === "rename_dialog" || phase === "inline_editor")) {
         focused = true;
       } else if (point.x === 51 && phase === "rename_dialog") {
-        confirmations++; if (!options.readbackStalls) title = editorValue;
+        confirmations++;
+        if (!options.readbackStalls) { preRenameTitle = title; title = editorValue; }
         phase = "closed";
         focused = false;
       } else if (point.x === 40 && phase === "delete_dialog") {
@@ -373,12 +382,18 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
       if (phase === "inline_editor" && options.changeConfirm) editorValue = "Different editor";
       if (revalidate && !await revalidate()) throw Error("keyboard_target_changed");
       if (key.toLowerCase() === "enter" && phase === "closed") {
+        const sent = composerText;
         composerText = "";
+        if (route === CONV_URL && sent) {
+          userMessages = [...userMessages, sent];
+          assistantMessages = [...assistantMessages, { text: "follow-up answer", complete: true, failed: false, busy: false }];
+        }
         route = CONV_URL;
         return;
       }
       if (key === "Enter" && phase === "inline_editor" && focused) {
-        confirmations++; if (!options.readbackStalls) title = editorValue;
+        confirmations++;
+        if (!options.readbackStalls) { preRenameTitle = title; title = editorValue; }
         phase = "closed";
         focused = false;
         return;
@@ -401,10 +416,20 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
   const host = new ControlledBrowserHost(async () => {
     opens++;
     return {
-      async navigate(next: string) {
+      async navigate(next: string, signal?: AbortSignal) {
+        signal?.throwIfAborted();
         navigations.push(next);
+        if (options.revertTitleOnReopen && preRenameTitle !== undefined && next === CONV_URL) {
+          title = preRenameTitle;
+        }
         route = ((removed || redirectToLanding) && next === CONV_URL) ? ENTRYPOINT : next;
         phase = "closed";
+        await options.onNavigate?.(next, {
+          setTitle(value: string) { title = value; },
+          humanInput,
+          setDuplicateLinks() { duplicateLinks = true; },
+          ...(signal ? { signal } : {}),
+        });
       },
       async reveal() {},
       async hide() {},
@@ -424,6 +449,7 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
     profileSlot: 2,
     entrypoint: ENTRYPOINT,
     ...(options.selectedConnector ? { connectorName: options.selectedConnector.toLowerCase() } : {}),
+    ...(options.reopenVerifyTimeoutMs !== undefined ? { reopenVerifyTimeoutMs: options.reopenVerifyTimeoutMs } : {}),
   });
 
   return {
@@ -457,11 +483,15 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
     setPendingTitle(value: string) { pendingTitle = value; },
     setHumanDuringTitleWait() { humanDuringTitleWait = true; },
     setFailTitleProbe(value: boolean) { failTitleProbe = value; },
+    setComposerText(value: string) { composerText = value; },
     get titleProbeCount() { return titleProbeCount; },
   };
 }
 
-function withRecord(run: (record: ArchivedDelegationTranscript, archive: FileTranscriptArchive) => Promise<void>) {
+function withRecord(
+  run: (record: ArchivedDelegationTranscript, archive: FileTranscriptArchive) => Promise<void>,
+  mode: "chat" | "task" = "chat",
+) {
   const root = mkdtempSync(join(tmpdir(), "tela-gemini-cleanup-"));
   const archive = new FileTranscriptArchive({ directory: root });
   const at = new Date().toISOString();
@@ -469,7 +499,7 @@ function withRecord(run: (record: ArchivedDelegationTranscript, archive: FileTra
     session: {
       id: "gemini-created",
       providerId: "gemini",
-      mode: "chat",
+      mode,
       profileSlot: 2,
       kind: "saved",
       ownership: "created",
@@ -1545,13 +1575,15 @@ test("Gemini rename diagnostics cover trigger/menu/readback/ownership failures, 
     try {
       await f.provider.renameCreatedConversation({ ...record, session: { ...record.session, providerId: "chatgpt" } });
       await f.provider.renameCreatedConversation({ ...record, session: { ...record.session, kind: "temporary" } });
-      await f.provider.renameCreatedConversation({ ...record, turns: [record.turns[0]!, { ...record.turns[0]!, id: "t2" }] });
+      await f.provider.renameCreatedConversation({ ...record, session: { ...record.session, ownership: "adopted" } });
+      await f.provider.renameCreatedConversation({ ...record, turns: [{ ...record.turns[0]!, status: "running" }, record.turns[0]!] });
       await f.provider.renameCreatedConversation({ ...record, turns: [{ ...record.turns[0]!, status: "failed" }] });
       const { ownershipReceipt: _r, ...noReceipt } = record.session;
       await f.provider.renameCreatedConversation({ ...record, session: noReceipt });
       await f.provider.renameCreatedConversation(record);
       expect(events.filter(e => e.stage === "web_history_rename_skipped").map(e => e.skip_reason)).toEqual([
-        "provider_mismatch", "temporary_chat", "not_first_turn", "turn_not_completed", "receipt_missing", "lease_missing",
+        "provider_mismatch", "temporary_chat", "ownership_not_created", "unresolved_turn",
+        "turn_not_completed", "receipt_missing", "lease_missing",
       ]);
 
       // Fresh open + ask does NOT run sidebar prefix probe or emit web_history_prefix_observed.
@@ -1627,6 +1659,339 @@ test("Gemini rename diagnostics cover trigger/menu/readback/ownership failures, 
     } finally { stop?.(); await f.host.close(); }
   }
 }));
+
+test("Gemini rename distinguishes immediate DOM transition from durable reopen readback and reports lost prefix unproven without retrying", () => withRecord(async (_record, archive) => {
+  // (a) Original failure: optimistic DOM readback succeeds, prefix is lost on actual reopen.
+  {
+    const events: StructuralDiagnosticEvent[] = [];
+    const stop = observeDiagnosticEvents(event => events.push(event));
+    const f = createFixture({ revertTitleOnReopen: true });
+    try {
+      const session = await f.provider.openSession({ mode: "chat", profileSlot: 2 });
+      const submitted = await f.provider.submitTurn(session, { prompt: "question" });
+      const turn = await f.provider.observeTurn(session, submitted.id);
+      const current = archive.save({
+        session: {
+          ...session, id: "logical-reopen-loss", kind: "saved", ownership: "created",
+          accountFingerprint: ACCOUNT, conversationId: CONV_ID, conversationUrl: CONV_URL,
+        },
+        turns: [{ ...turn!, sessionId: "logical-reopen-loss" }],
+      });
+      f.setTitle("Reverted Sidebar Title");
+      const navBefore = f.navigations.length;
+      await f.provider.renameCreatedConversation(current);
+      expect(f.confirmations).toBe(1);
+      expect(f.navigations.slice(navBefore)).toEqual([CONV_URL]);
+      expect(f.title).toBe("Reverted Sidebar Title");
+      expect(events.filter(e => e.stage === "web_history_mutation_verified")).toEqual([
+        expect.objectContaining({
+          action: "rename",
+          verified: true,
+          verification_scope: "immediate_dom_readback",
+          prefix_state: "present",
+        }),
+      ]);
+      expect(events.find(e => e.stage === "web_history_mutation_unproven")).toMatchObject({
+        action: "rename",
+        phase: "reopen_readback",
+        verification_scope: "durable_reopen_readback",
+        reason_class: "prefix_lost_on_reopen",
+        prefix_state: "absent",
+        link_count: 1,
+        title_length: "Reverted Sidebar Title".length,
+        repair: false,
+        conversation_fingerprint: GEMINI_CONV_FP,
+      });
+      expect(JSON.stringify(events)).not.toContain("Reverted Sidebar Title");
+      expect(JSON.stringify(events)).not.toContain(CONV_ID);
+      await f.provider.closeSession(session);
+    } finally { stop?.(); await f.host.close(); }
+  }
+
+  // (b) Durable positive: prefix persists across one bounded reopen readback.
+  {
+    const events: StructuralDiagnosticEvent[] = [];
+    const stop = observeDiagnosticEvents(event => events.push(event));
+    const f = createFixture();
+    try {
+      const session = await f.provider.openSession({ mode: "chat", profileSlot: 2 });
+      const submitted = await f.provider.submitTurn(session, { prompt: "question" });
+      const turn = await f.provider.observeTurn(session, submitted.id);
+      const current = archive.save({
+        session: {
+          ...session, id: "logical-reopen-ok", kind: "saved", ownership: "created",
+          accountFingerprint: ACCOUNT, conversationId: CONV_ID, conversationUrl: CONV_URL,
+        },
+        turns: [{ ...turn!, sessionId: "logical-reopen-ok" }],
+      });
+      f.setTitle("Durable Sidebar Title");
+      const navBefore = f.navigations.length;
+      await f.provider.renameCreatedConversation(current);
+      expect(f.confirmations).toBe(1);
+      expect(f.navigations.slice(navBefore)).toEqual([CONV_URL]);
+      expect(f.title).toBe("[Tela Agent] Durable Sidebar Title");
+      expect(events.filter(e => e.stage === "web_history_mutation_verified").map(e => e.verification_scope)).toEqual([
+        "immediate_dom_readback",
+        "durable_reopen_readback",
+      ]);
+      expect(events.find(e => e.stage === "web_history_mutation_verified" && e.verification_scope === "durable_reopen_readback")).toMatchObject({
+        action: "rename",
+        verified: true,
+        prefix_state: "present",
+        exact_match: true,
+        repair: false,
+        title_length: "[Tela Agent] Durable Sidebar Title".length,
+        conversation_fingerprint: GEMINI_CONV_FP,
+      });
+      expect(events.filter(e => e.stage === "web_history_mutation_unproven")).toHaveLength(0);
+      await f.provider.closeSession(session);
+    } finally { stop?.(); await f.host.close(); }
+  }
+
+  // Ambiguous DOM target or human input during reopen never claims durable persistence.
+  for (const mode of ["ambiguous", "input_interrupted"] as const) {
+    const events: StructuralDiagnosticEvent[] = [];
+    const stop = observeDiagnosticEvents(event => events.push(event));
+    const f = createFixture({
+      onNavigate(next, state) {
+        if (next === CONV_URL && f.confirmations === 1) {
+          if (mode === "ambiguous") state.setDuplicateLinks();
+          else state.humanInput();
+        }
+      },
+    });
+    try {
+      const session = await f.provider.openSession({ mode: "chat", profileSlot: 2 });
+      const submitted = await f.provider.submitTurn(session, { prompt: "question" });
+      const turn = await f.provider.observeTurn(session, submitted.id);
+      const current = archive.save({
+        session: {
+          ...session, id: "logical-reopen-" + mode, kind: "saved", ownership: "created",
+          accountFingerprint: ACCOUNT, conversationId: CONV_ID, conversationUrl: CONV_URL,
+        },
+        turns: [{ ...turn!, sessionId: "logical-reopen-" + mode }],
+      });
+      f.setTitle("Reopen Guard Title");
+      await f.provider.renameCreatedConversation(current);
+      expect(events.some(e => e.stage === "web_history_mutation_verified" && e.verification_scope === "durable_reopen_readback")).toBe(false);
+      expect(events.find(e => e.stage === "web_history_mutation_unproven")).toMatchObject({
+        action: "rename",
+        phase: "reopen_readback",
+        verification_scope: "durable_reopen_readback",
+        reason_class: mode === "ambiguous" ? "target_ambiguous" : "input_ownership_unproven",
+        prefix_state: "unobserved",
+      });
+      await f.provider.closeSession(session);
+    } finally { stop?.(); await f.host.close(); }
+  }
+
+  // Cancellation / deadline during reopen navigate or inspectConversation honors AbortSignal promptly.
+  for (const scenario of ["nav_input_cancel", "nav_deadline", "inspect_deadline"] as const) {
+    const events: StructuralDiagnosticEvent[] = [];
+    const stop = observeDiagnosticEvents(event => events.push(event));
+    let reopenObserveCalls = 0;
+    const awaitAbort = (signal?: AbortSignal) => new Promise<void>((_resolve, reject) => {
+      if (!signal) { reject(new Error("expected AbortSignal")); return; }
+      if (signal.aborted) { reject(signal.reason); return; }
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+    const f = createFixture({
+      reopenVerifyTimeoutMs: scenario === "nav_input_cancel" ? 5000 : 25,
+      async onNavigate(next, state) {
+        if (next === CONV_URL && f.confirmations === 1) {
+          if (scenario === "nav_input_cancel") {
+            queueMicrotask(() => state.humanInput());
+            await awaitAbort(state.signal);
+          } else if (scenario === "nav_deadline") {
+            await awaitAbort(state.signal);
+          }
+        }
+      },
+      async onObserve(signal) {
+        if (f.confirmations === 1 && f.navigations.length >= 2) {
+          reopenObserveCalls++;
+          if (scenario === "inspect_deadline") await awaitAbort(signal);
+        }
+      },
+    });
+    try {
+      const session = await f.provider.openSession({ mode: "chat", profileSlot: 2 });
+      const submitted = await f.provider.submitTurn(session, { prompt: "question" });
+      const turn = await f.provider.observeTurn(session, submitted.id);
+      const current = archive.save({
+        session: {
+          ...session, id: "logical-reopen-" + scenario, kind: "saved", ownership: "created",
+          accountFingerprint: ACCOUNT, conversationId: CONV_ID, conversationUrl: CONV_URL,
+        },
+        turns: [{ ...turn!, sessionId: "logical-reopen-" + scenario }],
+      });
+      f.setTitle("Reopen Bound Title");
+      const started = Date.now();
+      await f.provider.renameCreatedConversation(current);
+      expect(Date.now() - started).toBeLessThan(2000);
+      if (scenario === "nav_input_cancel" || scenario === "nav_deadline") {
+        expect(reopenObserveCalls).toBe(0);
+      } else {
+        expect(reopenObserveCalls).toBe(1);
+      }
+      expect(events.some(e => e.stage === "web_history_mutation_verified" && e.verification_scope === "durable_reopen_readback")).toBe(false);
+      expect(events.find(e => e.stage === "web_history_mutation_unproven")).toMatchObject({
+        action: "rename",
+        phase: "reopen_readback",
+        verification_scope: "durable_reopen_readback",
+        reason_class: scenario === "nav_input_cancel" ? "input_ownership_unproven" : "timeout",
+        prefix_state: "unobserved",
+      });
+      await f.provider.closeSession(session);
+    } finally { stop?.(); await f.host.close(); }
+  }
+}));
+
+test("Gemini follow-up restores a missing prefix on eligible Tela-created conversations, skips already-prefixed ones, and refuses nearest unsafe targets", async () => {
+  const runFollowUp = async (options: {
+    readonly mode?: "chat" | "task";
+    readonly initialTitle: string;
+    readonly failReopenProbe?: boolean;
+    readonly revertTitleOnReopen?: boolean;
+    readonly mutateBeforeRename?: (f: ReturnType<typeof createFixture>, updated: ArchivedDelegationTranscript) => ArchivedDelegationTranscript | void;
+  }) => {
+    let result!: {
+      title: string;
+      confirmations: number;
+      renameClicks: number[];
+      renameNavs: string[];
+      events: StructuralDiagnosticEvent[];
+    };
+    await withRecord(async (record, archive) => {
+      const events: StructuralDiagnosticEvent[] = [];
+      const stop = observeDiagnosticEvents(event => events.push(event));
+      const f = createFixture({
+        mode: options.mode ?? "chat",
+        ...(options.revertTitleOnReopen ? { revertTitleOnReopen: true } : {}),
+      });
+      try {
+        f.setTitle(options.initialTitle);
+        if (options.failReopenProbe) f.setFailTitleProbe(true);
+        const reopened = await f.provider.openSession({
+          mode: options.mode ?? "chat",
+          profileSlot: 2,
+          conversationId: CONV_ID,
+          conversationUrl: CONV_URL,
+          expectedAccountFingerprint: ACCOUNT,
+        });
+        f.setFailTitleProbe(false);
+        const submitted = await f.provider.submitTurn(reopened, { prompt: "follow-up question" });
+        const turn2 = await f.provider.observeTurn(reopened, submitted.id);
+        expect(turn2?.status).toBe("completed");
+        const { usage: _usage, ...sessionBase } = record.session;
+        let updated = archive.save({
+          session: {
+            ...sessionBase,
+            mode: options.mode ?? "chat",
+            updatedAt: turn2!.updatedAt,
+            lastActivityAt: turn2!.updatedAt,
+          },
+          turns: [record.turns[0]!, { ...turn2!, sessionId: record.session.id }],
+        });
+        const maybeReplaced = options.mutateBeforeRename?.(f, updated);
+        if (maybeReplaced) updated = maybeReplaced;
+        const clicksBefore = f.clicks.length;
+        const navBefore = f.navigations.length;
+        await f.provider.renameCreatedConversation(updated);
+        result = {
+          title: f.title,
+          confirmations: f.confirmations,
+          renameClicks: f.clicks.slice(clicksBefore),
+          renameNavs: f.navigations.slice(navBefore),
+          events: [...events],
+        };
+        await f.provider.closeSession(reopened);
+      } finally { stop?.(); await f.host.close(); }
+    }, options.mode ?? "chat");
+    return result;
+  };
+
+  // (c) No-op when already prefixed (both fast-path reopen observation and fallback live sidebar read).
+  for (const failReopenProbe of [false, true]) {
+    const res = await runFollowUp({ initialTitle: "[Tela Agent] Existing Title", failReopenProbe });
+    expect(res.title).toBe("[Tela Agent] Existing Title");
+    expect(res.confirmations).toBe(0);
+    expect(res.renameClicks).toEqual([]);
+    expect(res.renameNavs).toEqual([]);
+    expect(res.events.find(e => e.stage === "web_history_rename_skipped")).toMatchObject({
+      skip_reason: "already_prefixed",
+      prefix_state: "present",
+      repair: true,
+    });
+  }
+
+  // (d) Eligible Tela-created saved conversation with missing prefix is repaired and verified on reopen (chat + task).
+  for (const mode of ["chat", "task"] as const) {
+    const res = await runFollowUp({ mode, initialTitle: "Bare Followup Title" });
+    expect(res.title).toBe("[Tela Agent] Bare Followup Title");
+    expect(res.confirmations).toBe(1);
+    expect(res.renameNavs).toEqual([CONV_URL]);
+    expect(res.events.find(e => e.stage === "web_history_mutation_verified" && e.verification_scope === "durable_reopen_readback")).toMatchObject({
+      action: "rename",
+      verified: true,
+      prefix_state: "present",
+      exact_match: true,
+      repair: true,
+      conversation_fingerprint: GEMINI_CONV_FP,
+    });
+  }
+
+  // Prefix present at openSession that disappears during the continued turn must still be repaired.
+  const disappeared = await runFollowUp({
+    initialTitle: "[Tela Agent] Disappearing Title",
+    mutateBeforeRename(f) { f.setTitle("Disappearing Title"); },
+  });
+  expect(disappeared.title).toBe("[Tela Agent] Disappearing Title");
+  expect(disappeared.confirmations).toBe(1);
+  expect(disappeared.renameNavs).toEqual([CONV_URL]);
+  expect(disappeared.events.find(e => e.stage === "web_history_prefix_observed")).toMatchObject({
+    observation_context: "follow_up_reopen",
+    prefix_state: "present",
+  });
+  expect(disappeared.events.find(e => e.stage === "web_history_mutation_verified" && e.verification_scope === "durable_reopen_readback")).toMatchObject({
+    action: "rename",
+    verified: true,
+    prefix_state: "present",
+    repair: true,
+  });
+
+  // Follow-up repair whose prefix disappears on reopen is reported unproven and never retried.
+  const lostRepair = await runFollowUp({ initialTitle: "Lost Again Title", revertTitleOnReopen: true });
+  expect(lostRepair.confirmations).toBe(1);
+  expect(lostRepair.title).toBe("Lost Again Title");
+  expect(lostRepair.events.some(e => e.stage === "web_history_mutation_verified" && e.verification_scope === "durable_reopen_readback")).toBe(false);
+  expect(lostRepair.events.find(e => e.stage === "web_history_mutation_unproven")).toMatchObject({
+    phase: "reopen_readback",
+    verification_scope: "durable_reopen_readback",
+    reason_class: "prefix_lost_on_reopen",
+    repair: true,
+  });
+
+  // (e) Nearest unsafe targets: never clicked or renamed.
+  const unsafeCases = [
+    { name: "manual_ownership", mutate: (_f: ReturnType<typeof createFixture>, u: ArchivedDelegationTranscript) => ({ ...u, session: { ...u.session, ownership: "adopted" as const } }), stage: "web_history_rename_skipped", field: "skip_reason", value: "ownership_not_created" },
+    { name: "temporary_chat", mutate: (_f: ReturnType<typeof createFixture>, u: ArchivedDelegationTranscript) => ({ ...u, session: { ...u.session, kind: "temporary" as const } }), stage: "web_history_rename_skipped", field: "skip_reason", value: "temporary_chat" },
+    { name: "unresolved_turn", mutate: (_f: ReturnType<typeof createFixture>, u: ArchivedDelegationTranscript) => ({ ...u, turns: [{ ...u.turns[0]!, status: "waiting_approval" as const }, u.turns[1]!] }), stage: "web_history_rename_skipped", field: "skip_reason", value: "unresolved_turn" },
+    { name: "unproven_receipt", mutate: (_f: ReturnType<typeof createFixture>, u: ArchivedDelegationTranscript) => { const { ownershipReceipt: _r, ...rest } = u.session; return { ...u, session: rest }; }, stage: "web_history_rename_skipped", field: "skip_reason", value: "receipt_missing" },
+    { name: "active_generating", mutate: (f: ReturnType<typeof createFixture>) => { f.setGenerating(true); }, stage: "web_history_mutation_unproven", field: "reason_class", value: "ownership_unproven" },
+    { name: "composer_draft", mutate: (f: ReturnType<typeof createFixture>) => { f.setComposerText("unsent human draft"); }, stage: "web_history_mutation_unproven", field: "reason_class", value: "ownership_unproven" },
+    { name: "user_continued", mutate: (f: ReturnType<typeof createFixture>) => { f.setUserMessages(["question", "follow-up question", "human follow-up"]); f.setAnswers(["answer", "follow-up answer", "human answer"]); }, stage: "web_history_mutation_unproven", field: "ownership_reason", value: "user_continued" },
+    { name: "foreign_account", mutate: (f: ReturnType<typeof createFixture>) => { f.setEmail("other@example.com"); }, stage: "web_history_mutation_unproven", field: "reason_class", value: "ownership_unproven" },
+    { name: "input_interrupted", mutate: (f: ReturnType<typeof createFixture>) => { f.humanInput(); }, stage: "web_history_mutation_unproven", field: "reason_class", value: "input_ownership_unproven" },
+  ] as const;
+  for (const unsafe of unsafeCases) {
+    const res = await runFollowUp({ initialTitle: "Unsafe Target " + unsafe.name, mutateBeforeRename: unsafe.mutate });
+    expect(res.title).toBe("Unsafe Target " + unsafe.name);
+    expect(res.confirmations).toBe(0);
+    expect(res.renameClicks).toEqual([]);
+    expect(res.events.find(e => e.stage === unsafe.stage)).toMatchObject({ [unsafe.field]: unsafe.value });
+  }
+});
 
 test("real DOM keeps observeGeminiPageSource free of sidebar scanning while observeGeminiHistoryPrefix reads the same sidebar row as rename", async () => {
   // Sidebar rendered inside <main> + an unrelated answer link to the same conversation must inspect only the sidebar row and strip row buttons.

@@ -18,6 +18,7 @@ class FakeWebContents implements ElectronWebContentsLike {
   emit(event: string, ...args: unknown[]) { for (const listener of this.listeners.get(event) ?? []) listener(...args); }
   executeJavaScript(): Promise<unknown> { return Promise.resolve(0); }
   sendInputEvent(): void {}
+  stop(): void {}
   async capturePage(_rect?: undefined, _options?: { stayHidden?: boolean }) {
     return { toJPEG: () => new Uint8Array([1, 2, 3, 4]) };
   }
@@ -661,4 +662,61 @@ test("title metadata is current during Electron title events and detaches on rel
   expect(window.webContents.listeners.get("page-title-updated")?.size).toBe(0);
   expect(labels.at(-1)).toBe("ended");
   detach(); await host.close();
+});
+
+test("surface.navigate honors AbortSignal while queued and actively stops an in-flight loadURL", async () => {
+  const first = new FakeWindow();
+  const second = new FakeWindow();
+  let holdFirst!: () => void;
+  let firstStarted!: () => void;
+  const firstStartedPromise = new Promise<void>(resolve => { firstStarted = resolve; });
+  first.loadURL = async (url: string) => {
+    first.events.push(`load:${url}`);
+    firstStarted();
+    await new Promise<void>(resolve => { holdFirst = resolve; });
+  };
+  let stops = 0;
+  let rejectSecond!: (error: Error) => void;
+  let secondStarted!: () => void;
+  const secondStartedPromise = new Promise<void>(resolve => { secondStarted = resolve; });
+  second.webContents.stop = () => {
+    stops++;
+    rejectSecond?.(new Error("ERR_ABORTED (-3)"));
+  };
+  second.loadURL = async (url: string) => {
+    second.events.push(`load:${url}`);
+    secondStarted();
+    await new Promise<void>((_resolve, reject) => { rejectSecond = reject; });
+  };
+  const windows = [first, second];
+  const host = createElectronBrowserHost({
+    profileId: "navigate-abort-fixture",
+    timing: { wait: async () => {} },
+    createWindow: () => windows.shift()!,
+  });
+  try {
+    const surfaceA = await host.acquire({ taskId: "task-a", epochId: "one" });
+    const surfaceB = await host.acquire({ taskId: "task-b", epochId: "one" });
+    const firstNav = surfaceA.navigate("https://gemini.google.com/app/a");
+    await firstStartedPromise;
+
+    // 1. Queued behind surfaceA in the shared profile queue: abort cancels without ever invoking loadURL.
+    const queuedController = new AbortController();
+    const queuedNav = surfaceB.navigate("https://gemini.google.com/app/b", queuedController.signal);
+    queuedController.abort(new DOMException("cancelled while queued", "AbortError"));
+    await expect(queuedNav).rejects.toThrow("cancelled while queued");
+    expect(second.events).toEqual([]);
+
+    holdFirst();
+    await firstNav;
+
+    // 2. In-flight loadURL: abort invokes webContents.stop() and settles cleanly with the abort reason.
+    const activeController = new AbortController();
+    const activeNav = surfaceB.navigate("https://gemini.google.com/app/c", activeController.signal);
+    await secondStartedPromise;
+    activeController.abort(new DOMException("reopen deadline expired", "TimeoutError"));
+    await expect(activeNav).rejects.toThrow("reopen deadline expired");
+    expect(stops).toBe(1);
+    expect(second.events).toEqual(["load:https://gemini.google.com/app/c"]);
+  } finally { await host.close(); }
 });
