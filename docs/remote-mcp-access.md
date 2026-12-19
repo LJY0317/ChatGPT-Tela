@@ -28,7 +28,23 @@ local port):
 
 For a managed Tailscale Funnel use `"kind": "tailscale-funnel"` and
 `"tailscaleCli": "tailscale"`. Set up Tailscale/Funnel prerequisites yourself.
-The endpoint path is /tela. An existing HTTPS proxy is externally owned;
+The endpoint path is /tela.
+
+Tailscale Funnel prerequisites, in the tailnet admin console:
+
+1. DNS: enable MagicDNS and **HTTPS Certificates**.
+2. Access controls: grant the `funnel` node attribute to this device. The
+   console's **Add Funnel to policy** adds a `nodeAttrs` entry for
+   `autogroup:member`.
+3. On the device, `tailscale status --json` should list `funnel` and `https`
+   in `Self.CapMap`.
+
+The `publicUrl` is the device's MagicDNS name with the `/tela` path, for
+example `https://my-device.example-tailnet.ts.net/tela`. This is the URL to
+enter in Gemini web or another remote MCP host. Cloud hosts connect from the
+internet, so a tailnet-only Serve address is not enough.
+
+An existing HTTPS proxy is externally owned;
 Tela cannot promise its removal. See [lifecycle ownership](product-lifecycle.md).
 
 ```sh
@@ -36,7 +52,15 @@ tela configure --file /absolute/product-config.json
 tela services start gateway
 tela remote-mcp status
 tela remote-mcp enable
+tela services start chat
+tela chat allow-root --path /absolute/folder/to/share
+tela ingress status --public
 ```
+
+Remote tools are served by Chat. Until Chat is running and at least one
+folder is approved, `ingress status` reports `local-chat-tools-unavailable`.
+On the route, unauthenticated MCP requests return 401 and the
+protected-resource metadata returns 200.
 
 First configuration persists Off before publishing the config. If Gateway
 was already started unconfigured, explicitly restart only Gateway after

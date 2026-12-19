@@ -34,7 +34,15 @@ normal PowerShell window in the folder containing `tela.exe`. An agent can
 run the commands in that same user session. Tela registers on-demand tasks
 that require an [interactive sign-in](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/ne-taskschd-task_logon_type).
 Running PowerShell as a different user can leave installation verified
-while Chat cannot start.
+while Chat cannot start. Do not run these commands from a shell inside an
+MSIX-packaged desktop app (some AI desktop apps are packaged this way). Such
+apps can redirect writes under `%LOCALAPPDATA%` and `%APPDATA%` into their
+private storage. Installation then appears to succeed, but the rest of the
+system cannot see the installed launcher, and `local-mcp config` reports that
+the launcher root does not match the owned binary resource. Use a normal
+PowerShell window, or the app's terminal panel if it runs outside the package.
+A source build for Windows uses `--target-platform win32 --target-arch x64`
+(see [build instructions](agent-workflow.md#build-packages)).
 
 ~~~powershell
 $source = (Resolve-Path .\tela.exe).Path
@@ -77,8 +85,19 @@ Desktop restoration it requires, then install the current package. See
 Release gate: the first release of this two-service-only lifecycle must not be published through the existing appcast.
 
 Installation leaves PATH unchanged. In the examples below replace `tela`
-with `& $tela` in PowerShell or `"$tela"` on macOS. Replace `./tela` in
-maintenance commands with `& $source` or `"$source_cli"` respectively.
+with `& $tela` in PowerShell or `"$tela"` on macOS. To let local agents and
+scripts call plain `tela` (for example to delegate with `tela web ask`), add
+the launcher's directory to your own user PATH. In Windows PowerShell:
+
+~~~powershell
+$bin = Split-Path $tela
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+[Environment]::SetEnvironmentVariable('Path', "$userPath;$bin", 'User')
+~~~
+
+Open a new terminal afterwards. Remove the entry yourself before uninstalling.
+
+Replace `./tela` in maintenance commands with `& $source` or `"$source_cli"` respectively.
 Check each native exit code before continuing (`$LASTEXITCODE` in PowerShell).
 Service registration uses launchd, systemd user units or current-user
 Scheduled Tasks. Check remote configuration with `tela bootstrap-status`.
