@@ -155,9 +155,11 @@ test("stores full multi-turn transcripts with provider, mode, model and reasonin
     ]);
     const directoryStat = statSync(archive.directory);
     const transcriptName = readdirSync(archive.directory).find(name => name.startsWith("transcript_"));
-    expect(directoryStat.mode & 0o777).toBe(0o700);
     expect(transcriptName).toBeDefined();
-    expect(statSync(join(archive.directory, transcriptName!)).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect(directoryStat.mode & 0o777).toBe(0o700);
+      expect(statSync(join(archive.directory, transcriptName!)).mode & 0o777).toBe(0o600);
+    }
     expect(readFileSync(join(archive.directory, transcriptName!), "utf8")).toContain("원문 질문");
     now += 1;
   } finally {

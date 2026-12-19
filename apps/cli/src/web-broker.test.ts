@@ -226,7 +226,7 @@ test("inspect is mutually exclusive with jobs and unresolved archives, independe
   const start = async () => { throw Error("Broker should already be running"); };
   const config = () => enabledWebConfig();
   const makeBroker = (owner: typeof scope | typeof second) => serveProfileBroker({
-    scope: owner, config, archive, idleMilliseconds: 200,
+    scope: owner, config, archive,
     inspect: () => {
       opened++; const closed = deferred(); inspectionClosures.push(closed);
       return { ready: Promise.resolve(), closed: closed.promise, close: closed.resolve };
@@ -849,7 +849,7 @@ test("web capacity --wait-idle waits event-driven for active ask and automatic c
   const geminiFinish = deferred();
   let brokerStarts = 0;
   const chatBroker = await serveProfileBroker({
-    scope: chatScope, archive, config, idleMilliseconds: 30,
+    scope: chatScope, archive, config, idleMilliseconds: 250,
     runtime: () => async () => {
       let turn: DelegationTurn;
       return {
@@ -872,7 +872,7 @@ test("web capacity --wait-idle waits event-driven for active ask and automatic c
     close: async () => {},
   });
   const geminiBroker = await serveProfileBroker({
-    scope: geminiScope, archive, config, idleMilliseconds: 30,
+    scope: geminiScope, archive, config, idleMilliseconds: 250,
     runtime: () => async () => {
       let turn: DelegationTurn;
       return {
