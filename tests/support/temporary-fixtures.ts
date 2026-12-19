@@ -32,13 +32,11 @@ export function registerTemporaryFixtureCleanup() {
         rmSync(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
-        if (!["EBUSY", "EPERM"].includes(code ?? "") || process.env.GITHUB_ACTIONS !== "true" || !process.env.RUNNER_TEMP) {
-          throw error;
-        }
+        if (!["EBUSY", "EPERM"].includes(code ?? "")) throw error;
         // Native SQLite and executable handles can outlive Bun shutdown hooks.
-        // An independent CI step must remove the exact
-        // test-owned fixture and fail the workflow if it cannot.
-        appendFileSync(join(process.env.RUNNER_TEMP, "tela-test-fixtures.jsonl"),
+        // Locally the OS temp cleanup owns the leftover; in CI an independent
+        // step removes the exact test-owned fixture and fails if it cannot.
+        if (process.env.RUNNER_TEMP) appendFileSync(join(process.env.RUNNER_TEMP, "tela-test-fixtures.jsonl"),
           JSON.stringify({ tempRoot: temporaryRoot, directory }) + "\n");
         deferredToRunner++;
       }

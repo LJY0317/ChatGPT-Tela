@@ -153,7 +153,7 @@ test("a running reservation remains unresolved after consecutive boots without o
   }
 });
 
-(process.platform === "win32" ? test.skip : test)("an owner worker that exits before creating its claim does not block maintenance", async () => {
+test("an owner worker that exits before creating its claim does not block maintenance", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-owner-exit-before-claim-"));
   const stateRoot = join(root, "state");
   mkdirSync(stateRoot);
