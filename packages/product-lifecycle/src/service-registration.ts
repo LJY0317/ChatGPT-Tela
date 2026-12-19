@@ -215,7 +215,7 @@ async function windowsFingerprint(
     "  $account=[System.Security.Principal.NTAccount]::new($taskUser);",
     "  $taskUser=$account.Translate([System.Security.Principal.SecurityIdentifier]).Value;",
     "};",
-    "[pscustomobject]@{name=$t.TaskName;taskPath=$t.TaskPath;executable=$a[0].Execute;arguments=[string]$a[0].Arguments;workingDirectory=$a[0].WorkingDirectory;logonType=$t.Principal.LogonType.ToString();runLevel=$t.Principal.RunLevel.ToString();enabled=[bool]$t.Settings.Enabled;currentUser=($taskUser -eq $currentSid);hasTrigger=[bool]$t.Triggers} | ConvertTo-Json -Compress",
+    "[pscustomobject]@{name=$t.TaskName;taskPath=$t.TaskPath;executable=$a[0].Execute;arguments=[string]$a[0].Arguments;workingDirectory=$a[0].WorkingDirectory;logonType=$t.Principal.LogonType.ToString();runLevel=$t.Principal.RunLevel.ToString();enabled=[bool]$t.Settings.Enabled;currentUser=($taskUser -eq $currentSid)} | ConvertTo-Json -Compress",
   ].join(" ");
   const result = await runner.run("powershell.exe", windowsPowerShellArguments(script, [registrationId]));
   if (result.exitCode === 3) return Object.freeze({ exists: false });
@@ -223,11 +223,11 @@ async function windowsFingerprint(
   let value: unknown;
   try { value = JSON.parse(result.stdout) as unknown; }
   catch (error) { throw new Error("Windows scheduled-task inspection returned invalid JSON", { cause: error }); }
-  const evidence = value as { currentUser?: unknown; hasTrigger?: unknown } | null;
-  if (typeof evidence?.currentUser !== "boolean" || typeof evidence.hasTrigger !== "boolean") {
-    throw Error("Windows scheduled-task account or trigger evidence is unavailable");
-  }
-  if (!evidence.currentUser || evidence.hasTrigger) return Object.freeze({ exists: true });
+  // Triggers are not identity: Tela registers a logon trigger and the user
+  // may change or disable it without losing ownership.
+  const evidence = value as { currentUser?: unknown } | null;
+  if (typeof evidence?.currentUser !== "boolean") throw Error("Windows scheduled-task account evidence is unavailable");
+  if (!evidence.currentUser) return Object.freeze({ exists: true });
   return Object.freeze({ exists: true, fingerprint: fingerprint(canonicalWindowsEvidence(value, registrationId)) });
 }
 
@@ -569,10 +569,12 @@ export class ServiceRegistrationInstaller {
         const script = [
           "$name=$telaArguments[0]; $exe=$telaArguments[1]; $arguments=$telaArguments[2]; $working=$telaArguments[3];",
           "if($null -ne (Get-ScheduledTask -TaskName $name -TaskPath '\\' -ErrorAction SilentlyContinue)){ exit 6 };",
+          "$user=[System.Security.Principal.WindowsIdentity]::GetCurrent().Name;",
           "$action=New-ScheduledTaskAction -Execute $exe -Argument $arguments -WorkingDirectory $working;",
-          "$principal=New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited;",
+          "$trigger=New-ScheduledTaskTrigger -AtLogOn -User $user;",
+          "$principal=New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited;",
           "$settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries;",
-          "Register-ScheduledTask -TaskName $name -TaskPath '\\' -Action $action -Principal $principal -Settings $settings -ErrorAction Stop | Out-Null",
+          "Register-ScheduledTask -TaskName $name -TaskPath '\\' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -ErrorAction Stop | Out-Null",
         ].join(" ");
         const created = await this.#runner.run("powershell.exe", windowsPowerShellArguments(script, [
           input.resource.registrationId, definition.executable, definition.arguments, definition.workingDirectory]));

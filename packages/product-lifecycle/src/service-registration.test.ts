@@ -56,7 +56,6 @@ class WindowsFixtureRunner implements ServiceRegistrationCommandRunner {
   exists = true;
   running = true;
   currentUser = true;
-  hasTrigger = false;
   readonly calls: Array<readonly [string, readonly string[]]> = [];
   executable = "C:\\Program Files\\Tela\\tela.exe";
   arguments = "service chat";
@@ -86,7 +85,7 @@ class WindowsFixtureRunner implements ServiceRegistrationCommandRunner {
           stdout: JSON.stringify({ name: "TelaChat", taskPath: "\\", executable: this.executable,
             arguments: this.arguments, workingDirectory: this.workingDirectory,
             logonType: "Interactive", runLevel: "Limited", enabled: true,
-            currentUser: this.currentUser, hasTrigger: this.hasTrigger }),
+            currentUser: this.currentUser }),
           stderr: "",
         };
       }
@@ -351,6 +350,8 @@ describe("service registration ownership", () => {
       expect(registration).toContain("-ExecutionTimeLimit ([TimeSpan]::Zero)");
       expect(registration).toContain("-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries");
       expect(registration).toContain("-Settings $settings");
+      expect(registration).toContain("New-ScheduledTaskTrigger -AtLogOn -User $user");
+      expect(registration).toContain("-Trigger $trigger");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -598,10 +599,6 @@ describe("service registration ownership", () => {
       expect(await manager.observe(resource, installed)).toBe("ownership-drift");
       expect((await manager.release(resource, installed)).removed).toBe(false);
       runner.currentUser = true;
-      runner.hasTrigger = true;
-      expect(await manager.observe(resource, installed)).toBe("ownership-drift");
-      expect((await manager.release(resource, installed)).removed).toBe(false);
-      runner.hasTrigger = false;
       runner.executable = "C:\\Other\\foreign.exe";
       expect(await manager.observe(resource, installed)).toBe("ownership-drift");
       expect((await manager.release(resource, installed)).removed).toBe(false);

@@ -31,8 +31,8 @@ set to true. Keep these variables in the same shell for subsequent steps.
 
 Sign in to the Windows desktop as the person who will use Tela. Open a
 normal PowerShell window in the folder containing `tela.exe`. An agent can
-run the commands in that same user session. Tela registers on-demand tasks
-that require an [interactive sign-in](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/ne-taskschd-task_logon_type).
+run the commands in that same user session. Tela registers tasks that
+start at that user's sign-in and require an [interactive sign-in](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/ne-taskschd-task_logon_type).
 Running PowerShell as a different user can leave installation verified
 while Chat cannot start. Do not run these commands from a shell inside an
 MSIX-packaged desktop app (some AI desktop apps are packaged this way). Such
@@ -101,13 +101,19 @@ Replace `./tela` in maintenance commands with `& $source` or `"$source_cli"` res
 Check each native exit code before continuing (`$LASTEXITCODE` in PowerShell).
 Service registration uses launchd, systemd user units or current-user
 Scheduled Tasks. Check remote configuration with `tela bootstrap-status`.
+Services start when the user signs in: the Windows tasks have a logon
+trigger, the Linux units are enabled, and full macOS starts them from its
+menu registration, which keeps an explicitly stopped Chat stopped. On
+Windows and Linux `tela services stop` lasts until the next sign-in; to
+turn off sign-in start on Windows, disable the tasks' logon trigger in
+Task Scheduler (ownership does not depend on triggers).
 On Windows a service launcher detaches from its console as it starts, so at
 most a brief console flash appears; the services keep running in the
 background and are stopped with `tela services stop`, not by closing windows.
 
 A missing remote configuration is not a local installation failure. Both
-editions can start Chat independently. Start Gateway explicitly when using
-Remote. The full edition's unqualified services start/stop selects its
+editions can start Chat independently. Gateway serves Remote only once
+remote configuration exists. The full edition's unqualified services start/stop selects its
 declared services; Chat-only unqualified start selects Chat.
 
 ### macOS Control Center
