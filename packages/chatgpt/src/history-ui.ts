@@ -193,7 +193,12 @@ Promise<Record<string, string | number | boolean> | undefined> {
 /** Menus and dialogs move while they animate in; a target measured then is stale. */
 const SETTLE_ANIMATIONS = String.raw`function () {
   const running = document.getAnimations().filter(a => a.playState === "running" && Number.isFinite(a.effect?.getComputedTiming().endTime));
-  return Promise.race([Promise.allSettled(running.map(a => a.finished)), new Promise(done => setTimeout(done, 1000))]).then(() => running.length);
+  // A hidden window renders frames slowly, so finished can resolve long after
+  // the time-based animation (and its layout) has ended; wait only that long.
+  const remaining = running.reduce((max, a) => Math.max(max,
+    (Number(a.effect.getComputedTiming().endTime) - Number(a.currentTime ?? 0)) / (a.playbackRate > 0 ? a.playbackRate : 1)), 0);
+  return Promise.race([Promise.allSettled(running.map(a => a.finished)),
+    new Promise(done => setTimeout(done, Math.min(1000, Math.ceil(remaining) + 50)))]).then(() => running.length);
 }`;
 
 export async function settleHistoryAnimations(page: BrowserPageAutomation, signal?: AbortSignal): Promise<void> {
