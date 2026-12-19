@@ -217,7 +217,7 @@ test("owned incident retention preserves foreign data and rebuilds discovery wit
   expect(readFileSync(foreign,"utf8")).toContain("foreign"); expect(readDiagnosticIncident(root,records[0]!.ref)).toMatchObject({owner:"tela-diagnostics-v1"});
   expect(readFileSync(join(root,"START-HERE.md"),"utf8")).toContain("diagnostics inspect");
   expect(()=>readDiagnosticIncident(root,"../../secret")).toThrow();
-});
+}, 60_000); // Writes and rescans the full incident cap; slow on NTFS.
 test("private capture is off, expires without polling, and pairs are bounded", () => {
   const root=fixture(); const capture=()=>writePrivateDiagnosticArtifact(root,{kind:"html",bytes:Buffer.from("private conversation"),operationFingerprint:fp("op")});
   expect(privateDiagnosticCaptureEnabled(root)).toBe(false); expect(capture()).toBeUndefined();
