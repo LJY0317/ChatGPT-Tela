@@ -27,7 +27,9 @@ import {
 import { registerOwnedResource } from "./ownership-store";
 import type { OwnershipObservation, UninstallObserver } from "./uninstall";
 
-export const COMMAND_TIMEOUT_MS = 10_000;
+/** A hang bound only: a cold Windows PowerShell scheduled-task query took
+ * over 10 s on a busy machine and failed upgrades midway. */
+export const COMMAND_TIMEOUT_MS = 60_000;
 const MAC_LWCR_SETTLE_TIMEOUT_MS = 1_000;
 const MAC_LWCR_SETTLE_POLL_MS = 50;
 
@@ -57,7 +59,7 @@ export class SystemServiceRegistrationCommandRunner implements ServiceRegistrati
     return Object.freeze({
       exitCode: result.status ?? 1,
       stdout: result.stdout ?? "",
-      stderr: result.stderr ?? (result.error ? String(result.error) : ""),
+      stderr: result.error ? `${command} timed out after ${timeoutMs} ms` : result.stderr ?? "",
     });
   }
 }
