@@ -1,10 +1,11 @@
 import { BrowserPointerTargetChangedError, type BrowserPageAutomation } from "@tela/browser-host";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess, type StdioOptions } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
+import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
+import { createInterface, type Interface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 interface FixtureReply {
@@ -29,6 +30,42 @@ function waitBounded(promise: Promise<void>, timeoutMs: number): Promise<boolean
   });
 }
 
+/**
+ * Electron's helper processes outlive its main process briefly on Windows and
+ * hold the profile open; Bun's rm does not retry EBUSY itself.
+ */
+export async function removeGeminiDomProfile(profile: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    try { await rm(profile, { recursive: true, force: true }); return; } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EBUSY" && (error as NodeJS.ErrnoException).code !== "EPERM" || Date.now() > deadline) throw error;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+}
+
+/**
+ * The fixture's request/reply channel: a loopback TCP socket. Electron's main
+ * process on Windows sees a piped stdin as closed at once, and Bun on Windows
+ * stalls named-pipe reads while an expect(...).resolves/.rejects matcher waits.
+ * EOF on this channel also ends the fixture when its owner exits or is killed.
+ */
+export async function openGeminiDomChannel(): Promise<{
+  readonly port: number; readonly server: Server; readonly connection: Promise<Socket>;
+}> {
+  const server = createServer();
+  const connection = new Promise<Socket>(resolve => server.once("connection", resolve));
+  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", () => resolve()); });
+  return { port: (server.address() as { port: number }).port, server, connection };
+}
+
+export function spawnGeminiDomFixture(profile: string, port: number, stdio: StdioOptions): ChildProcess {
+  const executable = createRequire(import.meta.url)("electron") as string;
+  const args = process.platform === "linux" ? ["--headless", "--ozone-platform=headless"] : [];
+  if (process.platform === "linux" && process.getuid?.() === 0) args.push("--no-sandbox");
+  return spawn(executable, [...args, fileURLToPath(new URL("./dom-fixture.cjs", import.meta.url)), profile, String(port)], { stdio });
+}
+
 /** Evaluate the production serialized functions in an isolated, real Chromium DOM. */
 export async function withGeminiDom<T>(
   html: string,
@@ -36,29 +73,14 @@ export async function withGeminiDom<T>(
   url = "https://gemini.google.com/app/fixture",
   options?: GeminiDomOptions,
 ): Promise<T> {
-  const executable = createRequire(import.meta.url)("electron") as string;
   const profile = await mkdtemp(join(tmpdir(), "tela-gemini-dom-"));
-  const args = process.platform === "linux" ? ["--headless", "--ozone-platform=headless"] : [];
-  if (process.platform === "linux" && process.getuid?.() === 0) args.push("--no-sandbox");
-  const child = spawn(executable, [...args, fileURLToPath(new URL("./dom-fixture.cjs", import.meta.url)), profile], {
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  child.stdin.on("error", () => {});
+  const channel = await openGeminiDomChannel();
+  const child = spawnGeminiDomFixture(profile, channel.port, ["ignore", "ignore", "pipe"]);
   let stderr = "";
-  child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  child.stderr!.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
   let nextId = 0;
   let failure: Error | undefined;
-  const lines = createInterface({ input: child.stdout });
-  lines.on("line", line => {
-    if (!line.startsWith("DOM_FIXTURE ")) return;
-    const result = JSON.parse(line.slice("DOM_FIXTURE ".length)) as FixtureReply;
-    const request = pending.get(result.id);
-    if (!request) return;
-    pending.delete(result.id);
-    if (result.error) request.reject(new Error(result.error));
-    else request.resolve(result.value);
-  });
   function fail(error: Error) {
     failure = error;
     for (const request of pending.values()) request.reject(error);
@@ -71,14 +93,37 @@ export async function withGeminiDom<T>(
       resolve();
     });
   });
-  const send = <R>(request: object): Promise<R> => new Promise((resolve, reject) => {
-    if (failure) { reject(failure); return; }
-    const id = ++nextId;
-    pending.set(id, { resolve: value => resolve(value as R), reject });
-    child.stdin.write(JSON.stringify({ id, ...request }) + "\n", error => {
-      if (error) { pending.delete(id); reject(error); }
+  let socket: Socket | undefined;
+  let lines: Interface | undefined;
+  const connected = Promise.race([channel.connection, exited.then(() => { throw failure; })]).then(connection => {
+    socket = connection;
+    connection.on("error", fail);
+    lines = createInterface({ input: connection });
+    // readline re-emits its input's error; the socket handler above owns it.
+    lines.on("error", () => {});
+    lines.on("line", line => {
+      if (!line.startsWith("DOM_FIXTURE ")) return;
+      const result = JSON.parse(line.slice("DOM_FIXTURE ".length)) as FixtureReply;
+      const request = pending.get(result.id);
+      if (!request) return;
+      pending.delete(result.id);
+      if (result.error) request.reject(new Error(result.error));
+      else request.resolve(result.value);
     });
+    return connection;
   });
+  connected.catch(() => {});
+  const send = async <R>(request: object): Promise<R> => {
+    const connection = await connected;
+    return new Promise((resolve, reject) => {
+      if (failure) { reject(failure); return; }
+      const id = ++nextId;
+      pending.set(id, { resolve: value => resolve(value as R), reject });
+      connection.write(JSON.stringify({ id, ...request }) + "\n", error => {
+        if (error) { pending.delete(id); reject(error); }
+      });
+    });
+  };
   const evaluate = <A, R>(source: string, argument: A, signal?: AbortSignal): Promise<R> => {
     signal?.throwIfAborted();
     return send<R>({ source, argument });
@@ -159,9 +204,9 @@ export async function withGeminiDom<T>(
     await send({ html, url });
     return await run(page);
   } finally {
-    lines.close();
-    child.stdin.end();
-    child.stdout.destroy();
+    lines?.close();
+    socket?.end();
+    channel.server.close();
     if (!await waitBounded(exited, 3000) && child.exitCode === null && child.signalCode === null) {
       try { child.kill("SIGTERM"); } catch {}
       if (!await waitBounded(exited, 1500) && child.exitCode === null && child.signalCode === null) {
@@ -169,8 +214,9 @@ export async function withGeminiDom<T>(
         await waitBounded(exited, 1000);
       }
     }
-    child.stderr.destroy();
-    await rm(profile, { recursive: true, force: true });
+    socket?.destroy();
+    child.stderr?.destroy();
+    await removeGeminiDomProfile(profile);
   }
 }
 

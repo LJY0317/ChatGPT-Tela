@@ -602,7 +602,7 @@ test("Task retention enforces the group count limit, evicting only the oldest se
     expect(ids.has(created.taskId)).toBe(true);
     expect(ids.size).toBe(DEFAULT_TRANSCRIPT_ARCHIVE_MAX_SESSIONS + 1);
   } finally { await adapter.close(); rmSync(directory, { recursive: true, force: true }); }
-});
+}, 30_000); // Writes and scans 1,000 transcript files; slow on NTFS.
 
 test("Task retention exhausts capacity when protected unresolved groups fill the count limit", async () => {
   const directory = mkdtempSync(join(tmpdir(), "tela-task-count-exhausted-"));
@@ -629,4 +629,4 @@ test("Task retention exhausts capacity when protected unresolved groups fill the
       .rejects.toThrow("Gemini Task retention capacity exhausted");
     expect(backend.submitCount).toBe(0);
   } finally { await adapter.close(); rmSync(directory, { recursive: true, force: true }); }
-});
+}, 30_000);

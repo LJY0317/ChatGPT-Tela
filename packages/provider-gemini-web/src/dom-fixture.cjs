@@ -1,7 +1,7 @@
 // Isolated Chromium renderer for provider DOM regression tests.
 const { app, BrowserWindow, session } = require("electron");
 const { createInterface } = require("node:readline");
-const { Socket } = require("node:net");
+const { connect } = require("node:net");
 
 app.setPath("userData", process.argv[2]);
 app.commandLine.appendSwitch("disable-gpu");
@@ -16,15 +16,15 @@ function isPipeClosedError(error) {
   return Boolean(
     error &&
       typeof error === "object" &&
-      (error.code === "EPIPE" || error.code === "ERR_STREAM_DESTROYED"),
+      (error.code === "EPIPE" || error.code === "ECONNRESET" || error.code === "ERR_STREAM_DESTROYED"),
   );
 }
 
-const lines = createInterface({ input: process.stdin });
-// child_process.spawn uses a duplex pipe for fixture stdout. The default
-// process.stdout is write-only: when idle it never sees the reader disappear.
-// Own fd 1 as a readable/writable socket so EOF also ends an idle fixture.
-const output = new Socket({ fd: 1, readable: true, writable: true });
+// Requests and replies share the owner's loopback socket (Electron's main
+// process on Windows sees a piped stdin as closed at once). Its EOF ends an
+// idle or busy fixture, also when the owner is killed.
+const output = connect(Number(process.argv[3]), "127.0.0.1");
+const lines = createInterface({ input: output });
 
 function shutdown(code = 0) {
   if (exiting) return;
@@ -53,13 +53,9 @@ lines.on("line", line => {
 });
 lines.once("close", () => shutdown(0));
 
-process.stdin.on("error", error => shutdown(isPipeClosedError(error) ? 0 : 1));
-process.stdin.once("end", () => shutdown(0));
-process.stdin.once("close", () => shutdown(0));
 output.on("error", error => shutdown(isPipeClosedError(error) ? 0 : 1));
 output.once("end", () => shutdown(0));
 output.once("close", () => shutdown(0));
-output.resume();
 process.stderr.on("error", error => {
   if (isPipeClosedError(error)) shutdown(0);
 });

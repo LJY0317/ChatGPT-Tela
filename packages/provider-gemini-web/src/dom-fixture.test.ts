@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { withGeminiDom } from "./dom-fixture";
+import { openGeminiDomChannel, removeGeminiDomProfile, spawnGeminiDomFixture, withGeminiDom } from "./dom-fixture";
 
 function isAlive(pid: number): boolean {
   try {
@@ -51,33 +51,30 @@ test("withGeminiDom leaves no Electron child running after normal completion or 
   expect(isAlive(spawnPid!)).toBe(false);
 });
 
-test.each(["stdin", "stdout", "stdout-in-flight"] as const)("dom-fixture.cjs exits quietly when its owner closes %s", async channel => {
-  const executable = createRequire(import.meta.url)("electron") as string;
+test.each(["idle", "in-flight"] as const)("dom-fixture.cjs exits quietly when its owner closes the channel (%s)", async phase => {
   const profile = await mkdtemp(join(tmpdir(), "tela-gemini-dom-epipe-"));
-  const args = process.platform === "linux" ? ["--headless", "--ozone-platform=headless"] : [];
-  if (process.platform === "linux" && process.getuid?.() === 0) args.push("--no-sandbox");
-  const child = spawn(executable, [...args, fileURLToPath(new URL("./dom-fixture.cjs", import.meta.url)), profile], {
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  child.stdin.on("error", () => {});
+  const channel = await openGeminiDomChannel();
+  const child = spawnGeminiDomFixture(profile, channel.port, ["ignore", "ignore", "pipe"]);
   let stderr = "";
-  child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
-  const lines = createInterface({ input: child.stdout });
+  child.stderr!.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  const connection = await channel.connection;
+  connection.on("error", () => {});
+  const lines = createInterface({ input: connection });
   const firstReply = new Promise<string>(resolve => {
     lines.on("line", line => {
       if (line.startsWith("DOM_FIXTURE ")) resolve(line);
     });
   });
   try {
-    child.stdin.write(JSON.stringify({ id: 1, html: "<p>ready</p>", url: "https://gemini.google.com/app/fixture" }) + "\n");
+    connection.write(JSON.stringify({ id: 1, html: "<p>ready</p>", url: "https://gemini.google.com/app/fixture" }) + "\n");
     await firstReply;
     const closed = waitForClose(child, 5000);
-    if (channel === "stdout-in-flight") {
+    if (phase === "in-flight") {
       // An evaluation that never returns must not keep an orphan alive.
-      child.stdin.write(JSON.stringify({ id: 2, source: "() => new Promise(() => {})", argument: null }) + "\n");
+      connection.write(JSON.stringify({ id: 2, source: "() => new Promise(() => {})", argument: null }) + "\n");
     }
-    if (channel === "stdin") child.stdin.end();
-    else { lines.close(); child.stdout.destroy(); }
+    lines.close();
+    connection.end();
     const exit = await closed;
     expect(exit.code).toBe(0);
     expect(stderr).not.toContain("EPIPE");
@@ -85,14 +82,14 @@ test.each(["stdin", "stdout", "stdout-in-flight"] as const)("dom-fixture.cjs exi
     expect(isAlive(child.pid!)).toBe(false);
   } finally {
     lines.close();
-    child.stdin.end();
+    connection.destroy();
+    channel.server.close();
     if (child.exitCode === null && child.signalCode === null) {
       try { child.kill("SIGKILL"); } catch {}
       await waitForClose(child, 2000).catch(() => {});
     }
-    child.stdout.destroy();
-    child.stderr.destroy();
-    await rm(profile, { recursive: true, force: true });
+    child.stderr?.destroy();
+    await removeGeminiDomProfile(profile);
   }
 });
 
@@ -107,14 +104,17 @@ test.each(["startup", "idle"] as const)("dom-fixture.cjs exits when its owner is
   const fixture = fileURLToPath(new URL("./dom-fixture.cjs", import.meta.url));
   const owner = spawn(process.execPath, ["-e", String.raw`
     const { spawn } = require("node:child_process");
+    const { createServer } = require("node:net");
     const { createInterface } = require("node:readline");
-    const child = spawn(${JSON.stringify(executable)}, ${JSON.stringify([...args, fixture, profile])},
-      { stdio: ["pipe", "pipe", 2] });
-    child.stdin.on("error", () => {});
-    console.log("PID " + child.pid);
-    const lines = createInterface({ input: child.stdout });
-    lines.on("line", line => { if (line.startsWith("DOM_FIXTURE ")) console.log("READY"); });
-    child.stdin.write(JSON.stringify({ id: 1, html: "<p>ready</p>", url: "https://gemini.google.com/app/fixture" }) + "\n");
+    const server = createServer(socket => {
+      createInterface({ input: socket }).on("line", line => { if (line.startsWith("DOM_FIXTURE ")) console.log("READY"); });
+      socket.write(JSON.stringify({ id: 1, html: "<p>ready</p>", url: "https://gemini.google.com/app/fixture" }) + "\n");
+    });
+    server.listen(0, "127.0.0.1", () => {
+      const child = spawn(${JSON.stringify(executable)}, [...${JSON.stringify([...args, fixture, profile])}, String(server.address().port)],
+        { stdio: ["ignore", "ignore", 2] });
+      console.log("PID " + child.pid);
+    });
   `], { stdio: ["ignore", "pipe", "pipe"] });
   // The fixture inherits the owner's stderr. EOF here requires the fixture
   // (not just its killed owner) to release its last inherited descriptor.
@@ -148,6 +148,6 @@ test.each(["startup", "idle"] as const)("dom-fixture.cjs exits when its owner is
     }
     lines.close();
     owner.stdout.destroy(); owner.stderr.destroy();
-    await rm(profile, { recursive: true, force: true });
+    await removeGeminiDomProfile(profile);
   }
 }, 15000);
