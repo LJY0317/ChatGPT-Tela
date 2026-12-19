@@ -667,3 +667,40 @@ test("Chat-first start without configure reserves service directories so uninsta
     }
   } finally { removeFixture(root); }
 });
+
+test("Web connect before any configuration claims the config root so Remote can be configured later", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "tela-web-first-config-")));
+  try {
+    const home = join(root, "home"), input = join(root, "input");
+    mkdirSync(home); mkdirSync(join(input, "electron"), { recursive: true });
+    writeFileSync(join(input, "electron", "electron"), "fixture", { mode: 0o755 });
+    writeFileSync(join(input, "runtime.cjs"), "module.exports = {};\n");
+    writeFileSync(join(input, "launcher"), "launcher 1.0.0", { mode: 0o755 });
+    const payload = join(root, "1.0.0");
+    buildPackagedPayload({ outputPath: payload, productVersion: "1.0.0", lifecycle: CURRENT_PACKAGED_LIFECYCLE,
+      launcherSourcePath: join(input, "launcher"),
+      services: { gateway: { executableSourcePath: join(input, "launcher") }, chat: { executableSourcePath: join(input, "launcher") } },
+      profileRuntime: { electronBundleSourcePath: join(input, "electron"),
+        electronExecutableRelativePath: "electron", setupEntrypointSourcePath: join(input, "runtime.cjs") },
+    });
+    const runner = new LifecycleServices(home);
+    const options = { platform: "linux" as const, home, environment: {}, runner,
+      shutdownService: async (service: "gateway" | "chat") => { runner.running.delete(`tela-${service}.service`); } };
+    const paths = resolveProductPaths(options);
+    expect(await runPackagedLifecycleCommand(["install", "--apply"], { ...options, defaultPayloadRoot: payload }))
+      .toMatchObject({ verify: { ready: true } });
+    const bootstrap = { payloadRoot: paths.binaryRoot, pathOptions: options };
+    expect(existsSync(paths.configRoot)).toBe(false);
+    await runPackagedWebCommand(["connect", "--provider", "chatgpt"], bootstrap.payloadRoot, { ...bootstrap, launchSetup: async () => {
+      // Provider setup writes Web settings into the config root.
+      writeFileSync(join(paths.configRoot, "web-delegation.json"), "{}\n");
+      return 0;
+    } });
+    expect(existsSync(join(paths.configRoot, OWNERSHIP_MARKER))).toBe(true);
+    await runPackagedBootstrapCommand(["configure", "--stdin"], { ...bootstrap, configurationInput: JSON.stringify({ version: 1, exposure: {
+      kind: "existing-https", publicUrl: "https://example.test/tela", localPort: 18743,
+      authentication: "oauth", allowUnauthenticatedPublicEndpoint: false,
+    } }) });
+    expect(existsSync(join(paths.configRoot, "product-v1.json"))).toBe(true);
+  } finally { removeFixture(root); }
+});

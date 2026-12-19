@@ -1,7 +1,7 @@
 import { CliRefusalError, ProfileBrowserInUseError } from "@tela/core";
 import { join } from "node:path";
 import {
-  acquireProductActivity, productActivityPath, readPackagedProductManifest,
+  acquireProductActivity, prepareOwnedDirectory, productActivityPath, readPackagedProductManifest,
   readOwnershipManifest, releaseProductActivity, resolveProductPaths, withPackagedTransitionOwner,
 } from "@tela/product-lifecycle";
 import { prepareProfileOwnership } from "../../cli/src/profile-ownership";
@@ -35,8 +35,18 @@ export async function runPackagedWebCommand(
     },
     handlers: {
       async connect(request) {
+        const options: PackagedBootstrapOptions = { ...connectOptions, payloadRoot };
+        // Provider setup writes Web settings and profiles under the config
+        // root. Claim it first, as Chat does, so a Web-first install does not
+        // leave an unmarked root that later blocks Remote configuration.
+        const installed = verifyInstalledPackage(options);
+        await withPackagedTransitionOwner({ paths: installed.paths, installId: installed.ownership.installId,
+          admission: { requested: "profile setup" } }, () => prepareOwnedDirectory({
+          manifestPath: installed.paths.installManifest, installId: installed.ownership.installId,
+          productVersion: installed.ownership.productVersion,
+          resource: { kind: "directory", id: "product-config", owner: "product", path: installed.paths.configRoot, dataClass: "config" },
+        }));
         if (request.providerId === "chatgpt") {
-          const options: PackagedBootstrapOptions = { ...connectOptions, payloadRoot };
           const { payloadRoot: verifiedRoot, paths, ownership, manifest, receipt } = verifyInstalledPackage(options);
           const runtime = manifest.profileRuntime;
           if (!runtime) throw new CliRefusalError("Work setup is not included in this package edition");
