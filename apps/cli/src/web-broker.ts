@@ -247,7 +247,13 @@ export async function waitForWebCapacityIdle(
         const dir = resolveWebProfile(row.providerId, row.profileSlot).userDataDir;
         return !watchers.has(dir) && existsSync(dir);
       })) continue;
-      const unavailable = profiles.filter(row => row.brokerState === "unavailable");
+      // A live broker that does not answer is retiring (its server closes before
+      // its descriptor is removed) or hung; wait for its descriptor to change.
+      // Only an endpoint that cannot be read is refused.
+      const unavailable = profiles.filter(row => {
+        if (row.brokerState !== "unavailable") return false;
+        try { readDescriptor(row); return false; } catch { return true; }
+      });
       if (unavailable.length > 0) {
         const list = unavailable.map(row => `${row.providerId} profile ${row.profileSlot}`).join(", ");
         throw new CliRefusalError(`Cannot verify idle state: Web broker status is unavailable (${list})`);

@@ -979,8 +979,23 @@ test("web capacity --wait-idle handles broker replacement, fails on unavailable 
     await replacement!.close();
     expect(await waitReplaced).toEqual({ profiles: [{ ...scope, active: 0, limit: 2, free: 2, brokerState: "stopped" }] });
 
-    // 3. Unavailable/corrupt descriptor fails explicitly instead of misjudging idle.
-    writeFileSync(join(resolveWebProfile(scope.providerId, scope.profileSlot).userDataDir, "tela-web-broker-v1.json"), "{invalid", { mode: 0o600 });
+    // 3. A live owner that no longer answers is retiring: wait for its endpoint to go.
+    const endpoint = join(resolveWebProfile(scope.providerId, scope.profileSlot).userDataDir, "tela-web-broker-v1.json");
+    const closedPort = createServer();
+    await new Promise<void>(resolve => closedPort.listen(0, "127.0.0.1", resolve));
+    const port = (closedPort.address() as { port: number }).port;
+    await new Promise<void>(resolve => closedPort.close(() => resolve()));
+    writeFileSync(endpoint, JSON.stringify({ version: 1, ...scope, pid: process.pid, port, token: "a".repeat(64), generation: "retiring" }), { mode: 0o600 });
+    let retired = false;
+    const waitRetiring = runWebCommand(["capacity", "--provider", "chatgpt", "--wait-idle"], { config: config(), paths: { configRoot: f.root } })
+      .then(result => { retired = true; return result; });
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(retired).toBe(false);
+    rmSync(endpoint);
+    expect(await waitRetiring).toEqual({ profiles: [{ ...scope, active: 0, limit: 2, free: 2, brokerState: "stopped" }] });
+
+    // 4. A corrupt endpoint fails explicitly instead of misjudging idle.
+    writeFileSync(endpoint, "{invalid", { mode: 0o600 });
     await expect(runWebCommand(["capacity", "--provider", "chatgpt", "--wait-idle"], { config: config(), paths: { configRoot: f.root } }))
       .rejects.toThrow("unavailable");
   } finally {
