@@ -684,7 +684,9 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
           return;
         }
         if (!(scope.providerId === "gemini" && mode === "task" || scope.providerId === "chatgpt" && mode === "chat")) {
-          throw new CliRefusalError("No live delegation to resume for this session; pass the prompt on standard input");
+          // Refused before any provider input: report it as not submitted.
+          throw new WebAskRefusal("invalid_request", "No live delegation to resume for this session; nothing was sent. "
+            + "Read its saved answers with web transcripts --session " + sessionId + " --full, or pass a prompt to send a new turn", "broker_admission");
         }
       }
       if (jobs.size >= limit) {
