@@ -290,3 +290,24 @@ test.each(["miss", "changed"] as const)("Gemini retries a dispatched suggestion 
       .toEqual({ wanted: behavior === "miss" ? "2" : "1", wrong: "0" });
   });
 }, 20_000);
+
+test("a connector name matches Gemini's label with punctuation read as spaces, still as an exact name", async () => {
+  await withGeminiDom(`
+<style> .editor { width: 350px; min-height: 40px; border: 1px solid; } #suggestions button { display: block; width: 260px; height: 35px; } [hidden] { display: none !important; } </style>
+<rich-textarea><div class="editor" contenteditable="true"></div></rich-textarea>
+<div id="suggestions" hidden><button role="option" id="other">Tela Remote HOST</button>
+  <button role="option" id="wanted">Tela Remote HOST 1</button></div>
+<script>
+  const editor = document.querySelector(".editor"), menu = document.getElementById("suggestions");
+  editor.addEventListener("input", () => { menu.hidden = editor.textContent !== "@Tela"; });
+  menu.addEventListener("click", event => {
+    document.body.dataset.clicked = event.target.id;
+    editor.innerHTML = "<strong>@" + event.target.textContent + "</strong>";
+    menu.hidden = true;
+  });
+</script>`, async page => {
+    expect(await selectGeminiConnector(page, "Tela Remote (HOST-1)", () => {}))
+      .toMatchObject({ selectedConnectors: ["Tela Remote HOST 1"] });
+    expect(await page.evaluate<undefined, string>("() => document.body.dataset.clicked", undefined)).toBe("wanted");
+  });
+}, 20_000);

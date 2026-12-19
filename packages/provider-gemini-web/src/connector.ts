@@ -116,6 +116,14 @@ function focusGeminiComposer(): boolean {
   return composer === document.activeElement || composer.contains(document.activeElement);
 }
 
+// Gemini derives a custom MCP server's display name from its title and drops
+// punctuation ("Tela Remote (HOST-1)" becomes "Tela Remote HOST 1"). Compare
+// whole names with punctuation and symbols read as spaces; the match stays exact.
+function connectorKey(value: string, lower = true): string {
+  const key = value.normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/[\p{P}\p{S}]+/gu, " ").replace(/\s+/g, " ").trim();
+  return lower ? key.toLocaleLowerCase("en-US") : key;
+}
+
 function findGeminiConnectorSuggestion(argument: { readonly connectorName: string; readonly route: string; readonly recheck: boolean }): GeminiConnectorSuggestion {
   if (location.href !== argument.route) return { count: 0, reasonClass: "missing" };
   const visible = (element: Element): element is HTMLElement => {
@@ -125,7 +133,7 @@ function findGeminiConnectorSuggestion(argument: { readonly connectorName: strin
       && Array.from(element.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
   };
   const normalize = (value: string | null | undefined) => String(value ?? "")
-    .normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/\s+/g, " ").trim().replace(/^@/, "").trim().toLocaleLowerCase("en-US");
+    .normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/[\p{P}\p{S}]+/gu, " ").replace(/\s+/g, " ").trim().toLocaleLowerCase("en-US");
   const allOptions = Array.from(document.querySelectorAll(
     '[role="option"], [role="menuitem"], [data-connector-name], [data-mcp-server-name], button.at-mentions-v2-item, [class*="at-mentions"] button'
   ));
@@ -195,7 +203,7 @@ export async function selectGeminiConnector(
   let boundary = "composer";
   geminiDiagnostic("web_connector_selection_started", { phase: "mention" });
   try {
-  const normalizedName = connectorName.replace(/\p{Cf}/gu, "").replace(/\s+/g, " ").trim().replace(/^@/, "").trim();
+  const normalizedName = connectorKey(connectorName, false);
   if (!normalizedName) throw new Error("Gemini connector name must be non-empty");
   let composer = await page.evaluate<undefined, GeminiComposerSnapshot>(
     inspectGeminiComposer.toString(), undefined, signal,
@@ -206,15 +214,15 @@ export async function selectGeminiConnector(
   if (composer.selectedConnectors.length > 0) {
     const selected = composer.selectedConnectors[0];
     if (composer.selectedConnectors.length === 1 && selected
-      && selected.toLocaleLowerCase("en-US") === normalizedName.toLocaleLowerCase("en-US")) {
+      && connectorKey(selected) === connectorKey(normalizedName)) {
       geminiDiagnostic("web_connector_selection_verified", { phase: "existing", connector_count: 1, duration_ms: Date.now() - started });
       return composer;
     }
-    const wanted = normalizedName.toLocaleLowerCase("en-US");
+    const wanted = connectorKey(normalizedName);
     geminiDiagnostic("web_connector_preselected_rejected", { connector_count: composer.selectedConnectors.length,
       shapes: (composer.selectedConnectorShapes ?? []).slice(0, 4).join(","),
-      contains_requested: composer.selectedConnectors.some(name => name.toLocaleLowerCase("en-US").includes(wanted)),
-      within_requested: composer.selectedConnectors.some(name => wanted.includes(name.toLocaleLowerCase("en-US"))),
+      contains_requested: composer.selectedConnectors.some(name => connectorKey(name).includes(wanted)),
+      within_requested: composer.selectedConnectors.some(name => wanted.includes(connectorKey(name))),
       label_chars_max: composer.selectedConnectors.reduce((max, name) => Math.max(max, name.length), 0),
       raw_shapes: (composer.selectedConnectorRawShapes ?? []).slice(0, 4).join(","),
       requested_chars: normalizedName.length });
@@ -376,7 +384,7 @@ export async function selectGeminiConnector(
   const selected = composer.selectedConnectors[0];
   if (composer.url !== route || composer.count !== 1 || (initiallyStyled && styledMention(composer))
     || composer.selectedConnectors.length !== 1 || !selected
-    || selected.toLocaleLowerCase("en-US") !== normalizedName.toLocaleLowerCase("en-US")) {
+    || connectorKey(selected) !== connectorKey(normalizedName)) {
     geminiDiagnostic("web_connector_chip_rejected", { composer_count: composer.count,
       connector_count: composer.selectedConnectors.length, reason_class: "chip_unverified" });
     throw new Error("Gemini connector selection could not be verified");
