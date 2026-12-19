@@ -169,7 +169,7 @@ describe("packaged payload builder", () => {
         const blueprint = createPackagedInstallBlueprint({ spec, platform: "darwin", home: root, environment: {} });
         expect(blueprint.payload.resource.path).toBe(join(root, "Applications", "Tela.app"));
         expect(blueprint.payload.resource.metadataRoot).toBe(join(root, "Library/Application Support/Tela/state/install/application"));
-        expect(blueprint.services[0]?.definition).toEqual(expect.objectContaining({ content: expect.stringContaining(join("Contents", "MacOS", "tela")) }));
+        expect(blueprint.services[0]?.definition).toEqual(expect.objectContaining({ content: expect.stringMatching(/Contents[\\/]MacOS[\\/]tela/) }));
         if (shared) {
           expect(spec.macBundledAgents).toBe(1);
           for (const entry of [...blueprint.services, blueprint.menuBar!]) {

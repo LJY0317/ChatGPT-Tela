@@ -8,6 +8,9 @@ import { LOCAL_CHAT_PLUGIN_VERSION, prepareLocalChatPlugin } from "../../local-m
 import { registerDeviceLocalChatPlugin } from "../../local-mcp/src/main";
 import { resolveProductPaths, createOwnershipManifest, prepareOwnedDirectory, writeOwnershipManifest } from "@tela/product-lifecycle";
 
+// The hung-command fixture is a POSIX shell script.
+const posixTest = process.platform === "win32" ? test.skip : test;
+
 test("installed identity comes from the exact local source, not a personal marketplace name or matching title", () => {
   const own = { name: "tela-local-chat", pluginId: "tela-local-chat@personal-name", version: "0.0.3", enabled: true,
     source: { source: "local", path: join(tmpdir(), "owned") } };
@@ -69,7 +72,7 @@ async function preparedPluginHostFixture(root: string, codexScript = "#!/bin/sh\
   return { home, codexHome, chatGptExecutable, codexExecutable, launcherExecutablePath, environment, paths, sourcePath };
 }
 
-test("hung native command hits the timeout bound for both refresh and status and records safe per-command diagnostics", async () => {
+posixTest("hung native command hits the timeout bound for both refresh and status and records safe per-command diagnostics", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-plugin-timeout-"));
   const events: StructuralDiagnosticEvent[] = [];
   const unobserve = observeDiagnosticEvents(event => { if (event.event === "chatgpt_tela_update") events.push(event); });

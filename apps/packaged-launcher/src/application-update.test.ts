@@ -20,6 +20,9 @@ import { ApplicationUpdateRecoveryError, restoreMissingApplicationSource, review
 import { verifyInstalledPackage } from "./runtime";
 import { runPackagedServicesCommand } from "./services";
 
+// These simulate macOS Sparkle/launchd updates with POSIX shell fixtures.
+const macOnlyTest = process.platform === "win32" ? test.skip : test;
+
 // Synthetic launchd tests need a synthetic uid where the host has no POSIX uid.
 const needsFixtureUid = typeof process.getuid !== "function";
 beforeAll(() => { if (needsFixtureUid) Object.defineProperty(process, "getuid", { value: () => 501, configurable: true }); });
@@ -75,7 +78,7 @@ async function fixture(root: string, application = true, nativeEngine = false, b
   return { input, runner, paths, manifest, sourceRoot, source };
 }
 
-test("replacement finish refuses a three-service preview ledger without touching the replacement or recovery journal", async () => {
+macOnlyTest("replacement finish refuses a three-service preview ledger without touching the replacement or recovery journal", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-preview-refusal-"));
   try {
     const f = await fixture(root, true, false, true);
@@ -103,7 +106,7 @@ test("replacement finish refuses a three-service preview ledger without touching
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test.each(["registration error", "stale enabled status"])("legacy Sparkle update resumes after %s and restores only the previously running services", async failure => {
+macOnlyTest.each(["registration error", "stale enabled status"])("legacy Sparkle update resumes after %s and restores only the previously running services", async failure => {
   const root = mkdtempSync(join(tmpdir(), "tela-bundled-migration-"));
   const events: StructuralDiagnosticEvent[] = [];
   const unobserve = observeDiagnosticEvents(event => {
@@ -169,7 +172,7 @@ test("migration refuses a modified legacy registration before releasing any othe
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("bundled registration survives update cancellation, normal repair, keep-data removal and full removal", async () => {
+macOnlyTest("bundled registration survives update cancellation, normal repair, keep-data removal and full removal", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-bundled-lifecycle-"));
   try {
     const f = await fixture(root, true, false, true);
@@ -230,7 +233,7 @@ test("bundled registration survives update cancellation, normal repair, keep-dat
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("bundled-to-bundled replacement and approval-required ownership remain explicit", async () => {
+macOnlyTest("bundled-to-bundled replacement and approval-required ownership remain explicit", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-bundled-replacement-"));
   try {
     const f = await fixture(root, true, false, true);
@@ -326,7 +329,7 @@ test("an older or equivalent update build never quiesces the installed app", asy
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test.each([false, true])("Sparkle replacement restores only prior running services and promotes external metadata (Chat running: %s)", async chatRunning => {
+macOnlyTest.each([false, true])("Sparkle replacement restores only prior running services and promotes external metadata (Chat running: %s)", async chatRunning => {
   const root = mkdtempSync(join(tmpdir(), "tela-sparkle-settlement-"));
   try {
     const f = await fixture(root);
@@ -538,7 +541,7 @@ test("an exact prepared source resumes after a different boot, without repeating
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("killing the deferred wait worker leaves no install authority for the recreated process", async () => {
+macOnlyTest("killing the deferred wait worker leaves no install authority for the recreated process", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-sparkle-wait-exit-"));
   const entered = join(root, "wait-entered"), effects = join(root, "effects");
   let child: ReturnType<typeof Bun.spawn> | undefined;
@@ -599,7 +602,7 @@ test("killing the deferred wait worker leaves no install authority for the recre
   }
 }, 30_000);
 
-test("UI-only exit closes wait owner pipe and settles its abandoned observer", async () => {
+macOnlyTest("UI-only exit closes wait owner pipe and settles its abandoned observer", async () => {
   // Disposable UI parent + read-only Tela wait worker. No Sparkle helper,
   // signed archive, real service, or installed consumer app is exercised.
   const root = mkdtempSync(join(tmpdir(), "tela-sparkle-ui-exit-"));
@@ -949,7 +952,7 @@ test("application update prepare and finish postpone replacement while an owned 
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("application update finish bounds a hung local plugin native command as unavailable and continues restoring services", async () => {
+macOnlyTest("application update finish bounds a hung local plugin native command as unavailable and continues restoring services", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-update-plugin-timeout-"));
   const events: StructuralDiagnosticEvent[] = [];
   const unobserve = observeDiagnosticEvents(event => { if (event.event === "chatgpt_tela_update") events.push(event); });
@@ -1003,7 +1006,7 @@ test("application update finish bounds a hung local plugin native command as una
   } finally { unobserve?.(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test("application update finish recovers stale LWCR across chat, gateway, and menu-bar together", async () => {
+macOnlyTest("application update finish recovers stale LWCR across chat, gateway, and menu-bar together", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-bundled-all-lwcr-"));
   const events: Array<Record<string, unknown>> = [];
   const unobserve = observeDiagnosticEvents(event => {

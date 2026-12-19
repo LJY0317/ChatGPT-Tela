@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { ComposerDraftStore, BROWSER_PAGE_AUTOMATION, type BrowserHost, type BrowserPageAutomation, type BrowserSurfaceCapability } from "@tela/browser-host";
 import { FileTranscriptArchive, parseWebDelegationConfig, WebDelegationManager, WebDelegationOrchestrator } from "@tela/web-delegation-core";
 import { withGeminiDom } from "../../provider-gemini-web/src/dom-fixture";
@@ -132,7 +132,7 @@ test("Claude uses isolated persistent profiles and checks session cookie names o
   const first = resolveClaudeWebProfile({ slot: 1, profileRoot: "/tmp/profiles" });
   const second = resolveClaudeWebProfile({ slot: 2, profileRoot: "/tmp/profiles" });
   expect(first.profileId).toBe("Profile1-Claude-Tela");
-  expect(first.userDataDir).toBe(join("/tmp/profiles", "Claude-Profile1"));
+  expect(first.userDataDir).toBe(resolve("/tmp/profiles", "Claude-Profile1"));
   expect(first.partition).not.toBe(second.partition);
   expect(first.partition).toBe(resolveClaudeWebProfile({ slot: 1 }).partition);
   expect(() => resolveClaudeWebProfile({ slot: 0 })).toThrow("slot");

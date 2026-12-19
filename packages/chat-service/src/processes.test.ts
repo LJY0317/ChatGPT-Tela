@@ -50,9 +50,13 @@ describe("Tela Chat process operations", () => {
       console.log("TTY_INITIAL_" + process.stdout.columns + "x" + process.stdout.rows);
       process.stdin.setRawMode(true);
       process.stdin.once("data", data => {
-        console.log("TTY_RESIZED_" + process.stdout.columns + "x" + process.stdout.rows);
-        console.log("TTY_INPUT_" + data.toString());
-        process.stdout.write("last-output\\n".repeat(256) + "TTY_FINAL_MARKER", () => process.exit(0));
+        // ConPTY delivers the resize asynchronously, possibly after the input.
+        const report = () => {
+          console.log("TTY_RESIZED_" + process.stdout.columns + "x" + process.stdout.rows);
+          console.log("TTY_INPUT_" + data.toString());
+          process.stdout.write("last-output\\n".repeat(256) + "TTY_FINAL_MARKER", () => process.exit(0));
+        };
+        if (process.stdout.columns === 103) report(); else process.stdout.once("resize", report);
       });
       process.stdin.resume();
     `);

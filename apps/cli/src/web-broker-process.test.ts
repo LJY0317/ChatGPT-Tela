@@ -366,10 +366,11 @@ test("a broker that crashes during startup is reported as a startup failure, not
   const oldRoot = process.env.TELA_PROFILE_ROOT;
   process.env.TELA_PROFILE_ROOT = root;
   try {
-    const entrypoint = join(root, "crash.sh");
-    writeFileSync(entrypoint, "kill -ABRT $$\n");
+    const entrypoint = join(root, "crash.js");
+    writeFileSync(entrypoint, "process.abort();\n");
     const scope = { providerId: "claude", profileSlot: 1 } as const;
-    await expect(startProfileBroker("/bin/sh", entrypoint, scope)).rejects.toThrow("exited during startup (SIGABRT)");
+    // POSIX reports the signal, Windows an exit code; both are startup failures.
+    await expect(startProfileBroker(process.execPath, entrypoint, scope)).rejects.toThrow("exited during startup (");
   } finally {
     if (oldRoot === undefined) delete process.env.TELA_PROFILE_ROOT; else process.env.TELA_PROFILE_ROOT = oldRoot;
     rmSync(root, { recursive: true, force: true });

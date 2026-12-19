@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { ComposerDraftStore, BROWSER_PAGE_AUTOMATION, type BrowserHost, type BrowserPageAutomation, type BrowserSurfaceCapability } from "@tela/browser-host";
 import { FileTranscriptArchive, parseWebDelegationConfig, WebDelegationManager, WebDelegationOrchestrator } from "@tela/web-delegation-core";
 import { withGeminiDom } from "../../provider-gemini-web/src/dom-fixture";
@@ -97,7 +97,7 @@ const scope = { providerId: "ai-studio", mode: "playground", profileSlot: 2 } as
 test("AI Studio profiles use separate persistent partitions and inspect only Google cookie names", async () => {
   const first = resolveAiStudioWebProfile({ slot: 1, profileRoot: "/tmp/profiles" });
   const second = resolveAiStudioWebProfile({ slot: 2, profileRoot: "/tmp/profiles" });
-  expect(first.userDataDir).toBe(join("/tmp/profiles", "AI-Studio-Profile1"));
+  expect(first.userDataDir).toBe(resolve("/tmp/profiles", "AI-Studio-Profile1"));
   expect(first.partition).not.toBe(second.partition);
   expect(first.partition).toBe(resolveAiStudioWebProfile({ slot: 1 }).partition);
   expect(await inspectAiStudioLogin({ cookies: { async get(filter) {

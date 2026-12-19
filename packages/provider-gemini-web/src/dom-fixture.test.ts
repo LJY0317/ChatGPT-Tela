@@ -49,7 +49,7 @@ test("withGeminiDom leaves no Electron child running after normal completion or 
   }, undefined, { onSpawn: pid => { spawnPid = pid; throw new Error("spawn observer failed"); } })).rejects.toThrow("spawn observer failed");
   expect(spawnPid).toBeGreaterThan(0);
   expect(isAlive(spawnPid!)).toBe(false);
-}, 30_000);
+});
 
 test.each(["idle", "in-flight"] as const)("dom-fixture.cjs exits quietly when its owner closes the channel (%s)", async phase => {
   const profile = await mkdtemp(join(tmpdir(), "tela-gemini-dom-epipe-"));

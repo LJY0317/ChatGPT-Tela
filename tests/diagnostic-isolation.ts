@@ -1,6 +1,10 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setDefaultTimeout } from "bun:test";
+// Windows process spawns (git, PowerShell, ConPTY) run several times slower than on macOS.
+// Bun applies a preload default only to the first file; package.json passes --timeout for full runs.
+setDefaultTimeout(60_000);
 // Test runners must never inherit the active product's diagnostic sink or private capture policy.
 const root=mkdtempSync(join(tmpdir(),"tela-test-diagnostics-"));
 process.env.TELA_DIAGNOSTIC_FILE=join(root,"test.diagnostics.jsonl");
