@@ -54,11 +54,17 @@ tela remote-mcp status
 tela remote-mcp enable
 tela services start chat
 tela chat allow-root --path /absolute/folder/to/share
+tela chat apply-roots
 tela ingress status --public
 ```
 
-Remote tools are served by Chat. Until Chat is running and at least one
-folder is approved, `ingress status` reports `local-chat-tools-unavailable`.
+Remote tools are served by Chat and cover only approved folders. With no
+approved folder the host sees an empty tool list: `ingress status` reports
+`local-chat-tools-unavailable` with a `nextAction` to approve a folder, and
+the server instructions tell the remote model to ask the owner to do so.
+Remote calls always have full permission inside approved folders (local
+permission modes do not apply), so approve only folders you want the remote
+host to read, change and run commands in.
 On the route, unauthenticated MCP requests return 401 and the
 protected-resource metadata returns 200.
 

@@ -32,6 +32,12 @@ import {
 } from "@tela/tailscale-ingress";
 import { RemoteMcpIngressController } from "./remote-mcp-ingress";
 
+// An empty tool list almost always means no folder is approved yet; say so
+// instead of reporting a generic tool check failure.
+const NO_APPROVED_FOLDER_DETAIL = "No Chat tools are listed because no folder is approved on this device. Approve a folder, then apply the saved settings.";
+const NO_APPROVED_FOLDER_ACTION = Object.freeze({ command: "tela chat allow-root --path <absolute-folder>",
+  note: "Then run tela chat apply-roots and refresh the remote MCP host's tool list." });
+
 function required(suffix: string): string {
   const value = readTelaEnv(process.env, suffix)?.trim();
   if (!value) throw new Error(`Tela Gateway daemon requires TELA_${suffix}`);
@@ -160,14 +166,17 @@ async function main(): Promise<void> {
             { ...(signal ? { signal } : {}), ...(oauth ? { metadataPaths: [...oauth.routes.authorizationMetadataPaths, ...oauth.routes.resourceMetadataPaths] } : {}), verify: (fetch, deadline) => statusProbe(new URL(publicConfig.publicUrl), deadline, fetch) });
           const publicReady = transport.mcpContract === "verified";
           const ready = local.ready && publicReady;
+          const noFolders = !ready && local.capabilityCount === 0;
           return { contractVersion: 1, availability: ready ? "ready" : "unavailable",
             cause: ready ? "ready" : local.chatTools === "unavailable" ? "local-chat-tools-unavailable"
               : !local.ready ? "local-mcp-unreachable" : transport.mcpContract === "failed" ? "public-mcp-unreachable" : "public-transport-unreachable",
             detail: ready ? (local.chatTools === "verified"
               ? "Public-DNS MCP contract and Chat tools verified from this machine; cloud-client/model receipt is not observed"
               : "Public-DNS MCP contract verified from this machine; cloud-client access is not independently observed")
+              : noFolders ? NO_APPROVED_FOLDER_DETAIL
               : !local.ready ? "The local MCP contract or required Chat tools check failed"
               : "The independent public connection or required tool discovery check failed",
+            ...(noFolders ? { nextAction: NO_APPROVED_FOLDER_ACTION } : {}),
             localAvailability: local.ready ? "ready" : "unavailable", publicAvailability: publicReady ? "ready" : "unavailable",
             observationScope: "this-machine-via-public-dns", externalClientReachability: "not-observed",
             exposureKind: tailscaleManager ? "tailscale-funnel" : "existing-https" };
@@ -178,15 +187,17 @@ async function main(): Promise<void> {
           signal,
         );
         if (!local.ready) {
+          const noFolders = local.capabilityCount === 0;
           return Object.freeze({
             contractVersion: 1 as const,
             availability: "unavailable" as const,
             cause: local.chatTools === "unavailable" ? "local-chat-tools-unavailable" : "local-mcp-unreachable",
             localAvailability: "unavailable" as const,
             publicAvailability: "not-checked" as const,
-            detail: local.chatTools === "unavailable"
+            detail: noFolders ? NO_APPROVED_FOLDER_DETAIL : local.chatTools === "unavailable"
               ? "The local MCP schema responds but required Chat tools are unavailable"
               : "The local Tela Gateway MCP listener is not reachable",
+            ...(noFolders ? { nextAction: NO_APPROVED_FOLDER_ACTION } : {}),
             exposureKind: tailscaleManager ? "tailscale-funnel" : "existing-https",
           });
         }

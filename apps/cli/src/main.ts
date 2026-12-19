@@ -183,7 +183,8 @@ async function diagnoseConfiguredIngress(
       const owner = readOwnershipManifest(productPaths.installManifest);
       if (!descriptor || !owner || descriptor.installId !== owner.installId || descriptor.service !== "gateway") throw Error("Gateway owner unavailable");
       const observation = await new LocalServiceClient(descriptor).ingressStatus(AbortSignal.timeout(publicTransport ? 30_000 : 20_000), { publicTransport });
-      return { state: observation.availability, cause: observation.cause, detail: observation.detail, authentication: "oauth" };
+      return { state: observation.availability, cause: observation.cause, detail: observation.detail, authentication: "oauth",
+        ...(observation.nextAction ? { nextAction: observation.nextAction } : {}) };
     } catch {
       return { state: "unavailable", cause: "gateway-owner-unavailable", detail: "The authenticated local Gateway owner could not verify remote OAuth", authentication: "oauth" };
     }

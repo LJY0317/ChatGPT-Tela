@@ -99,14 +99,18 @@ export class LocalServiceClient {
     }
   }
 
-  async ingressStatus(signal?: AbortSignal, options?: { readonly publicTransport?: boolean }): Promise<{ availability: string; cause: string; detail: string }> {
+  async ingressStatus(signal?: AbortSignal, options?: { readonly publicTransport?: boolean }): Promise<{
+    availability: string; cause: string; detail: string; nextAction?: { command: string; note: string };
+  }> {
     if (this.descriptor.service !== "gateway") throw Error("Gateway is required for connector diagnostics");
     const value = await this.request(options?.publicTransport ? "v1/ingress?public=1" : "v1/ingress", "GET", undefined, signal) as {
-      contractVersion?: number; availability?: string; cause?: string; detail?: string;
+      contractVersion?: number; availability?: string; cause?: string; detail?: string; nextAction?: { command?: unknown; note?: unknown };
     } | null;
     if (value?.contractVersion !== 1 || !["ready", "unavailable", "unconfigured"].includes(value.availability ?? "")
       || typeof value.cause !== "string" || typeof value.detail !== "string") throw Error("Invalid Gateway connector diagnosis");
-    return { availability: value.availability!, cause: value.cause, detail: value.detail };
+    const next = value.nextAction;
+    return { availability: value.availability!, cause: value.cause, detail: value.detail,
+      ...(typeof next?.command === "string" && typeof next.note === "string" ? { nextAction: { command: next.command, note: next.note } } : {}) };
   }
 
   async status(signal?: AbortSignal, options?: { readonly shutdownReadiness?: boolean }): Promise<ServiceStatus> {

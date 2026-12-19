@@ -150,7 +150,8 @@ async function main(): Promise<void> {
         return;
       }
       const observed = await new LocalServiceClient(descriptor).ingressStatus(AbortSignal.timeout(30_000), { publicTransport: true });
-      process.stdout.write(JSON.stringify({ state: observed.availability, cause: observed.cause, detail: observed.detail, authentication: "oauth" }) + "\n");
+      process.stdout.write(JSON.stringify({ state: observed.availability, cause: observed.cause, detail: observed.detail, authentication: "oauth",
+        ...(observed.nextAction ? { nextAction: observed.nextAction } : {}) }) + "\n");
       return;
     }
     const result = await diagnosePublicIngress(new URL(config.exposure.publicUrl), args[4] ?? "https://dns.google/resolve",

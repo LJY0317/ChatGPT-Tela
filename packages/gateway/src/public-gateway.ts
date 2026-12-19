@@ -57,9 +57,9 @@ export async function probePublicMcp(
       && !listed.nextCursor && listed.tools.length === expected.size
       && listed.tools.every(tool => expected.delete(tool.name) && tool.inputSchema.type === "object");
     if (valid) return { ready: true, chatTools: "verified", capabilityCount: listed.tools.length };
-    if (!requireAvailable && client.getServerVersion()?.name === PRODUCT_IDENTIFIERS.remoteMcp
-      && !listed.nextCursor && listed.tools.length === 0)
-      return { ready: true, chatTools: "unavailable", capabilityCount: 0 };
+    // An empty listing from Tela's own server means no approved folder yet.
+    if (client.getServerVersion()?.name === PRODUCT_IDENTIFIERS.remoteMcp && !listed.nextCursor && listed.tools.length === 0)
+      return { ready: !requireAvailable, chatTools: "unavailable", capabilityCount: 0 };
     return { ready: false, chatTools: "unavailable", detail: "Required Tela Chat tools are unavailable or invalid" };
   } catch (error) {
     return { ready: false, detail: error instanceof Error ? error.message : String(error) };

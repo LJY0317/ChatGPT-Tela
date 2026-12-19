@@ -51,7 +51,7 @@ type PublicMcpInput = {
   readonly oauthScope?: string;
 };
 
-const STANDARD_CHAT_INSTRUCTIONS = "Open an approved workspace and reuse its workspace_id. Follow returned/scoped instructions. Batch independent bounded reads. Commands use the operating-system permissions of the Chat service. Obtain consent for writes or execution. For uncertain command results inspect process_status before retrying.";
+const STANDARD_CHAT_INSTRUCTIONS = "Open an approved workspace and reuse its workspace_id. Follow returned/scoped instructions. Batch independent bounded reads. Commands use the operating-system permissions of the Chat service. Obtain consent for writes or execution. For uncertain command results inspect process_status before retrying. If no tools are listed, no folder is approved on this device yet: ask its owner to run tela chat allow-root --path <folder>, then tela chat apply-roots.";
 
 export function chatCapabilityMcpErrorText(error: unknown): string {
   return error instanceof LocalChatPermissionError ? JSON.stringify(error.toJSON())
