@@ -101,6 +101,9 @@ Replace `./tela` in maintenance commands with `& $source` or `"$source_cli"` res
 Check each native exit code before continuing (`$LASTEXITCODE` in PowerShell).
 Service registration uses launchd, systemd user units or current-user
 Scheduled Tasks. Check remote configuration with `tela bootstrap-status`.
+On Windows a service launcher detaches from its console as it starts, so at
+most a brief console flash appears; the services keep running in the
+background and are stopped with `tela services stop`, not by closing windows.
 
 A missing remote configuration is not a local installation failure. Both
 editions can start Chat independently. Start Gateway explicitly when using
