@@ -495,7 +495,7 @@ test("web history title diagnostics retain only closed vocabularies, counts, and
     editor_match: "whitespace",
     target_state: "moved",
     editor_mode: "dialog",
-    verification_scope: "durable_reopen_readback",
+    verification_scope: "immediate_dom_readback",
     prefix_state: "present",
     observation_context: "follow_up_reopen",
     settle_outcome: "deadline_fallback",

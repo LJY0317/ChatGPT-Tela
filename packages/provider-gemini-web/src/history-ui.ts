@@ -61,21 +61,13 @@ function classifyProvisionalGeminiHistoryTitle(title: string, settle?: GeminiHis
 
 type Point = { readonly x: number; readonly y: number };
 type GeminiHistoryStage = "title" | "reveal" | "trigger" | "menu" | "editor" | "dialog" | "deleteSettled" | "sidebarPresence";
-type GeminiHistoryDiagnosticPhase = "title" | "reveal" | "trigger" | "menu" | "editor" | "dialog" | "readback" | "reopen_readback" | "delete_settled";
+type GeminiHistoryDiagnosticPhase = "title" | "reveal" | "trigger" | "menu" | "editor" | "dialog" | "readback" | "delete_settled";
 export interface GeminiHistoryTitleProbe {
   readonly title?: string;
   readonly titleLength?: number;
   readonly titleRejection?: string;
   readonly linkCount?: number;
   readonly visibleLinkCount?: number;
-}
-export interface GeminiRenameCommitResult {
-  readonly renamedTitle: string;
-  readonly titleLength: number;
-  readonly renamedLength: number;
-  readonly truncated: boolean;
-  readonly editorMode: "dialog" | "inline";
-  readonly editorMaxLength?: number;
 }
 type HistoryScroll = { readonly top: number; readonly height: number; readonly distance: number };
 type GeminiHistoryProbe = {
@@ -603,7 +595,6 @@ export async function mutateGeminiHistory(
   prove: () => Promise<boolean>,
   signal: AbortSignal,
   ownershipDiagnostic?: () => string | undefined,
-  onRenameCommitted?: (committed: GeminiRenameCommitResult) => void,
 ): Promise<boolean> {
   const page = surface.capability(BROWSER_PAGE_AUTOMATION);
   const docLifetime = surface.capability(BROWSER_DOCUMENT_LIFETIME)?.current();
@@ -786,14 +777,6 @@ export async function mutateGeminiHistory(
         truncated,
         ...(current.maxLength !== undefined ? { editor_max_length: current.maxLength } : {}),
         ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
-      });
-      onRenameCommitted?.({
-        renamedTitle: normalizedRenamed,
-        titleLength: title.length,
-        renamedLength: renamed.length,
-        truncated,
-        editorMode,
-        ...(current.maxLength !== undefined ? { editorMaxLength: current.maxLength } : {}),
       });
       return true;
     }

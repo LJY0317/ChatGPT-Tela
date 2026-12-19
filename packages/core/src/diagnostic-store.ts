@@ -112,7 +112,7 @@ const PROJECTION_ENUMS: Readonly<Record<string, readonly string[]>> = {
   editor_match: ["missing", "exact", "whitespace", "prefix", "different"],
   target_state: ["moved", "missing"],
   editor_mode: ["inline", "dialog"],
-  verification_scope: ["immediate_dom_readback", "durable_reopen_readback", "delete_settled_dom", "reopen_route_absence"],
+  verification_scope: ["immediate_dom_readback", "delete_settled_dom", "reopen_route_absence"],
   prefix_state: ["present", "absent", "unobserved"],
   observation_context: ["rename_readback", "follow_up_reopen", "cleanup_reopen"],
   settle_outcome: ["immediate", "settled_after_wait", "deadline_fallback", "already_prefixed", "aborted_by_input", "unproven"],
