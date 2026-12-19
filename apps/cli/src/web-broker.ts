@@ -328,10 +328,13 @@ export async function startProfileBroker(executable: string, entrypoint: string,
       child.once("close", (code, signal) => finish(false,
         Error(`Web browser runtime exited during startup (${signal ?? "exit code " + code})`)));
       child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
-        output += chunk;
+        // Electron on Windows can write a blank line (or CRLF) to a piped
+        // stdout before the runtime's own status; the status is the first
+        // non-blank line.
+        output = (output + chunk).replace(/^\s+/, "");
         const end = output.indexOf("\n");
         if (end < 0) return;
-        const line = output.slice(0, end);
+        const line = output.slice(0, end).trimEnd();
         if (line === "ready") finish(true);
         else if (line === "busy") finish(false);
         else if (line.startsWith("refusal:")) finish(false, new CliRefusalError(line.slice("refusal:".length)));

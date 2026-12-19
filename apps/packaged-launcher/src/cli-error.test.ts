@@ -118,4 +118,20 @@ describe("packaged CLI top-level error reporting", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("broker startup status is read after a leading blank CRLF line", async () => {
+    const root = mkdtempSync(join(tmpdir(), "tela-broker-blank-"));
+    const previousRoot = process.env.TELA_PROFILE_ROOT;
+    process.env.TELA_PROFILE_ROOT = root;
+    try {
+      const script = join(root, "blank-broker.js");
+      writeFileSync(script, 'process.stdout.write("\\r\\nrefusal:profile busy\\r\\n"); process.exit(1);\n');
+      await expect(startProfileBroker(process.execPath, script, { providerId: "gemini", profileSlot: 1 }))
+        .rejects.toThrow("profile busy");
+    } finally {
+      if (previousRoot === undefined) delete process.env.TELA_PROFILE_ROOT;
+      else process.env.TELA_PROFILE_ROOT = previousRoot;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

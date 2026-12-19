@@ -665,7 +665,9 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
 async function readStandardInput(): Promise<string> {
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
-  return Buffer.concat(chunks).toString("utf8");
+  // Provider composers store line breaks as LF; a Windows CRLF prompt (for
+  // example from a PowerShell pipe) could never read back exactly.
+  return Buffer.concat(chunks).toString("utf8").replace(/\r\n?/g, "\n");
 }
 
 export async function runWebCli(args: readonly string[], options: WebCommandOptions = {}): Promise<void> {
