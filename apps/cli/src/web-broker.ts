@@ -677,6 +677,9 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
           finally { disconnect(); }
           return;
         }
+        if (!(scope.providerId === "gemini" && mode === "task" || scope.providerId === "chatgpt" && mode === "chat")) {
+          throw new CliRefusalError("No live delegation to resume for this session; pass the prompt on standard input");
+        }
       }
       if (jobs.size >= limit) {
         const active = jobs.size;

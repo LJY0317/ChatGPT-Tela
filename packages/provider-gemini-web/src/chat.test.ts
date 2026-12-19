@@ -2334,7 +2334,7 @@ test.each(["late", "missing"] as const)("reopened Gemini waits for recorded hist
       expect(JSON.stringify(events)).not.toContain("private answer");
     } finally { stop?.(); }
   }, url);
-}, 15_000);
+}, 45_000); // "missing" waits out the whole saved-history budget.
 
 test("a partial connector mention fails before suggestion waiting and cannot authorize later prefix cleanup", async () => {
   const directory = mkdtempSync(join(tmpdir(), "tela-gemini-partial-mention-"));

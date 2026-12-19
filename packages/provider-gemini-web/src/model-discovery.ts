@@ -4,6 +4,8 @@ import type { ProviderModel, WebExecutionMode } from "@tela/web-delegation-core"
 // Animation settling (up to 1 s) and the human-like click delay (up to 0.8 s)
 // are spent inside this budget, so it must leave room for a late target.
 export const GEMINI_UI_SELECTION_TIMEOUT_MS = 5_000;
+/** Observed saved-history loads take up to ~12 s. */
+export const GEMINI_HISTORY_LOAD_TIMEOUT_MS = 30_000;
 
 interface GeminiPickerRow {
   readonly selectionId: string;

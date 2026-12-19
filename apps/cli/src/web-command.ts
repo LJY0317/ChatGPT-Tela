@@ -15,7 +15,7 @@ import { prepareProfileOwnership } from "./profile-ownership";
 import {
   WebAskRefusal, validateCallerReason, isWebCallerReason, recordWebAskFailure, webAskNextAction, isDelegationFailureCode,
   type WebCallerReason, type WebAskErrorCode,
-  FileTranscriptArchive, WEB_PROVIDER_IDS, enabledWebProviders, setWebApprovalAutomation, setWebConcurrency, setWebProviderEnabled, webConcurrency, isWebExecutionMode, isWebProviderId, conversationPolicy, unresolvedDelegationTurn, activeRemoteCleanup,
+  FileTranscriptArchive, WEB_PROVIDER_IDS, enabledWebProviders, setWebApprovalAutomation, setWebConcurrency, setWebProviderEnabled, webConcurrency, isWebExecutionMode, isWebProviderId, conversationPolicy, unresolvedDelegationTurn, hasRecoverableConversation, activeRemoteCleanup,
   isRemoteCleanupSupportedProvider, REMOTE_CLEANUP_LIMIT,
   resolveWebDelegationTarget, type ArchivedDelegationTranscript, type WebDelegationConfig, type WebExecutionMode, type WebProviderId,
 } from "@tela/web-delegation-core";
@@ -486,7 +486,12 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
     if (!sessionId) throw new CliRefusalError("web close requires --session");
     const record = archive.read(sessionId);
     if (!record) throw new WebAskRefusal("unknown_session", "Unknown delegation session: " + sessionId, "session_lookup");
-    if (record.turns.some(unresolvedDelegationTurn)) throw new CliRefusalError("Conversation has an unresolved turn; recover it before closing");
+    // A submitted turn with no provider-observed conversation has nothing to
+    // recover from, so closing settles it as failed (never resubmitted).
+    const unresolved = record.turns.filter(unresolvedDelegationTurn);
+    const unrecoverable = unresolved.length > 0 && !hasRecoverableConversation(record)
+      && unresolved.every(turn => turn.status === "running" && turn.submissionState === "submitted");
+    if (unresolved.length > 0 && !unrecoverable) throw new CliRefusalError("Conversation has an unresolved turn; recover it before closing");
     if (record.session.providerId === "gemini" && record.session.mode === "task") {
       const task = findSavedWebTask(record.session.profileSlot, sessionId);
       if (task && (task.status === "starting" || task.status === "running" || task.status === "waiting_approval" || task.status === "interrupted"
@@ -494,8 +499,12 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
         throw new CliRefusalError("Conversation has an unresolved Gemini Task; recover it before closing");
       }
     }
+    const closedAt = new Date().toISOString();
+    const turns = unrecoverable ? record.turns.map(turn => unresolvedDelegationTurn(turn)
+      ? { ...turn, status: "failed" as const, error: "Closed without a provider-observed conversation", updatedAt: closedAt, completedAt: closedAt }
+      : turn) : record.turns;
     const closed = record.session.status === "closed" ? record : archive.save({
-      ...record, session: { ...record.session, status: "closed" },
+      ...record, turns, session: { ...record.session, status: "closed" },
     });
     return describe(closed);
   }
@@ -611,8 +620,10 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
   if (replaceDraft && !prompt.trim()) {
     throw new CliRefusalError("--replace-draft requires a prompt on standard input");
   }
-  if (!prompt.trim() && !(!followUp && !rotate && sessionId !== undefined && (
-    target.providerId === "gemini" && target.mode === "task"
+  // An empty prompt resumes a session: the broker joins its live job in any
+  // mode; otherwise only these modes can recover a turn from the provider.
+  if (!prompt.trim() && !(!followUp && !rotate && sessionId !== undefined && (options.broker !== undefined
+    || target.providerId === "gemini" && target.mode === "task"
     || target.providerId === "chatgpt" && target.mode === "chat" && !temporary))) {
     throw new CliRefusalError("Pass the prompt on standard input");
   }

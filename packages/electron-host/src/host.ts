@@ -290,6 +290,9 @@ export function createElectronBrowserHost(input: {
       title: input.window?.title ?? PRODUCT_BRAND.name,
       webPreferences: {
         partition,
+        // The renderer stays hidden; throttled timers and frames delay the
+        // provider's own rendering of a finished answer by minutes.
+        backgroundThrottling: false,
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,

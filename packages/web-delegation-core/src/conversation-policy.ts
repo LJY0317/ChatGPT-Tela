@@ -39,6 +39,12 @@ export function unresolvedDelegationTurn(turn: DelegationTurn): boolean {
     || (turn.status === "failed" && turn.completedAt === undefined && turn.submissionState !== "not_submitted" && turn.failure?.submissionState !== "not_submitted");
 }
 
+/** A conversation Tela observed at the provider, so an unresolved turn in it can still be recovered. */
+export function hasRecoverableConversation(record: Pick<ArchivedDelegationTranscript, "session" | "turns">): boolean {
+  return Boolean(record.session.conversationId || record.session.conversationUrl
+    || record.turns.some(turn => turn.chatGptRecovery?.conversationId));
+}
+
 export function hasSteeringActivity(turn: DelegationTurn): boolean {
   return (turn.steeringInputBytes ?? 0) > 0 || (turn.steeringCount ?? 0) > 0
     || (turn.lastSteeringStatus !== undefined && turn.lastSteeringStatus !== "not_submitted");

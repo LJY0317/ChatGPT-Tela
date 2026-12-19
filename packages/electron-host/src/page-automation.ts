@@ -310,7 +310,8 @@ function mutationClockBootstrap(): string {
       state = {
         get revision() { return revision; },
         wait(afterRevision, id) {
-          if (revision > afterRevision) return Promise.resolve(revision);
+          // A replaced document restarts this clock: any other revision is news.
+          if (revision !== afterRevision) return Promise.resolve(revision);
           return new Promise(resolve => waiters.set(id, resolve));
         },
         cancel(id) {
@@ -642,7 +643,7 @@ export class ElectronWebContentsPageAutomation implements BrowserPageAutomation 
       signal,
       cleanup,
     );
-    if (!Number.isSafeInteger(revision) || (revision as number) < afterRevision) {
+    if (!Number.isSafeInteger(revision) || (revision as number) < 0) {
       throw new Error("Electron DOM mutation wait returned an invalid revision");
     }
     return revision as number;

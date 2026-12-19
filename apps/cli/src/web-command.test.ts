@@ -1339,6 +1339,13 @@ test("web sessions and close are local, filter owners, expose idle state, and re
     await expect(runWebCommand(["sessions", "--brief", "--limit", "0"], options)).rejects.toThrow("--limit");
     expect(await runWebCommand(["sessions", "--slot", "3"], options)).toEqual({ sessions: [] });
     await expect(runWebCommand(["close", "--session", "pending"], options)).rejects.toThrow("unresolved");
+    // A submitted turn whose conversation the provider never showed cannot be
+    // recovered, so closing settles it as failed instead of refusing forever.
+    const { conversationId: _owned, ...unseen } = session;
+    archive.save({ session: { ...unseen, id: "lost", providerId: "gemini", createdAt: now, updatedAt: now },
+      turns: [{ id: "sent", sessionId: "lost", prompt: "sent once", status: "running", submissionState: "submitted", createdAt: now, updatedAt: now }] });
+    expect(await runWebCommand(["close", "--session", "lost"], options)).toMatchObject({ conversationPolicy: { state: "closed" } });
+    expect(archive.read("lost")?.turns[0]).toMatchObject({ status: "failed", submissionState: "submitted", completedAt: expect.any(String) });
     expect(await runWebCommand(["close", "--session", "saved"], options)).toMatchObject({ conversationPolicy: { state: "closed", reopenable: false } });
     await expect(runWebCommand(["ask", "--session", "saved"], options)).rejects.toThrow("closed");
     expect(archive.read("saved")?.session.conversationId).toBe("owned");

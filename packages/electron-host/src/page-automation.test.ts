@@ -156,6 +156,24 @@ describe("Electron WebContents page automation", () => {
     expect(await page.mutationRevision()).toBe(revision);
   });
 
+  test("a replaced document's restarted clock wakes a wait for the old document's revision", async () => {
+    const vmDocument = () => {
+      const document = Object.assign(new EventTarget(), { documentElement: {} });
+      const windowEvents = new EventTarget();
+      return { document, context: createContext({ document,
+        addEventListener: windowEvents.addEventListener.bind(windowEvents), MutationObserver: class { observe() {} } }) };
+    };
+    const old = vmDocument();
+    let current = old.context;
+    const page = new ElectronWebContentsPageAutomation({ isDestroyed: () => false,
+      executeJavaScript: async code => runInContext(code, current) }, undefined, instant);
+    await page.mutationRevision();
+    for (let i = 0; i < 5; i++) old.document.dispatchEvent(new Event("visibilitychange"));
+    const oldRevision = await page.mutationRevision();
+    current = vmDocument().context;
+    expect(await page.waitForDomMutation(oldRevision)).toBe(0);
+  });
+
   test("pointer click emits one Electron mouse sequence without retry", async () => {
     const webContents = new FakeWebContents();
     const delays: number[] = [];

@@ -43,7 +43,7 @@ import {
 import { selectGeminiConnector } from "./connector";
 import { describeHistoryEntry, HistoryRenameFence, hasAgentHistoryPrefix, historyConversationFingerprint, historyPrefixState, settleHistoryAnimations, type ObservedHistoryPrefix } from "@tela/chatgpt";
 import { geminiDiagnostic, geminiFailureReason } from "./diagnostics";
-import { discoverGeminiModels, GEMINI_UI_SELECTION_TIMEOUT_MS, selectGeminiEffort, selectGeminiModel } from "./model-discovery";
+import { discoverGeminiModels, GEMINI_HISTORY_LOAD_TIMEOUT_MS, GEMINI_UI_SELECTION_TIMEOUT_MS, selectGeminiEffort, selectGeminiModel } from "./model-discovery";
 import {
   mutateGeminiHistory,
   geminiAccountFingerprintFromEmail,
@@ -2771,7 +2771,8 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       // navigate() settles. Use the same host-aware read-only observer as
       // mode selection: a landing document's budget/revision must not be
       // carried into the final document. All identity checks still apply.
-      const options = { idleTimeoutMs: GEMINI_UI_SELECTION_TIMEOUT_MS, onWait: () => { waitCount++; } };
+      // A saved conversation's history takes Gemini several seconds longer to render than a control.
+      const options = { idleTimeoutMs: minimumHistory ? GEMINI_HISTORY_LOAD_TIMEOUT_MS : GEMINI_UI_SELECTION_TIMEOUT_MS, onWait: () => { waitCount++; } };
       return await (mode || minimumHistory ? waitForPageTransition(page, inspect, options, owner) : observePageTransition(page, inspect, options, owner));
     } catch (error) {
       if (owner.aborted || !(error instanceof BrowserPageTransitionTimeoutError)) throw error;

@@ -18,7 +18,7 @@ import { isWebCallerReason, isWebCallerReasonNote } from "./caller-reason";
 import type { ChatGptTurnRecovery, DelegationSession, DelegationTurn, ProviderModel, RemoteCleanupState } from "./index";
 import { isWebProviderId, isWebExecutionMode } from "./config";
 import {
-  unresolvedDelegationTurn, isAbandonedApprovalTurn, conversationUsage, conversationOwnershipReceipt,
+  unresolvedDelegationTurn, hasRecoverableConversation, isAbandonedApprovalTurn, conversationUsage, conversationOwnershipReceipt,
   hasRemoteCleanupReceipt, isRemoteCleanupSupportedProvider, activeRemoteCleanup,
   MAX_CONVERSATION_AUTHOR_RECEIPTS, REMOTE_CLEANUP_MAX_UNPROVEN_ATTEMPTS, REMOTE_CLEANUP_UNPROVEN_DEFER_MS,
 } from "./conversation-policy";
@@ -397,7 +397,12 @@ export class FileTranscriptArchive {
     if (existing?.record.session.status === "closed" && input.session.status !== "closed") {
       throw new Error("delegation conversation is closed");
     }
-    if (input.session.status === "closed" && existing?.record.turns.some(unresolvedDelegationTurn)) throw new Error("Conversation has an unresolved turn; recover it before closing");
+    // Closing settles every turn first; only a turn the provider never showed
+    // Tela a conversation for may be settled that way, since nothing can recover it.
+    if (input.session.status === "closed" && (input.turns.some(unresolvedDelegationTurn)
+      || existing?.record.turns.some(unresolvedDelegationTurn) && hasRecoverableConversation(existing.record))) {
+      throw new Error("Conversation has an unresolved turn; recover it before closing");
+    }
     const { ownershipReceipt: _ownershipReceipt, lastSettledOutcome: _outcome, remoteCleanup: _remoteCleanup, ...session } = input.session;
     const last = input.turns.at(-1);
     const outcome = last && !unresolvedDelegationTurn(last) && (last.status === "completed" || last.status === "failed" || last.status === "cancelled")
