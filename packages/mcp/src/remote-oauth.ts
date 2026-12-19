@@ -425,9 +425,9 @@ export class RemoteOAuthAuthority {
     if (this.#tickets.size >= MAX_FLOWS) return error("temporarily_unavailable", "Approval capacity reached", 429);
     const ticket = secret();
     this.#tickets.set(ticket, { clientId: client.id, redirect, challenge, resource, ...(state !== null ? { state } : {}), expires: this.#clock() + FLOW_SECONDS });
-    return this.#approvalPage(ticket, client.name, resource, redirect);
+    return this.#approvalPage(ticket, client.name, resource);
   }
-  #approvalPage(ticket: string, name: string, resource: string, redirect: string, rejected = false): Response {
+  #approvalPage(ticket: string, name: string, resource: string, rejected = false): Response {
     const product = escapeHtml(this.#resourceName);
     return new Response('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
       + '<meta name="color-scheme" content="light"><title>Connect ' + product + '</title><style>' + APPROVAL_PAGE_STYLE + '</style>'
@@ -440,10 +440,12 @@ export class RemoteOAuthAuthority {
       // HTML form navigation under no-referrer serializes Origin as null.
       // Keep the same-origin approval check without exposing the query string.
       { status: rejected ? 401 : 200, headers: { ...noStore, "content-type": "text/html; charset=utf-8", "referrer-policy": "strict-origin",
-        // Some browsers apply form-action to the redirect as well. Allow only
-        // the already-validated callback origin; approval itself remains local.
+        // Chromium applies form-action to every redirect after the submission,
+        // and a client callback may redirect again to another origin (Gemini's
+        // does). The page has no script or injected markup, so allow HTTPS
+        // rather than guess each client's chain; approval itself stays local.
         // The only style is the fixed sheet above, allowed by its exact hash.
-        "x-frame-options": "DENY", "content-security-policy": `default-src 'none'; style-src '${APPROVAL_PAGE_STYLE_HASH}'; form-action 'self' ${new URL(redirect).origin}; frame-ancestors 'none'; base-uri 'none'` } });
+        "x-frame-options": "DENY", "content-security-policy": `default-src 'none'; style-src '${APPROVAL_PAGE_STYLE_HASH}'; form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'` } });
   }
   #approve(request: Request, params: URLSearchParams): Response {
     const origin = request.headers.get("origin");
@@ -453,7 +455,7 @@ export class RemoteOAuthAuthority {
     if (!flow || flow.expires <= this.#clock()) return error("invalid_request", "Approval expired; reconnect");
     if (this.#limited("owner-approval", 30, 300)) return error("temporarily_unavailable", "Too many approval attempts", 429);
     if (!equal(params.get("owner_token") ?? "", this.#state.ownerToken)) {
-      return this.#approvalPage(ticket, this.#client(flow.clientId)?.name ?? "MCP client", flow.resource, flow.redirect, true);
+      return this.#approvalPage(ticket, this.#client(flow.clientId)?.name ?? "MCP client", flow.resource, true);
     }
     this.#pruneFlows(this.#codes);
     if (this.#codes.size >= MAX_FLOWS) return error("temporarily_unavailable", "Approval capacity reached", 429);

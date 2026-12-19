@@ -56,7 +56,7 @@ async function approval(auth: RemoteOAuthAuthority, client: Registered, redirect
   expect(page?.status).toBe(200);
   expect(page?.headers.get("referrer-policy")).toBe("strict-origin");
   const csp = page?.headers.get("content-security-policy") ?? "";
-  expect(csp).toMatch(new RegExp(`^default-src 'none'; style-src 'sha256-[A-Za-z0-9+/]+=*'; form-action 'self' ${new URL(redirect).origin.replace(/[.]/g, "\\.")}; frame-ancestors 'none'; base-uri 'none'$`));
+  expect(csp).toMatch(new RegExp(`^default-src 'none'; style-src 'sha256-[A-Za-z0-9+/]+=*'; form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'$`));
   const html = await page!.clone().text();
   const style = html.match(/<style>([^<]*)<\/style>/)?.[1] ?? "";
   expect(csp).toContain("'sha256-" + createHash("sha256").update(style).digest("base64") + "'");
