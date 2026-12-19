@@ -11,3 +11,12 @@ test.skipIf(process.platform !== "win32")("Windows PowerShell preserves path, bl
   expect(result.status).toBe(0);
   expect(JSON.parse(result.stdout)).toEqual(values);
 });
+
+test.skipIf(process.platform !== "win32")("Windows PowerShell reports a terminating error as plain text, not CLIXML", () => {
+  const result = spawnSync("powershell.exe", windowsPowerShellArguments(
+    "Get-ScheduledTask -TaskName $telaArguments[0] -TaskPath '\\' -ErrorAction Stop", ["Tela-missing-task-for-test"],
+  ), { encoding: "utf8", windowsHide: true });
+  expect(result.status).toBe(1);
+  expect(result.stderr).not.toContain("CLIXML");
+  expect(result.stderr.trim().length).toBeGreaterThan(0);
+}, 20_000); // A cold Windows PowerShell start alone can take seconds.
