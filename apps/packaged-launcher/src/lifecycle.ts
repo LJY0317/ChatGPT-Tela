@@ -27,6 +27,7 @@ import {
   planPackagedUpgradeFromPayload,
   type ServiceRegistrationCommandRunner,
   type TelaServiceId,
+  webBrokerActivityBlockers,
 } from "@tela/product-lifecycle";
 import { payloadRootForLauncherExecutable } from "./runtime";
 
@@ -240,6 +241,11 @@ export async function runPackagedLifecycleCommand(
       shutdownBlockers: blockers,
     });
   }
+  // Replacing the payload under a live Web broker fails midway (its Electron
+  // files are open); postpone exactly as an application update does.
+  const brokers = readPackagedUpgradeJournal(packagedUpgradeJournalPath(plan.targetBlueprint.paths))
+    ? [] : webBrokerActivityBlockers(plan.targetBlueprint.paths, plan.installId);
+  if (brokers.length) throw new CliRefusalError("Upgrade postponed: " + brokers.join("; ") + ". Finish active Web delegations first.");
   const services = serviceController(plan.installId, plan.targetBlueprint, options);
   const result = await applyPackagedUpgradeWithRecovery({
     plan,

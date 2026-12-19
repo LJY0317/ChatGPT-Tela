@@ -9,6 +9,7 @@ import {
   type ServiceRegistrationCommandResult, type ServiceRegistrationCommandRunner,
   PackagedServiceShutdownNotStartedError, packagedUpgradeJournalPath,
   macApplicationUpdatePath, packagedRepairJournalPath, isChatExplicitlyStopped,
+  acquireProductActivity, productActivityPath, releaseProductActivity,
 } from "@tela/product-lifecycle";
 import { runProductUninstall } from "@tela/product-uninstall";
 import { runWorkMaintenanceCommand as runMaintenanceCommand } from "./work-maintenance";
@@ -414,6 +415,13 @@ test("install -> update -> keep-data removal -> reinstall -> complete removal pr
     assertSaved();
     expect(readOwnershipManifest(paths.installManifest)?.productVersion).toBe("1.0.0");
     const upgrade = ["upgrade", "--apply", "--payload", next, ];
+    // A live Web broker holds the payload's Electron files open.
+    const brokerPath = productActivityPath(paths.runtimeRoot, "web-broker", "gemini-1");
+    const broker = acquireProductActivity({ path: brokerPath, installId: manifest.installId, kind: "web-broker", scope: "gemini-1" });
+    await expect(runPackagedLifecycleCommand(upgrade, options)).rejects.toThrow("Upgrade postponed: Web broker gemini-1");
+    expect(runner.running.size).toBe(2);
+    expect(existsSync(packagedUpgradeJournalPath(paths))).toBe(false);
+    releaseProductActivity({ path: brokerPath, expected: broker });
     await expect(runPackagedLifecycleCommand(upgrade, { ...options, async prepareShutdownService(service) {
       if (service === "chat") throw new PackagedServiceShutdownNotStartedError(service);
     } })).rejects.toBeInstanceOf(PackagedServiceShutdownNotStartedError);
