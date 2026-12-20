@@ -1294,7 +1294,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     let nativeDraftOwner: ((current: GeminiPageSnapshot) => boolean) | undefined;
     geminiDiagnostic("web_turn_preparation_started", { mode: session.mode,
       connector_requested: Boolean(this.connectorName), model_requested: Boolean(input.model ?? this.options.model),
-      effort_requested: Boolean(input.effort ?? this.options.effort), prompt_chars: input.prompt.length });
+      effort_requested: Boolean(input.effort ?? this.options.effort), text_chars: input.prompt.length });
     try {
     if (!input.prompt.trim()) throw new Error("Gemini prompt must be non-empty");
     let snapshot = await this.observe(state);
@@ -1407,7 +1407,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     draft = this.drafts.begin(snapshot.url, "prompt", input.prompt,
       snapshot.selectedConnectors.length === 1 ? snapshot.selectedConnectors[0] : undefined);
     boundary = "prompt";
-    geminiDiagnostic("web_prompt_insert_started", { prompt_chars: input.prompt.length,
+    geminiDiagnostic("web_prompt_insert_started", { text_chars: input.prompt.length,
       connector_count: snapshot.selectedConnectors.length });
     await state.page.insertFocusedText(input.prompt, state.controller.signal);
     snapshot = await this.observe(state);
@@ -1477,7 +1477,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     submissionStarted = true;
     boundary = "send";
     geminiDiagnostic("web_send_activation_started", { mode: session.mode, observed_mode: snapshot.explicitMode ?? "unknown",
-      prompt_chars: input.prompt.length });
+      text_chars: input.prompt.length });
     if (nativeChat) {
       const point = snapshot.nativeSendPoint!;
       try {
