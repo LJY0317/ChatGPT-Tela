@@ -57,7 +57,9 @@ is for standalone local hosts and is not the same as Gemini web's connection.
 
 ```sh
 tela web connect --provider gemini
-tela web ask < prompt.txt
+tela web ask --prompt 'Reply with only TELA_OK'
+# Long or multi-line prompts:
+tela web ask --prompt-file prompt.txt
 ```
 
 When only one provider is connected, `tela web ask` uses it automatically.
@@ -66,12 +68,15 @@ settings with `tela web config`, `tela web approval --set off|full_access`, or
 `tela web disable --provider <name>`.
 
 In Windows PowerShell, use the installed launcher from the installation
-guide and pipe an ASCII test prompt to standard input. Have the user finish
-sign-in before sending anything. This example creates a provider conversation.
+guide with `--prompt` (or `--prompt-file` for long/multi-line prompts). Standard
+input (`< prompt.txt`) remains supported, though Windows PowerShell 5.1 pipes
+replace non-ASCII characters with `?` and split a `--prompt` value that contains
+double quotes; there, prefer `--prompt-file`. Have the user finish sign-in before
+sending anything. This example creates a provider conversation.
 
 ~~~powershell
 & $tela web connect --provider gemini
-'Reply with only TELA_OK' | & $tela web ask
+& $tela web ask --prompt 'Reply with only TELA_OK'
 ~~~
 
 ChatGPT Web asks default to **Latest + High**. Tela checks the selection before

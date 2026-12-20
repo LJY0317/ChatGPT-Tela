@@ -177,7 +177,7 @@ test("a mode conflict that survives history hydration refuses the saved Task bef
   const stop = observeDiagnosticEvents(row => { if (row.event === "chatgpt_tela_gemini") events.push(row); });
   try {
     await expect(harness.provider.openSession({ mode: "task", profileSlot: 1, conversationId: "existing-1", conversationUrl: url }))
-      .rejects.toMatchObject({ message: "Gemini conversation mode does not match the requested mode", failure: { submissionState: "not_submitted" } });
+      .rejects.toMatchObject({ message: "Gemini conversation mode does not match the requested mode (requested: task, observed: chat)", failure: { submissionState: "not_submitted" } });
     expect(harness.clicked).toEqual([]);
     expect(harness.typed).toEqual([]);
     expect(harness.pressed).toEqual([]);
@@ -2254,7 +2254,7 @@ test.each(["mode-reveal", "mode-hidden", "connector-reveal", "connector-hidden"]
         expect(events.filter(event => event.stage === timeoutStage)).toHaveLength(0);
       } else {
         await expect(operation).rejects.toThrow(kind === "mode"
-          ? "Gemini mode control is not uniquely identifiable or is covered"
+          ? "Gemini mode control for task is not uniquely identifiable or is covered (visible: 0, hidden: 1, covered: false)"
           : "Gemini connector suggestion is not uniquely identifiable");
         expect(clicks).toBe(0);
         expect(await page.mutationRevision()).toBe(initialRevision!);

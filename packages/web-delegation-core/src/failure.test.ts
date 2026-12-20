@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyDelegationFailure } from "./failure";
+import { formatWebAskFailureMessage } from "./ask-refusal";
 
 test("classifies explicit zero-percent quota separately from transient HTTP 429", () => {
   expect(classifyDelegationFailure({ detail: "Usage limit reached: 0% remaining", submissionState: "not_submitted" }))
@@ -47,4 +48,27 @@ test("accepts explicit structural context_limit code regardless of UI language w
     detail: "이 대화의 최대 길이에 도달했으나, 새 채팅을 시작해 대화를 계속할 수 있습니다.",
     submissionState: "unconfirmed",
   })).toMatchObject({ code: "submission_unconfirmed", quotaExhausted: false, submissionState: "unconfirmed" });
+});
+
+test("formatWebAskFailureMessage appends sent-state and next-action without duplicating existing clauses", () => {
+  expect(formatWebAskFailureMessage("Gemini stayed in chat mode", "not_submitted", "retry_once"))
+    .toBe("Gemini stayed in chat mode. Nothing was sent. Send the same request again once.");
+  expect(formatWebAskFailureMessage("Connection dropped after dispatch", "unconfirmed", "recover_turn"))
+    .toBe("Connection dropped after dispatch. Delivery is unconfirmed; do not resend. Inspect web sessions or transcripts before sending again.");
+  expect(formatWebAskFailureMessage("Response timed out", "submitted", "recover_turn"))
+    .toBe("Response timed out. The prompt was already sent; do not resend. Inspect web sessions or transcripts before sending again.");
+  expect(formatWebAskFailureMessage("Gemini switched to chat mode before sending; nothing was sent", "not_submitted", "retry_once"))
+    .toBe("Gemini switched to chat mode before sending; nothing was sent. Send the same request again once.");
+  expect(formatWebAskFailureMessage("Tela is being updated. Nothing was sent; send the same request again in a minute or two.", "not_submitted", "retry_request"))
+    .toBe("Tela is being updated. Nothing was sent; send the same request again in a minute or two.");
+  expect(formatWebAskFailureMessage("Web broker request outcome is unknown; no request was resent. Inspect saved sessions and Tasks.", "unconfirmed", "recover_turn"))
+    .toBe("Web broker request outcome is unknown; no request was resent. Inspect saved sessions and Tasks.");
+  expect(formatWebAskFailureMessage("Gemini Send acceptance could not be verified before the observation deadline; do not resend", "unconfirmed", "recover_turn"))
+    .toBe("Gemini Send acceptance could not be verified before the observation deadline; do not resend. Inspect web sessions or transcripts before sending again.");
+  expect(formatWebAskFailureMessage("Tela is finishing profile cleanup. Wait for it to finish before sending.", "not_submitted", "wait"))
+    .toBe("Tela is finishing profile cleanup. Wait for it to finish before sending. Nothing was sent.");
+  expect(formatWebAskFailureMessage("Quota exhausted", "not_submitted", "wait_until_reset"))
+    .toBe("Quota exhausted. Nothing was sent. Wait until quota resets, then send the same request again.");
+  expect(formatWebAskFailureMessage("Quota exhausted", "not_submitted", "check_limits"))
+    .toBe("Quota exhausted. Nothing was sent. Check provider quota limits or switch providers before trying again.");
 });

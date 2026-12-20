@@ -18,6 +18,7 @@ const actions = {
 } as const;
 export type WebAskErrorCode = keyof typeof actions;
 export type WebAskNextAction = typeof actions[WebAskErrorCode];
+export type WebAskResolvedNextAction = WebAskNextAction | "wait" | "wait_until_reset" | "check_limits";
 export type WebAskFailureStage = "request_validation" | "session_lookup" | "session_admission" | "broker_start" | "broker_admission" | "broker_transport" | "provider_open" | "provider_submit" | "archive" | "observation" | "runtime";
 
 export class WebAskRefusal extends CliRefusalError {
@@ -38,6 +39,43 @@ export function validateCallerReason(reason: unknown, continuing: boolean, note?
 
 export function webAskNextAction(code: WebAskErrorCode, state: DelegationSubmissionState): WebAskNextAction {
   return state === "not_submitted" ? actions[code] : "recover_turn";
+}
+
+const nextActionGuidance: Readonly<Record<WebAskResolvedNextAction, string>> = {
+  retry_once: "Send the same request again once.",
+  retry_request: "Send the same request again.",
+  recover_turn: "Inspect web sessions or transcripts before sending again.",
+  correct_target: "Check the provider, profile, sign-in, or request options, then try again.",
+  select_session: "Choose a valid session ID from web sessions, then try again.",
+  start_new_conversation: "Start a new conversation without --session (or use --rotate).",
+  resolve_draft: "Review the existing composer draft, or pass --replace-draft with consent.",
+  wait: "Wait briefly, then send the same request again.",
+  wait_until_reset: "Wait until quota resets, then send the same request again.",
+  check_limits: "Check provider quota limits or switch providers before trying again.",
+};
+
+const SENT_STATE_MENTIONED: Readonly<Record<DelegationSubmissionState, RegExp>> = {
+  not_submitted: /\b(?:nothing was sent|no prompt was sent|was not submitted|not submitted)\b/i,
+  unconfirmed: /\b(?:do not resend|not replayed|was not resent|delivery is unconfirmed|outcome is unknown)\b/i,
+  submitted: /\b(?:do not resend|already sent|already submitted)\b/i,
+};
+
+const NEXT_ACTION_MENTIONED = /\b(?:send the same request again|send it again|try again|wait for it to finish|inspect saved sessions|inspect or recover|recover (?:that|the) turn|observe (?:that|the) (?:turn|previous turn)|use --prompt|tela web connect)\b/i;
+
+export function formatWebAskFailureMessage(
+  message: string,
+  submissionState: DelegationSubmissionState,
+  nextAction: WebAskResolvedNextAction,
+): string {
+  const base = message.trim();
+  const parts: string[] = base ? [/[.!?]$/.test(base) ? base : base + "."] : [];
+  if (!SENT_STATE_MENTIONED[submissionState].test(base)) {
+    parts.push(submissionState === "not_submitted" ? "Nothing was sent."
+      : submissionState === "unconfirmed" ? "Delivery is unconfirmed; do not resend."
+        : "The prompt was already sent; do not resend.");
+  }
+  if (!NEXT_ACTION_MENTIONED.test(base)) parts.push(nextActionGuidance[nextAction]);
+  return parts.join(" ");
 }
 
 export function recordWebAskFailure(request: { sessionId?: string; rotate?: boolean; followUp?: boolean; prompt?: string },

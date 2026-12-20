@@ -52,7 +52,7 @@ test("web help describes each command without reading config or executing a runt
   expect(help).toContain("web config");
   expect(help).toContain("web disable --provider");
   expect(help).toContain("web approval [--set off|full_access]");
-  expect(await runWebCommand(["steer", "--help"], options)).toContain("instruction.txt");
+  expect(await runWebCommand(["steer", "--help"], options)).toContain("--prompt TEXT|--prompt-file PATH");
   expect(help).toContain("Fresh installs start with all Web providers disabled");
   expect(help).toContain("connect Tela Remote MCP in Gemini web");
   expect(help).toContain("Tela Local MCP is for standalone local hosts");
@@ -1635,7 +1635,10 @@ test("ask refusal JSON preserves the session and records only structural continu
         ...options, broker: async () => { throw error; },
       });
       expect(JSON.parse(printed.at(-1)!)).toMatchObject({
-        error: "broker_unavailable", message: error.message, submissionState: "not_submitted", nextAction: "retry_request",
+        error: "broker_unavailable",
+        message: `${error.message}. Nothing was sent. Send the same request again.`,
+        submissionState: "not_submitted",
+        nextAction: "retry_request",
       });
     }
     // Both provider-open refusals and failed turns use the same public advice,
@@ -1655,7 +1658,8 @@ test("ask refusal JSON preserves the session and records only structural continu
     }
     const uncertain = new WebAskRefusal("submission_unconfirmed", "Connection lost after dispatch", "broker_transport", "unconfirmed");
     await runWebCli(["ask", "--session", original.session.id], { ...options, broker: async () => { throw uncertain; } });
-    expect(JSON.parse(printed.at(-1)!)).toMatchObject({ error: uncertain.code, message: uncertain.message,
+    expect(JSON.parse(printed.at(-1)!)).toMatchObject({ error: uncertain.code,
+      message: `${uncertain.message}. Delivery is unconfirmed; do not resend. Inspect web sessions or transcripts before sending again.`,
       submissionState: "unconfirmed", nextAction: "recover_turn" });
     expect(archive.read(original.session.id)).toEqual(original);
     await runWebCli(["ask", "--session", "missing"], options);
@@ -2269,4 +2273,104 @@ test("an already-enabled provider is not automatically disabled when login is re
       providers: { chatgpt: { enabled: true } },
     });
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+test("web ask and steer support --prompt and --prompt-file without reading stdin, strip BOM/CRLF, and guard win32 ?? stdin", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-web-prompt-flags-"));
+  try {
+    const config = enabledConfig(["gemini"]);
+    const seen: string[] = [];
+    let stdinRead = false;
+    const base = {
+      config,
+      readPrompt: async () => { stdinRead = true; return "from stdin"; },
+      handlers: {
+        ask: async (request: { readonly prompt: string }) => { seen.push(request.prompt); return { ok: true, prompt: request.prompt }; },
+      },
+    };
+
+    // --prompt accepts Korean, "--"-prefixed values, and normalizes CRLF without reading stdin.
+    await runWebCommand(["ask", "--provider", "gemini", "--prompt", "--한글\r\n두번째 줄"], base);
+    expect(seen.at(-1)).toBe("--한글\n두번째 줄");
+    expect(stdinRead).toBe(false);
+
+    // --prompt value "-h" or "--help" is treated as prompt text, not CLI help.
+    await runWebCommand(["ask", "--provider", "gemini", "--prompt", "--help"], base);
+    expect(seen.at(-1)).toBe("--help");
+
+    // --prompt-file strips UTF-8 BOM and normalizes CRLF without reading stdin.
+    const promptFile = join(root, "prompt.txt");
+    writeFileSync(promptFile, "\uFEFF안녕하세요\r\n줄바꿈\r끝", "utf8");
+    await runWebCommand(["ask", "--provider", "gemini", "--prompt-file", promptFile], base);
+    expect(seen.at(-1)).toBe("안녕하세요\n줄바꿈\n끝");
+    expect(stdinRead).toBe(false);
+
+    // Mutual exclusivity and empty/whitespace-only refusal.
+    await expect(runWebCommand(["ask", "--provider", "gemini", "--prompt", "hi", "--prompt-file", promptFile], base))
+      .rejects.toMatchObject({ code: "invalid_request", submissionState: "not_submitted" });
+    await expect(runWebCommand(["ask", "--provider", "gemini", "--prompt", "   "], base))
+      .rejects.toThrow("--prompt requires a value");
+    const emptyFile = join(root, "empty.txt");
+    writeFileSync(emptyFile, "\uFEFF   \r\n", "utf8");
+    await expect(runWebCommand(["ask", "--provider", "gemini", "--prompt-file", emptyFile], base))
+      .rejects.toMatchObject({ code: "invalid_request", submissionState: "not_submitted" });
+
+    // web steer accepts --prompt and --prompt-file without reading stdin.
+    const steerSeen: string[] = [];
+    const steerBroker = async (_scope: unknown, request: { readonly kind: string; readonly request?: { readonly instruction?: string } }) => {
+      if (request.kind === "control" && request.request?.instruction) steerSeen.push(request.request.instruction);
+      return { ok: true };
+    };
+    await runWebCommand(["steer", "--session", "s1", "--prompt", "방향 수정"], {
+      config, broker: steerBroker as never, readPrompt: async () => { stdinRead = true; return ""; },
+    });
+    await runWebCommand(["steer", "--session", "s1", "--prompt-file", promptFile], {
+      config, broker: steerBroker as never, readPrompt: async () => { stdinRead = true; return ""; },
+    });
+    expect(steerSeen).toEqual(["방향 수정", "안녕하세요\n줄바꿈\n끝"]);
+    expect(stdinRead).toBe(false);
+
+    // win32 stdin guard refuses "??" before sending; non-win32 stdin and win32 --prompt allow "??".
+    await expect(runWebCommand(["ask", "--provider", "gemini"], {
+      ...base, platform: "win32", readPrompt: async () => "?? ????",
+    })).rejects.toMatchObject({
+      code: "invalid_request",
+      stage: "request_validation",
+      submissionState: "not_submitted",
+      message: expect.stringContaining("--prompt"),
+    });
+    await runWebCommand(["ask", "--provider", "gemini"], {
+      ...base, platform: "darwin", readPrompt: async () => "?? ????",
+    });
+    expect(seen.at(-1)).toBe("?? ????");
+    await runWebCommand(["ask", "--provider", "gemini", "--prompt", "?? ????"], {
+      ...base, platform: "win32",
+    });
+    expect(seen.at(-1)).toBe("?? ????");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("runWebCli preserves observed observationError/archiveError and appends sent-state and next-action", async () => {
+  const printed: string[] = [];
+  const log = spyOn(console, "log").mockImplementation(value => { printed.push(String(value)); });
+  const priorExit = process.exitCode;
+  try {
+    await runWebCli(["ask", "--provider", "gemini", "--prompt", "hello"], {
+      config: enabledConfig(["gemini"]),
+      broker: async () => ({
+        observationError: "Gemini tab closed during answer stream",
+        turn: { id: "t1", sessionId: "s1", status: "running", prompt: "hello", submissionState: "submitted", createdAt: "2026-12-20T00:00:00.000Z", updatedAt: "2026-12-20T00:00:00.000Z" },
+      }),
+    });
+    expect(JSON.parse(printed.at(-1)!)).toMatchObject({
+      error: "request_failed",
+      submissionState: "submitted",
+      nextAction: "recover_turn",
+      message: "Gemini tab closed during answer stream. The prompt was already sent; do not resend. Inspect web sessions or transcripts before sending again.",
+    });
+  } finally {
+    log.mockRestore();
+    process.exitCode = priorExit ?? 0;
+  }
 });

@@ -239,7 +239,7 @@ test.each(["navigation", "no-navigation"] as const)("Task mode click preserves t
       expect(legacyReadsWhileLoading).toBe(0);
       await runtime.provider.closeSession(session);
     } else {
-      await expect(opening).rejects.toMatchObject({ message: "Gemini mode selection did not reach an editable composer in the requested mode",
+      await expect(opening).rejects.toMatchObject({ message: "Gemini mode selection did not reach an editable composer in task mode (observed mode: chat, composers: 1, editable: true)",
         failure: { submissionState: "not_submitted" } });
       expect(Date.now() - clickedAt).toBeGreaterThanOrEqual(4990);
       expect(Date.now() - clickedAt).toBeLessThan(5800);

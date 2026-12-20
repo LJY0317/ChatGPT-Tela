@@ -91,7 +91,7 @@ tela web approval [--set off|full_access]
 tela web disable --provider chatgpt
 tela web models --provider chatgpt --slot 1
 tela web sessions --brief --provider gemini --slot 1
-tela web ask --provider gemini --slot 1 --session ID --follow-up < change.txt
+tela web ask --provider gemini --slot 1 --session ID --follow-up --prompt-file change.txt
 tela web transcripts --session ID
 tela web tasks --slot 1
 tela web sessions --provider chatgpt --slot 1
@@ -101,12 +101,18 @@ tela web capacity
 tela web cleanup --provider chatgpt --slot 1 --dry-run
 ```
 
-After connecting a provider, send a first request:
+After connecting a provider, send a first request with `--prompt` (or
+`--prompt-file` for long or multi-line UTF-8 prompts; stdin `< prompt.txt`
+remains supported, though Windows PowerShell 5.1 pipes replace non-ASCII
+characters with `?` and split a `--prompt` value that contains double quotes;
+there, prefer `--prompt-file`):
 
 ```sh
-tela web ask < prompt.txt
+tela web ask --prompt 'Summarize this repository'
+# Long or multi-line prompt:
+tela web ask --prompt-file prompt.txt
 # Optional: include a connected app for file or command tools
-tela web ask --provider gemini --connector "Tela Remote" < prompt.txt
+tela web ask --provider gemini --connector "Tela Remote" --prompt-file prompt.txt
 ```
 
 ChatGPT asks use **Latest** (최신) and **High** by default. The family can

@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { CliRefusalError, PRODUCT_BRAND, ProfileBrowserInUseError, readTelaEnv } from "@tela/core";
 import { mcpDisplayNames, readProductPreferences } from "@tela/product-config";
@@ -15,8 +15,8 @@ import type { ProductPaths } from "@tela/product-lifecycle";
 import { prepareProfileOwnership } from "./profile-ownership";
 import { remoteConnectorBlocker } from "./remote-reachability";
 import {
-  WebAskRefusal, validateCallerReason, isWebCallerReason, recordWebAskFailure, webAskNextAction, isDelegationFailureCode,
-  type WebCallerReason, type WebAskErrorCode,
+  WebAskRefusal, validateCallerReason, isWebCallerReason, recordWebAskFailure, webAskNextAction, formatWebAskFailureMessage, isDelegationFailureCode, isDelegationSubmissionState,
+  type WebCallerReason, type WebAskErrorCode, type WebAskResolvedNextAction,
   FileTranscriptArchive, WEB_PROVIDER_IDS, enabledWebProviders, setWebApprovalAutomation, setWebConcurrency, setWebProviderEnabled, webConcurrency, isWebExecutionMode, isWebProviderId, conversationPolicy, unresolvedDelegationTurn, hasRecoverableConversation, activeRemoteCleanup,
   isRemoteCleanupSupportedProvider, REMOTE_CLEANUP_LIMIT,
   resolveWebDelegationTarget, type ArchivedDelegationTranscript, type WebDelegationConfig, type WebExecutionMode, type WebProviderId,
@@ -33,10 +33,10 @@ export const WEB_USAGE = [
   "web connect --provider chatgpt|gemini|ai-studio|claude [--slot N]",
   "web inspect --provider chatgpt|gemini|ai-studio|claude --slot N [--session ID|--close]",
   "web models --provider gemini|chatgpt|ai-studio|claude --slot N [--mode chat|task|playground]",
-  "web ask [--provider gemini|chatgpt|ai-studio|claude] [--mode chat|task|playground] [--slot N] [--owner ID] [--session ID] [--follow-up|--rotate] [--replaces ID] [--reason new_topic|continuation_failed [--reason-note TEXT]] [--temporary] [--model ID] [--effort LEVEL] [--connector NAME|--no-connector] [--no-auto-approval] [--replace-draft] < prompt.txt",
+  "web ask [--provider gemini|chatgpt|ai-studio|claude] [--mode chat|task|playground] [--slot N] [--owner ID] [--session ID] [--follow-up|--rotate] [--replaces ID] [--reason new_topic|continuation_failed [--reason-note TEXT]] [--temporary] [--model ID] [--effort LEVEL] [--connector NAME|--no-connector] [--no-auto-approval] [--replace-draft] [--prompt TEXT|--prompt-file PATH]",
   "web transcripts [--provider gemini|chatgpt|ai-studio|claude] [--session ID] [--limit N] [--full]",
   "web tasks [--slot N]",
-  "web steer --session ID [--slot N] [--provider gemini|chatgpt|ai-studio|claude] < instruction.txt",
+  "web steer --session ID [--slot N] [--provider gemini|chatgpt|ai-studio|claude] [--prompt TEXT|--prompt-file PATH]",
   "web cancel --session ID [--slot N]",
   "web sessions [--provider gemini|chatgpt|ai-studio|claude] [--slot N] [--brief] [--limit N]",
   "web close --session ID",
@@ -107,6 +107,7 @@ export interface WebCommandOptions {
   /** Why this device's Remote connector is unreachable now; defaults to the Tailscale check. */
   readonly remoteConnectorBlocker?: () => Promise<string | undefined>;
   readonly readPrompt?: () => Promise<string>;
+  readonly platform?: NodeJS.Platform;
   readonly repoRoot?: string;
   readonly onAskRequest?: (request: WebAskRequest) => void;
   readonly listGeminiTasks?: (slot: number) => readonly GeminiTask[];
@@ -116,6 +117,7 @@ export interface WebCommandOptions {
 
 const HELP_DETAILS = "Fresh installs start with all Web providers disabled. Connect a provider with tela web connect --provider chatgpt|gemini|ai-studio|claude [--slot N] (slot 1 by default); verified sign-in enables only that provider. Use tela web disable --provider P to turn a provider off without deleting saved sign-in or transcripts. Provider login alone supports chat delegation; connect MCP optionally for file or command tools (connect Tela Remote MCP in Gemini web; Tela Local MCP is for standalone local hosts, not Gemini web)."
   + "\nWhen --provider is omitted on a new web ask, Tela uses the sole enabled provider, or refuses if zero or multiple providers are enabled. Default modes: ChatGPT chat, Gemini task, AI Studio playground, Claude chat; default slot 1; default per-profile concurrency 2 (1–5). Inspect or manage settings with web config, web approval, web disable, web concurrency, or web-delegation.json in Tela's config directory."
+  + "\nPass prompts with --prompt TEXT (standard) or --prompt-file PATH (long or multi-line UTF-8 prompts). Standard input (< prompt.txt or piped text) remains supported; on Windows PowerShell 5.1, piped stdin replaces non-ASCII characters with \"?\" and --prompt splits text containing double quotes, so prefer --prompt-file there."
   + "\nInspect opens a separate, human-controlled window only when the profile has no live job or maintenance in progress. A saved unresolved session without a live observer can be inspected if its provider-observed URL is known. It never adopts inspection input or results; close the window to release the profile. Use web inspect --provider P --slot N --close to close an existing inspection without starting a broker."
   + "\nAI Studio uses playground mode, supports text prompts and live model selection, and does not support --effort, --connector or Task controls."
   + "\nClaude uses chat mode, supports --model and --connector, and reveals owned tool approvals for manual decisions. Use --session ID (optionally --follow-up) for a new turn in a settled conversation."
@@ -149,7 +151,10 @@ function parseOptions(args: readonly string[], allowed: readonly string[]): Map<
       continue;
     }
     const value = args[i++];
-    if (!value?.trim() || value.startsWith("--") || value === "-h") throw new CliRefusalError(name + " requires a value");
+    const allowDashValue = name === "--prompt" || name === "--prompt-file";
+    if (value === undefined || !value.trim() || (!allowDashValue && (value.startsWith("--") || value === "-h"))) {
+      throw new CliRefusalError(name + " requires a value");
+    }
     options.set(name, value);
   }
   return options;
@@ -277,11 +282,13 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
   const resolvedUsage = usage ?? (command === "config" ? WEB_USAGE[13] : command === "disable" ? WEB_USAGE[14] : command === "approval" ? WEB_USAGE[15] : undefined);
   if (!resolvedUsage) throw new CliRefusalError("Unknown web command. Use tela web --help");
   const rest = args.slice(1);
-  if (rest.includes("--help") || rest.includes("-h")) return "Usage: tela " + resolvedUsage + "\n\n" + HELP_DETAILS;
+  if (rest.some((arg, i) => (arg === "--help" || arg === "-h") && rest[i - 1] !== "--prompt" && rest[i - 1] !== "--prompt-file")) {
+    return "Usage: tela " + resolvedUsage + "\n\n" + HELP_DETAILS;
+  }
   const allowed = command === "connect" ? ["--provider", "--slot"]
     : command === "inspect" ? ["--provider", "--slot", "--session", "--close"]
     : command === "models" ? ["--provider", "--slot", "--mode"]
-    : command === "ask" ? ["--provider", "--mode", "--slot", "--owner", "--session", "--model", "--effort", "--connector", "--no-connector", "--follow-up", "--no-auto-approval", "--replace-draft", "--rotate", "--replaces", "--reason", "--reason-note", "--temporary"]
+    : command === "ask" ? ["--provider", "--mode", "--slot", "--owner", "--session", "--model", "--effort", "--connector", "--no-connector", "--follow-up", "--no-auto-approval", "--replace-draft", "--rotate", "--replaces", "--reason", "--reason-note", "--temporary", "--prompt", "--prompt-file"]
     : command === "sessions" ? ["--provider", "--slot", "--brief", "--limit"]
     : command === "close" ? ["--session"]
     : command === "capacity" ? ["--provider", "--owner", "--wait-idle"]
@@ -291,7 +298,7 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
     : command === "disable" ? ["--provider"]
     : command === "approval" ? ["--set"]
     : command === "tasks" ? ["--slot"]
-    : command === "steer" ? ["--session", "--slot", "--provider"]
+    : command === "steer" ? ["--session", "--slot", "--provider", "--prompt", "--prompt-file"]
     : command === "cancel" ? ["--session", "--slot"]
     : ["--provider", "--session", "--limit", "--full"];
   const flags = parseOptions(rest, allowed);
@@ -418,7 +425,7 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
       }
     }
     resolveWebDelegationTarget(config, { providerId: targetProvider, mode: targetMode });
-    const instruction = await (options.readPrompt?.() ?? readStandardInput());
+    const instruction = await resolvePromptInput(flags, options);
     if (!instruction.trim()) throw new CliRefusalError("Pass the steering instruction on standard input");
     const isGeminiTask = targetProvider === "gemini" && targetMode === "task";
     const request: WebTaskControlRequest = isGeminiTask
@@ -621,7 +628,7 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
   }
   if (target.providerId === "claude" && effort !== undefined) throw new CliRefusalError("Claude Chat does not support --effort");
   if (!options.handlers?.ask && !options.createRuntime && !options.broker) throw Error("Web broker is unavailable");
-  const prompt = await (options.readPrompt?.() ?? readStandardInput());
+  const prompt = await resolvePromptInput(flags, options);
   if (replaceDraft && !prompt.trim()) {
     throw new CliRefusalError("--replace-draft requires a prompt on standard input");
   }
@@ -689,6 +696,46 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
   return receipt({ ...withWebInspectionHint(result), ...(transcript ? { transcript: summarizeTranscript(transcript) } : {}) } satisfies WebAskCommandResult);
 }
 
+async function resolvePromptInput(
+  flags: ReadonlyMap<string, string>,
+  options: Pick<WebCommandOptions, "readPrompt" | "platform">,
+): Promise<string> {
+  const hasPrompt = flags.has("--prompt");
+  const hasPromptFile = flags.has("--prompt-file");
+  if (hasPrompt && hasPromptFile) {
+    throw new WebAskRefusal("invalid_request", "--prompt and --prompt-file are mutually exclusive", "request_validation");
+  }
+  if (hasPrompt) {
+    const text = flags.get("--prompt")!.replace(/\r\n?/g, "\n");
+    if (!text.trim()) throw new WebAskRefusal("invalid_request", "--prompt must be non-empty", "request_validation");
+    return text;
+  }
+  if (hasPromptFile) {
+    const filePath = flags.get("--prompt-file")!;
+    let raw: string;
+    try {
+      const stat = statSync(filePath);
+      if (!stat.isFile()) throw new WebAskRefusal("invalid_request", "--prompt-file must be a regular file: " + filePath, "request_validation");
+      raw = readFileSync(filePath, "utf8");
+    } catch (error) {
+      if (error instanceof WebAskRefusal) throw error;
+      throw new WebAskRefusal("invalid_request", "Cannot read --prompt-file: " + (error instanceof Error ? error.message : String(error)), "request_validation");
+    }
+    const text = raw.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+    if (!text.trim()) throw new WebAskRefusal("invalid_request", "--prompt-file must be non-empty", "request_validation");
+    return text;
+  }
+  const text = await (options.readPrompt?.() ?? readStandardInput());
+  if ((options.platform ?? process.platform) === "win32" && text.includes("??")) {
+    throw new WebAskRefusal(
+      "invalid_request",
+      "The piped prompt looks like Windows PowerShell replaced non-ASCII characters with \"?\". Nothing was sent. Send it again with --prompt-file <path> (UTF-8), or --prompt '<text>' if the text has no double quotes.",
+      "request_validation",
+    );
+  }
+  return text;
+}
+
 async function readStandardInput(): Promise<string> {
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
@@ -745,9 +792,10 @@ export async function runWebCli(args: readonly string[], options: WebCommandOpti
   if (isAsk && result && typeof result === "object" && !("nextAction" in result) && ("error" in result || "archiveError" in result || "observationError" in result || "runtimeError" in result || "reconciliation" in result)) {
     const failed = result as WebAskCommandResult;
     const code = failed.failure?.code ?? failed.code;
+    const observedError = failed.observationError ?? failed.archiveError ?? failed.runtimeError ?? failed.error;
     if (isDelegationFailureCode(code)) {
       const state = failed.failure?.submissionState ?? failed.submissionState ?? "unconfirmed";
-      result = { ...result, error: code, message: failed.error ?? "Delegation failed.",
+      result = { ...result, error: code, message: observedError ?? "Delegation failed.",
         submissionState: state, nextAction: webAskNextAction(code, state),
         ...recordWebAskFailure(request, code, "provider_submit", state) };
     } else if ("submissionState" in result && result.submissionState === "not_submitted" && "error" in result) {
@@ -757,8 +805,14 @@ export async function runWebCli(args: readonly string[], options: WebCommandOpti
     } else if (failed.archiveError || failed.observationError || failed.runtimeError || failed.turn?.status === "failed" || ("reconciliation" in result && (result.reconciliation as { state?: string })?.state === "unconfirmed")) {
       const state = failed.turn?.submissionState ?? "unconfirmed";
       const code = failed.archiveError ? "transcript_unsaved" : "request_failed";
-      result = { ...result, error: code, message: "Inspect or recover the saved turn before sending again.", submissionState: state, nextAction: "recover_turn",
+      result = { ...result, error: code, message: observedError ?? "Turn did not complete.", submissionState: state, nextAction: "recover_turn",
         ...recordWebAskFailure(request, code, failed.archiveError ? "archive" : "observation", state) };
+    }
+  }
+  if (isAsk && result && typeof result === "object" && "error" in result) {
+    const failed = result as { readonly message?: string; readonly submissionState?: unknown; readonly nextAction?: WebAskResolvedNextAction };
+    if (typeof failed.message === "string" && isDelegationSubmissionState(failed.submissionState) && failed.nextAction !== undefined) {
+      result = { ...result, message: formatWebAskFailureMessage(failed.message, failed.submissionState, failed.nextAction) };
     }
   }
   if (result !== undefined) console.log(typeof result === "string" ? result : JSON.stringify(result, null, 2));

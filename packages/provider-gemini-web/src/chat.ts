@@ -1112,7 +1112,7 @@ function conversationPending(snapshot: GeminiPageSnapshot, entrypoint: string, t
       // is ready, an explicit conflict must still refuse input.
       if (snapshot.explicitMode && !historyReady(snapshot, target.minimumHistory)) return "mode_conflict_before_history";
       conflict(snapshot.explicitMode ? "explicit_mode_mismatch" : "route_mode_mismatch",
-        "Gemini conversation mode does not match the requested mode");
+        `Gemini conversation mode does not match the requested mode (requested: ${target.mode}, observed: ${mode})`);
     }
   }
   if (target.expectedAccountFingerprint && !account) return "account_unobserved";
@@ -1338,8 +1338,11 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       connector_count: snapshot.selectedConnectors.length, user_count: snapshot.userMessages.length,
       assistant_count: snapshot.assistantMessages.length,
       document_hidden: snapshot.documentHidden ?? false, document_focused: snapshot.documentFocused ?? false });
-    const modeMismatch = modeForConversation(snapshot, state.conversationUrl || nativeChat ? session.mode : undefined) !== session.mode;
-    if (modeMismatch && (state.conversationUrl || steering)) throw new Error("Gemini conversation mode does not match the requested mode");
+    const observedMode = modeForConversation(snapshot, state.conversationUrl || nativeChat ? session.mode : undefined);
+    const modeMismatch = observedMode !== session.mode;
+    if (modeMismatch && (state.conversationUrl || steering)) {
+      throw new Error(`Gemini conversation mode does not match the requested mode (requested: ${session.mode}, observed: ${observedMode ?? "unknown"})`);
+    }
     if (!nativeChat) snapshot = await this.prepareExistingDraft(state, snapshot, input.replaceDraft === true);
     if (modeMismatch) {
       boundary = "mode";
@@ -2584,7 +2587,8 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       if (signal.aborted || !deadline.aborted) throw error;
       geminiDiagnostic("web_mode_target_timeout", { mode, target_count: last.count,
         hidden_candidate_count: last.hiddenCount ?? 0, hit: last.hit === true, observation_count: observations });
-      throw new Error("Gemini mode control is not uniquely identifiable or is covered", { cause: error });
+      const covered = last.count === 1 && last.hit !== true;
+      throw new Error(`Gemini mode control for ${mode} is not uniquely identifiable or is covered (visible: ${last.count}, hidden: ${last.hiddenCount ?? 0}, covered: ${covered})`, { cause: error });
     }
     geminiDiagnostic("web_mode_selection_dispatched", { mode });
     let snapshot: GeminiPageSnapshot;
@@ -2688,9 +2692,12 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       if (lastSnapshot && !historyReady(lastSnapshot, minimumHistory)) {
         throw new Error("Gemini saved conversation history did not become ready before input", { cause: error });
       }
+      const observedMode = lastSnapshot?.explicitMode ?? lastSnapshot?.mode ?? "unknown";
+      const composerCount = lastSnapshot?.composerCount ?? 0;
+      const composerEditable = lastSnapshot?.composerEditable === true;
       throw new Error(lastSnapshot?.composerCount === 0
         ? "Gemini page has no recognizable composer; cannot open conversation"
-        : "Gemini mode selection did not reach an editable composer in the requested mode", { cause: error });
+        : `Gemini mode selection did not reach an editable composer in ${mode ?? "requested"} mode (observed mode: ${observedMode}, composers: ${composerCount}, editable: ${composerEditable})`, { cause: error });
     }
   }
 
