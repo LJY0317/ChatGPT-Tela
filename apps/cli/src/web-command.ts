@@ -8,6 +8,7 @@ import {
 } from "@tela/product-lifecycle";
 import { invokeProfileBroker, normalizeWebOwner, startSourceProfileBroker, waitForWebCapacityIdle, webCapacity, type ProfileScope, type BrokerRequest } from "./web-broker";
 import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ProductPaths } from "@tela/product-lifecycle";
@@ -190,9 +191,10 @@ function requestedMode(options: ReadonlyMap<string, string>): WebExecutionMode |
   return mode;
 }
 
+// The electron package exports its real binary path on every platform; the
+// node_modules/.bin shim is a .cmd on Windows, which spawn refuses (EINVAL).
 function electronExecutable(repoRoot: string): string {
-  const name = process.platform === "win32" ? "electron.cmd" : "electron";
-  const path = resolve(repoRoot, "node_modules/.bin", name);
+  const path = createRequire(resolve(repoRoot, "apps", "cli", "package.json"))("electron") as string;
   if (!existsSync(path)) throw new Error(`Electron executable is missing: ${path}`);
   return path;
 }

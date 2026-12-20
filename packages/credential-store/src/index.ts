@@ -198,8 +198,14 @@ function dpapiFileName(id: string): string {
   return `${createHash("sha256").update(id, "utf8").digest("hex")}.credential`;
 }
 
+// Windows PowerShell 5.1 does not load System.Security by default (the DPAPI
+// types are not found), and its console pipes use the ANSI code page, which
+// corrupts non-ASCII secrets. Both were observed on Windows 11.
+const DPAPI_LOAD = "Add-Type -AssemblyName System.Security;"
+  + "[Console]::InputEncoding=[Console]::OutputEncoding=New-Object Text.UTF8Encoding $false;";
+
 const DPAPI_PROTECT_SCRIPT = [
-  "$ErrorActionPreference='Stop';",
+  "$ErrorActionPreference='Stop';", DPAPI_LOAD,
   "$plain=[Console]::In.ReadToEnd();",
   "$bytes=[Text.Encoding]::UTF8.GetBytes($plain);",
   "$scope=[Security.Cryptography.DataProtectionScope]::CurrentUser;",
@@ -208,7 +214,7 @@ const DPAPI_PROTECT_SCRIPT = [
 ].join(" ");
 
 const DPAPI_UNPROTECT_SCRIPT = [
-  "$ErrorActionPreference='Stop';",
+  "$ErrorActionPreference='Stop';", DPAPI_LOAD,
   "$encoded=[Console]::In.ReadToEnd();",
   "$bytes=[Convert]::FromBase64String($encoded);",
   "$scope=[Security.Cryptography.DataProtectionScope]::CurrentUser;",
@@ -234,7 +240,7 @@ export class WindowsDpapiCredentialStore implements CredentialStore {
     try {
       const result = await this.#runner.run("powershell.exe", [
         "-NoProfile", "-NonInteractive", "-Command",
-        "[Console]::Out.Write([Security.Cryptography.DataProtectionScope]::CurrentUser.ToString())",
+        DPAPI_LOAD + "[Console]::Out.Write([Security.Cryptography.DataProtectionScope]::CurrentUser.ToString())",
       ]);
       return Object.freeze({
         kind: this.kind,

@@ -283,9 +283,7 @@ function writeAtomicWebDelegationConfig(
     } finally {
       closeSync(fd);
     }
-    if (process.platform !== "win32") {
-      chmodSync(temporary, 0o600);
-    }
+    chmodSync(temporary, 0o600);
     replaceFile(temporary, path);
     created = false;
   } finally {
