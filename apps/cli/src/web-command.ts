@@ -641,12 +641,14 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
     throw new CliRefusalError("Pass the prompt on standard input");
   }
   const connector = ownRemoteConnectorName(flags.get("--connector"), options.paths);
+  const ownRemote = ownRemoteConnectorName(PRODUCT_BRAND.remoteMcp, options.paths);
+  const inheritedConnector = connector === undefined && followUp && !noConnector && sessionId !== undefined
+    && target.providerId === "gemini" && target.mode === "task"
+    ? (savedTask ?? findSavedWebTask(profileSlot, sessionId, archived, options.listGeminiTasks?.(profileSlot)))?.turn?.selectedConnector?.trim()
+    : undefined;
   // A provider reaches this device's Remote connector only through its public
   // route. When Tailscale positively blocks it, say so before anything is sent.
-  const usesOwnRemote = connector !== undefined
-    ? connector === ownRemoteConnectorName(PRODUCT_BRAND.remoteMcp, options.paths)
-    : followUp && !noConnector && target.providerId === "gemini" && target.mode === "task";
-  if (prompt.trim() && usesOwnRemote) {
+  if (prompt.trim() && (connector ?? inheritedConnector) === ownRemote) {
     const blocked = await (options.remoteConnectorBlocker ?? (options.paths ? undefined : remoteConnectorBlocker))?.();
     if (blocked) {
       throw new WebAskRefusal("remote_unavailable", `${blocked}. Nothing was sent: the provider cannot reach this device's ${PRODUCT_BRAND.remoteMcp} connector until Tailscale is connected again (for example tailscale down, then tailscale up). Then send the same request again.`, "request_validation");

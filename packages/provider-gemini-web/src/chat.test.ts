@@ -846,33 +846,6 @@ test("waits for both the Task mode and a recreated composer after transient remo
   }, "https://gemini.google.com/");
 }, 10_000);
 
-test("selects Task again when the first Task click leaves Chat selected", async () => {
-  await withGeminiDom(quillFixture + `
-    <button id="chat" aria-pressed="false">Chat</button>
-    <button id="task" aria-pressed="false">Task</button>
-    <script>
-      let clicks = 0;
-      document.getElementById("task").addEventListener("click", () => {
-        const first = ++clicks === 1;
-        document.getElementById(first ? "chat" : "task").setAttribute("aria-pressed", "true");
-        document.getElementById(first ? "task" : "chat").setAttribute("aria-pressed", "false");
-        document.body.dataset.clicks = String(clicks);
-      });
-    </script>
-  `, async page => {
-    const events: StructuralDiagnosticEvent[] = [];
-    const stop = observeDiagnosticEvents(row => { if (row.event === "chatgpt_tela_gemini") events.push(row); });
-    const { provider } = realDomProvider(page);
-    try {
-      const session = await provider.openSession({ mode: "task", profileSlot: 1 });
-      expect(session).toMatchObject({ mode: "task", status: "ready" });
-      expect(await page.evaluate<undefined, string | undefined>("() => document.body.dataset.clicks", undefined, AbortSignal.timeout(1000))).toBe("2");
-      expect(events.find(row => row.stage === "web_mode_selection_reverted")).toMatchObject({ mode: "task" });
-      await provider.closeSession(session);
-    } finally { stop?.(); }
-  }, "https://gemini.google.com/");
-}, 20_000);
-
 test("an unrecognized Task mode transition times out with payload-free candidate evidence", async () => {
   await withGeminiDom(quillFixture + `
     <button id="chat" aria-pressed="true">Chat</button>

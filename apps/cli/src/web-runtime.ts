@@ -150,8 +150,13 @@ export function listWebTasks(profileSlot: number) {
   return { tasks: [...readWebTasks(profileSlot)].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map(taskSummary) };
 }
 
-export function findSavedWebTask(profileSlot: number, id: string, record?: ArchivedDelegationTranscript) {
-  return findTaskByIdentity(readWebTasks(profileSlot), id, record);
+export function findSavedWebTask(
+  profileSlot: number,
+  id: string,
+  record?: ArchivedDelegationTranscript,
+  tasks?: readonly GeminiTask[],
+) {
+  return findTaskByIdentity(tasks ?? readWebTasks(profileSlot), id, record);
 }
 
 function findTaskByIdentity(tasks: readonly GeminiTask[], id: string, record?: ArchivedDelegationTranscript): GeminiTask | undefined {

@@ -2535,7 +2535,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     );
   }
 
-  private async selectMode(page: BrowserPageAutomation, mode: WebExecutionMode, signal: AbortSignal, reselected = false): Promise<GeminiPageSnapshot> {
+  private async selectMode(page: BrowserPageAutomation, mode: WebExecutionMode, signal: AbortSignal): Promise<GeminiPageSnapshot> {
     geminiDiagnostic("web_mode_selection_started", { mode });
     const deadline = AbortSignal.timeout(GEMINI_UI_SELECTION_TIMEOUT_MS);
     const owner = AbortSignal.any([signal, deadline]);
@@ -2591,18 +2591,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       throw new Error(`Gemini mode control for ${mode} is not uniquely identifiable or is covered (visible: ${last.count}, hidden: ${last.hiddenCount ?? 0}, covered: ${covered})`, { cause: error });
     }
     geminiDiagnostic("web_mode_selection_dispatched", { mode });
-    let snapshot: GeminiPageSnapshot;
-    try {
-      snapshot = await this.waitForComposer(page, mode, signal);
-    } catch (error) {
-      // 2026-12-20: twice a Task click left Chat selected on an editable page and the
-      // ask failed. Nothing was typed, so select once more from what the page shows.
-      if (reselected || signal.aborted) throw error;
-      const now = await page.evaluate<undefined, GeminiPageSnapshot>(observeGeminiPageSource, undefined, signal);
-      if (!now.explicitMode || now.explicitMode === mode || !now.composerEditable) throw error;
-      geminiDiagnostic("web_mode_selection_reverted", { mode, observed_mode: now.explicitMode });
-      return this.selectMode(page, mode, signal, true);
-    }
+    const snapshot = await this.waitForComposer(page, mode, signal);
     geminiDiagnostic("web_mode_selection_verified", { mode });
     return snapshot;
   }

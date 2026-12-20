@@ -15,7 +15,7 @@ import {
 } from "@tela/chatgpt";
 import { GeminiTaskAdapter, GeminiWebChatProvider, GEMINI_TASK_RECOVERY_WARNING, type GeminiTask, type GeminiTaskProvider } from "@tela/provider-gemini-web";
 import type { ElectronWebContentsLike } from "@tela/electron-host";
-import { looksLikePowerShellAsciiLoss, readStandardInput, runWebCli, runWebCommand, type WebAskCommandResult, type WebAskRequest, type WebConnectRequest, type WebExistingDraftResult, type WebModelsRequest } from "./web-command";
+import { looksLikePowerShellAsciiLoss, ownRemoteConnectorName, readStandardInput, runWebCli, runWebCommand, type WebAskCommandResult, type WebAskRequest, type WebConnectRequest, type WebExistingDraftResult, type WebModelsRequest } from "./web-command";
 import { approvalContinuation, createElectronWebRuntime, createProfileWebHost, ProfileInputGate, withChatGptSurfaceDriver, type WebRuntimeFactory, type WebRuntimeRequest } from "./web-runtime";
 import { ignoreBrokenPipe, writeStreamIgnoringBrokenPipe } from "./web-runtime-output";
 import { EventEmitter } from "node:events";
@@ -337,20 +337,31 @@ test("web ask refuses before sending when Tailscale blocks this device's Remote 
     writeFileSync(join(root, "web-delegation.json"), JSON.stringify({ providers: { gemini: { enabled: true } } }));
     const requests: WebAskRequest[] = [];
     let checks = 0, blocked: string | undefined = "Tailscale is running but this device is offline from the tailnet";
+    const now = new Date().toISOString();
+    const ownRemote = ownRemoteConnectorName("Tela Remote", { configRoot: root });
+    const makeTask = (taskId: string, selectedConnector?: string): GeminiTask => ({
+      version: 1, taskId, sessionId: taskId, profileSlot: 1, mode: "task", prompt: "first", status: "completed", steeringCount: 0, createdAt: now, updatedAt: now,
+      turn: { id: "t1", prompt: "first", createdAt: now, baselineUserCount: 0, baselineAssistantCount: 0,
+        ...(selectedConnector ? { selectedConnector } : {}) },
+    });
+    const savedTasks = [makeTask("s-remote", ownRemote), makeTask("s-plain"), makeTask("s-other", "DevSpace")];
     const options = { paths: { configRoot: root }, readPrompt: async () => "question", handlers: {
       ask(request: WebAskRequest) { requests.push(request); return { answer: "ok" }; },
-    }, remoteConnectorBlocker: async () => { checks++; return blocked; } };
+    }, listGeminiTasks: () => savedTasks, remoteConnectorBlocker: async () => { checks++; return blocked; } };
     const refusal = await runWebCommand(["ask", "--connector", "Tela Remote"], options).catch((error: unknown) => error as WebAskRefusal);
     expect(refusal).toBeInstanceOf(WebAskRefusal);
     expect(refusal).toMatchObject({ code: "remote_unavailable", submissionState: "not_submitted" });
     expect(String((refusal as WebAskRefusal).message)).toContain("tailscale up");
-    await expect(runWebCommand(["ask", "--session", "s1", "--follow-up"], options)).rejects.toThrow("Nothing was sent");
+    await expect(runWebCommand(["ask", "--session", "s-remote", "--follow-up"], options)).rejects.toThrow("Nothing was sent");
     expect(requests).toEqual([]);
+    await runWebCommand(["ask"], options);
     await runWebCommand(["ask", "--connector", "DevSpace"], options);
+    await runWebCommand(["ask", "--session", "s-plain", "--follow-up"], options);
+    await runWebCommand(["ask", "--session", "s-other", "--follow-up"], options);
     expect(checks).toBe(2);
     blocked = undefined;
     await runWebCommand(["ask", "--connector", "Tela Remote"], options);
-    expect(requests).toHaveLength(2);
+    expect(requests).toHaveLength(5);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

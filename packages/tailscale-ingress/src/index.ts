@@ -251,7 +251,7 @@ function commandFailureCode(error: unknown): "cli-unavailable" | "backend-unreac
   return "unavailable";
 }
 
-function diagnosisCause(backend: TailscaleBackendHealth): TailscaleFunnelDiagnosisCause {
+export function tailscaleBackendDiagnosisCause(backend: TailscaleBackendHealth): TailscaleFunnelDiagnosisCause {
   switch (backend.state) {
     case "cli-unavailable": return "tailscale-cli-unavailable";
     case "backend-unreachable": return "tailscale-backend-unreachable";
@@ -261,6 +261,43 @@ function diagnosisCause(backend: TailscaleBackendHealth): TailscaleFunnelDiagnos
     case "unavailable": return "tailscale-status-unavailable";
     case "ready": return "ready";
   }
+}
+
+export async function checkTailscaleBackendHealth(
+  runner: TailscaleCommandRunner,
+  signal?: AbortSignal,
+): Promise<TailscaleBackendHealth> {
+  const startedAt = Date.now();
+  let health: TailscaleBackendHealth;
+  let snapshot: Record<string, number | boolean> = {};
+  try {
+    const result = await runner.run(["status", "--json"], signal);
+    let parsed: unknown;
+    try { parsed = JSON.parse(result.stdout) as unknown; }
+    catch { parsed = undefined; }
+    health = inspectTailscaleBackendHealth(parsed);
+    if (parsed && typeof parsed === "object") {
+      const value = parsed as Record<string, unknown>;
+      const self = value.Self && typeof value.Self === "object" ? value.Self as Record<string, unknown> : undefined;
+      const peers = value.Peer && typeof value.Peer === "object" ? Object.values(value.Peer) : undefined;
+      snapshot = {
+        status_parsed: true, self_online_observed: typeof self?.Online === "boolean", self_online: self?.Online === true,
+        health_observed: Array.isArray(value.Health), health_warning_count: Array.isArray(value.Health) ? value.Health.length : 0,
+        peers_observed: !!peers, peer_count: peers?.length ?? 0,
+        active_peer_count: peers?.filter(peer => peer && typeof peer === "object" && peer.Active === true).length ?? 0,
+        exit_node_selected: !!value.ExitNodeStatus,
+      };
+    }
+  } catch (error) {
+    const code = commandFailureCode(error);
+    health = Object.freeze({ state: code } as TailscaleBackendHealth);
+  }
+  emitDiagnosticEvent("chatgpt_tela_ingress", "tailscale_backend_check", {
+    state: health.state,
+    duration_ms: diagnosticDurationMs(startedAt),
+    ...snapshot,
+  });
+  return health;
 }
 
 export function tailscaleDiagnosisDetail(cause: TailscaleFunnelDiagnosisCause): string {
@@ -401,37 +438,7 @@ export class TailscaleFunnelLeaseManager {
   }
 
   async backendHealth(signal?: AbortSignal): Promise<TailscaleBackendHealth> {
-    const startedAt = Date.now();
-    let health: TailscaleBackendHealth;
-    let snapshot: Record<string, number | boolean> = {};
-    try {
-      const result = await this.#runner.run(["status", "--json"], signal);
-      let parsed: unknown;
-      try { parsed = JSON.parse(result.stdout) as unknown; }
-      catch { parsed = undefined; }
-      health = inspectTailscaleBackendHealth(parsed);
-      if (parsed && typeof parsed === "object") {
-        const value = parsed as Record<string, unknown>;
-        const self = value.Self && typeof value.Self === "object" ? value.Self as Record<string, unknown> : undefined;
-        const peers = value.Peer && typeof value.Peer === "object" ? Object.values(value.Peer) : undefined;
-        snapshot = {
-          status_parsed: true, self_online_observed: typeof self?.Online === "boolean", self_online: self?.Online === true,
-          health_observed: Array.isArray(value.Health), health_warning_count: Array.isArray(value.Health) ? value.Health.length : 0,
-          peers_observed: !!peers, peer_count: peers?.length ?? 0,
-          active_peer_count: peers?.filter(peer => peer && typeof peer === "object" && peer.Active === true).length ?? 0,
-          exit_node_selected: !!value.ExitNodeStatus,
-        };
-      }
-    } catch (error) {
-      const code = commandFailureCode(error);
-      health = Object.freeze({ state: code } as TailscaleBackendHealth);
-    }
-    emitDiagnosticEvent("chatgpt_tela_ingress", "tailscale_backend_check", {
-      state: health.state,
-      duration_ms: diagnosticDurationMs(startedAt),
-      ...snapshot,
-    });
-    return health;
+    return checkTailscaleBackendHealth(this.#runner, signal);
   }
 
   async diagnose(input: TailscaleFunnelLease | readonly [TailscaleFunnelLease, ...TailscaleFunnelLease[]], signal?: AbortSignal): Promise<TailscaleFunnelDiagnosis> {
@@ -441,7 +448,7 @@ export class TailscaleFunnelLeaseManager {
     if (backend.state !== "ready") {
       return Object.freeze({
         availability: "unavailable" as const,
-        cause: diagnosisCause(backend),
+        cause: tailscaleBackendDiagnosisCause(backend),
         backend,
         ownership,
       });
@@ -687,7 +694,7 @@ export class TailscaleFunnelExposure implements McpExposureProvider {
   async prepare(signal?: AbortSignal): Promise<HttpsMcpEndpoint> {
     const backend = await this.#manager.backendHealth(signal);
     if (backend.state !== "ready") {
-      throw new Error(tailscaleDiagnosisDetail(diagnosisCause(backend)));
+      throw new Error(tailscaleDiagnosisDetail(tailscaleBackendDiagnosisCause(backend)));
     }
     for (const lease of this.#leases) {
       const result = await this.#manager.acquire(lease, signal ? { signal } : {});

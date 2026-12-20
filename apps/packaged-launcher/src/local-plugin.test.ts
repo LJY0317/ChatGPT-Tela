@@ -3,13 +3,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { observeDiagnosticEvents, type StructuralDiagnosticEvent } from "@tela/core";
-import { ownedInstalledPlugin, readLocalPluginStatus, refreshInstalledLocalPlugin, type LocalPluginCommandRunner } from "./local-plugin";
+import { ownedInstalledPlugin, readLocalPluginStatus, refreshInstalledLocalPlugin, SystemLocalPluginCommandRunner, type LocalPluginCommandRunner } from "./local-plugin";
 import { LOCAL_CHAT_PLUGIN_VERSION, prepareLocalChatPlugin } from "../../local-mcp/src/plugin-package";
 import { registerDeviceLocalChatPlugin } from "../../local-mcp/src/main";
 import { resolveProductPaths, createOwnershipManifest, prepareOwnedDirectory, writeOwnershipManifest } from "@tela/product-lifecycle";
-
-// The hung-command fixture is a POSIX shell script.
-const posixTest = process.platform === "win32" ? test.skip : test;
 
 test("installed identity comes from the exact local source, not a personal marketplace name or matching title", () => {
   const own = { name: "tela-local-chat", pluginId: "tela-local-chat@personal-name", version: "0.0.3", enabled: true,
@@ -72,17 +69,24 @@ async function preparedPluginHostFixture(root: string, codexScript = "#!/bin/sh\
   return { home, codexHome, chatGptExecutable, codexExecutable, launcherExecutablePath, environment, paths, sourcePath };
 }
 
-posixTest("hung native command hits the timeout bound for both refresh and status and records safe per-command diagnostics", async () => {
+test("hung native command hits the timeout bound for both refresh and status and records safe per-command diagnostics", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-plugin-timeout-"));
   const events: StructuralDiagnosticEvent[] = [];
   const unobserve = observeDiagnosticEvents(event => { if (event.event === "chatgpt_tela_update") events.push(event); });
   try {
     const f = await preparedPluginHostFixture(root);
+    const hangScript = join(root, "hang.js");
+    writeFileSync(hangScript, "setInterval(() => {}, 60_000);\n");
+    const systemRunner = new SystemLocalPluginCommandRunner();
+    const pluginCommandRunner: LocalPluginCommandRunner = {
+      run: (_command, args, opts) => systemRunner.run(process.execPath, [hangScript, ...args], opts),
+    };
     const input = {
       home: f.home,
       environment: f.environment,
       launcherExecutablePath: f.launcherExecutablePath,
       pluginCommandTimeoutMs: 120,
+      pluginCommandRunner,
     };
     expect(await refreshInstalledLocalPlugin(input)).toBe("unavailable");
     expect(events.find(e => e.stage === "local_plugin_command")).toMatchObject({

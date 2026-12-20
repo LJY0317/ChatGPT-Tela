@@ -1,8 +1,9 @@
 import { resolveProductPaths, type ProductPaths } from "@tela/product-lifecycle";
 import {
+  checkTailscaleBackendHealth,
   SystemTailscaleCommandRunner,
+  tailscaleBackendDiagnosisCause,
   tailscaleDiagnosisDetail,
-  TailscaleFunnelLeaseManager,
 } from "@tela/tailscale-ingress";
 import { hasEffectiveProductConfig, readEffectiveProductConfig } from "./product-config-selection";
 
@@ -14,17 +15,10 @@ export async function remoteConnectorBlocker(paths: ProductPaths = resolveProduc
   if (!hasEffectiveProductConfig(paths)) return undefined;
   const config = readEffectiveProductConfig(paths);
   if (config.exposure.kind !== "tailscale-funnel") return undefined;
-  const manager = new TailscaleFunnelLeaseManager({
-    runner: new SystemTailscaleCommandRunner(config.exposure.tailscaleCli),
-    manifestPath: paths.installManifest,
-    installId: "remote-reachability-check",
-    productVersion: "0.0.0",
-  });
-  const health = await manager.backendHealth(AbortSignal.timeout(10_000)).catch(() => undefined);
+  const health = await checkTailscaleBackendHealth(
+    new SystemTailscaleCommandRunner(config.exposure.tailscaleCli),
+    AbortSignal.timeout(10_000),
+  ).catch(() => undefined);
   if (!health || health.state === "ready" || health.state === "unavailable") return undefined;
-  const cause = health.state === "cli-unavailable" ? "tailscale-cli-unavailable"
-    : health.state === "backend-unreachable" ? "tailscale-backend-unreachable"
-      : health.state === "needs-login" ? "tailscale-needs-login"
-        : health.state === "stopped" ? "tailscale-stopped" : "tailscale-offline";
-  return tailscaleDiagnosisDetail(cause);
+  return tailscaleDiagnosisDetail(tailscaleBackendDiagnosisCause(health));
 }
