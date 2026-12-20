@@ -2532,7 +2532,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     );
   }
 
-  private async selectMode(page: BrowserPageAutomation, mode: WebExecutionMode, signal: AbortSignal): Promise<GeminiPageSnapshot> {
+  private async selectMode(page: BrowserPageAutomation, mode: WebExecutionMode, signal: AbortSignal, reselected = false): Promise<GeminiPageSnapshot> {
     geminiDiagnostic("web_mode_selection_started", { mode });
     const deadline = AbortSignal.timeout(GEMINI_UI_SELECTION_TIMEOUT_MS);
     const owner = AbortSignal.any([signal, deadline]);
@@ -2564,6 +2564,13 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
               geminiDiagnostic("web_mode_target_rechecked", { mode, hit });
               return hit && now.point?.x === target.point!.x && now.point.y === target.point!.y;
             });
+            // Where the click landed and whether the control moved or changed right after it.
+            const after = await read(true);
+            geminiDiagnostic("web_mode_click_observed", { mode,
+              click_x: Math.round(target.point.x), click_y: Math.round(target.point.y),
+              target_count_after: after.count, target_hit_after: after.hit === true,
+              target_moved_after: after.point !== undefined
+                && (after.point.x !== target.point.x || after.point.y !== target.point.y) });
             break;
           } catch (error) {
             if (!(error instanceof BrowserPointerTargetChangedError)) throw error;
@@ -2580,7 +2587,18 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       throw new Error("Gemini mode control is not uniquely identifiable or is covered", { cause: error });
     }
     geminiDiagnostic("web_mode_selection_dispatched", { mode });
-    const snapshot = await this.waitForComposer(page, mode, signal);
+    let snapshot: GeminiPageSnapshot;
+    try {
+      snapshot = await this.waitForComposer(page, mode, signal);
+    } catch (error) {
+      // 2026-12-20: twice a Task click left Chat selected on an editable page and the
+      // ask failed. Nothing was typed, so select once more from what the page shows.
+      if (reselected || signal.aborted) throw error;
+      const now = await page.evaluate<undefined, GeminiPageSnapshot>(observeGeminiPageSource, undefined, signal);
+      if (!now.explicitMode || now.explicitMode === mode || !now.composerEditable) throw error;
+      geminiDiagnostic("web_mode_selection_reverted", { mode, observed_mode: now.explicitMode });
+      return this.selectMode(page, mode, signal, true);
+    }
     geminiDiagnostic("web_mode_selection_verified", { mode });
     return snapshot;
   }
