@@ -30,6 +30,8 @@ const BUG_HELP = `Usage:
 
 Notes:
   Reports are stored locally as private files under Tela logs (redacted best-effort, never auto-uploaded).
+  Report code defects and also confusing help, errors or defaults, or anything that needed a workaround or repeated attempts.
+  Leave out other projects' content, full prompts and secrets; keep only what reproduces the problem.
   On Windows PowerShell 5.1, prefer --body-file with a UTF-8 file to avoid pipe/quote corruption.
 
 Examples:
