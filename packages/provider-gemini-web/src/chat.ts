@@ -944,6 +944,22 @@ function geminiApprovalAuthorIndex(snapshot: GeminiPageSnapshot, turn: GeminiTur
   allowLiveReanchor: boolean): number | undefined {
   const strict = geminiAcceptedPrompt(snapshot, turn) !== undefined;
   const latest = turn.steering?.at(-1) ?? turn;
+  const owned = geminiApprovalAuthorIndexByContent(snapshot, turn, strict, latest, allowLiveReanchor);
+  if (owned !== undefined || !allowLiveReanchor || turn.steering?.length) return owned;
+  // Gemini re-renders an accepted author (connector chip, markup), so its text
+  // may stop matching the prompt. In the exact Task conversation of the same
+  // account, the one card after our only author is ours by position.
+  const details = snapshot.userMessageDetails ?? [];
+  const authors = details.filter(detail => detail.approvalChoice !== true);
+  const card = snapshot.approval.cards.length === 1 ? snapshot.approval.cards[0] : undefined;
+  const author = authors.at(-1);
+  return author && authors.length === latest.baselineUserCount + 1 && details.length === snapshot.userMessages.length
+    && card?.authorKey !== undefined && card.authorKey === details.at(-1)?.elementKey
+    ? details.indexOf(author) : undefined;
+}
+
+function geminiApprovalAuthorIndexByContent(snapshot: GeminiPageSnapshot, turn: GeminiTurnState, strict: boolean,
+  latest: GeminiPromptCheckpoint, allowLiveReanchor: boolean): number | undefined {
   const anchor = turn.acceptedAuthor;
   if (!anchor || turn.steering?.length) return strict ? latest.baselineUserCount : undefined;
   const details = snapshot.userMessageDetails ?? [];
