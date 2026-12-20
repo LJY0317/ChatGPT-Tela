@@ -1,3 +1,4 @@
+import { CliRefusalError } from "@tela/core";
 import { retainPackagedRecoveryArtifact, reviewPackagedRecoveryArtifact } from "./recovery-artifact";
 import { withPackagedTransitionOwner } from "./transition-owner";
 import { stopPackagedChatControlCenter } from "./packaged-menu-bar";
@@ -572,11 +573,35 @@ async function cancelPackagedUpgradeOwned(input: Parameters<typeof planPackagedU
   return Object.freeze({ restoredServices: Object.freeze(restored) });
 }
 
-export class PackagedUpgradeRecoveryError extends Error {
-  constructor(readonly recoveryState: "source-restored" | "settlement-required" | "resume-required" | "restoration-incomplete", cause: unknown) {
-    super(recoveryState === "source-restored" && cause instanceof PackagedServiceShutdownNotStartedError
-      ? `${cause.message} The previous version was restored and previously running services were resumed.`
-      : `Upgrade did not complete (${recoveryState}); do not replay it automatically`, { cause });
+type PackagedUpgradeRecoveryState = "source-restored" | "settlement-required" | "resume-required" | "restoration-incomplete";
+
+function recoveryCauseDetail(cause: unknown): string {
+  const raw = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "";
+  const normalized = raw.replace(/[\r\n]+/g, " ").trim();
+  return normalized ? normalized.slice(0, 240) : "";
+}
+
+function recoveryErrorMessage(recoveryState: PackagedUpgradeRecoveryState, cause: unknown): string {
+  const detail = recoveryCauseDetail(cause);
+  const reason = detail ? ` (${detail})` : "";
+  if (recoveryState === "source-restored") {
+    if (cause instanceof PackagedServiceShutdownNotStartedError) {
+      return `${cause.message} The previous version was restored and previously running services were resumed.`;
+    }
+    return `Upgrade did not complete${detail ? `: ${detail}.` : "."} The previous version was restored and previously running services were resumed.`;
+  }
+  if (recoveryState === "resume-required") {
+    return `Upgrade installed the new version, but restarting services did not finish${reason}. Run the same 'tela upgrade --apply' command again to finish resuming services.`;
+  }
+  if (recoveryState === "settlement-required") {
+    return `Upgrade did not complete${reason}; service shutdown has not settled. Check service status before retrying and do not replay it automatically.`;
+  }
+  return `Upgrade did not complete and restoring the previous version did not finish${reason}. Check service status before retrying or running 'tela cancel-upgrade'; do not replay it automatically.`;
+}
+
+export class PackagedUpgradeRecoveryError extends CliRefusalError {
+  constructor(readonly recoveryState: PackagedUpgradeRecoveryState, cause: unknown) {
+    super(recoveryErrorMessage(recoveryState, cause), { cause });
     this.name = "PackagedUpgradeRecoveryError";
   }
 }

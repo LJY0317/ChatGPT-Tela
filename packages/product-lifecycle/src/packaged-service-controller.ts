@@ -125,7 +125,10 @@ export class PackagedPlatformServiceController implements PackagedUpgradeService
       return { state, detail: `last state: ${state}` };
     }
     if (this.#blueprint.platform === "win32") {
-      const script = "$t=Get-ScheduledTask -TaskName $telaArguments[0] -TaskPath '\\' -ErrorAction Stop; $t.State.ToString()";
+      const script = [
+        "$s=New-Object -ComObject Schedule.Service; $s.Connect(); $t=$s.GetFolder('\\').GetTask($telaArguments[0]);",
+        "switch([int]$t.State){4{'Running'}3{'Ready'}2{'Queued'}1{'Disabled'}0{'Unknown'}default{[string]$t.State}}",
+      ].join(" ");
       const state = parseWindowsState(await this.#runner.run("powershell.exe", windowsPowerShellArguments(script, [registrationId])));
       return { state, detail: `last state: ${state}` };
     }
@@ -278,7 +281,7 @@ export class PackagedPlatformServiceController implements PackagedUpgradeService
       if (this.#blueprint.platform === "linux") {
         result = await this.#runner.run("systemctl", ["--user", "start", registrationId]);
       } else if (this.#blueprint.platform === "win32") {
-        const script = "$t=Get-ScheduledTask -TaskName $telaArguments[0] -TaskPath '\\' -ErrorAction Stop; if($t.State.ToString() -ne 'Running'){Start-ScheduledTask -InputObject $t -ErrorAction Stop}";
+        const script = "$s=New-Object -ComObject Schedule.Service; $s.Connect(); $t=$s.GetFolder('\\').GetTask($telaArguments[0]); if([int]$t.State -ne 4){$null=$t.Run($null)}";
         result = await this.#runner.run("powershell.exe", windowsPowerShellArguments(script, [registrationId]));
       } else {
         if (this.#userId === undefined) throw new Error("macOS packaged service control requires a user id");

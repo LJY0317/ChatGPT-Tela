@@ -293,7 +293,7 @@ class WindowsRunner implements ServiceRegistrationCommandRunner {
     const encoded = /FromBase64String\('([^']+)'\)/.exec(script)?.[1] ?? "";
     const { values: [id] } = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
     if (script.includes("Stop-ScheduledTask")) { this.state.set(id, "stopped"); return { exitCode: 0, stdout: "", stderr: "" }; }
-    if (script.includes("Start-ScheduledTask")) { this.state.set(id, "running"); return { exitCode: 0, stdout: "", stderr: "" }; }
+    if (script.includes("$t.Run($null)")) { this.state.set(id, "running"); return { exitCode: 0, stdout: "", stderr: "" }; }
     return { exitCode: 0, stdout: this.state.get(id) === "running" ? "Running\n" : "Ready\n", stderr: "" };
   }
 }
@@ -375,7 +375,8 @@ describe("packaged platform service controller", () => {
       await controller.resume("chat");
       expect(await controller.inspect("chat")).toBe("running");
       expect(runner.calls.some(call => call.includes("Stop-ScheduledTask"))).toBe(false);
-      expect(runner.calls.some(call => call.includes("Start-ScheduledTask"))).toBe(true);
+      expect(runner.calls.some(call => call.includes("$t.Run($null)"))).toBe(true);
+      expect(runner.calls.every(call => call.includes("Schedule.Service") && !call.includes("Get-ScheduledTask"))).toBe(true);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
@@ -746,7 +747,7 @@ for (const platform of ["darwin", "linux", "win32"] as const) {
       ready = true;
       await controller.resume("chat");
       expect(checks).toBe(2);
-      const starts = runner.calls.filter(call => call.includes("kickstart") || call.includes("--user start") || call.includes("Start-ScheduledTask"));
+      const starts = runner.calls.filter(call => call.includes("kickstart") || call.includes("--user start") || call.includes("$t.Run($null)"));
       expect(starts).toHaveLength(1);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });

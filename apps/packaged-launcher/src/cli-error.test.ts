@@ -80,7 +80,7 @@ describe("packaged CLI top-level error reporting", () => {
         // web ask reports a refusal as JSON on stdout, for agents to act on.
         expect(stderr).toBe("");
         expect(JSON.parse(result.stdout.toString("utf8"))).toMatchObject({ error: "invalid_request",
-          message: item.expected, submissionState: "not_submitted" });
+          message: expect.stringContaining(item.expected), submissionState: "not_submitted" });
         continue;
       }
       expect(stderr).toBe(`${item.expected}\n`);

@@ -15,7 +15,7 @@ import {
 } from "@tela/chatgpt";
 import { GeminiTaskAdapter, GeminiWebChatProvider, GEMINI_TASK_RECOVERY_WARNING, type GeminiTask, type GeminiTaskProvider } from "@tela/provider-gemini-web";
 import type { ElectronWebContentsLike } from "@tela/electron-host";
-import { runWebCli, runWebCommand, type WebAskCommandResult, type WebAskRequest, type WebConnectRequest, type WebExistingDraftResult, type WebModelsRequest } from "./web-command";
+import { looksLikePowerShellAsciiLoss, readStandardInput, runWebCli, runWebCommand, type WebAskCommandResult, type WebAskRequest, type WebConnectRequest, type WebExistingDraftResult, type WebModelsRequest } from "./web-command";
 import { approvalContinuation, createElectronWebRuntime, createProfileWebHost, ProfileInputGate, withChatGptSurfaceDriver, type WebRuntimeFactory, type WebRuntimeRequest } from "./web-runtime";
 import { ignoreBrokenPipe, writeStreamIgnoringBrokenPipe } from "./web-runtime-output";
 import { EventEmitter } from "node:events";
@@ -2329,15 +2329,54 @@ test("web ask and steer support --prompt and --prompt-file without reading stdin
     expect(steerSeen).toEqual(["방향 수정", "안녕하세요\n줄바꿈\n끝"]);
     expect(stdinRead).toBe(false);
 
-    // win32 stdin guard refuses "??" before sending; non-win32 stdin and win32 --prompt allow "??".
-    await expect(runWebCommand(["ask", "--provider", "gemini"], {
-      ...base, platform: "win32", readPrompt: async () => "?? ????",
-    })).rejects.toMatchObject({
-      code: "invalid_request",
-      stage: "request_validation",
-      submissionState: "not_submitted",
-      message: expect.stringContaining("--prompt"),
-    });
+    // win32 piped stdin guard: 26-sample table (L1-L13 refused, L14 + G1-G12 allowed).
+    const samples: ReadonlyArray<readonly [string, string, boolean]> = [
+      ["L1", "?????, ?? ?? ????", true],
+      ["L2", "????", true],
+      ["L3", "?? ??", true],
+      ["L4", "?? ?", true],
+      ["L5", "Tela Remote ??? C:\\x\\package.json ?? name ? ??", true],
+      ["L6", "C:\\repo\\app.ts ?? const x = a ?? b; ????", true],
+      ["L7", "? ?? ????:\n```ts\nconst x = a ?? b;\nconst y = z ??= 1;\n```", true],
+      ["L8", "README.md ??", true],
+      ["L9", "?? src/index.ts ?? bug", true],
+      ["L10", "???????????????", true],
+      ["L11", "package.json ? name ????", true],
+      ["L12", "??????????", true],
+      ["L13", "?? src/index.ts ?? bug", true],
+      ["L14", "foo ?? bar", false],
+      ["G1", "const x = a ?? b;", false],
+      ["G2", "x ??= y", false],
+      ["G3", "const a = x ?? 1;\nconst b = y ?? 2;\nconst c = z ?? \"default\";", false],
+      ["G4", "string name = input ?? \"guest\";\nlist ??= new List<string>();", false],
+      ["G5", "what??", false],
+      ["G6", "Wait, really???", false],
+      ["G7", "Explain what a ?? b does in TypeScript vs a || b.", false],
+      ["G8", "Review this snippet:\n```ts\nconst x = a ?? b;\n// ??? what is this\nx ??= 1;\n```", false],
+      ["G9", "Why does `a ?? b` differ from `a || b`?", false],
+      ["G10", "Match files like report_????-??-??.csv", false],
+      ["G11", "Check https://example.com/search?q=foo&lang=en", false],
+      ["G12", "이 코드에서 const x = a ?? b; 설명해줘", false],
+    ];
+    for (const [id, text, shouldRefuse] of samples) {
+      expect(looksLikePowerShellAsciiLoss(text), id).toBe(shouldRefuse);
+      const run = runWebCommand(["ask", "--provider", "gemini"], {
+        ...base, platform: "win32", readPrompt: async () => text,
+      });
+      if (shouldRefuse) {
+        await expect(run, id).rejects.toMatchObject({
+          code: "invalid_request",
+          stage: "request_validation",
+          submissionState: "not_submitted",
+          message: expect.stringContaining("--prompt"),
+        });
+      } else {
+        await run;
+        expect(seen.at(-1), id).toBe(text);
+      }
+    }
+
+    // Non-win32 stdin, win32 --prompt, and win32 regular-file stdin bypass the pipe guard.
     await runWebCommand(["ask", "--provider", "gemini"], {
       ...base, platform: "darwin", readPrompt: async () => "?? ????",
     });
@@ -2346,6 +2385,17 @@ test("web ask and steer support --prompt and --prompt-file without reading stdin
       ...base, platform: "win32",
     });
     expect(seen.at(-1)).toBe("?? ????");
+    await runWebCommand(["ask", "--provider", "gemini"], {
+      ...base, platform: "win32", stdinIsFile: true, readPrompt: async () => "?? ????",
+    });
+    expect(seen.at(-1)).toBe("?? ????");
+
+    // readStandardInput strips leading UTF-8 BOM and normalizes CRLF.
+    const bomStream = (async function* () {
+      yield Buffer.from("\uFEFF안녕하세요\r\n", "utf8");
+      yield Buffer.from("줄바꿈\r끝", "utf8");
+    })();
+    expect(await readStandardInput(bomStream)).toBe("안녕하세요\n줄바꿈\n끝");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

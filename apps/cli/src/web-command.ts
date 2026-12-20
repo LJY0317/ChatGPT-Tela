@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, fstatSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { CliRefusalError, PRODUCT_BRAND, ProfileBrowserInUseError, readTelaEnv } from "@tela/core";
 import { mcpDisplayNames, readProductPreferences } from "@tela/product-config";
@@ -107,6 +107,7 @@ export interface WebCommandOptions {
   /** Why this device's Remote connector is unreachable now; defaults to the Tailscale check. */
   readonly remoteConnectorBlocker?: () => Promise<string | undefined>;
   readonly readPrompt?: () => Promise<string>;
+  readonly stdinIsFile?: boolean;
   readonly platform?: NodeJS.Platform;
   readonly repoRoot?: string;
   readonly onAskRequest?: (request: WebAskRequest) => void;
@@ -696,9 +697,34 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
   return receipt({ ...withWebInspectionHint(result), ...(transcript ? { transcript: summarizeTranscript(transcript) } : {}) } satisfies WebAskCommandResult);
 }
 
+export function looksLikePowerShellAsciiLoss(text: string): boolean {
+  const clean = text.replace(/^\uFEFF/, "");
+  if (/[^\x00-\x7F]/.test(clean)) return false;
+  const prose = clean
+    .replace(/(^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?\n[ \t]*\2[ \t]*(?=\n|$)/g, "\n")
+    .replace(/`[^`\n]+`/g, " ");
+  // A. Bare run of 3+ '?' not attached to an ASCII word/identifier
+  if (/(?:^|[\s("'\[{])\?{3,}(?=$|[\s.,:;!)"'\]}])/.test(prose)) return true;
+  // B. Two adjacent bare '?' / '??' tokens (e.g. '?? ??', '?? ?', '? ??')
+  if (/(?:^|[\s("'\[{])\?{1,2}[ \t]+\?{1,2}(?=$|[\s.,:;!)"'\]}])/.test(prose)) return true;
+  // C. Bare '??' at start of a line (never a unary prefix operator)
+  if (/(?:^|\n)[ \t]*\?\?(?=$|[\s.,:;!)"'\]}])/.test(prose)) return true;
+  // D. Bare '??' at end of a line / sentence (never a space-preceded postfix operator)
+  if (/[ \t]\?\?[ \t]*[.!,:;)"'\]]*(?=\n|$)/.test(prose)) return true;
+  return false;
+}
+
+function isStandardInputRegularFile(): boolean {
+  try {
+    return fstatSync(0).isFile();
+  } catch {
+    return false;
+  }
+}
+
 async function resolvePromptInput(
   flags: ReadonlyMap<string, string>,
-  options: Pick<WebCommandOptions, "readPrompt" | "platform">,
+  options: Pick<WebCommandOptions, "readPrompt" | "stdinIsFile" | "platform">,
 ): Promise<string> {
   const hasPrompt = flags.has("--prompt");
   const hasPromptFile = flags.has("--prompt-file");
@@ -726,7 +752,8 @@ async function resolvePromptInput(
     return text;
   }
   const text = await (options.readPrompt?.() ?? readStandardInput());
-  if ((options.platform ?? process.platform) === "win32" && text.includes("??")) {
+  const stdinIsFile = options.stdinIsFile ?? (options.readPrompt ? false : isStandardInputRegularFile());
+  if ((options.platform ?? process.platform) === "win32" && !stdinIsFile && looksLikePowerShellAsciiLoss(text)) {
     throw new WebAskRefusal(
       "invalid_request",
       "The piped prompt looks like Windows PowerShell replaced non-ASCII characters with \"?\". Nothing was sent. Send it again with --prompt-file <path> (UTF-8), or --prompt '<text>' if the text has no double quotes.",
@@ -736,12 +763,12 @@ async function resolvePromptInput(
   return text;
 }
 
-async function readStandardInput(): Promise<string> {
+export async function readStandardInput(stream: AsyncIterable<Uint8Array | string> = process.stdin): Promise<string> {
   const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
+  for await (const chunk of stream) chunks.push(Buffer.from(chunk));
   // Provider composers store line breaks as LF; a Windows CRLF prompt (for
   // example from a PowerShell pipe) could never read back exactly.
-  return Buffer.concat(chunks).toString("utf8").replace(/\r\n?/g, "\n");
+  return Buffer.concat(chunks).toString("utf8").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
 }
 
 export async function runWebCli(args: readonly string[], options: WebCommandOptions = {}): Promise<void> {

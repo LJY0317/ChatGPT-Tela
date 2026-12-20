@@ -206,16 +206,19 @@ async function windowsFingerprint(
   registrationId: string,
 ): Promise<{ readonly exists: boolean; readonly fingerprint?: string }> {
   const script = [
-    "$t=Get-ScheduledTask -TaskName $telaArguments[0] -TaskPath '\\' -ErrorAction SilentlyContinue;",
-    "if ($null -eq $t) { exit 3 };",
-    "$a=@($t.Actions); if($a.Count -ne 1){ exit 4 };",
+    "$s=New-Object -ComObject Schedule.Service; $s.Connect();",
+    "try { $t=$s.GetFolder('\\').GetTask($telaArguments[0]) } catch { if ($_.Exception.HResult -eq -2147024894 -or ($_.Exception.InnerException -and $_.Exception.InnerException.HResult -eq -2147024894)) { exit 3 }; throw };",
+    "$d=$t.Definition; if($d.Actions.Count -ne 1){ exit 4 }; $a=$d.Actions.Item(1);",
     "$currentSid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value;",
-    "$taskUser=[string]$t.Principal.UserId;",
+    "$taskUser=[string]$d.Principal.UserId;",
     "if ($taskUser -notmatch '^S-[0-9]+(-[0-9]+)+$') {",
     "  $account=[System.Security.Principal.NTAccount]::new($taskUser);",
     "  $taskUser=$account.Translate([System.Security.Principal.SecurityIdentifier]).Value;",
     "};",
-    "[pscustomobject]@{name=$t.TaskName;taskPath=$t.TaskPath;executable=$a[0].Execute;arguments=[string]$a[0].Arguments;workingDirectory=$a[0].WorkingDirectory;logonType=$t.Principal.LogonType.ToString();runLevel=$t.Principal.RunLevel.ToString();enabled=[bool]$t.Settings.Enabled;currentUser=($taskUser -eq $currentSid)} | ConvertTo-Json -Compress",
+    "$logonType=switch([int]$d.Principal.LogonType){0{'None'}1{'Password'}2{'S4U'}3{'Interactive'}4{'Group'}5{'ServiceAccount'}6{'InteractiveOrPassword'}default{[string]$d.Principal.LogonType}};",
+    "$runLevel=switch([int]$d.Principal.RunLevel){0{'Limited'}1{'Highest'}default{[string]$d.Principal.RunLevel}};",
+    "$taskPath=if($t.Path.EndsWith($t.Name)){$t.Path.Substring(0,$t.Path.Length-$t.Name.Length)}else{$t.Path};",
+    "[pscustomobject]@{name=$t.Name;taskPath=$taskPath;executable=$a.Path;arguments=[string]$a.Arguments;workingDirectory=$a.WorkingDirectory;logonType=$logonType;runLevel=$runLevel;enabled=[bool]$d.Settings.Enabled;currentUser=($taskUser -eq $currentSid)} | ConvertTo-Json -Compress",
   ].join(" ");
   const result = await runner.run("powershell.exe", windowsPowerShellArguments(script, [registrationId]));
   if (result.exitCode === 3) return Object.freeze({ exists: false });

@@ -4,6 +4,7 @@ import { systemdUnitFixture } from "../../../tests/support/systemd-unit";
 import { withPackagedTransitionOwner } from "./transition-owner";
 import { retainPackagedRecoveryArtifact, reviewPackagedRecoveryArtifact } from "./recovery-artifact";
 import { describe, expect, test } from "bun:test";
+import { isCliRefusalError, reportCliError } from "@tela/core";
 import { cancelPackagedUpgrade } from "./packaged-upgrade";
 import { assertPackagedLaunchAdmission } from "./packaged-launch-admission";
 import { observeInstalledPackagedPayload } from "./packaged-payload";
@@ -16,6 +17,7 @@ import {
   applyPackagedUpgradeFromPayload,
   applyPackagedUpgradeWithRecovery,
   packagedUpgradeJournalPath,
+  PackagedUpgradeRecoveryError,
   planPackagedUpgradeFromPayload,
   readPackagedUpgradeJournal,
   type PackagedUpgradeServiceController,
@@ -645,7 +647,20 @@ for(const boundary of ['restore','uncertain','post-replacement','restoration-int
     expect(readPackagedUpgradeJournal(packagedUpgradeJournalPath(paths))?.phase).toBe('quiescing');
     expect(services.events.filter(x=>x.startsWith('start:'))).toEqual(['start:gateway']);
    }else if(boundary==='post-replacement'){
-    await expect(invoke()).rejects.toMatchObject({recoveryState:'resume-required'});
+    let caught: unknown;
+    try { await invoke(); } catch (error) { caught = error; }
+    expect(caught).toBeInstanceOf(PackagedUpgradeRecoveryError);
+    expect(caught).toMatchObject({ recoveryState: "resume-required" });
+    expect(isCliRefusalError(caught)).toBe(true);
+    const message = (caught as Error).message;
+    expect(message).toContain("Upgrade installed the new version, but restarting services did not finish");
+    expect(message).toContain("fixture resume failure: gateway");
+    expect(message).toContain("tela upgrade --apply");
+    const lines: string[] = [];
+    const unexpected: unknown[] = [];
+    expect(reportCliError(caught, { writeStderr: text => { lines.push(text); }, logUnexpected: err => { unexpected.push(err); } })).toBe(1);
+    expect(unexpected).toEqual([]);
+    expect(lines).toEqual([`${message}\n`]);
     expect(readOwnershipManifest(paths.installManifest)?.productVersion).toBe('2.0.0');
     expect(readFileSync(join(paths.binaryRoot,'tela'),'utf8')).toBe('target');
    }else{
@@ -728,19 +743,19 @@ class WindowsUpgradeTaskRunner implements ServiceRegistrationCommandRunner {
       });
       return { exitCode: 0, stdout: "", stderr: "" };
     }
-    if (script.includes("Start-ScheduledTask")) {
+    if (script.includes("$t.Run($null)")) {
       this.calls.push(`start:${name}`);
       const task = this.tasks.get(name);
       if (!task) return { exitCode: 1, stdout: "", stderr: "missing task" };
       task.running = true;
       return { exitCode: 0, stdout: "", stderr: "" };
     }
-    if (script.includes("$t.State.ToString()")) {
+    if (script.includes("switch([int]$t.State)")) {
       const task = this.tasks.get(name);
       if (!task) return { exitCode: 1, stdout: "", stderr: "missing task" };
       return { exitCode: 0, stdout: task.running ? "Running\n" : "Ready\n", stderr: "" };
     }
-    if (script.includes("Get-ScheduledTask")) {
+    if (script.includes("Schedule.Service")) {
       const task = this.tasks.get(name);
       if (!task) return { exitCode: 3, stdout: "", stderr: "" };
       return {

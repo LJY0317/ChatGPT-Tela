@@ -78,7 +78,7 @@ class WindowsFixtureRunner implements ServiceRegistrationCommandRunner {
         [ , this.executable, this.arguments, this.workingDirectory ] = values;
         return { exitCode: 0, stdout: "", stderr: "" };
       }
-      if (script.includes("Get-ScheduledTask")) {
+      if (script.includes("Schedule.Service")) {
         if (!this.exists) return { exitCode: 3, stdout: "", stderr: "" };
         return {
           exitCode: 0,
