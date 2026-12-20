@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname } from "node:path";
-import { assertCompatiblePackagedEdition, createPackagedInstallBlueprint, retireRemovedPackagedResources, type PackagedInstallBlueprint } from "./packaged-install";
+import { assertCompatiblePackagedEdition, convergeWindowsServiceRegistrations, createPackagedInstallBlueprint, retireRemovedPackagedResources, type PackagedInstallBlueprint } from "./packaged-install";
 import { packagedInstallSpecFromPayload, readPackagedProductManifest } from "./packaged-manifest";
 import { assertChatProcessStoreCompatible } from "./chat-process-storage";
 import {
@@ -164,10 +164,21 @@ function exactResource(manifest: OwnershipManifest, resourceId: string, expected
   return current !== undefined && JSON.stringify(current) === JSON.stringify(expected);
 }
 
+function registeredServiceResource(
+  manifest: OwnershipManifest,
+  service: PackagedInstallBlueprint["services"][number],
+): PackagedInstallBlueprint["services"][number]["resource"] | undefined {
+  if (exactResource(manifest, service.resource.id, service.resource)) return service.resource;
+  if (service.legacyResource && exactResource(manifest, service.resource.id, service.legacyResource)) {
+    return service.legacyResource;
+  }
+  return undefined;
+}
+
 function assertStableServiceDefinitions(manifest: OwnershipManifest, blueprint: PackagedInstallBlueprint): void {
   assertCompatiblePackagedEdition(manifest, blueprint);
   for (const service of blueprint.services) {
-    if (!exactResource(manifest, service.resource.id, service.resource)) {
+    if (!registeredServiceResource(manifest, service)) {
       throw new Error(`packaged upgrade requires stable service registration identity for ${service.service}`);
     }
   }
@@ -177,14 +188,19 @@ async function assertStableServiceRegistrations(input: {
   readonly manifest: OwnershipManifest;
   readonly blueprint: PackagedInstallBlueprint;
   readonly runner?: ServiceRegistrationCommandRunner;
+  readonly allowPendingWindowsMigration?: boolean;
 }): Promise<void> {
   const installer = new ServiceRegistrationInstaller({
     platform: input.blueprint.platform,
     runner: input.runner ?? new SystemServiceRegistrationCommandRunner(),
   });
   for (const service of input.blueprint.services) {
-    const state = await installer.observeReady(service.resource, input.manifest);
-    if (state !== "owned") throw new Error(`packaged upgrade service registration is not exact-owned: ${service.service} (${state})`);
+    const active = registeredServiceResource(input.manifest, service);
+    if (!active) throw new Error(`packaged upgrade requires stable service registration identity for ${service.service}`);
+    const state = await installer.observeReady(active, input.manifest);
+    if (state === "owned") continue;
+    if (input.allowPendingWindowsMigration && input.blueprint.platform === "win32" && state === "missing") continue;
+    throw new Error(`packaged upgrade service registration is not exact-owned: ${service.service} (${state})`);
   }
 }
 
@@ -238,7 +254,12 @@ export async function planPackagedUpgradeFromPayload(input: {
       targetBlueprint: blueprint,
     };
     assertStableServiceDefinitions(manifest, blueprint);
-    await assertStableServiceRegistrations({ manifest, blueprint, ...(input.runner ? { runner: input.runner } : {}) });
+    await assertStableServiceRegistrations({
+      manifest,
+      blueprint,
+      ...(input.runner ? { runner: input.runner } : {}),
+      allowPendingWindowsMigration: journal.phase === "payload-installed",
+    });
     return Object.freeze(plan);
   }
   assertCompatiblePackagedEdition(manifest, blueprint);
@@ -396,6 +417,22 @@ async function applyPackagedUpgradeOwned(input: {
       platform: blueprint.platform,
       runner: input.runner ?? new SystemServiceRegistrationCommandRunner(),
     });
+    if (blueprint.platform === "win32") {
+      manifest = await convergeWindowsServiceRegistrations({
+        blueprint,
+        manifest,
+        ...(input.runner ? { runner: input.runner } : {}),
+      });
+      for (const service of blueprint.services) {
+        await installer.install({
+          manifestPath,
+          manifest,
+          resource: service.resource,
+          definition: service.definition,
+        });
+      }
+      manifest = readOwnershipManifest(manifestPath) ?? manifest;
+    }
     // Registration refresh is performed after all jobs have been durably unloaded.
     for (const service of blueprint.services) {
       if (await installer.observeReady(service.resource, manifest) !== "owned") {

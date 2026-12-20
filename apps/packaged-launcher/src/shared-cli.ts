@@ -157,14 +157,6 @@ export async function runSharedPackagedCommand(args: readonly string[], edition:
     return true;
   }
   if (command === "service") {
-    // Windows starts this console launcher from an interactive scheduled task,
-    // which gives it a visible console window; closing that window would stop
-    // the service. Detach before starting the daemon so the window goes away
-    // and the hidden child gets no shared console.
-    if (process.platform === "win32") {
-      const { dlopen } = await import("bun:ffi");
-      dlopen("kernel32.dll", { FreeConsole: { args: [], returns: "i32" } }).symbols.FreeConsole();
-    }
     process.exitCode = await runPackagedServiceLauncher({ launch: await preparePackagedServiceLaunch({
       service: serviceFromArguments(args), payloadRoot: payloadRootForLauncherExecutable(),
       launcherExecutablePath: process.execPath,

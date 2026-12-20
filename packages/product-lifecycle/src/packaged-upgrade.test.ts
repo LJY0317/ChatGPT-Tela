@@ -21,7 +21,7 @@ import {
   type PackagedUpgradeServiceController,
 } from "./packaged-upgrade";
 import { PackagedPlatformServiceController } from "./packaged-service-controller";
-import { readOwnershipManifest } from "./ownership";
+import { readOwnershipManifest, writeOwnershipManifest } from "./ownership";
 import type { ServiceRegistrationCommandResult, ServiceRegistrationCommandRunner } from "./service-registration";
 import type { TelaServiceId } from "./layout";
 import { resolveProductPaths } from "./layout";
@@ -693,5 +693,191 @@ test("runtime readiness failure retains target journal and retry observes withou
     expect(checks).toBe(2);
     expect(runner.calls.filter(call => call.includes(`systemctl --user start ${id}`))).toHaveLength(1);
     expect(readPackagedUpgradeJournal(packagedUpgradeJournalPath(plan.targetBlueprint.paths))).toBeUndefined();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+class WindowsUpgradeTaskRunner implements ServiceRegistrationCommandRunner {
+  readonly tasks = new Map<string, { executable: string; arguments: string; workingDirectory: string; running: boolean; currentUser: boolean }>();
+  readonly calls: string[] = [];
+  failRegisterOnce: string | undefined;
+
+  async run(command: string, arguments_: readonly string[]): Promise<ServiceRegistrationCommandResult> {
+    if (command !== "powershell.exe") throw new Error(`unexpected command ${command}`);
+    const script = Buffer.from(arguments_[3] ?? "", "base64").toString("utf16le");
+    const encoded = /FromBase64String\('([^']+)'\)/.exec(script)?.[1] ?? "";
+    const { values } = JSON.parse(Buffer.from(encoded, "base64").toString("utf8")) as { values: string[] };
+    const name = values[0]!;
+    if (script.includes("Unregister-ScheduledTask")) {
+      this.calls.push(`unregister:${name}`);
+      this.tasks.delete(name);
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }
+    if (script.includes("Register-ScheduledTask")) {
+      this.calls.push(`register:${name}`);
+      if (this.failRegisterOnce === name) {
+        this.failRegisterOnce = undefined;
+        return { exitCode: 1, stdout: "", stderr: "synthetic register failure" };
+      }
+      if (this.tasks.has(name)) return { exitCode: 6, stdout: "", stderr: "already exists" };
+      this.tasks.set(name, {
+        executable: values[1]!,
+        arguments: values[2]!,
+        workingDirectory: values[3]!,
+        running: false,
+        currentUser: true,
+      });
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }
+    if (script.includes("Start-ScheduledTask")) {
+      this.calls.push(`start:${name}`);
+      const task = this.tasks.get(name);
+      if (!task) return { exitCode: 1, stdout: "", stderr: "missing task" };
+      task.running = true;
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }
+    if (script.includes("$t.State.ToString()")) {
+      const task = this.tasks.get(name);
+      if (!task) return { exitCode: 1, stdout: "", stderr: "missing task" };
+      return { exitCode: 0, stdout: task.running ? "Running\n" : "Ready\n", stderr: "" };
+    }
+    if (script.includes("Get-ScheduledTask")) {
+      const task = this.tasks.get(name);
+      if (!task) return { exitCode: 3, stdout: "", stderr: "" };
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          name,
+          taskPath: "\\",
+          executable: task.executable,
+          arguments: task.arguments,
+          workingDirectory: task.workingDirectory,
+          logonType: "Interactive",
+          runLevel: "Limited",
+          enabled: true,
+          currentUser: task.currentUser,
+        }),
+        stderr: "",
+      };
+    }
+    throw new Error(`unexpected Windows fixture script: ${script}`);
+  }
+}
+
+function createWindowsPayload(root: string, productVersion: string, body: string): string {
+  const dir = join(root, `win-payload-${productVersion}`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "tela.exe"), body);
+  writeFileSync(join(dir, PACKAGED_PRODUCT_MANIFEST), JSON.stringify({
+    version: 1,
+    product: "tela",
+    productVersion,
+    services: Object.fromEntries((["gateway", "chat"] as const).map(service => [service, {
+      executable: "tela.exe",
+      arguments: ["service", service],
+    }])),
+  }));
+  return dir;
+}
+
+async function installLegacyWindowsV1(root: string, runner: WindowsUpgradeTaskRunner) {
+  const home = join(root, "home");
+  const local = join(home, "AppData", "Local");
+  const roaming = join(home, "AppData", "Roaming");
+  mkdirSync(local, { recursive: true });
+  mkdirSync(roaming, { recursive: true });
+  const environment = { LOCALAPPDATA: local, APPDATA: roaming, SystemRoot: "C:\\Windows" };
+  const source = createWindowsPayload(root, "1.0.0", "v1-exe");
+  const options = { platform: "win32" as const, home, environment, runner };
+  const planned = await planPackagedInstallFromPayload({ payloadSourcePath: source, ...options });
+  await applyPackagedInstallFromPayload({ planned, payloadSourcePath: source, ...options });
+  // Rewrite the installed registrations and ownership manifest back to the legacy direct tela.exe format.
+  const paths = planned.blueprint.paths;
+  const current = readOwnershipManifest(paths.installManifest)!;
+  const installer = new ServiceRegistrationInstaller({ platform: "win32", runner });
+  const legacyResources = planned.blueprint.services.map(service => service.legacyResource!);
+  for (const service of planned.blueprint.services) {
+    runner.tasks.delete(service.resource.registrationId);
+    rmSync(service.resource.identity!.markerPath, { force: true });
+  }
+  const legacyManifest = {
+    ...current,
+    resources: current.resources.map(resource => legacyResources.find(item => item.id === resource.id) ?? resource),
+  };
+  writeOwnershipManifest(paths.installManifest, legacyManifest);
+  for (const service of planned.blueprint.services) {
+    const legacy = service.legacyResource!;
+    await installer.install({
+      manifestPath: paths.installManifest,
+      manifest: readOwnershipManifest(paths.installManifest)!,
+      resource: legacy,
+      definition: {
+        platform: "win32",
+        executable: join(paths.binaryRoot, "tela.exe"),
+        arguments: `service ${service.service}`,
+        workingDirectory: paths.binaryRoot,
+      },
+    });
+  }
+  runner.calls.length = 0;
+  return { home, environment, options, paths, source };
+}
+
+test("Windows upgrade migrates exact-owned legacy direct tela.exe tasks to conhost --headless", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-win-headless-upgrade-"));
+  const runner = new WindowsUpgradeTaskRunner();
+  try {
+    const { options, paths } = await installLegacyWindowsV1(root, runner);
+    const target = createWindowsPayload(root, "2.0.0", "v2-exe");
+    const plan = await planPackagedUpgradeFromPayload({ payloadSourcePath: target, ...options });
+    const services = new UpgradeServices(["gateway", "chat"]);
+    const result = await applyPackagedUpgradeFromPayload({ plan, payloadSourcePath: target, services, ...options });
+    expect(result.toVersion).toBe("2.0.0");
+    expect(result.resumedServices).toEqual(["chat", "gateway"]);
+    for (const id of ["TelaGateway", "TelaChat"]) {
+      const task = runner.tasks.get(id)!;
+      expect(task.executable).toBe("C:\\Windows\\System32\\conhost.exe");
+      expect(task.arguments).toStartWith("--headless ");
+      expect(task.arguments).toContain("tela.exe");
+    }
+    const manifest = readOwnershipManifest(paths.installManifest)!;
+    const installer = new ServiceRegistrationInstaller({ platform: "win32", runner });
+    for (const service of plan.targetBlueprint.services) {
+      expect(await installer.observeReady(service.resource, manifest)).toBe("owned");
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Windows upgrade refuses a modified legacy scheduled task without unregistering any task", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-win-headless-drift-"));
+  const runner = new WindowsUpgradeTaskRunner();
+  try {
+    const { options } = await installLegacyWindowsV1(root, runner);
+    runner.tasks.get("TelaChat")!.executable = "C:\\Other\\custom.exe";
+    const target = createWindowsPayload(root, "2.0.0", "v2-exe");
+    await expect(planPackagedUpgradeFromPayload({ payloadSourcePath: target, ...options })).rejects.toThrow("ownership-drift");
+    expect(runner.calls).toEqual([]);
+    expect(runner.tasks.get("TelaChat")!.executable).toBe("C:\\Other\\custom.exe");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Windows upgrade recovers cleanly when interrupted mid-migration before registering new headless task", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-win-headless-resume-"));
+  const runner = new WindowsUpgradeTaskRunner();
+  try {
+    const { options, paths } = await installLegacyWindowsV1(root, runner);
+    const target = createWindowsPayload(root, "2.0.0", "v2-exe");
+    const plan = await planPackagedUpgradeFromPayload({ payloadSourcePath: target, ...options });
+    const services = new UpgradeServices(["gateway", "chat"]);
+    runner.failRegisterOnce = "TelaChat";
+    await expect(applyPackagedUpgradeFromPayload({ plan, payloadSourcePath: target, services, ...options }))
+      .rejects.toThrow("Windows scheduled-task creation failed");
+    expect(readPackagedUpgradeJournal(packagedUpgradeJournalPath(paths))?.phase).toBe("payload-installed");
+    expect(runner.tasks.has("TelaChat")).toBe(false);
+    const resumedPlan = await planPackagedUpgradeFromPayload({ payloadSourcePath: target, ...options });
+    const result = await applyPackagedUpgradeFromPayload({ plan: resumedPlan, payloadSourcePath: target, services, ...options });
+    expect(result.toVersion).toBe("2.0.0");
+    expect(runner.tasks.get("TelaChat")?.executable).toBe("C:\\Windows\\System32\\conhost.exe");
+    expect(runner.tasks.get("TelaGateway")?.executable).toBe("C:\\Windows\\System32\\conhost.exe");
+    expect(readPackagedUpgradeJournal(packagedUpgradeJournalPath(paths))).toBeUndefined();
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

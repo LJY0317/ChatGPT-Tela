@@ -3,7 +3,7 @@ import { withPackagedTransitionOwner } from "./transition-owner";
 import { homedir } from "node:os";
 import { readFileSync, lstatSync } from "node:fs";
 import { MAC_LAUNCHER, macAgentPath, renderMacBundleAgent } from "./mac-background-registration";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { createOwnershipManifest, readOwnershipManifest, type OwnedResource, type OwnershipManifest } from "./ownership";
 import { mutateOwnershipManifest, registerOwnedResource } from "./ownership-store";
 import { applyInstallPlan, planInstall, verifyInstall, type InstallApplyResult, type InstallPlan } from "./install";
@@ -46,6 +46,7 @@ export interface PackagedServiceBlueprint {
   readonly service: TelaServiceId;
   readonly resource: Extract<OwnedResource, { readonly kind: "service-registration" }>;
   readonly definition: ServiceRegistrationDefinition;
+  readonly legacyResource?: Extract<OwnedResource, { readonly kind: "service-registration" }>;
 }
 
 export interface PackagedMenuBarBlueprint {
@@ -109,6 +110,14 @@ export function windowsCommandLineArgument(value: string): string {
   }
   output += "\\".repeat(slashes * 2) + '"';
   return output;
+}
+
+function windowsConhostExecutable(environment: Readonly<Record<string, string | undefined>>): string {
+  const entries = Object.entries(environment);
+  const find = (target: string) => entries.find(([key, value]) => key.toUpperCase() === target && value?.trim())?.[1]?.trim();
+  const systemRoot = oneLine(find("SYSTEMROOT") ?? "C:\\Windows", "Windows SystemRoot");
+  if (!win32.isAbsolute(systemRoot)) throw new Error("Windows SystemRoot must be absolute");
+  return win32.join(systemRoot, "System32", "conhost.exe");
 }
 
 function serviceRegistrationId(platform: "darwin" | "win32" | "linux", service: TelaServiceId): string {
@@ -201,12 +210,29 @@ function renderLinuxService(input: {
   return `[Unit]\nDescription=${PRODUCT_BRAND.name} ${input.service}\n\n[Service]\nType=simple\nWorkingDirectory=${workingDirectory}\nExecStart=${[input.executable, ...input.arguments_].map(systemdQuote).join(" ")}\n${environmentLines ? `${environmentLines}\n` : ""}\n[Install]\nWantedBy=default.target\n`;
 }
 
+function renderLegacyWindowsServiceDefinition(input: {
+  readonly service: PackagedServiceLaunchSpec;
+  readonly executable: string;
+  readonly binaryRoot: string;
+}): Extract<ServiceRegistrationDefinition, { readonly platform: "win32" }> {
+  const arguments_ = Object.freeze([...(input.service.arguments ?? [])].map(value => oneLine(value, "service argument")));
+  const environment = sortedEnvironment(input.service.environment);
+  if (environment.length > 0) throw new Error("Windows packaged tasks must read product configuration from standard paths, not installer environment variables");
+  return Object.freeze({
+    platform: "win32",
+    executable: input.executable,
+    arguments: arguments_.map(windowsCommandLineArgument).join(" "),
+    workingDirectory: input.binaryRoot,
+  });
+}
+
 function renderServiceDefinition(input: {
   readonly platform: "darwin" | "win32" | "linux";
   readonly service: PackagedServiceLaunchSpec;
   readonly registrationId: string;
   readonly executable: string;
   readonly binaryRoot: string;
+  readonly environment: Readonly<Record<string, string | undefined>>;
 }): ServiceRegistrationDefinition {
   const arguments_ = Object.freeze([...(input.service.arguments ?? [])].map(value => oneLine(value, "service argument")));
   const environment = sortedEnvironment(input.service.environment);
@@ -231,8 +257,8 @@ function renderServiceDefinition(input: {
   if (environment.length > 0) throw new Error("Windows packaged tasks must read product configuration from standard paths, not installer environment variables");
   return Object.freeze({
     platform: "win32",
-    executable: input.executable,
-    arguments: arguments_.map(windowsCommandLineArgument).join(" "),
+    executable: windowsConhostExecutable(input.environment),
+    arguments: ["--headless", input.executable, ...arguments_].map(windowsCommandLineArgument).join(" "),
     workingDirectory: input.binaryRoot,
   });
 }
@@ -285,7 +311,7 @@ export function createPackagedInstallBlueprint(input: {
     const registrationId = serviceRegistrationId(platform, service.service);
     const executable = installedExecutable(paths.binaryRoot, service.executableRelativePath);
     const definition = bundled ? bundleDefinition(registrationId, ["service", service.service])
-      : renderServiceDefinition({ platform, service, registrationId, executable, binaryRoot: paths.binaryRoot });
+      : renderServiceDefinition({ platform, service, registrationId, executable, binaryRoot: paths.binaryRoot, environment });
     const definitionPath = bundled ? macAgentPath(paths.binaryRoot, registrationId) : serviceDefinitionPath({ platform, home, environment, registrationId });
     const markerPath = join(paths.stateRoot, "install", "service-markers", `${service.service}.json`);
     const resource = serviceRegistrationResourceForDefinition({
@@ -296,7 +322,16 @@ export function createPackagedInstallBlueprint(input: {
       ...(definitionPath ? { definitionPath } : {}),
       definition,
     });
-    services.push(Object.freeze({ service: service.service, resource, definition }));
+    const legacyResource = platform === "win32"
+      ? serviceRegistrationResourceForDefinition({
+          resourceId: `${service.service}-service`,
+          owner: service.service,
+          registrationId,
+          markerPath,
+          definition: renderLegacyWindowsServiceDefinition({ service, executable, binaryRoot: paths.binaryRoot }),
+        })
+      : undefined;
+    services.push(Object.freeze({ service: service.service, resource, definition, ...(legacyResource ? { legacyResource } : {}) }));
   }
   const chatOnly = input.spec.edition === "chat";
   if (chatOnly && (seen.size !== 2 || !seen.has("chat") || !seen.has("gateway") || bundled || application
@@ -384,6 +419,59 @@ export async function convergeMacBundleRegistrations(input: {
         if (JSON.stringify(value.resources.find(item => item.id === change.old.id)) !== JSON.stringify(change.old)) throw Error("registration ownership changed during migration");
         return { ...value, resources: value.resources.map(item => item.id === change.old.id ? change.resource : item) };
       } });
+  }
+  return current;
+}
+
+/**
+ * Temporary: remove with legacyResource once no Windows install predates the
+ * headless tasks (Windows packages were only installed from source so far).
+ * Migrate exact-owned legacy Windows scheduled tasks (direct tela.exe) to the
+ * headless conhost wrapper during an upgrade. Preflights the complete set
+ * before releasing any legacy registration; foreign or drifted tasks are preserved.
+ */
+export async function convergeWindowsServiceRegistrations(input: {
+  readonly blueprint: PackagedInstallBlueprint;
+  readonly manifest: OwnershipManifest;
+  readonly runner?: ServiceRegistrationCommandRunner;
+}): Promise<OwnershipManifest> {
+  const { blueprint, manifest } = input;
+  if (blueprint.platform !== "win32") return manifest;
+  const manager = new ServiceRegistrationManager({ platform: "win32", ...(input.runner ? { runner: input.runner } : {}) });
+  const changes: Array<{
+    readonly old: Extract<OwnedResource, { readonly kind: "service-registration" }>;
+    readonly resource: Extract<OwnedResource, { readonly kind: "service-registration" }>;
+    readonly observation: OwnershipObservation;
+  }> = [];
+  // Preflight the complete set before releasing any legacy definition.
+  for (const service of blueprint.services) {
+    const old = manifest.resources.find(item => item.id === service.resource.id);
+    if (JSON.stringify(old) === JSON.stringify(service.resource)) continue;
+    if (!service.legacyResource || JSON.stringify(old) !== JSON.stringify(service.legacyResource)) {
+      throw new Error(`registration identity changed outside supported Windows legacy migration: ${service.service}`);
+    }
+    const observation = await manager.observe(service.legacyResource, manifest, "remove");
+    if (observation !== "owned" && observation !== "missing") {
+      throw new Error(`legacy Windows registration was modified; preserve it: ${service.service}`);
+    }
+    changes.push({ old: service.legacyResource, resource: service.resource, observation });
+  }
+  let current = manifest;
+  for (const change of changes) {
+    if (change.observation === "owned" && !(await manager.release(change.old, current)).removed) {
+      throw new Error("legacy Windows registration release could not be confirmed");
+    }
+    current = await mutateOwnershipManifest({
+      path: blueprint.paths.installManifest,
+      installId: current.installId,
+      productVersion: current.productVersion,
+      mutate(value) {
+        if (JSON.stringify(value.resources.find(item => item.id === change.old.id)) !== JSON.stringify(change.old)) {
+          throw new Error("registration ownership changed during Windows migration");
+        }
+        return { ...value, resources: value.resources.map(item => item.id === change.old.id ? change.resource : item) };
+      },
+    });
   }
   return current;
 }

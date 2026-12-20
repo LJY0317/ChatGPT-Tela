@@ -310,10 +310,25 @@ describe("packaged product install", () => {
     };
     try {
       const windows = createPackagedInstallBlueprint({ spec, platform: "win32", home: "C:\\Users\\test",
-        environment: { LOCALAPPDATA: "C:\\Users\\test\\AppData\\Local", APPDATA: "C:\\Users\\test\\AppData\\Roaming" } });
+        environment: { LOCALAPPDATA: "C:\\Users\\test\\AppData\\Local", APPDATA: "C:\\Users\\test\\AppData\\Roaming", SystemRoot: "D:\\Windows" } });
       expect(windows.services.every(service => service.resource.identity?.definitionPath === undefined)).toBe(true);
-      expect((windows.services[0]!.definition as { arguments: string }).arguments).toContain('"space value"');
+      const winDef = windows.services[0]!.definition as { executable: string; arguments: string; workingDirectory: string };
+      expect(winDef.executable).toBe("D:\\Windows\\System32\\conhost.exe");
+      expect(winDef.arguments).toStartWith("--headless ");
+      expect(winDef.arguments).toContain("tela.exe");
+      expect(winDef.arguments).toContain('"space value"');
+      expect(winDef.workingDirectory).toBe(windows.paths.binaryRoot);
+      expect(windows.services[0]!.legacyResource).toBeDefined();
+      expect(windows.services[0]!.legacyResource!.identity!.definitionFingerprint).not.toBe(
+        windows.services[0]!.resource.identity!.definitionFingerprint,
+      );
       expect(windowsCommandLineArgument('C:\\Program Files\\Tela\\tela.exe')).toBe('"C:\\Program Files\\Tela\\tela.exe"');
+      const windowsSpaced = createPackagedInstallBlueprint({ spec, platform: "win32", home: "C:\\Users\\my user",
+        environment: { LOCALAPPDATA: "C:\\Users\\my user\\AppData\\Local", APPDATA: "C:\\Users\\my user\\AppData\\Roaming" } });
+      const spacedDef = windowsSpaced.services[0]!.definition as { executable: string; arguments: string };
+      expect(spacedDef.executable).toBe("C:\\Windows\\System32\\conhost.exe");
+      expect(spacedDef.arguments).toContain(windowsCommandLineArgument(join(windowsSpaced.paths.binaryRoot, "tela.exe")));
+      expect(spacedDef.arguments.startsWith('--headless "')).toBe(true);
 
       const macSource = join(root, "mac-payload");
       mkdirSync(macSource);
@@ -336,6 +351,7 @@ describe("packaged product install", () => {
       expect(plist).toContain("<key>RunAtLoad</key>\n    <false/>");
       expect(plist).toContain("a&amp;b");
       expect(plist).toContain("x&lt;y");
+      expect(mac.services[0]!.legacyResource).toBeUndefined();
       expect(mac.menuBar?.resource).toMatchObject({
         kind: "service-registration",
         owner: "product",
