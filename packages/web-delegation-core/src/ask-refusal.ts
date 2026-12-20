@@ -14,7 +14,7 @@ const actions = {
   permission_denied: "correct_target", model_unavailable: "correct_target",
   quota_exhausted: "retry_request", rate_limited: "retry_request",
   provider_error: "retry_once", submission_unconfirmed: "recover_turn",
-  request_failed: "recover_turn",
+  request_failed: "recover_turn", remote_unavailable: "retry_request",
 } as const;
 export type WebAskErrorCode = keyof typeof actions;
 export type WebAskNextAction = typeof actions[WebAskErrorCode];

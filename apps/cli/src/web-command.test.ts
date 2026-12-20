@@ -331,6 +331,29 @@ test("web ask resolves 0, 1, or multiple enabled providers and forwards explicit
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("web ask refuses before sending when Tailscale blocks this device's Remote connector", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-web-remote-cli-"));
+  try {
+    writeFileSync(join(root, "web-delegation.json"), JSON.stringify({ providers: { gemini: { enabled: true } } }));
+    const requests: WebAskRequest[] = [];
+    let checks = 0, blocked: string | undefined = "Tailscale is running but this device is offline from the tailnet";
+    const options = { paths: { configRoot: root }, readPrompt: async () => "question", handlers: {
+      ask(request: WebAskRequest) { requests.push(request); return { answer: "ok" }; },
+    }, remoteConnectorBlocker: async () => { checks++; return blocked; } };
+    const refusal = await runWebCommand(["ask", "--connector", "Tela Remote"], options).catch(error => error);
+    expect(refusal).toBeInstanceOf(WebAskRefusal);
+    expect(refusal).toMatchObject({ code: "remote_unavailable", submissionState: "not_submitted" });
+    expect(String(refusal.message)).toContain("tailscale up");
+    await expect(runWebCommand(["ask", "--session", "s1", "--follow-up"], options)).rejects.toThrow("Nothing was sent");
+    expect(requests).toEqual([]);
+    await runWebCommand(["ask", "--connector", "DevSpace"], options);
+    expect(checks).toBe(2);
+    blocked = undefined;
+    await runWebCommand(["ask", "--connector", "Tela Remote"], options);
+    expect(requests).toHaveLength(2);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("Gemini Task web ask exposes structured pre-submit quota failure and ask-first fallback in its transcript", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-web-quota-cli-"));
   const archive = new FileTranscriptArchive({ directory: join(root, "transcripts") });

@@ -12,6 +12,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ProductPaths } from "@tela/product-lifecycle";
 import { prepareProfileOwnership } from "./profile-ownership";
+import { remoteConnectorBlocker } from "./remote-reachability";
 import {
   WebAskRefusal, validateCallerReason, isWebCallerReason, recordWebAskFailure, webAskNextAction, isDelegationFailureCode,
   type WebCallerReason, type WebAskErrorCode,
@@ -102,6 +103,8 @@ export interface WebCommandOptions {
   readonly archive?: WebCommandArchive;
   readonly createRuntime?: WebRuntimeFactory;
   readonly broker?: (scope: ProfileScope, request: BrokerRequest) => Promise<unknown>;
+  /** Why this device's Remote connector is unreachable now; defaults to the Tailscale check. */
+  readonly remoteConnectorBlocker?: () => Promise<string | undefined>;
   readonly readPrompt?: () => Promise<string>;
   readonly repoRoot?: string;
   readonly onAskRequest?: (request: WebAskRequest) => void;
@@ -628,6 +631,17 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
     throw new CliRefusalError("Pass the prompt on standard input");
   }
   const connector = ownRemoteConnectorName(flags.get("--connector"), options.paths);
+  // A provider reaches this device's Remote connector only through its public
+  // route. When Tailscale positively blocks it, say so before anything is sent.
+  const usesOwnRemote = connector !== undefined
+    ? connector === ownRemoteConnectorName(PRODUCT_BRAND.remoteMcp, options.paths)
+    : followUp && !noConnector && target.providerId === "gemini" && target.mode === "task";
+  if (prompt.trim() && usesOwnRemote) {
+    const blocked = await (options.remoteConnectorBlocker ?? (options.paths ? undefined : remoteConnectorBlocker))?.();
+    if (blocked) {
+      throw new WebAskRefusal("remote_unavailable", `${blocked}. Nothing was sent: the provider cannot reach this device's ${PRODUCT_BRAND.remoteMcp} connector until Tailscale is connected again (for example tailscale down, then tailscale up). Then send the same request again.`, "request_validation");
+    }
+  }
   const callerOwner = flags.has("--owner")
     ? normalizeWebOwner(flags.get("--owner"), "--owner")
     : normalizeWebOwner(readTelaEnv(process.env, "WEB_OWNER"), "TELA_WEB_OWNER");
