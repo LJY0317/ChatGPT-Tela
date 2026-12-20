@@ -1467,9 +1467,17 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     if (!steering && !state.turns.size && state.session.accountFingerprint) {
       state.renameFence = new HistoryRenameFence(state.surface, state.controller.signal);
     }
+    // Gemini can reset the mode after it was verified (a late route change
+    // while the connector is attached). Refuse only when the mode control
+    // itself shows another mode: a saved Task keeps an /app/ route.
+    if (!steering && snapshot.explicitMode && snapshot.explicitMode !== session.mode) {
+      geminiDiagnostic("web_send_mode_mismatch", { mode: session.mode, observed_mode: snapshot.explicitMode });
+      throw new Error(`Gemini switched to ${snapshot.explicitMode} mode before sending; nothing was sent`);
+    }
     submissionStarted = true;
     boundary = "send";
-    geminiDiagnostic("web_send_activation_started", { mode: session.mode, prompt_chars: input.prompt.length });
+    geminiDiagnostic("web_send_activation_started", { mode: session.mode, observed_mode: snapshot.explicitMode ?? "unknown",
+      prompt_chars: input.prompt.length });
     if (nativeChat) {
       const point = snapshot.nativeSendPoint!;
       try {
