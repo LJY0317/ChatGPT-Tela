@@ -1,6 +1,7 @@
 import { CliRefusalError, readTelaEnv } from "@tela/core";
 import { mcpDisplayNames, readProductPreferences, writeProductPreferences } from "@tela/product-config";
 import { runUninstallCli } from "../../cli/src/uninstall-command";
+import { BUG_USAGE, runBugCli } from "../../cli/src/bug-command";
 import { PRODUCT_BRAND } from "@tela/core";
 import { payloadRootForLauncherExecutable, preparePackagedServiceLaunch, runPackagedServiceLauncher, runPackagedChatControlCenter } from "./runtime";
 import { parsePackagedLifecycleCommand, runPackagedLifecycleCommand } from "./lifecycle";
@@ -47,6 +48,7 @@ Usage:
   tela configure --file <product-config.json>
   tela configure --stdin [--if-missing]
   tela diagnostics [list|decisions|inspect|record|activity|capture]
+  tela ${BUG_USAGE}
 
 Local Chat and optional remote Gateway are included. Remote is off by default.
 No Web delegation or Electron. The macOS Control Center opens only on demand.
@@ -59,6 +61,7 @@ export async function runSharedPackagedCommand(args: readonly string[], edition:
   maintenance?: typeof runMaintenanceCommand;
   uninstall?: typeof runProductUninstall;
   web?: (args: readonly string[]) => Promise<void>;
+  bug?: (args: readonly string[], edition: "chat" | "full") => Promise<void>;
 } = {}): Promise<boolean> {
   const command = args[0];
   if (edition === "chat") {
@@ -66,7 +69,7 @@ export async function runSharedPackagedCommand(args: readonly string[], edition:
       process.stdout.write(CHAT_ONLY_USAGE);
       return true;
     }
-    if (!["install", "repair", "upgrade", "cancel-upgrade", "uninstall", "services", "chat", "service", "bootstrap-status", "remote-mcp", "mcp-names", "diagnostics", "configure", "maintenance", "control-center"].includes(command!)
+    if (!["install", "repair", "upgrade", "cancel-upgrade", "uninstall", "services", "chat", "service", "bootstrap-status", "remote-mcp", "mcp-names", "diagnostics", "bug", "configure", "maintenance", "control-center"].includes(command!)
       || command === "service" && args[1] !== "chat" && args[1] !== "gateway") throw new CliRefusalError(`command is not included in ${PRODUCT_BRAND.chat}`);
   }
   if (command === "web" && edition === "full" && handlers.web) {
@@ -92,6 +95,14 @@ export async function runSharedPackagedCommand(args: readonly string[], edition:
   }
   if (args[0] === "diagnostics") {
     process.stdout.write(`${JSON.stringify(runPackagedDiagnosticsCommand(args), null, 2)}\n`);
+    return true;
+  }
+  if (args[0] === "bug") {
+    if (handlers.bug) {
+      await handlers.bug(args.slice(1), edition);
+    } else {
+      await runBugCli(args.slice(1), { edition, payloadRoot: payloadRootForLauncherExecutable() });
+    }
     return true;
   }
   if (command === "mcp-names") {

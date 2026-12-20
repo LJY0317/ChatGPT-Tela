@@ -405,6 +405,13 @@ Only record useful state transitions or first/changed failure boundaries.
 Measure ordinary execution without additional model calls or repeated
 capture. Do not turn diagnosis into another execution/recovery engine.
 
+## Local bug reports
+
+For free-text bug reports (what was attempted, command, expected vs. actual output,
+result JSON, and optional `diagnosticRef`), use `tela bug report` instead of
+`tela diagnostics record`. Reports stay local and private under `diagnostics/reports/`
+with bounded retention and best-effort secret redaction; see `tela bug --help`.
+
 ## Verification
 
 A source test proves the code path and privacy/ownership fences exercised

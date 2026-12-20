@@ -393,12 +393,15 @@ describe("ownership-based service data cleanup and safety preservation", () => {
         resource: { kind: "directory", id: "product-config", owner: "product", path: f.paths.configRoot, dataClass: "config" },
       });
       const diagnostics = join(f.paths.logsRoot, "chat.diagnostics.jsonl");
+      const bugReport = join(f.paths.logsRoot, "diagnostics", "reports", "bug_00000000-0000-4000-8000-000000000001.json");
       const completedDb = join(f.paths.serviceState("chat"), "process-operations-v1.json.completed.sqlite");
       const managedWorktrees = join(f.paths.serviceState("chat"), "managed-worktrees");
       const reviews = join(f.paths.serviceState("chat"), "reviews");
       const approvedRoots = join(f.paths.configRoot, "chat", "approved-roots-v1.json");
       const external = join(f.home, "outside.txt");
       writeFileSync(diagnostics, "{\"event\":\"probe\"}\n");
+      mkdirSync(dirname(bugReport), { recursive: true });
+      writeFileSync(bugReport, "{\"ref\":\"bug_00000000-0000-4000-8000-000000000001\"}\n");
       writeFileSync(completedDb, "sqlite-fixture");
       mkdirSync(managedWorktrees, { recursive: true });
       mkdirSync(reviews, { recursive: true });
@@ -411,6 +414,7 @@ describe("ownership-based service data cleanup and safety preservation", () => {
       expect(kept).toMatchObject({ applied: true, failedCount: 0, manifestRemoved: false });
       expect(existsSync(f.paths.binaryRoot)).toBe(false);
       expect(existsSync(f.paths.logsRoot)).toBe(false);
+      expect(existsSync(bugReport)).toBe(false);
       expect(existsSync(f.paths.serviceRuntime("chat"))).toBe(false);
       expect(readFileSync(completedDb, "utf8")).toBe("sqlite-fixture");
       expect(existsSync(approvedRoots)).toBe(true);

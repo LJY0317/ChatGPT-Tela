@@ -383,16 +383,16 @@ export function isTelaDiagnosticOwner(value: unknown): boolean {
 }
 const INCIDENT_NAME = /^incident_[0-9a-f-]{36}\.json$/;
 const ARTIFACT_NAME = /^artifact_[0-9a-f-]{36}\.(?:html|jpg|json|meta\.json)$/;
-function directory(path: string) {
+export function ensureSafeDiagnosticDirectory(path: string): void {
   try { if (!lstatSync(path).isDirectory() || lstatSync(path).isSymbolicLink()) throw new Error("unsafe diagnostics directory"); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; mkdirSync(path, { recursive: true, mode: 0o700 }); }
 }
-function atomic(path: string, value: unknown) {
+export function writeAtomicDiagnosticJson(path: string, value: unknown): void {
   const temporary = `${path}.tmp-${randomUUID()}`;
   try { writeFileSync(temporary, JSON.stringify(value, null, 2)+"\n", { flag: "wx", mode: 0o600 }); renameSync(temporary, path); }
   finally { try { rmSync(temporary, { force: true }); } catch { /* Best effort owned temporary only. */ } }
 }
-function ownedRoot(root: string) {
+export function ensureOwnedDiagnosticRoot(root: string): void {
   directory(root);
   const marker = join(root, "ownership.json");
   try { if (lstatSync(marker).isSymbolicLink() || !isTelaDiagnosticOwner(JSON.parse(readFileSync(marker, "utf8")).owner)) throw new Error("diagnostics ownership mismatch"); }
@@ -407,6 +407,9 @@ function ownedRoot(root: string) {
     if (updated !== previous) writeFileSync(guide, updated, { mode: 0o600 });
   }
 }
+const directory = ensureSafeDiagnosticDirectory;
+const atomic = writeAtomicDiagnosticJson;
+const ownedRoot = ensureOwnedDiagnosticRoot;
 function files(root: string, type: "incidents" | "private") {
   const path = join(root, type); if (!lstatSync(path).isDirectory() || lstatSync(path).isSymbolicLink()) throw new Error("unsafe diagnostics directory");
   const pattern = type === "incidents" ? INCIDENT_NAME : ARTIFACT_NAME;

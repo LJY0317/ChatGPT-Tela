@@ -23,6 +23,7 @@ import { openMaintenanceWindow, cleanupMaintenanceWindow } from "./maintenance";
 import { runSharedPackagedCommand } from "./shared-cli";
 import { runPackagedWebCommand } from "./web";
 import { WEB_USAGE } from "../../cli/src/web-command";
+import { BUG_USAGE } from "../../cli/src/bug-command";
 
 const USAGE = `${PRODUCT_BRAND.name} packaged runtime
 
@@ -50,6 +51,7 @@ ${WEB_USAGE.map(usage => `  tela ${usage}`).join("\n")}
   tela cancel-upgrade (--dry-run | --apply) --payload <source-package-directory>
   tela uninstall (--dry-run | --apply) [--remove-data]
   tela diagnostics [list|decisions|inspect|record|activity|capture]
+  tela ${BUG_USAGE}
 
 The package directory defaults to the directory containing this launcher. Use --dry-run before --apply.
 

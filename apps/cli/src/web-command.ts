@@ -1,6 +1,6 @@
-import { existsSync, fstatSync, readFileSync, statSync } from "node:fs";
+import { existsSync, fstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { CliRefusalError, PRODUCT_BRAND, ProfileBrowserInUseError, readTelaEnv } from "@tela/core";
+import { CliRefusalError, normalizeUtf8Text, PRODUCT_BRAND, ProfileBrowserInUseError, readTelaEnv, readUtf8TextFile } from "@tela/core";
 import { mcpDisplayNames, readProductPreferences } from "@tela/product-config";
 import {
   acquireProductActivity, ApplicationUpdateAdmissionError, ensureOwnershipManifest,
@@ -734,24 +734,19 @@ async function resolvePromptInput(
     throw new WebAskRefusal("invalid_request", "--prompt and --prompt-file are mutually exclusive", "request_validation");
   }
   if (hasPrompt) {
-    const text = flags.get("--prompt")!.replace(/\r\n?/g, "\n");
+    const text = normalizeUtf8Text(flags.get("--prompt")!);
     if (!text.trim()) throw new WebAskRefusal("invalid_request", "--prompt must be non-empty", "request_validation");
     return text;
   }
   if (hasPromptFile) {
     const filePath = flags.get("--prompt-file")!;
-    let raw: string;
-    try {
-      const stat = statSync(filePath);
-      if (!stat.isFile()) throw new WebAskRefusal("invalid_request", "--prompt-file must be a regular file: " + filePath, "request_validation");
-      raw = readFileSync(filePath, "utf8");
-    } catch (error) {
-      if (error instanceof WebAskRefusal) throw error;
-      throw new WebAskRefusal("invalid_request", "Cannot read --prompt-file: " + (error instanceof Error ? error.message : String(error)), "request_validation");
+    const read = readUtf8TextFile(filePath);
+    if (!read.ok) {
+      if (read.reason === "not_regular_file") throw new WebAskRefusal("invalid_request", "--prompt-file must be a regular file: " + filePath, "request_validation");
+      if (read.reason === "empty") throw new WebAskRefusal("invalid_request", "--prompt-file must be non-empty", "request_validation");
+      throw new WebAskRefusal("invalid_request", "Cannot read --prompt-file: " + (read.detail ?? filePath), "request_validation");
     }
-    const text = raw.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
-    if (!text.trim()) throw new WebAskRefusal("invalid_request", "--prompt-file must be non-empty", "request_validation");
-    return text;
+    return read.text;
   }
   const text = await (options.readPrompt?.() ?? readStandardInput());
   const stdinIsFile = options.stdinIsFile ?? (options.readPrompt ? false : isStandardInputRegularFile());

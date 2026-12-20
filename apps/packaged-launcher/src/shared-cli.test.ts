@@ -107,3 +107,14 @@ test("uninstall rejects ambiguous or misspelled options before invoking removal"
     await expect(runUninstallCli(["uninstall", ...args], {}, uninstall)).rejects.toThrow(/unknown uninstall argument|exactly one/);
   }
 });
+
+test("both full and chat editions dispatch the shared bug command", async () => {
+  const calls: Array<{ args: readonly string[]; edition: string }> = [];
+  const bug = async (args: readonly string[], edition: "chat" | "full") => { calls.push({ args, edition }); };
+  expect(await runSharedPackagedCommand(["bug", "list", "--status", "all"], "full", { bug })).toBe(true);
+  expect(await runSharedPackagedCommand(["bug", "--help"], "chat", { bug })).toBe(true);
+  expect(calls).toEqual([
+    { args: ["list", "--status", "all"], edition: "full" },
+    { args: ["--help"], edition: "chat" },
+  ]);
+});

@@ -14,15 +14,46 @@ export function privateDiagnosticFailureGuidance(root = configuredDiagnosticRoot
     nextAction: "offer_optional_capture_on_recurrence",
     note: "현재 상세 진단이 꺼져 있습니다. 다음 재발에 대비해 Tela 설정에서 켤 수 있습니다. 이번 오류의 원문 보존 여부와 원인은 별도 확인이 필요합니다." } as const;
 }
-function redact(value: unknown, depth=0): unknown {
-  if (depth>8) return "[DEPTH LIMIT]";
-  if (typeof value==="string") return value.slice(0,16384).replace(/Bearer\s+[^\s"<>]+/gi,"Bearer [REDACTED]").replace(/\bsk-[A-Za-z0-9_-]{16,}/g,"[REDACTED]");
-  if (value instanceof Error) return redact({ name: value.name, message: value.message,
+const SENSITIVE_TEXT_RULES: readonly (readonly [RegExp, string])[] = [
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED PRIVATE KEY]"],
+  [/((?:^|\n)[ \t]*(?:Authorization|Cookie)[ \t]*:[ \t]*)([^\r\n]+)/gi, "$1[REDACTED]"],
+  [/Bearer\s+[^\s"<>'`]+/gi, "Bearer [REDACTED]"],
+  [/\bsk-[A-Za-z0-9_-]{16,}/g, "[REDACTED]"],
+  [/\b(?:ghp|gho)_[A-Za-z0-9]{20,}\b/g, "[REDACTED]"],
+  [/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "[REDACTED]"],
+  [/\bAIza[0-9A-Za-z_-]{30,}\b/g, "[REDACTED]"],
+];
+
+/** Best-effort secret redaction for free-text private diagnostics and local bug reports. */
+export function redactSensitiveText(text: string): { readonly text: string; readonly redactedCount: number } {
+  let result = text;
+  let redactedCount = 0;
+  for (const [pattern, replacement] of SENSITIVE_TEXT_RULES) {
+    result = result.replace(pattern, (...args) => {
+      const match = args[0] as string;
+      if (replacement === "$1[REDACTED]") {
+        const prefix = args[1] as string;
+        const value = args[2] as string;
+        if (value.trim() === "[REDACTED]") return match;
+        redactedCount++;
+        return `${prefix}[REDACTED]`;
+      }
+      if (match === replacement) return match;
+      redactedCount++;
+      return replacement;
+    });
+  }
+  return { text: result, redactedCount };
+}
+export function redactDiagnosticValue(value: unknown, depth = 0): unknown {
+  if (depth > 8) return "[DEPTH LIMIT]";
+  if (typeof value === "string") return redactSensitiveText(value.slice(0, 16384)).text;
+  if (value instanceof Error) return redactDiagnosticValue({ name: value.name, message: value.message,
     ...("code" in value ? { code: value.code } : {}),
     ...(value.cause === undefined ? {} : { cause: value.cause }) }, depth+1);
-  if (Array.isArray(value)) return value.map(item=>redact(item,depth+1));
-  if (value && typeof value==="object") return Object.fromEntries(Object.entries(value).map(([key,item])=>[key,/auth|token|secret|password|cookie|credential|api.?key|capability|goal_control/i.test(key)?"[REDACTED]":redact(item,depth+1)]));
-  return typeof value==="number" || typeof value==="boolean" || value===null ? value : undefined;
+  if (Array.isArray(value)) return value.map(item => redactDiagnosticValue(item, depth + 1));
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, /auth|token|secret|password|cookie|credential|api.?key|capability|goal_control/i.test(key) ? "[REDACTED]" : redactDiagnosticValue(item, depth + 1)]));
+  return typeof value === "number" || typeof value === "boolean" || value === null ? value : undefined;
 }
 /** Explicit private capture only. Redaction is best effort; these files remain sensitive. */
 export function capturePrivateDiagnosticValue(phase: "tool_request" | "tool_result" | "tool_failure" | "web_context" | "web_preparation_failure" | "web_execution_failure" | "native_turn_failure" | "native_backend_failure" | "public_ingress_failure" | "context_preload_failure" | "retained_body_mismatch", value: unknown): void {
@@ -44,7 +75,7 @@ export function capturePrivateDiagnosticValue(phase: "tool_request" | "tool_resu
     if (!privateDiagnosticCaptureEnabled(root)) { report("capture_disabled"); return; }
     const context=diagnosticContext(); const operation=context.operation_fingerprint ?? context.request_fingerprint;
     if (!operation) { report("correlation_missing"); return; }
-    const bytes=Buffer.from(JSON.stringify({ phase, context, value:redact(value) }));
+    const bytes=Buffer.from(JSON.stringify({ phase, context, value:redactDiagnosticValue(value) }));
     if(bytes.length>256*1024) { emitDiagnosticEvent("chatgpt_tela_diagnostics", "private_capture_omitted", { phase, reason_class: "byte_budget", requested_bytes: bytes.length }); return; }
     const ref=writePrivateDiagnosticArtifact(root,{kind:"json",bytes,operationFingerprint:operation,
       evidenceClass: failure ? "failure" : "trace"});

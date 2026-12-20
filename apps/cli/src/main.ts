@@ -1,3 +1,4 @@
+import { BUG_USAGE, runBugCli } from "./bug-command";
 import { runWebCli, WEB_USAGE } from "./web-command";
 import { DIAGNOSTIC_LIMITS, diagnosticLogPaths, diagnosticCenter, diagnosticSourcePaths, PRODUCT_BRAND, reportCliError } from "@tela/core";
 import {
@@ -458,6 +459,10 @@ async function main(): Promise<void> {
     console.log(JSON.stringify(diagnosticsSummary(productPaths), null, 2));
     return;
   }
+  if (command === "bug") {
+    await runBugCli(process.argv.slice(3), { paths: productPaths, edition: "source" });
+    return;
+  }
   if (command === "web") {
     await runWebCli(process.argv.slice(3), { paths: productPaths, repoRoot });
     return;
@@ -556,6 +561,7 @@ async function main(): Promise<void> {
     + "  diagnostics incident [--minutes <1-120>]\n"
     + "  diagnostics trace [--minutes <1-120>]\n"
     + "  diagnostics desktop [--seconds <5-60>] (macOS)\n"
+    + `  ${BUG_USAGE}\n`
     + WEB_USAGE.map(usage => "  " + usage + "\n").join("")
     + "  uninstall (--dry-run | --apply) [--remove-data]\n"
     + "  chat roots\n"

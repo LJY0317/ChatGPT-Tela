@@ -21,3 +21,5 @@ export * from "./cli-refusal-error";
 export * from "./profile-browser-error";
 export * from "./windows-powershell";
 export * from "./product-identity";
+export * from "./text-input";
+export * from "./bug-report-store";
