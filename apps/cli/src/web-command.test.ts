@@ -343,7 +343,7 @@ test("web ask refuses before sending when Tailscale blocks this device's Remote 
     const refusal = await runWebCommand(["ask", "--connector", "Tela Remote"], options).catch((error: unknown) => error as WebAskRefusal);
     expect(refusal).toBeInstanceOf(WebAskRefusal);
     expect(refusal).toMatchObject({ code: "remote_unavailable", submissionState: "not_submitted" });
-    expect(String(refusal.message)).toContain("tailscale up");
+    expect(String((refusal as WebAskRefusal).message)).toContain("tailscale up");
     await expect(runWebCommand(["ask", "--session", "s1", "--follow-up"], options)).rejects.toThrow("Nothing was sent");
     expect(requests).toEqual([]);
     await runWebCommand(["ask", "--connector", "DevSpace"], options);
