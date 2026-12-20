@@ -340,7 +340,7 @@ test("web ask refuses before sending when Tailscale blocks this device's Remote 
     const options = { paths: { configRoot: root }, readPrompt: async () => "question", handlers: {
       ask(request: WebAskRequest) { requests.push(request); return { answer: "ok" }; },
     }, remoteConnectorBlocker: async () => { checks++; return blocked; } };
-    const refusal = await runWebCommand(["ask", "--connector", "Tela Remote"], options).catch(error => error);
+    const refusal = await runWebCommand(["ask", "--connector", "Tela Remote"], options).catch((error: unknown) => error as WebAskRefusal);
     expect(refusal).toBeInstanceOf(WebAskRefusal);
     expect(refusal).toMatchObject({ code: "remote_unavailable", submissionState: "not_submitted" });
     expect(String(refusal.message)).toContain("tailscale up");
