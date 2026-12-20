@@ -241,7 +241,9 @@ test("real Electron broker binds staggered asks to distinct composers, mutation 
     const start = () => startProfileBroker(electron, entrypoint, scope);
     results.push(invokeProfileBroker(scope, { kind: "ask",
       request: { ...scope, mode: "chat", prompt: "first" } }, start) as Promise<WebAskCommandResult>);
-    await Promise.race([firstSubmission, new Promise<never>((_, reject) => setTimeout(() => reject(Error("first renderer did not submit")), 12000))]);
+    // An ask that settles first carries the real reason; do not hide it behind the timeout.
+    const firstEarly = results[0]!.then(result => { throw Error("first ask settled before submitting: " + JSON.stringify(result)); });
+    await Promise.race([firstSubmission, firstEarly, new Promise<never>((_, reject) => setTimeout(() => reject(Error("first renderer did not submit")), 12000))]);
     await delay(1200);
     results.push(invokeProfileBroker(scope, { kind: "ask",
       request: { ...scope, mode: "chat", prompt: "second" } }, start) as Promise<WebAskCommandResult>);
