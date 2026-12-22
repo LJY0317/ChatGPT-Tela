@@ -116,6 +116,16 @@ export function createChatToolRuntime(input: {
     productVersion: input.ownership.productVersion,
   } : undefined;
   const worktrees = managedWorktrees ? new ChatManagedWorktreeManager({ workspaces, ...managedWorktrees }) : undefined;
+  let worktreesCheckedAt = 0;
+  // Runs behind an open request at most once a day; there is no timer.
+  const retireIdleWorktrees = (): void => {
+    if (!worktrees || Date.now() - worktreesCheckedAt < 24 * 60 * 60 * 1000) return;
+    worktreesCheckedAt = Date.now();
+    void worktrees.retireIdle().then(result => {
+      if (result.removed || result.preserved) emitDiagnosticEvent("chatgpt_tela_chat", "idle_worktrees_checked",
+        { removed_count: result.removed, preserved_count: result.preserved });
+    }, () => {});
+  };
   const files = new ChatFileTools(workspaces);
   const exploration = new ChatExplorationTools(workspaces);
   const patch = new ChatPatchTool(workspaces);
@@ -173,6 +183,7 @@ export function createChatToolRuntime(input: {
             sourceWorkspaceId: source.id, ...(baseRef === undefined ? {} : { baseRef }),
           })) : undefined;
           const workspace = created?.workspace ?? source;
+          retireIdleWorktrees();
           const reviewBaseline = permissionMode === "full" ? await changes.initializeWorkspace(workspace.id)
             : { available: false as const, reason: "Git review requires full local permission" };
           return Object.freeze({ ...workspace, workspace_id: workspace.id, mode: workspace.kind === "managed" ? "worktree" : "checkout",

@@ -29,8 +29,9 @@ Product-owned resources include:
 
 Approved project folders are references, never install-owned data. The user
 owns their source, commits and files. Changing folder access removes or adds
-permission, not ownership. Do not remove an active/dirty/committed worktree
-or an external directory merely because Tela used it.
+permission, not ownership. Do not remove an active or dirty worktree, one with
+commits that no branch or tag holds, or an external directory merely because
+Tela used it.
 
 Browser profiles that predate an ownership marker are not silently claimed.
 An account's remote conversation, login in the official host, other plugins

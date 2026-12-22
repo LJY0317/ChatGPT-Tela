@@ -9,6 +9,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,6 +24,7 @@ import { ChatProcessManager } from "./processes";
 import {
   ChatManagedWorktreeManager,
   ChatManagedWorktreeOwnershipObserver,
+  MANAGED_WORKTREE_IDLE_MS,
 } from "./worktrees";
 
 function git(cwd: string, args: string[]): string {
@@ -222,6 +224,35 @@ describe("Tela Chat managed worktree ownership", () => {
       expect(inspection.headSha).not.toBe(created.worktree.baseSha);
       expect((await f.manager.remove(created.worktree.id))).toMatchObject({ removed: false, preserved: true });
       expect(existsSync(created.worktree.path)).toBe(true);
+    } finally {
+      rmSync(f.base, { recursive: true, force: true });
+    }
+  });
+
+  test("idle worktrees are retired only when nothing would be lost", async () => {
+    const f = fixture();
+    try {
+      const make = async () => (await f.manager.create({ sourceWorkspaceId: f.sourceWorkspace.id })).worktree;
+      const commit = (path: string) => {
+        writeFileSync(join(path, "README.md"), `${path}\n`);
+        git(path, ["commit", "-am", "Managed change"]);
+      };
+      const clean = await make(), onBranch = await make(), detached = await make(), dirty = await make(), gone = await make();
+      git(onBranch.path, ["switch", "-c", "feature"]);
+      commit(onBranch.path);
+      commit(detached.path);
+      writeFileSync(join(dirty.path, "notes.txt"), "keep\n");
+      git(f.source, ["worktree", "remove", "--force", gone.path]);
+
+      expect(await f.manager.retireIdle()).toEqual({ removed: 0, preserved: 0 });
+      const later = Date.now() + MANAGED_WORKTREE_IDLE_MS + 60_000;
+      const recentlyUsed = await make();
+      utimesSync(recentlyUsed.path, later / 1000, later / 1000);
+      expect(await f.manager.retireIdle(later)).toEqual({ removed: 3, preserved: 2 });
+      expect(f.manager.list().map(record => record.id).sort()).toEqual([detached.id, dirty.id, recentlyUsed.id].sort());
+      expect([clean, onBranch, detached, dirty].map(record => existsSync(record.path))).toEqual([false, false, true, true]);
+      expect(git(f.source, ["log", "-1", "--format=%s", "feature"])).toBe("Managed change");
+      expect(readOwnershipManifest(f.ownershipManifest)?.resources).toHaveLength(3);
     } finally {
       rmSync(f.base, { recursive: true, force: true });
     }

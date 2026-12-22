@@ -11,6 +11,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -30,6 +31,8 @@ import { ChatWorkspaceRegistry, type ChatWorkspace } from "./workspaces";
 const execFileAsync = promisify(execFile);
 const MAX_GIT_OUTPUT = 4 * 1024 * 1024;
 const WORKTREE_MARKER = "chatgpt-tela-owner-v1.json";
+/** An unused worktree is retired after this long, and only when nothing in it would be lost. */
+export const MANAGED_WORKTREE_IDLE_MS = 30 * 24 * 60 * 60 * 1000;
 
 type WorktreeLifecycle = "provisioning" | "active" | "removing";
 
@@ -509,6 +512,9 @@ export class ChatManagedWorktreeManager {
     if (workspace.kind !== "managed" || workspace.root !== record.path || !inside(this.#managedRoot, record.path)) {
       throw new Error("managed worktree workspace identity does not match its ownership record");
     }
+    // Opening and running commands count as use; the directory time is the shared record of it.
+    const now = new Date();
+    try { utimesSync(record.path, now, now); } catch { /* A missed touch only affects the idle age. */ }
     return workspace;
   }
 
@@ -586,12 +592,14 @@ export class ChatManagedWorktreeManager {
           detail: "managed worktree contains tracked or untracked user-significant changes" });
       }
       const headSha = sha((await git(record.path, ["rev-parse", "HEAD"])).trim(), "managed worktree HEAD");
-      if (headSha !== record.baseSha) {
+      // Commits that a branch, remote branch or tag also holds survive removal of the worktree.
+      if (headSha !== record.baseSha && !(await git(record.sourceRoot, ["for-each-ref", "--count=1", "--format=%(refname)",
+        `--contains=${headSha}`, "refs/heads", "refs/remotes", "refs/tags"])).trim()) {
         return Object.freeze({ ...this.#inspectionBase(record), state: "head-drift", removable: false,
-          detail: "managed worktree HEAD moved away from its creation base; preserving commits", headSha });
+          detail: "managed worktree has commits that no branch or tag holds; preserving them", headSha });
       }
       return Object.freeze({ ...this.#inspectionBase(record), state: "owned-clean", removable: true,
-        detail: "worktree ownership, repository identity, marker, manifest, cleanliness, and base HEAD all match", headSha });
+        detail: "worktree ownership, repository identity, marker, manifest and cleanliness match, and its commits are held elsewhere", headSha });
     } catch (error) {
       return Object.freeze({ ...this.#inspectionBase(record), state: "unsafe", removable: false,
         detail: error instanceof Error ? error.message : String(error) });
@@ -680,16 +688,51 @@ export class ChatManagedWorktreeManager {
     }
   }
 
+  async #dropMissing(record: ManagedChatWorktreeRecord): Promise<void> {
+    await unregisterOwnedResource({ path: this.#ownershipManifestPath, installId: this.#installId,
+      productVersion: this.#productVersion, resourceId: record.resourceId });
+    if (this.#workspaces && record.workspaceId !== "pending") this.#workspaces.forget(record.workspaceId, "managed");
+    this.#delete(record.id);
+  }
+
+  /** Last time the worktree was opened, ran a command, or had its Git index or HEAD changed. */
+  async #lastUsed(record: ManagedChatWorktreeRecord): Promise<number> {
+    const times = [Date.parse(record.updatedAt)];
+    if (existsSync(record.path)) {
+      const gitDir = await worktreeGitDir(record.path);
+      for (const path of [record.path, join(gitDir, "index"), join(gitDir, "HEAD"), join(gitDir, "logs", "HEAD")]) {
+        const stat = statSync(path, { throwIfNoEntry: false });
+        if (stat) times.push(stat.mtimeMs);
+      }
+    }
+    return Math.max(...times);
+  }
+
+  /** Remove worktrees idle past the limit. Uncommitted changes, commits held nowhere else,
+   * active work and unproven ownership all keep the worktree, as in remove(). */
+  async retireIdle(now = Date.now()): Promise<{ readonly removed: number; readonly preserved: number }> {
+    let removed = 0, preserved = 0;
+    for (const { id } of this.list()) {
+      try {
+        const record = this.#record(id);
+        if (now - await this.#lastUsed(record) < MANAGED_WORKTREE_IDLE_MS) continue;
+        if (!existsSync(record.path) && (await this.inspect(id, { requireManifest: false })).state === "missing") {
+          await this.#dropMissing(record);
+          removed += 1;
+        } else if ((await this.remove(id)).removed) removed += 1;
+        else preserved += 1;
+      } catch { preserved += 1; }
+    }
+    return Object.freeze({ removed, preserved });
+  }
+
   async reconcile(): Promise<void> {
     for (const original of [...this.#records.values()]) {
       let record = original;
       if (!existsSync(record.path)) {
         const missing = await this.inspect(record.id, { requireManifest: false });
         if (missing.state === "missing") {
-          await unregisterOwnedResource({ path: this.#ownershipManifestPath, installId: this.#installId,
-            productVersion: this.#productVersion, resourceId: record.resourceId });
-          if (this.#workspaces && record.workspaceId !== "pending") this.#workspaces.forget(record.workspaceId, "managed");
-          this.#delete(record.id);
+          await this.#dropMissing(record);
           continue;
         }
         if (record.lifecycle === "removing" && missing.state === "owned-missing-registration") {

@@ -20,6 +20,10 @@ approved Git repository root. This creates a detached worktree from `base_ref` (
 Uncommitted source edits stay in the original checkout. Reuse the returned `workspace_id` or
 reopen its path without specifying a mode. Repeating the creation request creates another worktree.
 
+Tela removes a worktree it created after 30 days without use, checked at most once a day when a
+workspace is opened. It keeps any worktree with uncommitted or untracked changes, or with commits
+that no branch or tag holds. Files ignored by Git, such as build output, are removed with it.
+
 Use `read_many.max_total_lines` to bound a batch. For shell input, `interactive=true` keeps a pipe
 open and `tty=true` provides a terminal. Set `columns` and `rows` at launch or resize through
 `write_stdin`. Both command tools accept `max_output_tokens` to return just the output tail
