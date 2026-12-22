@@ -191,7 +191,7 @@ test("an owner worker that exits before creating its claim does not block mainte
   } finally { try { await runtime.close(); } finally { removeFixture(root); } }
 });
 
-async function fixture(options: { holdWait?: boolean; rejectWaitReply?: boolean; rejectCompletionReply?: boolean; completeBeforeStartup?: boolean } = {}) {
+async function fixture(options: { holdWait?: boolean; rejectWaitReply?: boolean; rejectCompletionReply?: boolean; completeBeforeStartup?: boolean; runningOutputs?: readonly string[] } = {}) {
   const root = mkdtempSync(join(tmpdir(), "tela-owner-status-")), stateRoot = join(root, "state");
   mkdirSync(stateRoot);
   const registry = new ChatWorkspaceRegistry({ allowedRoots: [root], storePath: join(stateRoot, "workspaces-v1.json") });
@@ -203,6 +203,7 @@ async function fixture(options: { holdWait?: boolean; rejectWaitReply?: boolean;
   const journal = new ProcessExecutionJournal({ root: `${storePath}.executions`, key: requestKey });
   const claim = journal.reserve({ operationId, workspaceId: workspace.id, launchingServerId: serverInstanceId, requestFingerprint });
   let queries = 0, waits = 0, writes = 0, cancellations = 0, wrongOwner = false;
+  const durations: number[] = [];
   let releaseWait!: () => void;
   let markWaitStarted!: () => void;
   const waitGate = new Promise<void>(resolve => { releaseWait = resolve; });
@@ -215,8 +216,9 @@ async function fixture(options: { holdWait?: boolean; rejectWaitReply?: boolean;
   const control = await startProcessOwnerControl({ binding: { ownerId: claim.ownerId, operationId, workspaceId: workspace.id },
     secret: randomBytes(32).toString("hex"), authority: {
       status() { queries++; return running(); },
-      async wait() {
-        waits++; markWaitStarted();
+      async wait(yieldTimeMs) {
+        waits++; markWaitStarted(); durations.push(yieldTimeMs);
+        if (options.runningOutputs) return { ...running(), output: options.runningOutputs[waits - 1]! };
         if (options.holdWait) await waitGate;
         if (options.rejectWaitReply) throw Error("wait reply unavailable");
         return { operationId, workspaceId: workspace.id, serverInstanceId,
@@ -246,7 +248,7 @@ async function fixture(options: { holdWait?: boolean; rejectWaitReply?: boolean;
   const runtime = createChatToolRuntime({ allowedRoots: [root], stateRoot });
   return { workspace, operationId, serverInstanceId, runtime, storePath,
     complete, waitStarted, releaseWait, closeControl: () => control.close(), counts: () => ({ queries, waits, writes }),
-    cancelRequests: () => cancellations,
+    cancelRequests: () => cancellations, waitDurations: () => durations,
     corruptOwner: () => { wrongOwner = true; }, async close() {
       complete();
       await runtime.close(); await control.close(); removeFixture(root);
@@ -433,6 +435,16 @@ test("an in-flight owner wait accepts a completion archived by another authentic
     expect(completed.operationId).toBe(f.operationId);
     expect(f.counts().waits).toBe(1);
   } finally { f.releaseWait(); await f.close(); }
+});
+
+test("one long wait joins the output of several owner waits", async () => {
+  const f = await fixture({ runningOutputs: ["one ", "two ", "three ", "four "] });
+  try {
+    const waited = await f.runtime.processes.writeStdin({ workspaceId: f.workspace.id, sessionId: 1, yieldTimeMs: 45_000 });
+    expect(waited).toMatchObject({ state: "running", output: "one two three four " });
+    expect(f.waitDurations()).toEqual([12_000, 12_000, 12_000, 9_000]);
+    await expect(f.runtime.processes.writeStdin({ workspaceId: f.workspace.id, sessionId: 1, yieldTimeMs: 45_001 })).rejects.toThrow("yieldTime");
+  } finally { await f.close(); }
 });
 
 test("an admitted owner wait recovers a signed completion when its reply is lost", async () => {

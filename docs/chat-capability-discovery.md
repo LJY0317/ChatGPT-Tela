@@ -32,10 +32,10 @@ open and `tty=true` provides a terminal. Set `columns` and `rows` at launch or r
 Shell commands use the user's local execution permissions: workspace scope selects an approved cwd,
 not a filesystem or network sandbox. Commands and nonempty process input therefore advertise
 `arbitrary_execution`. A command exit is not proof the requested task succeeded; validate its effects.
-Longer commands yield after up to 12s while continuing in the background. `ioAvailable=false` means
+Longer commands yield after up to 45s while continuing in the background. `ioAvailable=false` means
 standard input is closed (normal for noninteractive commands), not that output cannot be read:
 `write_stdin` with `chars` omitted waits and collects incremental output (which may consume buffered
-output), while `process_status` provides non-consuming reconciliation with optional `wait_ms` (0–12,000,
+output), while `process_status` provides non-consuming reconciliation with optional `wait_ms` (0–45,000,
 observer-only; aborting the call never stops execution) and `include_output=true` (optional
 `max_output_tokens`) to read the HMAC-verified retained merged stdout/stderr tail once finished.
 Default `process_status` omits output to stay lightweight.

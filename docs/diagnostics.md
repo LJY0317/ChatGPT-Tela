@@ -148,7 +148,7 @@ A practical sequence:
    is closed (normal for noninteractive commands), not that output is
    unreadable. Call `write_stdin` with `chars` omitted to wait and collect
    incremental output (may consume buffered output), or call `process_status`
-   with optional `wait_ms` (0–12,000, observer-only) for non-consuming
+   with optional `wait_ms` (0–45,000, observer-only) for non-consuming
    reconciliation without temporary redirect files or sleep loops.
 3. If terminal (`exited`/`signaled`), inspect exit/signal and pass
    `include_output=true` (with optional `max_output_tokens`) to `process_status`
@@ -168,7 +168,7 @@ The service retains bounded command state. In the current process manager:
 | Authenticated completed archive | 50,000 receipts |
 | Terminal receipt window | 24 hours |
 | Retained process output | 512 KiB |
-| Per-call yield / status wait | Up to 12 seconds |
+| Per-call yield / status wait | Up to 45 seconds |
 
 These are engineering storage/observation limits, not maximum task durations.
 Completion receipts can move out of the hot store. Protected unresolved

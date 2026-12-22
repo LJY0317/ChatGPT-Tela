@@ -17,6 +17,8 @@ export interface ProcessOwnerDescriptor extends ProcessOwnerBinding {
   readonly endpoint: string;
   readonly secret: string;
 }
+/** Longest single owner wait. Owners started by an older version enforce it too; callers wait longer by repeating it. */
+export const OWNER_WAIT_LIMIT_MS = 12_000;
 export type ProcessOwnerAction = "status" | "wait" | "await-completion" | "stdin" | "terminal-input" | "cancel";
 export interface ProcessOwnerRequest extends TerminalDimensions {
   readonly action: ProcessOwnerAction;
@@ -108,7 +110,7 @@ export async function startProcessOwnerControl(input: {
           case "status": result = input.authority.status(); break;
           case "wait": {
             const duration = body.yieldTimeMs ?? 0;
-            if (!Number.isSafeInteger(duration) || (duration as number) < 0 || (duration as number) > 12_000) return new Response(null, { status: 400 });
+            if (!Number.isSafeInteger(duration) || (duration as number) < 0 || (duration as number) > OWNER_WAIT_LIMIT_MS) return new Response(null, { status: 400 });
             // A disconnected waiter must never imply execution cancellation.
             result = await input.authority.wait(duration as number, request.signal);
             break;

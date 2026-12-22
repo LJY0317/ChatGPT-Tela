@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { parseWebDelegationConfig } from "@tela/web-delegation-core";
-import { runWebCli, runWebCommand } from "./web-command";
+import { runWebCli, runWebCommand, type WebCommandOptions } from "./web-command";
 
 const answer = "Finding: ".concat("the retry path reuses the saved receipt. ".repeat(30));
 const prompt = "Review the retry path and report only defects. ".repeat(12);
@@ -16,12 +16,12 @@ const completed = { session, runtimeSessionId: "rt-1",
     conversationUrl: "https://gemini.google.com/app/c-1", status: "ready", updatedAt: stamp, turnCount: 1,
     model: { selectionId: "m" }, reasoningEffort: "high", archivedAt: stamp } };
 
-async function print(result: unknown, args: readonly string[] = []) {
+async function print(result: unknown, args: readonly string[] = [], listRunningCommands?: WebCommandOptions["listRunningCommands"]) {
   const printed: string[] = [];
   const log = spyOn(console, "log").mockImplementation(value => { printed.push(String(value)); });
   const exit = process.exitCode;
   try { await runWebCli(["ask", "--provider", "gemini", ...args], { config: parseWebDelegationConfig({ providers: { gemini: { enabled: true } } }),
-    listPresentProfiles: () => [1], handlers: { ask: () => result } as never, readPrompt: async () => "p" }); }
+    ...(listRunningCommands ? { listRunningCommands } : {}), listPresentProfiles: () => [1], handlers: { ask: () => result } as never, readPrompt: async () => "p" }); }
   finally { log.mockRestore(); process.exitCode = exit ?? 0; }
   return printed.join("\n");
 }
@@ -69,4 +69,13 @@ test("attention and failure results stay fully visible", async () => {
     expect(shown.turn.answer).toBeDefined();
     expect(shown.turn.prompt).toBeDefined();
   }
+});
+
+test("a settled ask names only the commands started during it that still run", async () => {
+  const listed = async () => [{ workspaceName: "older", startedAt: "2026-12-21T23:59:59.000Z" },
+    { workspaceName: "wt-tests", startedAt: "2026-12-22T00:00:05.000Z" }];
+  expect(JSON.parse(await print(completed, [], listed)).runningCommands.commands)
+    .toEqual([{ folder: "wt-tests", startedAt: "2026-12-22T00:00:05.000Z" }]);
+  expect(JSON.parse(await print(completed, [], async () => []))).not.toHaveProperty("runningCommands");
+  expect(JSON.parse(await print(completed, [], async () => { throw Error("Chat is stopped"); }))).toMatchObject({ turn: { status: "completed" } });
 });

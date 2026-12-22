@@ -416,6 +416,8 @@ With `cleanup: "auto"`, completed ask jobs for supported providers coalesce into
 
 `web ask` prints compact JSON. A clean completed turn omits the echoed prompt, the answer and the transcript summary, and adds `answerBytes` and a `retrieve` command; `--answer` includes the answer in the same call, and an answer that was not saved locally is always included. `web transcripts --session ID --turn ID` reads one saved turn without its prompt. Waiting-approval, failed, unconfirmed, `requiresAttention` and other error results are printed unchanged. Full retained prompts and answers remain accessible via `web transcripts --session ID`; `historyTruncated` indicates compaction in the session listing. Requested, verified model and reasoning effort remain optional snapshots.
 
+If commands started during the delegation are still running when it settles (for example a provider reached its own tool-call limit during a test run), the result has `runningCommands` with each folder and start time. The list covers every Tela Chat caller, so it can include another agent's command. Keep the listed folders until the commands end; `tela maintenance processes` shows what still runs. Tela never resends or continues the turn itself: the caller reads the answer and decides.
+
 ### Concurrent Web delegation
 
 The first request starts one Electron broker for its provider/profile. Each

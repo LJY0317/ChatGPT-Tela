@@ -22,6 +22,13 @@ async function maintenanceChatClient(options: PackagedLifecycleOptions): Promise
   return new ChatServiceClient(descriptorForService(current.descriptor, "chat"));
 }
 
+/** Commands that the Chat service has not seen finish. */
+export async function listChatProcesses(options: PackagedLifecycleOptions = {}) {
+  const client = await maintenanceChatClient(options);
+  try { return await client.maintenanceProcesses(); }
+  finally { await client.close(); }
+}
+
 const OWNER = "maintenance-owner.json";
 function digest(data: string | Buffer): string { return createHash("sha256").update(data).digest("hex"); }
 function record(value: unknown): Record<string, any> {
@@ -49,9 +56,7 @@ export async function runMaintenanceCommand(args: readonly string[], options: Pa
       existsSync(packagedUninstallJournalPath(paths)) ? "uninstall" : readMacApplicationUpdate(paths) ? "application-update" : upgrade ? "upgrade" : readPackagedRepairJournal(packagedRepairJournalPath(paths)) ? "repair" : "none" };
   }
   if (args[1] === "processes" && args.length === 2) {
-    const client = await maintenanceChatClient(options);
-    try { return { processes: await client.maintenanceProcesses() }; }
-    finally { await client.close(); }
+    return { processes: await listChatProcesses(options) };
   }
   if (args[1] === "cancel-process" && args.length === 4) {
     const [, , workspaceId, operationId] = args;

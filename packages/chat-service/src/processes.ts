@@ -12,15 +12,15 @@ import type { ChatWorkspaceRegistry } from "./workspaces";
 import type { ManagedChatWorktreeConfig } from "./worktrees";
 import { resolveWorkspaceDirectory } from "./paths";
 import { readBoundedProcessState, replaceProcessState, writeExclusiveProcessState } from "./process-state";
-import { consumeProcessOutput, PROCESS_OUTPUT_LIMIT, limitProcessOutput, validateOutputBudget, type ProcessOutputState } from "./process-output";
+import { consumeProcessOutput, MAX_COMMAND_WAIT_MS, PROCESS_OUTPUT_LIMIT, limitProcessOutput, validateOutputBudget, type ProcessOutputState } from "./process-output";
 import { ProcessExecutionJournal } from "./process-execution-journal";
 import { ProcessRetirement, type RetirementArtifactProof } from "./process-retirement";
 import { ProcessCompletionArchive } from "./process-completion-archive";
-import { callProcessOwner, type ProcessOwnerRequest } from "./process-owner";
+import { callProcessOwner, OWNER_WAIT_LIMIT_MS, type ProcessOwnerRequest } from "./process-owner";
 import { commandInvocation } from "./command-environment";
 import { assertTerminalSupported, commandIdentity, commandInput, commandInputAvailable, spawnCommand, terminalDimensions, terminalRequested, type CommandChild, type TerminalDimensions } from "./command-terminal";
 
-const MAX_YIELD_MS = 12_000;
+const OWNER_READY_LIMIT_MS = 12_000;
 const DEFAULT_YIELD_MS = 10_000;
 const MAX_OUTPUT_BYTES = PROCESS_OUTPUT_LIMIT;
 // Hot reservations primarily protect unfinished/uncertain executions.
@@ -295,8 +295,8 @@ function parseStore(value: unknown): OperationStore {
 
 function yieldMs(value: number | undefined): number {
   const parsed = value ?? DEFAULT_YIELD_MS;
-  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_YIELD_MS) {
-    throw new Error(`yieldTime must be an integer from 0 to ${MAX_YIELD_MS}`);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_COMMAND_WAIT_MS) {
+    throw new Error(`yieldTime must be an integer from 0 to ${MAX_COMMAND_WAIT_MS}`);
   }
   return parsed;
 }
@@ -689,6 +689,27 @@ export class ChatProcessManager {
     return Object.freeze(result);
   }
 
+  /** Each owner wait consumes the output it returns, so join the pieces into one observation. */
+  async #waitOwned(operation: DurableOperation, waitMs: number): Promise<ChatProcessSnapshot> {
+    let joined: ChatProcessSnapshot | undefined;
+    for (let remaining = waitMs; ; remaining -= OWNER_WAIT_LIMIT_MS) {
+      let next: ChatProcessSnapshot;
+      try {
+        next = await this.#observeOwned(this.#operations.get(operation.operationId) ?? this.#archive.get(operation.operationId) ?? operation,
+          { action: "wait", yieldTimeMs: Math.min(remaining, OWNER_WAIT_LIMIT_MS) });
+      } catch (error) {
+        // Output already taken from the owner must still reach the caller.
+        if (joined?.output) return joined;
+        throw error;
+      }
+      // A recovered result already holds the complete retained output.
+      joined = !joined || next.outputRecovered ? next : Object.freeze({ ...limitProcessOutput({
+        ...next, output: joined.output + next.output, outputTruncated: joined.outputTruncated || next.outputTruncated,
+      }, PROCESS_OUTPUT_LIMIT / 4) });
+      if (remaining <= OWNER_WAIT_LIMIT_MS || !["starting", "running"].includes(next.state)) return joined;
+    }
+  }
+
   async #launchOwner(operation: DurableOperation, command: string, workingDirectory: string | undefined, interactive: boolean,
     tty?: Required<TerminalDimensions>): Promise<void> {
     const config = this.#ownerWorker!;
@@ -732,7 +753,7 @@ export class ChatProcessManager {
         ownerExitedBeforeReady = true;
         finish(new Error("process owner exited before readiness; inspect execution evidence"));
       };
-      const timer = setTimeout(() => finish(new Error("process owner readiness is uncertain; execution was not retried")), MAX_YIELD_MS);
+      const timer = setTimeout(() => finish(new Error("process owner readiness is uncertain; execution was not retried")), OWNER_READY_LIMIT_MS);
       child.stdout!.on("data", received);
       child.once("exit", exited); child.once("error", failed);
       // A closed bootstrap pipe alone does not settle whether a worker ran.
@@ -890,7 +911,7 @@ export class ChatProcessManager {
       if (existing.requestFingerprint === undefined) throw new Error("process operation request identity is unavailable; inspect its status instead");
       if (existing.requestFingerprint !== requestFingerprint) throw new Error("process operation request does not match its reserved command and directory");
       if (existing.executionMode === "owned-worker-v1" && !this.#noLiveOwner.has(operationId)) {
-        return limitProcessOutput(await this.#observeOwned(existing, { action: "wait", yieldTimeMs: waitTime }), input.maxOutputTokens);
+        return limitProcessOutput(await this.#waitOwned(existing, waitTime), input.maxOutputTokens);
       }
       return limitProcessOutput(this.#snapshot(existing, false), input.maxOutputTokens);
     }
@@ -943,7 +964,7 @@ export class ChatProcessManager {
     this.#save();
     if (this.#ownerWorker) {
       await this.#launchOwner(reserved, input.command, input.workingDirectory, interactive, tty);
-      return limitProcessOutput(await this.#observeOwned(reserved, { action: "wait", yieldTimeMs: waitTime }), input.maxOutputTokens);
+      return limitProcessOutput(await this.#waitOwned(reserved, waitTime), input.maxOutputTokens);
     }
     const invocation = commandInvocation(input.command, { cwd, workspaceRoot: workspace.root });
     let child: CommandChild;
@@ -1062,8 +1083,7 @@ export class ChatProcessManager {
         ...(input.columns === undefined ? {} : { columns: input.columns }),
         ...(input.rows === undefined ? {} : { rows: input.rows }) });
       else if (input.chars) await this.#observeOwned(owned, { action: "stdin", chars: input.chars });
-      return limitProcessOutput(await this.#observeOwned((this.#operations.get(owned.operationId) ?? this.#archive.get(owned.operationId))!,
-        { action: "wait", yieldTimeMs: waitTime }), input.maxOutputTokens);
+      return limitProcessOutput(await this.#waitOwned((this.#operations.get(owned.operationId) ?? this.#archive.get(owned.operationId))!, waitTime), input.maxOutputTokens);
     }
     const session = this.#sessions.get(input.sessionId);
     if (!session) {

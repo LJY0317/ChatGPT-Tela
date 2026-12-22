@@ -1,6 +1,7 @@
 import type { TelaChatCapability } from "./tools";
 import type { ChatCapabilitySemantics } from "@tela/service-protocol";
 import { CHAT_CAPABILITY_SEMANTICS } from "./capability-semantics";
+import { MAX_COMMAND_WAIT_MS } from "./process-output";
 
 export interface ChatCapabilityContract {
   readonly capability: TelaChatCapability;
@@ -91,7 +92,7 @@ export const TELA_CHAT_CAPABILITY_CONTRACTS: readonly ChatCapabilityContract[] =
       cmd: string(64 * 1024),
       working_directory: path,
       operation_id: operationId,
-      yield_time_ms: integer(0, 12_000),
+      yield_time_ms: integer(0, MAX_COMMAND_WAIT_MS),
       interactive: Object.freeze({ type: "boolean" }),
       tty: boolean,
       columns: integer(1, 1000),
@@ -106,7 +107,7 @@ export const TELA_CHAT_CAPABILITY_CONTRACTS: readonly ChatCapabilityContract[] =
       workspace_id: workspaceId,
       session_id: integer(1),
       chars: Object.freeze({ type: "string", maxLength: 64 * 1024 }),
-      yield_time_ms: integer(0, 12_000),
+      yield_time_ms: integer(0, MAX_COMMAND_WAIT_MS),
       columns: integer(1, 1000),
       rows: integer(1, 1000),
       max_output_tokens: integer(1, 100_000),
@@ -126,13 +127,13 @@ export const TELA_CHAT_CAPABILITY_CONTRACTS: readonly ChatCapabilityContract[] =
   },
   {
     capability: "process_status",
-    description: "Inspect one durable Tela Chat process operation without re-running it. Optional wait_ms waits up to 12s for completion without cancelling on abort; include_output=true reads the verified retained stdout/stderr tail once finished (independent of ioAvailable=false), bounded by max_output_tokens.",
+    description: "Inspect one durable Tela Chat process operation without re-running it. Optional wait_ms waits up to 45s for completion (use the maximum for long commands, not frequent polls) without cancelling on abort; include_output=true reads the verified retained stdout/stderr tail once finished (independent of ioAvailable=false), bounded by max_output_tokens.",
     inputSchema: object({
       workspace_id: workspaceId,
       operation_id: operationId,
       include_output: boolean,
       max_output_tokens: integer(1, 100_000),
-      wait_ms: integer(0, 12_000),
+      wait_ms: integer(0, MAX_COMMAND_WAIT_MS),
     }, ["workspace_id", "operation_id"]),
   },
   {

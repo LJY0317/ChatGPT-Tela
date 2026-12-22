@@ -1,4 +1,6 @@
 export const PROCESS_OUTPUT_LIMIT = 512 * 1024;
+/** Longest wait one tool call may ask for. Hosts commonly stop waiting for a tool after 60 seconds. */
+export const MAX_COMMAND_WAIT_MS = 45_000;
 export function validateOutputBudget(tokens: number | undefined): void {
   if (tokens !== undefined && (!Number.isSafeInteger(tokens) || tokens < 1 || tokens > 100_000)) {
     throw new Error("max_output_tokens must be an integer from 1 to 100000");
