@@ -84,6 +84,11 @@ export class CodexAppServerRequestTimeoutError extends Error {
   }
 }
 
+/** Another process, usually the official app, has the conversation open. Codex refuses before accepting anything. */
+export function isCodexThreadInUse(message: string | undefined): boolean {
+  return message !== undefined && /already has an active writer/i.test(message);
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

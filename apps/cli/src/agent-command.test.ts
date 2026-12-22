@@ -45,6 +45,7 @@ function createFakeCodexFactory(options: {
   readonly hangTurn?: boolean;
   readonly titleError?: boolean;
   readonly archived?: boolean;
+  readonly inUse?: boolean;
   readonly models?: readonly { readonly model: string; readonly hidden?: boolean }[];
   readonly onLaunch?: (launch: CodexAppServerLaunchOptions) => void;
   readonly calls?: FakeCodexRpcCall[];
@@ -72,6 +73,7 @@ function createFakeCodexFactory(options: {
           return {} as T;
         }
         if (method === "thread/resume") {
+          if (options.inUse) throw new Error(`thread ${threadId} already has an active writer`);
           if (archived) throw new Error(`session ${threadId} is archived.`);
           return { thread: { id: String(params?.threadId ?? threadId), name: options.existingName ?? null } } as T;
         }
@@ -871,6 +873,15 @@ test("Claude ask opens Claude Desktop by default, respects config/CLI toggles, a
       desktopOpen: { attempted: true, opened: false, manualCommand: "claude --desktop --resume sess_desk_1", error: "app unavailable" },
     });
 
+    // Already open in the app: a plain note instead of the raw terminal error.
+    const alreadyOpen = await captureCli(["ask", "--provider", "claude", "--cwd", root, "--session", "sess_desk_1"], {
+      configPath, prompt: "next", runner: async () => claudeOk(),
+      interactiveRunner: async () => ({ exitCode: 1, stdout: "\u001b[31mSession sess_desk_1 is open in another terminal. Run /desktop there instead.\u001b[0m", stderr: "", timedOut: false }),
+    });
+    const alreadyOpenResult = JSON.parse(alreadyOpen.stdout);
+    expect(alreadyOpenResult).toMatchObject({ ok: true, desktopOpen: { opened: false, reason: "already_open", note: expect.stringContaining("reload the app") } });
+    expect("error" in alreadyOpenResult.desktopOpen).toBe(false);
+
     // --no-desktop-open disables per-call.
     const flagDisabled = await captureCli(["ask", "--provider", "claude", "--cwd", root, "--no-desktop-open"], {
       configPath, prompt: "hello", runner: async () => claudeOk(),
@@ -1092,5 +1103,24 @@ test("an outdated CLI is mentioned at most once a week, immediately when it bloc
     now += CLI_VERSION_CHECK_INTERVAL_MS;
     expect("cliUpdate" in await ask(async () => ({ installed: "0.180.0", latest: "0.179.0" }))).toBe(false);
     expect(needsNewerCli("model is not supported when using Codex with a ChatGPT account")).toBe(false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a Codex conversation held by the app reports that nothing was sent and keeps its record", async () => {
+  const root = makeTempDir("tela-codex-in-use-");
+  const configPath = join(root, "profiles-v1.json");
+  try {
+    await captureCli(["profile", "set", "--provider", "codex", "--profile", "default", "--enabled", "true"], { configPath });
+    await captureCli(["ask", "--provider", "codex", "--cwd", root], { configPath, prompt: "hi", now: () => 1_000_000, codexAppServer: createFakeCodexFactory() });
+    const before = readAgentConversations(join(root, "conversations-v1.json"));
+    const calls: FakeCodexRpcCall[] = [];
+    const refused = await captureCli(["ask", "--provider", "codex", "--cwd", root, "--session", "thr_fake_1"],
+      { configPath, prompt: "next", now: () => 2_000_000, codexAppServer: createFakeCodexFactory({ inUse: true, calls }) });
+    expect(refused.exitCode).toBe(1);
+    expect(JSON.parse(refused.stdout)).toMatchObject({ ok: false, sessionId: "thr_fake_1",
+      nextAction: { command: expect.stringContaining("--session"), note: expect.stringContaining("Nothing was sent") } });
+    expect(calls.some(call => call.method === "turn/start")).toBe(false);
+    expect(before).toMatchObject([{ status: "completed" }]);
+    expect(readAgentConversations(join(root, "conversations-v1.json"))).toEqual(before);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

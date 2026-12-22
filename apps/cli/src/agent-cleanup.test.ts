@@ -154,7 +154,7 @@ test("CLI delegation metadata store records metadata only (no bodies) and enforc
   }
 });
 
-test("Codex 2-stage cleanup archives at 48h/7d (ignoring clicks/updatedAt), defers active writer, and deletes 7d after archive unless unarchived or user-continued", async () => {
+test("Codex 2-stage cleanup archives at 48h/7d (ignoring clicks/updatedAt), retries an active writer at the next pass, and deletes 7d after archive unless unarchived or user-continued", async () => {
   const root = makeTempDir("tela-codex-cleanup-");
   const codexHome = join(root, "codex-home");
   const storePath = join(root, "conversations-v1.json");
@@ -182,7 +182,7 @@ test("Codex 2-stage cleanup archives at 48h/7d (ignoring clicks/updatedAt), defe
           { id: "t2", status: "completed", startedAt: Math.floor(recent1h / 1000), items: [{ type: "userMessage", startedAtMs: recent1h }] },
         ],
       }],
-      // 3. Open in Codex Desktop (active writer -32600) -> unproven deferral, NOT user_continued.
+      // 3. Open in Codex Desktop (active writer -32600) -> retried at the next pass, NOT user_continued.
       ["thr-active-writer", {
         id: "thr-active-writer",
         updatedAt: Math.floor(old3d / 1000),
@@ -247,7 +247,7 @@ test("Codex 2-stage cleanup archives at 48h/7d (ignoring clicks/updatedAt), defe
     });
     expect(stage1.results.map(r => [r.conversationId, r.status])).toEqual([
       ["thr-failed-8d", "already_missing"],
-      ["thr-active-writer", "unproven"],
+      ["thr-active-writer", "in_use"],
       ["thr-clicked-only", "archived"],
       ["thr-user-archived", "archived"],
       ["thr-user-replied", "user_continued"],
@@ -258,7 +258,7 @@ test("Codex 2-stage cleanup archives at 48h/7d (ignoring clicks/updatedAt), defe
     const afterStage1 = readAgentConversations(storePath);
     expect(afterStage1.find(r => r.conversationId === "thr-clicked-only")?.archivedAt).toBe(new Date(BASE_NOW).toISOString());
     expect(afterStage1.find(r => r.conversationId === "thr-clicked-only")?.deletedAt).toBeUndefined();
-    expect(afterStage1.find(r => r.conversationId === "thr-active-writer")?.cleanup?.deferredUntil).toBeDefined();
+    expect(afterStage1.find(r => r.conversationId === "thr-active-writer")?.cleanup?.deferredUntil).toBeUndefined();
     expect(afterStage1.find(r => r.conversationId === "thr-active-writer")?.userContinuedAt).toBeUndefined();
     expect(afterStage1.find(r => r.conversationId === "thr-user-replied")?.userContinuedAt).toBeDefined();
 
@@ -268,7 +268,7 @@ test("Codex 2-stage cleanup archives at 48h/7d (ignoring clicks/updatedAt), defe
       runner: async () => { throw new Error("CLI runner must not be called for Codex cleanup"); },
       codexAppServer: createFakeCodexCleanupFactory({ threads }),
     };
-    expect((await runAgentCleanup({ ...retryOptions, provider: "codex", profile })).results).toEqual([]);
+    expect((await runAgentCleanup({ ...retryOptions, provider: "codex", profile })).results).toMatchObject([{ conversationId: "thr-active-writer", status: "in_use" }]);
     expect(planAgentCleanup({ ...retryOptions, provider: "codex", profile }).candidates.map(c => c.conversationId))
       .toEqual(["thr-active-writer"]);
     const configPath = join(root, "config.json");
@@ -277,8 +277,8 @@ test("Codex 2-stage cleanup archives at 48h/7d (ignoring clicks/updatedAt), defe
     let manualOut = "";
     await runAgentCli(["cleanup", "--provider", "codex", "--profile", "work"],
       { ...retryOptions, configPath, writeStdout: text => { manualOut += text; } });
-    expect(JSON.parse(manualOut).results).toMatchObject([{ conversationId: "thr-active-writer", status: "unproven" }]);
-    expect(readAgentConversations(storePath).find(r => r.conversationId === "thr-active-writer")?.cleanup?.unprovenCount).toBe(2);
+    expect(JSON.parse(manualOut).results).toMatchObject([{ conversationId: "thr-active-writer", status: "in_use" }]);
+    expect(readAgentConversations(storePath).find(r => r.conversationId === "thr-active-writer")?.cleanup?.unprovenCount).toBe(0);
 
     // 3 days after archiving (< 7d): thr-clicked-only is NOT eligible for Stage 2 deletion yet.
     const planAtDay3 = planAgentCleanup({ conversationsPath: storePath, provider: "codex", profile, now: () => BASE_NOW + 3 * DAY_MS });
@@ -336,7 +336,7 @@ test("Codex 2-stage cleanup archives at 48h/7d (ignoring clicks/updatedAt), defe
     const stage2ById = Object.fromEntries(stage2.results.map(r => [r.conversationId, r.status]));
     expect(stage2ById["thr-clicked-only"]).toBe("deleted");
     expect(stage2ById["thr-unarchived"]).toBe("user_continued");
-    expect(stage2ById["thr-stage2-busy"]).toBe("unproven");
+    expect(stage2ById["thr-stage2-busy"]).toBe("in_use");
     expect(deletedCalls).toEqual(["thr-clicked-only", "thr-user-archived"]);
     expect(threads.has("thr-clicked-only")).toBe(false);
     expect(threads.has("thr-untracked")).toBe(true);
@@ -857,4 +857,40 @@ test("agent ask emits answer before post-ask cleanup and sets Codex/Claude title
     process.exitCode = priorExitCode ?? 0;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("a conversation deleted in the Claude app loses its leftover transcript and is not proposed again, unless it was used afterwards", async () => {
+  const root = makeTempDir("tela-claude-app-deleted-");
+  const claudeHome = join(root, "claude-home");
+  const projectDir = join(claudeHome, "projects", "proj-a");
+  const claudeAppSessions = join(root, "app-sessions");
+  const markerDir = join(claudeAppSessions, "account", "organization");
+  const storePath = join(root, "conversations-v1.json");
+  mkdirSync(projectDir, { recursive: true });
+  mkdirSync(markerDir, { recursive: true });
+  try {
+    const old3d = BASE_NOW - 3 * DAY_MS;
+    for (const id of ["gone", "used-again", "kept"]) {
+      writeCodexJsonl(join(projectDir, `${id}.jsonl`), { sessionId: id }, old3d);
+      recordAgentConversation(storePath, { provider: "claude", profile: "default", conversationId: id, cwd: root, status: "completed", desktopOpened: true, now: old3d });
+    }
+    writeFileSync(join(markerDir, "deleted_gone"), "1");
+    writeFileSync(join(markerDir, "deleted_used-again"), "1");
+    writeFileSync(join(projectDir, "used-again.jsonl"), `${JSON.stringify({ type: "user", timestamp: new Date(Date.now() + DAY_MS).toISOString() })}\n`);
+
+    const guidance = collectClaudeDesktopCleanupGuidance({ conversationsPath: storePath, claudeHome, claudeAppSessions,
+      env: { CLAUDE_CODE_ENTRYPOINT: "claude-desktop" }, now: () => BASE_NOW });
+    expect(guidance?.candidates.map(c => c.conversationId)).toEqual(["kept"]);
+
+    const trashed: string[] = [];
+    const profile = { provider: "claude" as const, id: "default", enabled: true, isDefault: true, source: "configured" as const };
+    const options = { conversationsPath: storePath, provider: "claude" as const, profile, claudeHome, claudeAppSessions, now: () => BASE_NOW,
+      runner: async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false }),
+      trashFile: (file: string) => { trashed.push(file); rmSync(file); } };
+    expect(planAgentCleanup(options).candidates).toMatchObject([{ conversationId: "gone", reason: "deleted_in_app" }]);
+    expect((await runAgentCleanup(options)).results).toMatchObject([{ conversationId: "gone", reason: "deleted_in_app", status: "deleted" }]);
+    expect(trashed).toEqual([join(projectDir, "gone.jsonl")]);
+    expect(existsSync(join(projectDir, "used-again.jsonl"))).toBe(true);
+    expect((await runAgentCleanup(options)).results).toEqual([]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

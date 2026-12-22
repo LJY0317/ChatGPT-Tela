@@ -147,7 +147,10 @@ official desktop app, use
 Claude Code in an interactive TTY). For Codex, OS URL handlers do not forward
 `CODEX_HOME`, so the link opens the desktop app's active account. A completed
 Claude Code request opens in the Claude desktop app by default; use
-`--no-desktop-open` to prevent it. Turn
+`--no-desktop-open` to prevent it. That app may keep showing older answers when
+the conversation is continued; reload it from the View menu. The ChatGPT app
+holds each conversation you open until it quits, and Codex refuses follow-ups to
+it meanwhile. Turn
 delegation off again with `--enabled false`. Tela runs each CLI with full local access and
 no approval prompts (Codex `--dangerously-bypass-approvals-and-sandbox`,
 Claude Code and Antigravity `--dangerously-skip-permissions`), so only enable

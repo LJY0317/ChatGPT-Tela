@@ -71,14 +71,15 @@ export function formatDelegationConversationTitle(
   return DELEGATION_TITLE_PREFIX + body + ellipsis;
 }
 
-export type DelegationCleanupStatus = "archived" | "deleted" | "already_missing" | "user_continued" | "unproven";
+export type DelegationCleanupStatus = "archived" | "deleted" | "already_missing" | "user_continued" | "in_use" | "unproven";
 export type DelegationCleanupMode = "auto" | "manual";
 export type DelegationCleanupReason =
   | "completed_2_days"
   | "replaced_2_days"
   | "waiting_approval_7_days"
   | "failed_or_unknown_7_days"
-  | "archived_7_days";
+  | "archived_7_days"
+  | "deleted_in_app";
 
 export interface DelegationCleanupTarget {
   readonly id: string;

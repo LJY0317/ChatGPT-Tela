@@ -28,6 +28,7 @@ import type { AgentCommandRunner, AgentProviderId, ResolvedAgentProfile } from "
 import {
   ALL_CODEX_SOURCE_KINDS,
   extractCodexLastUserTurnMs,
+  isCodexThreadInUse,
   withCodexAppServer,
   type CodexAppServerClient,
   type CodexAppServerClientFactory,
@@ -86,6 +87,7 @@ export interface ClaudeDesktopCleanupGuidanceOptions {
   readonly cleanupMode?: DelegationCleanupMode | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly claudeHome?: string | undefined;
+  readonly claudeAppSessions?: string | undefined;
   readonly now?: (() => number) | undefined;
 }
 
@@ -99,6 +101,8 @@ export interface AgentCleanupOptions {
   readonly timeoutMs?: number;
   readonly codexHomeFallback?: string;
   readonly claudeHome?: string;
+  /** Folder where the Claude app keeps its own session entries. */
+  readonly claudeAppSessions?: string;
   readonly platform?: NodeJS.Platform;
   readonly trashFile?: (filePath: string) => void;
   readonly codexAppServer?: CodexAppServerClientFactory;
@@ -132,7 +136,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 function parseCleanupState(raw: unknown): RemoteCleanupState | undefined {
   if (!isPlainRecord(raw)) return undefined;
-  if (typeof raw.unprovenCount !== "number" || !Number.isInteger(raw.unprovenCount) || raw.unprovenCount < 1) return undefined;
+  if (typeof raw.unprovenCount !== "number" || !Number.isInteger(raw.unprovenCount) || raw.unprovenCount < 0) return undefined;
   if (typeof raw.lastAttemptAt !== "string" || typeof raw.activityAt !== "string") return undefined;
   return {
     unprovenCount: raw.unprovenCount,
@@ -355,6 +359,51 @@ function findClaudeSessionFiles(claudeHome: string, conversationId: string): str
   return matches;
 }
 
+function defaultClaudeAppSessions(platform: NodeJS.Platform = process.platform): string {
+  const appData = platform === "darwin" ? join(homedir(), "Library", "Application Support")
+    : platform === "win32" ? process.env.APPDATA ?? join(homedir(), "AppData", "Roaming")
+      : process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config");
+  return join(appData, "Claude", "claude-code-sessions");
+}
+
+/**
+ * When the Claude app deletes a conversation it leaves the transcript in place and writes
+ * <account>/<organization>/deleted_<id>. Only that marker proves the deletion; without it
+ * (another app version or location) the conversation is treated as still present.
+ */
+function readClaudeAppDeletions(root = defaultClaudeAppSessions()): ReadonlyMap<string, number> {
+  const deletions = new Map<string, number>();
+  const list = (dir: string) => { try { return readdirSync(dir); } catch { return []; } };
+  for (const account of list(root)) {
+    for (const organization of list(join(root, account))) {
+      const dir = join(root, account, organization);
+      for (const name of list(dir)) {
+        if (!name.startsWith("deleted_")) continue;
+        try { deletions.set(name.slice("deleted_".length), statSync(join(dir, name)).mtimeMs); } catch { /* ignore */ }
+      }
+    }
+  }
+  return deletions;
+}
+
+/** Tela's records whose conversation was deleted in the Claude app and not used again afterwards. */
+function listDeletedInClaudeApp(
+  records: readonly AgentConversationRecord[],
+  options: Pick<AgentCleanupOptions, "claudeHome" | "claudeAppSessions">,
+): { readonly record: AgentConversationRecord; readonly files: readonly string[] }[] {
+  const open = records.filter(record => record.provider === "claude" && !record.deletedAt && record.status !== "running");
+  if (open.length === 0) return [];
+  const deletions = readClaudeAppDeletions(options.claudeAppSessions);
+  const claudeHome = options.claudeHome ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+  return open.flatMap(record => {
+    const deletedMs = deletions.get(record.conversationId);
+    if (deletedMs === undefined) return [];
+    const files = findClaudeSessionFiles(claudeHome, record.conversationId);
+    const usedAgain = files.some(file => (readClaudeSessionMetadata(file).lastUserMessageMs ?? 0) > deletedMs);
+    return usedAgain ? [] : [{ record, files }];
+  });
+}
+
 function isDedicatedWorktreeDir(cwd: string): boolean {
   const normalized = cwd.replaceAll("\\", "/");
   if (/(?:^|\/)\.claude\/worktrees(?:\/|$)/i.test(normalized)) return true;
@@ -481,9 +530,8 @@ async function cleanupCodexConversationViaAppServer(
     if (!record.archivedAt) return "archived";
     await client.request("thread/delete", { threadId }, timeoutMs);
     return "deleted";
-  } catch {
-    // Includes a conversation the official app currently holds open; retried after the normal deferral.
-    return "unproven";
+  } catch (error) {
+    return isCodexThreadInUse(error instanceof Error ? error.message : undefined) ? "in_use" : "unproven";
   }
 }
 
@@ -524,7 +572,7 @@ async function cleanupSingleAgentConversation(
   return "unproven";
 }
 
-export function planAgentCleanup(options: Pick<AgentCleanupOptions, "conversationsPath" | "provider" | "profile" | "now">) {
+export function planAgentCleanup(options: Pick<AgentCleanupOptions, "conversationsPath" | "provider" | "profile" | "now" | "claudeHome" | "claudeAppSessions">) {
   const nowMs = (options.now ?? Date.now)();
   if (!isDelegationCleanupSupportedProvider(options.provider)) {
     return {
@@ -536,9 +584,10 @@ export function planAgentCleanup(options: Pick<AgentCleanupOptions, "conversatio
       candidates: [] as AgentCleanupCandidateSummary[],
     };
   }
-  const scoped = readAgentConversations(options.conversationsPath)
-    .filter(record => record.provider === options.provider && record.profile === options.profile.id)
-    .map(toCleanupTarget);
+  const records = readAgentConversations(options.conversationsPath)
+    .filter(record => record.provider === options.provider && record.profile === options.profile.id);
+  const deletedInApp = listDeletedInClaudeApp(records, options).map(entry => toCleanupTarget(entry.record));
+  const scoped = records.filter(record => !deletedInApp.some(item => item.id === record.id)).map(toCleanupTarget);
   const plan = partitionDelegationCleanupCandidates(scoped, nowMs, "manual");
   const summarize = (item: ReturnType<typeof toCleanupTarget>, reason: DelegationCleanupReason, lastActivityAt: string): AgentCleanupCandidateSummary => ({
     id: item.record.id,
@@ -555,7 +604,10 @@ export function planAgentCleanup(options: Pick<AgentCleanupOptions, "conversatio
     dryRun: true as const,
     supported: true as const,
     limit: REMOTE_CLEANUP_LIMIT,
-    candidates: plan.candidates.map(entry => summarize(entry.item, entry.reason, entry.lastActivityAt)),
+    candidates: [
+      ...deletedInApp.map(item => summarize(item, "deleted_in_app", item.lastActivityAt)),
+      ...plan.candidates.map(entry => summarize(entry.item, entry.reason, entry.lastActivityAt)),
+    ],
   };
 }
 
@@ -571,12 +623,26 @@ export async function runAgentCleanup(options: AgentCleanupOptions, mode: Delega
   }
   const now = options.now ?? Date.now;
   const nowMs = now();
-  const all = readAgentConversations(options.conversationsPath);
-  const scoped = all
-    .filter(record => record.provider === options.provider && record.profile === options.profile.id)
-    .map(toCleanupTarget);
-  const plan = partitionDelegationCleanupCandidates(scoped, nowMs, mode);
   const results: AgentCleanupResultEntry[] = [];
+  const readScoped = () => readAgentConversations(options.conversationsPath)
+    .filter(record => record.provider === options.provider && record.profile === options.profile.id);
+  // The app already deleted these with the user's approval; only the transcript it leaves behind remains.
+  for (const { record, files } of listDeletedInClaudeApp(readScoped(), options)) {
+    try {
+      for (const file of files) {
+        if (options.trashFile) options.trashFile(file);
+        else moveFileToOsTrash(file, options.platform ?? process.platform);
+      }
+    } catch { continue; }
+    updateAgentConversationStore(options.conversationsPath, store => ({
+      conversations: store.conversations.map(item => item.id === record.id ? { ...item, deletedAt: new Date(nowMs).toISOString() } : item),
+      lastDesktopGuidanceAt: store.lastDesktopGuidanceAt,
+      result: undefined,
+    }));
+    results.push({ id: record.id, provider: record.provider, profile: record.profile, conversationId: record.conversationId,
+      cwd: record.cwd, reason: "deleted_in_app", lastActivityAt: record.lastActivityAt, status: "deleted" });
+  }
+  const plan = partitionDelegationCleanupCandidates(readScoped().map(toCleanupTarget), nowMs, mode);
   if (plan.candidates.length === 0) {
     return {
       provider: options.provider,
@@ -608,6 +674,9 @@ export async function runAgentCleanup(options: AgentCleanupOptions, mode: Delega
         } else if (status === "user_continued") {
           const { cleanup: _cleared, ...rest } = latest;
           updated[index] = { ...rest, userContinuedAt: stamp };
+        } else if (status === "in_use") {
+          // No deferral: the next pass tries again, after candidates that were not attempted yet.
+          updated[index] = { ...latest, cleanup: { unprovenCount: latest.cleanup?.unprovenCount ?? 0, lastAttemptAt: stamp, activityAt: latest.lastActivityAt } };
         } else {
           updated[index] = { ...latest, cleanup: nextDelegationCleanupDeferral(latest.cleanup, latest.lastActivityAt, stampNow) };
         }
@@ -695,6 +764,8 @@ export function collectClaudeDesktopCleanupGuidance(
       return { conversations: store.conversations, lastDesktopGuidanceAt: store.lastDesktopGuidanceAt, result: undefined, write: false };
     }
 
+    const deletedInApp = new Set(listDeletedInClaudeApp(eligible, { claudeHome,
+      ...(options.claudeAppSessions ? { claudeAppSessions: options.claudeAppSessions } : {}) }).map(entry => entry.record.id));
     const byId = new Map(store.conversations.map(record => [record.id, record]));
     const candidates: ClaudeDesktopCleanupCandidate[] = [];
     const guidedRecordIds: string[] = [];
@@ -702,6 +773,7 @@ export function collectClaudeDesktopCleanupGuidance(
 
     for (const record of eligible) {
       if (candidates.length >= MAX_DESKTOP_CLEANUP_GUIDANCE_CANDIDATES) break;
+      if (deletedInApp.has(record.id)) continue;
       const matches = findClaudeSessionFiles(claudeHome, record.conversationId);
       if (matches.length === 0) {
         byId.set(record.id, { ...record, deletedAt: nowIso });

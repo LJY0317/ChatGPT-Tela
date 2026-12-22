@@ -16,6 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import {
   agentConversationsPath,
   attachClaudeDesktopCleanupGuidance,
@@ -27,6 +28,7 @@ import {
 import {
   runCodexAppServerTurn,
   CodexAppServerRequestTimeoutError,
+  isCodexThreadInUse,
   setCodexThreadTitleViaClient,
   withCodexAppServer,
   type CodexAppServerClientFactory,
@@ -843,9 +845,9 @@ function buildProfileEnv(profile: ResolvedAgentProfile): Readonly<Record<string,
 function failureSummary(result: AgentCommandResult): string {
   if (result.spawnError) return `spawn failed: ${result.spawnError}`;
   if (result.timedOut) return "command timed out";
-  const stderr = result.stderr.trim();
+  const stderr = stripVTControlCharacters(result.stderr).trim();
   if (stderr) return stderr;
-  const stdout = result.stdout.trim();
+  const stdout = stripVTControlCharacters(result.stdout).trim();
   if (stdout) return stdout.slice(0, 400);
   return `exited with code ${String(result.exitCode)}`;
 }
@@ -1214,7 +1216,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
       throw new CliRefusalError("--session must be a non-empty provider session ID");
     }
     const timeoutMs = parseTimeoutMs(values.get("--timeout-ms"), MAX_ASK_TIMEOUT_MS);
-    const timeoutContinuation = (id: string | undefined) => {
+    const continuation = (id: string | undefined, note: string) => {
       if (!id) return {};
       const quote = platform === "win32"
         ? (arg: string) => `'${arg.replace(/'/g, "''")}'`
@@ -1223,10 +1225,14 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
         sessionId: id,
         nextAction: {
           command: `tela agent ask --provider ${provider} --profile ${profile.id} --cwd ${quote(cwd)} --session ${quote(id)} --timeout-ms ${timeoutMs}`,
-          note: "Check the last turn in the provider session, then supply a follow-up via stdin or --prompt.",
+          note,
         },
       };
     };
+    const timeoutContinuation = (id: string | undefined) => continuation(id,
+      "Check the last turn in the provider session, then supply a follow-up via stdin or --prompt.");
+    const inUseContinuation = (id: string | undefined) => continuation(id,
+      "Nothing was sent. Another program has this conversation open, usually the ChatGPT app, which releases it only when it quits. Ask the user to restart the app and then send the same request again, or start a new request without --session and include the context it needs.");
 
     const prompt = await resolvePromptInput(values, { readPrompt, platform,
       stdinIsFile: deps.readPrompt ? false : isStandardInputRegularFile() });
@@ -1253,6 +1259,8 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
       let emitted = false;
       let startedThreadId: string | undefined = sessionId;
       let usedModel: string | undefined;
+      // Until Codex has opened the thread nothing was sent, so an existing record stays as it was.
+      let threadOpened = false;
       try {
         await withCodexAppServer(
           {
@@ -1271,6 +1279,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
               timeoutMs,
               onThreadStarted: (threadId) => {
                 startedThreadId = threadId;
+                threadOpened = true;
                 try {
                   recordAgentConversation(conversationsFile, {
                     provider,
@@ -1286,7 +1295,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
 
             usedModel = turnResult.model ?? exactModel;
             const recordedSessionId = turnResult.threadId ?? startedThreadId;
-            if (recordedSessionId) {
+            if (recordedSessionId && threadOpened) {
               try {
                 recordAgentConversation(conversationsFile, {
                   provider,
@@ -1327,6 +1336,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
               ...modelFields(usedModel),
               ...(effort ? { effort } : {}),
               ...(recordedSessionId ? { sessionId: recordedSessionId } : {}),
+              ...(!threadOpened && isCodexThreadInUse(turnResult.errorMessage) ? inUseContinuation(sessionId) : {}),
               response: turnResult.response,
               turnCompleted: turnResult.turnCompleted,
               ...(turnResult.usage !== undefined ? { usage: turnResult.usage } : {}),
@@ -1354,7 +1364,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
       } catch (error) {
         if (!emitted) {
           const timedOut = error instanceof CodexAppServerRequestTimeoutError;
-          if (startedThreadId) {
+          if (startedThreadId && threadOpened) {
             try {
               recordAgentConversation(conversationsFile, {
                 provider,
@@ -1442,6 +1452,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
         opened: boolean;
         manualCommand: string;
         reason?: string;
+        note?: string;
         error?: string;
       } | undefined;
       if (provider === "claude" && ok && parsed.conversationId) {
@@ -1461,11 +1472,15 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
             timeoutMs: Math.min(timeoutMs, 30_000),
           });
           const opened = !openResult.spawnError && !openResult.timedOut && openResult.exitCode === 0;
+          const alreadyOpen = !opened && /is open in another terminal/i.test(failureSummary(openResult));
           desktopOpen = {
             attempted: true,
             opened,
             manualCommand,
-            ...(!opened ? {
+            ...(alreadyOpen ? {
+              reason: "already_open",
+              note: "The answer is saved. The Claude app already has this conversation open and may still show older answers. If the user looks at it there, tell them to reload the app (View menu) to see this one.",
+            } : !opened ? {
               ...(openResult.ptyUnavailable ? { reason: "pty_unavailable" } : {}),
               error: failureSummary(openResult),
             } : {}),
@@ -1633,7 +1648,8 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
     const profile = resolveAgentProfile(config, provider, values.get("--profile"));
     const timeoutMs = parseTimeoutMs(values.get("--timeout-ms"));
     if (bools.has("--dry-run")) {
-      emit(planAgentCleanup({ conversationsPath: conversationsFile, provider, profile, now }));
+      emit(planAgentCleanup({ conversationsPath: conversationsFile, provider, profile, now,
+        ...(deps.claudeHome ? { claudeHome: deps.claudeHome } : {}) }));
       return;
     }
     const result = await runAgentCleanup({
