@@ -84,11 +84,11 @@ test("verified remote deletion preserves local plaintext and original retention 
     const cancelled = { ...record, turns: [{ ...turn, status: "cancelled" as const }] };
     expect(remoteCleanupReason(cancelled, start + 7 * day - 1)).toBeUndefined();
     expect(remoteCleanupReason(cancelled, start + 7 * day)).toBe("failed_or_unknown_7_days");
-    expect(remoteCleanupReason({ ...record, turns: [{ ...turn, status: "running" }] }, start + 60 * day)).toBeUndefined();
-    expect(remoteCleanupReason({ ...record, turns: [{ ...turn, submissionState: "unconfirmed" }] }, start + 60 * day)).toBeUndefined();
+    expect(remoteCleanupReason({ ...record, turns: [{ ...turn, status: "running" }] }, start + 7 * day - 1)).toBeUndefined();
+    expect(remoteCleanupReason({ ...record, turns: [{ ...turn, submissionState: "unconfirmed" }] }, start + 7 * day - 1)).toBeUndefined();
     const { completedAt: _completedAt, ...turnWithoutCompletedAt } = turn;
-    expect(remoteCleanupReason({ ...record, turns: [{ ...turnWithoutCompletedAt, status: "failed" }] }, start + 60 * day)).toBeUndefined();
-    expect(remoteCleanupReason({ ...record, turns: [{ ...turn, steeringInputBytes: 12 }] }, start + 60 * day)).toBeUndefined();
+    expect(remoteCleanupReason({ ...record, turns: [{ ...turnWithoutCompletedAt, status: "failed" }] }, start + 7 * day - 1)).toBeUndefined();
+    expect(remoteCleanupReason({ ...record, turns: [{ ...turn, steeringInputBytes: 12 }] }, start + 7 * day - 1)).toBeUndefined();
     const steered = { ...turn, steeringInputBytes: 12, steeringCount: 1, lastSteeringStatus: "accepted" as const,
       steeringProofs: [{ questionFingerprint: "A".repeat(43) }] };
     expect(remoteCleanupReason({ ...record, turns: [steered] }, start + 2 * day - 1)).toBeUndefined();
@@ -99,7 +99,7 @@ test("verified remote deletion preserves local plaintext and original retention 
       expect(remoteCleanupReason(pending, start + 7 * day)).toBe(status === "waiting_approval" ? "waiting_approval_7_days" : "failed_or_unknown_7_days");
     }
     for (const lastSteeringStatus of ["unknown", "pending"] as const)
-      expect(remoteCleanupReason({ ...record, turns: [{ ...steered, lastSteeringStatus }] }, start + 60 * day)).toBeUndefined();
+      expect(remoteCleanupReason({ ...record, turns: [{ ...steered, lastSteeringStatus }] }, start + 7 * day - 1)).toBeUndefined();
     now = start + 7 * day;
     expect(archive.read(session.id)?.turns).toEqual([turn]);
     const deleted = archive.markRemoteDeleted(record);
@@ -258,7 +258,7 @@ test("persists structured quota failure and fallback policy", () => {
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("managed sessions compact settled history but preserve identity and unresolved recovery across age limits", () => {
+test("managed sessions compact settled history but preserve identity, and unresolved recovery lasts the full 60 days", () => {
   const root = mkdtempSync(join(tmpdir(), "tela-lifecycle-"));
   try {
     const at = "2026-12-08T00:00:00.000Z";
@@ -274,9 +274,11 @@ test("managed sessions compact settled history but preserve identity and unresol
     expect(archive.read("settled")).toMatchObject({ session: { id: "settled", historyTruncated: true,
       usage: { submittedTurns: 1, inputBytes: 8, outputBytes: 6 } }, turns: [] });
     expect(archive.read("protected")?.turns[0]?.prompt).toBe("pending");
-    now += 30 * day;
-    expect(archive.read("settled")).toBeUndefined();
+    now += 29 * day;
     expect(archive.read("protected")?.turns[0]?.submissionState).toBe("unconfirmed");
+    now += day;
+    expect(archive.read("settled")).toBeUndefined();
+    expect(archive.read("protected")).toBeUndefined();
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -432,6 +434,40 @@ test("cleanup rules cover abandoned waiting_approval (7d), replaced sessions (2d
     expect(deleted.session).toMatchObject({ status: "closed", remoteDeletedAt: new Date(now).toISOString(), lastSettledOutcome: "cancelled" });
     expect(deleted.turns[0]).toMatchObject({ id: "w1", status: "cancelled", completedAt: new Date(now).toISOString() });
     expect(deleted.turns[0]?.pendingApproval).toBeUndefined();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("an unresolved turn protects a conversation for 7 days and its local record for 60", () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-unresolved-deadline-"));
+  const day = 86400000;
+  const t0 = Date.parse("2026-12-01T00:00:00.000Z");
+  let now = t0;
+  const archive = new FileTranscriptArchive({ directory: root, now: () => now });
+  const at = new Date(t0).toISOString();
+  const save = (id: string, conversationId: string, turn: Partial<DelegationTurn>) => archive.save({
+    session: { ...makeSession(id, at), providerId: "gemini", mode: "task", kind: "saved", ownership: "created",
+      accountFingerprint: "b".repeat(64), conversationId, lastActivityAt: at },
+    turns: [{ id: id + "-turn", sessionId: id, status: "running", submissionState: "submitted", prompt: "p", createdAt: at, updatedAt: at, ...turn }],
+  });
+  try {
+    const running = save("running", "aaaa1111bbbb2222", {});
+    const uncertain = save("uncertain", "cccc1111bbbb2222", { status: "completed", answer: "a", completedAt: at, steeringInputBytes: 4, lastSteeringStatus: "unknown" });
+    save("kept", "dddd1111bbbb2222", {});
+    for (const record of [running, uncertain]) {
+      expect(remoteCleanupReason(record, t0 + 7 * day - 1)).toBeUndefined();
+      expect(remoteCleanupReason(record, t0 + 7 * day)).toBe("failed_or_unknown_7_days");
+    }
+    now = t0 + 7 * day - 1;
+    expect(() => archive.markRemoteDeleted(running)).toThrow("settled creation receipt");
+    expect(() => archive.release(running)).toThrow("unresolved");
+    now = t0 + 7 * day;
+    expect(archive.markRemoteDeleted(running)).toMatchObject({ session: { status: "closed", lastSettledOutcome: "cancelled" }, turns: [{ status: "cancelled" }] });
+    now = t0 + 60 * day;
+    archive.prune();
+    expect(archive.read("kept")).toBeDefined();
+    now = t0 + 60 * day + 1;
+    archive.prune();
+    expect(archive.read("kept")).toBeUndefined();
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

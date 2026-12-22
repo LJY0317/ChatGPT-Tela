@@ -14,7 +14,7 @@ import {
 import { join } from "node:path";
 import { diagnosticFingerprint, withDiagnosticContext } from "@tela/core";
 import type { DelegationHistoryMinimum, WebCallerReason, ArchivedDelegationTranscript, DelegationSession, DelegationTurn, ProviderModel, DelegationPendingApproval } from "@tela/web-delegation-core";
-import { steeringProof, DEFAULT_TRANSCRIPT_ARCHIVE_RETENTION_MS, DEFAULT_TRANSCRIPT_ARCHIVE_MAX_BYTES, DEFAULT_TRANSCRIPT_ARCHIVE_MAX_SESSION_BYTES, DEFAULT_TRANSCRIPT_ARCHIVE_MAX_SESSIONS, classifyDelegationFailure, DelegationProviderFailureError, isDelegationFailure, isExistingDraftError, isWebCallerReason, isWebCallerReasonNote, validateCallerReason, type DelegationFailure } from "@tela/web-delegation-core";
+import { steeringProof, unresolvedCleanupExpired, DEFAULT_TRANSCRIPT_ARCHIVE_RETENTION_MS, DEFAULT_TRANSCRIPT_ARCHIVE_MAX_BYTES, DEFAULT_TRANSCRIPT_ARCHIVE_MAX_SESSION_BYTES, DEFAULT_TRANSCRIPT_ARCHIVE_MAX_SESSIONS, classifyDelegationFailure, DelegationProviderFailureError, isDelegationFailure, isExistingDraftError, isWebCallerReason, isWebCallerReasonNote, validateCallerReason, type DelegationFailure } from "@tela/web-delegation-core";
 import type {
   GeminiApprovalDispatch,
   GeminiApprovalObservation,
@@ -194,12 +194,15 @@ export function taskSteeringProofs(task: GeminiTask) {
   });
 }
 
-/** A linked Task with unaccounted input protects the whole conversation. */
+/** A linked Task with unaccounted input protects the whole conversation until
+ * every linked Task has been inactive past the shared cleanup deadline. */
 export function isGeminiTaskGroupProtected(
   record: Pick<ArchivedDelegationTranscript, "session" | "turns">,
   tasks: readonly GeminiTask[],
+  now = Date.now(),
 ): boolean {
   const group = geminiTaskGroup(record, tasks);
+  if (group.every(task => unresolvedCleanupExpired(task.updatedAt, now))) return false;
   for (const task of group) {
     if (!task.steeringCount && !task.steeringInputBytes && !task.turn?.steering?.length) continue;
     const proofs = taskSteeringProofs(task);
@@ -404,8 +407,9 @@ class GeminiTaskStore {
     current.bytes += Buffer.byteLength(serialized, "utf8");
     current.activity = Math.max(current.activity, Date.parse(task.updatedAt));
     groups.set(key, current);
-    const protectedGroup = (group: typeof current) => group.tasks.some(unresolvedGeminiTask);
     const now = Date.now();
+    const expired = (group: typeof current) => now - group.activity > 2 * DEFAULT_TRANSCRIPT_ARCHIVE_RETENTION_MS;
+    const protectedGroup = (group: typeof current) => !expired(group) && group.tasks.some(unresolvedGeminiTask);
     let total = [...groups.values()].reduce((sum, group) => sum + group.bytes, 0);
     const remove = (id: string, group: typeof current) => {
       // Only this adapter's UUID-named, parsed, terminal records are eligible.
@@ -415,7 +419,7 @@ class GeminiTaskStore {
     };
     for (const [id, group] of groups) {
       if (id !== key && !protectedGroup(group)
-        && (now - group.activity > 2 * DEFAULT_TRANSCRIPT_ARCHIVE_RETENTION_MS
+        && (expired(group)
           || group.bytes > DEFAULT_TRANSCRIPT_ARCHIVE_MAX_SESSION_BYTES)) remove(id, group);
     }
     for (const [id, group] of [...groups].sort((a, b) => a[1].activity - b[1].activity)) {
@@ -658,7 +662,8 @@ export class GeminiTaskAdapter {
   /** Settle abandoned approval-waiting Tasks in a conversation group after verified remote deletion. */
   markRemoteDeleted(record: Pick<ArchivedDelegationTranscript, "session">, deletedAt: string): void {
     for (const task of geminiTaskGroup(record, this.store.list())) {
-      if (task.status !== "waiting_approval") continue;
+      const open = task.status === "starting" || task.status === "running" || task.status === "interrupted";
+      if (task.status !== "waiting_approval" && !(open && task.conversationId === record.session.conversationId)) continue;
       const { pendingApproval: _pendingApproval, ...rest } = task;
       this.store.write(Object.freeze({
         ...rest, status: "cancelled" as const, updatedAt: deletedAt, completedAt: deletedAt,

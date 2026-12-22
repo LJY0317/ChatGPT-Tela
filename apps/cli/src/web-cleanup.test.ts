@@ -92,7 +92,7 @@ test("gemini cleanup protects any follow-up task group with a running, waiting_a
   const root = mkdtempSync(join(tmpdir(), "tela-cleanup-gemini-task-"));
   try {
     const archive = new FileTranscriptArchive({ directory: join(root, "archive") });
-    const oldAt = new Date(Date.now() - 10 * DAY).toISOString();
+    const oldAt = new Date(Date.now() - 3 * DAY).toISOString();
     const makeGemini = (id: string, conversationId: string, mode: "chat" | "task" = "task") => archive.save({
       session: {
         id,

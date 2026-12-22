@@ -19,8 +19,8 @@ import type { DelegationSession, DelegationTurn, ProviderModel, RemoteCleanupSta
 import { isWebExecutionMode } from "./config";
 import { isArchivedWebProviderId, type ArchivedWebProviderId, type WebProviderId } from "./provider";
 import {
-  unresolvedDelegationTurn, hasRecoverableConversation, isAbandonedApprovalTurn, conversationUsage, conversationOwnershipReceipt,
-  hasRemoteCleanupReceipt, activeRemoteCleanup,
+  unresolvedDelegationTurn, hasRecoverableConversation, conversationUsage, conversationOwnershipReceipt,
+  hasRemoteCleanupReceipt, unresolvedCleanupExpired, activeRemoteCleanup,
   MAX_CONVERSATION_AUTHOR_RECEIPTS, REMOTE_CLEANUP_MAX_UNPROVEN_ATTEMPTS, REMOTE_CLEANUP_UNPROVEN_DEFER_MS,
 } from "./conversation-policy";
 import { isDelegationFailure, isDelegationFallback, isDelegationFailureCode, isDelegationSubmissionState } from "./failure";
@@ -296,7 +296,9 @@ export class FileTranscriptArchive {
     return this.withWriter(() => {
       const entry = this.readEntry(sessionFileName(expected.session.id));
       if (!entry || JSON.stringify(entry.record) !== JSON.stringify(expected)
-        || entry.record.session.ownership !== "created" || entry.record.session.remoteDeletedAt || entry.record.turns.some(unresolvedDelegationTurn)) {
+        || entry.record.session.ownership !== "created" || entry.record.session.remoteDeletedAt
+        || (entry.record.turns.some(unresolvedDelegationTurn)
+          && !unresolvedCleanupExpired(entry.record.session.lastActivityAt ?? entry.record.session.updatedAt, this.now()))) {
         throw new Error("Conversation changed or has unresolved turns; cannot release ownership");
       }
       const { id, providerId, mode, profileSlot, conversationId, conversationUrl, accountFingerprint, createdAt } = entry.record.session;
@@ -319,22 +321,21 @@ export class FileTranscriptArchive {
   markRemoteDeleted(expected: ArchivedDelegationTranscript): ArchivedDelegationTranscript {
     return this.withWriter(() => {
       const entry = this.readEntry(sessionFileName(expected.session.id));
-      if (!entry || JSON.stringify(entry.record) !== JSON.stringify(expected) || !hasRemoteCleanupReceipt(entry.record)) {
+      if (!entry || JSON.stringify(entry.record) !== JSON.stringify(expected) || !hasRemoteCleanupReceipt(entry.record, this.now())) {
         throw new Error("Conversation changed or has no settled creation receipt; cannot record remote deletion");
       }
       const deletedAt = new Date(this.now()).toISOString();
-      const hadWaitingApproval = isAbandonedApprovalTurn(entry.record.turns.at(-1));
-      const turns = hadWaitingApproval
-        ? entry.record.turns.map((turn, index) => {
-            if (index !== entry.record.turns.length - 1) return turn;
-            const { pendingApproval: _pendingApproval, ...rest } = turn;
-            return { ...rest, status: "cancelled" as const, updatedAt: deletedAt, completedAt: deletedAt };
-          })
-        : entry.record.turns;
+      const open = (turn: DelegationTurn | undefined) => turn?.status === "running" || turn?.status === "waiting_approval";
+      const lastWasOpen = open(entry.record.turns.at(-1));
+      const turns = entry.record.turns.map(turn => {
+        if (!open(turn)) return turn;
+        const { pendingApproval: _pendingApproval, ...rest } = turn;
+        return { ...rest, status: "cancelled" as const, updatedAt: deletedAt, completedAt: deletedAt };
+      });
       const { remoteCleanup: _remoteCleanup, ...restSession } = entry.record.session;
       const record: ArchivedDelegationTranscript = { ...entry.record, turns, session: { ...restSession,
         status: "closed", conversationUnavailableObserved: true, remoteDeletedAt: deletedAt,
-        ...(hadWaitingApproval ? { lastSettledOutcome: "cancelled" as const } : {}) } };
+        ...(lastWasOpen ? { lastSettledOutcome: "cancelled" as const } : {}) } };
       validateTranscript(record);
       this.writeEntry(entry.path, record);
       return Object.freeze(record);
@@ -346,7 +347,7 @@ export class FileTranscriptArchive {
   recordRemoteCleanupUnproven(expected: ArchivedDelegationTranscript, nowMs = this.now()): ArchivedDelegationTranscript {
     return this.withWriter(() => {
       const entry = this.readEntry(sessionFileName(expected.session.id));
-      if (!entry || JSON.stringify(entry.record) !== JSON.stringify(expected) || !hasRemoteCleanupReceipt(entry.record)) {
+      if (!entry || JSON.stringify(entry.record) !== JSON.stringify(expected) || !hasRemoteCleanupReceipt(entry.record, this.now())) {
         throw new Error("Conversation changed or has no settled creation receipt; cannot record remote cleanup state");
       }
       const nowIso = new Date(nowMs).toISOString();
@@ -486,7 +487,16 @@ export class FileTranscriptArchive {
     const candidates: ArchiveEntry[] = [];
     for (const entry of entries) {
       if (entry.fileName === excludeFile && replacementBytes !== undefined) continue;
-      if (entry.fileName === excludeFile || entry.record.turns.some(unresolvedDelegationTurn)) {
+      const managed = entry.record.session.kind !== undefined;
+      const unresolved = entry.record.turns.some(unresolvedDelegationTurn);
+      const age = this.now() - Date.parse(managed
+        ? entry.record.session.lastActivityAt ?? entry.record.session.updatedAt : entry.record.archivedAt);
+      // Managed and unresolved records are kept for a second retention period:
+      // compact identity for the former, recovery for the latter. Reads do not
+      // extend either deadline.
+      const maxAge = entry.record.session.ownership === "released"
+        ? Math.min(this.maxAgeMs, RELEASED_RETENTION_MS) : this.maxAgeMs * (managed || unresolved ? 2 : 1);
+      if (entry.fileName === excludeFile || (unresolved && age <= maxAge)) {
         retainedBytes += entry.bytes;
         retainedSessions++;
         continue;
@@ -496,12 +506,7 @@ export class FileTranscriptArchive {
         if (current) { retainedBytes += current.bytes; retainedSessions++; }
         continue;
       }
-      const managed = entry.record.session.kind !== undefined;
-      const age = this.now() - Date.parse(managed
-        ? entry.record.session.lastActivityAt ?? entry.record.session.updatedAt : entry.record.archivedAt);
-      // Managed records retain compact identity metadata for a second
-      // retention period. Reads do not extend either deadline.
-      if (age > (entry.record.session.ownership === "released" ? Math.min(this.maxAgeMs, RELEASED_RETENTION_MS) : this.maxAgeMs * (managed ? 2 : 1))) {
+      if (age > maxAge) {
         rmSync(entry.path, { force: true });
         removed++;
         continue;

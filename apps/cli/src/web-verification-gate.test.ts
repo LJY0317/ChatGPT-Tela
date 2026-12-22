@@ -433,3 +433,40 @@ test("openWebInspectionWindow renders human-action notice outside the provider p
   win.close();
   await win.closed;
 });
+
+test("a renamed title is confirmed only by a later fresh page, even when nothing needs deletion", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-prefix-verify-"));
+  try {
+    const now = Date.now();
+    const archive = new FileTranscriptArchive({ directory: join(root, "archive"), now: () => now });
+    saveEligibleRecord(archive, "recent", "conv-recent", new Date(now - 60_000).toISOString());
+    let opens = 0, saved = false;
+    const seen: string[][] = [];
+    const provider: WebDelegationProvider = {
+      id: "gemini",
+      async getCapabilities() { return { modes: ["chat", "task"], connectors: false, approvals: false, models: [] }; },
+      async openSession() { throw new Error("unused"); },
+      async submitTurn() { throw new Error("unused"); },
+      async observeTurn() { throw new Error("unused"); },
+      async closeSession() {},
+      async runWithSharedCleanupSurface(fn) { opens++; await fn(); },
+      async cleanupConversation() { throw new Error("nothing is due"); },
+      async repairPendingHistoryPrefixes(records, onConfirmed) {
+        seen.push(records.map(record => record.session.id));
+        if (saved) onConfirmed(records[0]!);
+      },
+    };
+    const run = () => runWebCleanup({ providerId: "gemini", profileSlot: 1 }, {
+      config: parseWebDelegationConfig({ providers: { gemini: { enabled: true } } }), archive, now: () => now,
+      listGeminiTasks: () => [], createRuntime: async () => ({ provider, close: async () => {} }),
+    });
+    await run();
+    expect(archive.read("recent")!.session.historyPrefixConfirmedAt).toBeUndefined();
+    saved = true;
+    await run();
+    expect(archive.read("recent")!.session.historyPrefixConfirmedAt).toBeDefined();
+    await run();
+    expect(opens).toBe(2);
+    expect(seen).toEqual([["recent"], ["recent"]]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

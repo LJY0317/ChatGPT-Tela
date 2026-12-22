@@ -115,7 +115,7 @@ const PROJECTION_ENUMS: Readonly<Record<string, readonly string[]>> = {
   verification_scope: ["immediate_dom_readback", "delete_settled_dom", "reopen_route_absence"],
   save_outcome: ["confirmed", "rejected", "unknown"],
   prefix_state: ["present", "absent", "unobserved"],
-  observation_context: ["rename_readback", "follow_up_reopen", "cleanup_reopen"],
+  observation_context: ["rename_readback", "follow_up_reopen", "cleanup_reopen", "verification_reopen"],
   settle_outcome: ["immediate", "settled_after_wait", "deadline_fallback", "already_prefixed", "aborted_by_input", "unproven"],
   provisional_kind: ["none", "length_over_hint", "source_match", "both"],
   trigger_state: [

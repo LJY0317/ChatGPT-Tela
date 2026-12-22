@@ -717,6 +717,33 @@ test("first saved Gemini title prefixes the original live lease once, including 
   }
 }));
 
+test("gemini cleanup deletes a long-idle running conversation but never one that is recent or still generating", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-gemini-cleanup-running-"));
+  const at = new Date(Date.now() - 8 * 86400000).toISOString();
+  try {
+    const archive = new FileTranscriptArchive({ directory: root });
+    const record = archive.save({
+      session: { id: "gemini-running", providerId: "gemini", mode: "task", profileSlot: 2, kind: "saved", ownership: "created",
+        status: "ready", accountFingerprint: ACCOUNT, conversationId: CONV_ID, conversationUrl: CONV_URL, createdAt: at, updatedAt: at },
+      turns: [{ id: "first", sessionId: "gemini-running", status: "running", submissionState: "submitted", prompt: "question", createdAt: at, updatedAt: at }],
+    });
+    for (const [cards, generating, expected] of [[0, false, "deleted"], [1, false, "deleted"], [0, true, "unproven"]] as const) {
+      const f = createFixture();
+      try {
+        f.setApprovalCardCount(cards);
+        f.setGenerating(generating);
+        expect(await f.provider.cleanupConversation(record, () => true)).toBe(expected);
+      } finally { await f.host.close(); }
+    }
+    const recent = { ...record, session: { ...record.session, updatedAt: new Date().toISOString(), lastActivityAt: new Date().toISOString() } };
+    const f = createFixture();
+    try {
+      expect(await f.provider.cleanupConversation(recent, () => true)).toBe("unproven");
+      expect(f.clicks).toEqual([]);
+    } finally { await f.host.close(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("isGeminiTaskGroupProtected allows a single leaf approval wait but protects unresolved tasks and unverified steering", () => withRecord(async record => {
   const at = record.session.createdAt;
   const base: Omit<GeminiTask, "taskId" | "status"> = {
@@ -768,6 +795,16 @@ test("isGeminiTaskGroupProtected allows a single leaf approval wait but protects
   expect(isGeminiTaskGroupProtected(record, [
     { ...base, taskId: "unrelated", status: "running", conversationId: "9999999999999999" },
   ])).toBe(false);
+
+  // Uncertainty protects only until every linked Task has been idle for 7 days.
+  const idle = [
+    { ...base, taskId: "root", status: "completed", archiveSessionId: record.session.id, conversationId: CONV_ID, lastSteeringStatus: "unknown" },
+    { ...base, taskId: "child", parentTaskId: "root", status: "running" },
+  ] as const;
+  const deadline = Date.parse(at) + 7 * 86400000;
+  expect(isGeminiTaskGroupProtected(record, idle, deadline - 1)).toBe(true);
+  expect(isGeminiTaskGroupProtected(record, idle, deadline)).toBe(false);
+  expect(isGeminiTaskGroupProtected(record, [idle[0], { ...idle[1], updatedAt: new Date(deadline - 1).toISOString() }], deadline)).toBe(true);
 }));
 
 test("gemini cleanup accepts abandoned waiting_approval only with 1 card and not generating", async () => {
@@ -1914,7 +1951,7 @@ test("observe_target unproven emits content-free reason_class and request/author
   }
 });
 
-test("rename network verification records confirmed/rejected/unknown and repairPendingHistoryPrefixes recovers without opening a new window", async () => {
+test("rename network verification records confirmed/rejected/unknown and open pages never repair titles", async () => {
   const routeFp = diagnosticFingerprint("/_/BardChatUi/data/batchexecute");
   // 1. Confirmed HTTP 200 -> returns "confirmed", verified: true, emits route_fingerprint & http_status
   await withRecord(async (_record, archive) => {
@@ -1960,13 +1997,13 @@ test("rename network verification records confirmed/rejected/unknown and repairP
       expect(events.find(e => e.stage === "web_history_mutation_verified")).toMatchObject({
         verified: false, save_outcome: "rejected", http_status: 405, route_fingerprint: routeFp,
       });
-      // Opportunistic repair uses already-open surface without opening any new window
+      // A page that is already open cannot verify or repair a saved title.
       const opensBefore = f.opens;
       f.setTitle("Original Title");
       const confirmedIds: string[] = [];
       await f.provider.repairPendingHistoryPrefixes([record], r => confirmedIds.push(r.session.id));
       expect(f.opens).toBe(opensBefore);
-      expect(confirmedIds).toEqual([]); // Still rejected by 405 fixture, so not marked confirmed
+      expect(confirmedIds).toEqual([]);
       await f.provider.closeSession(session);
     } finally { stop?.(); await f.host.close(); }
   });
@@ -1990,7 +2027,10 @@ test("Gemini prefix repair skips missing rows and confirms a visible prefix with
     });
     expect(confirmed).toEqual([record.session.id]);
     expect(f.clicks).toEqual([]);
-    expect(f.navigations).toEqual([]);
+    expect(f.navigations).toHaveLength(1);
+    expect(events.find(event => event.stage === "web_history_prefix_observed")).toMatchObject({
+      observation_context: "verification_reopen", prefix_state: "present",
+    });
     expect(events.find(event => event.stage === "web_history_mutation_unproven")).toMatchObject({
       action: "rename", phase: "archive_save", reason_class: "permission_rejected",
     });
@@ -2010,10 +2050,18 @@ test("Gemini prefix repair opens the sidebar target and requires persisted autho
       await f.provider.runWithSharedCleanupSurface(async () => {
         await f.provider.repairPendingHistoryPrefixes([record], current => confirmed.push(current.session.id));
       });
-      expect(confirmed).toEqual(owned ? [record.session.id] : []);
+      // The renaming page shows the new title even if the server drops it.
+      expect(confirmed).toEqual([]);
       expect(f.clicks).toEqual(owned ? [2, 10, 21, 50, 51] : [2]);
-      expect(f.navigations).toEqual([]);
+      expect(f.navigations).toHaveLength(1);
       expect(f.opens).toBe(1);
+      if (owned) {
+        await f.provider.runWithSharedCleanupSurface(async () => {
+          await f.provider.repairPendingHistoryPrefixes([record], current => confirmed.push(current.session.id));
+        });
+        expect(confirmed).toEqual([record.session.id]);
+        expect(f.clicks).toEqual([2, 10, 21, 50, 51]);
+      }
     } finally {
       await f.host.close();
     }

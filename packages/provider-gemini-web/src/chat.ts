@@ -28,7 +28,7 @@ import {
   APPROVAL_DISPATCH_OBSERVATION_TIMEOUT_MS, WEB_ACCEPTANCE_OBSERVATION_TIMEOUT_MS,
   classifyDelegationFailure, compactConversationText, conversationBodyFingerprint,
   DelegationProviderFailureError, ExistingDraftError, hasRemoteCleanupReceipt,
-  cleanupAuthors, isAbandonedApprovalTurn, isExistingDraftError, summarizeExistingDraft, turnBlocksRemoteCleanup, unresolvedDelegationTurn, type ExistingDraftSummary,
+  cleanupAuthors, isAbandonedApprovalTurn, isExistingDraftError, summarizeExistingDraft, unresolvedDelegationTurn, type ExistingDraftSummary,
 } from "@tela/web-delegation-core";
 import {
   approveGeminiToolCall,
@@ -2627,18 +2627,29 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     }
   }
 
-  /** Opportunistically attach missing `[Tela Agent]` prefixes to pending Tela-created conversations
-   * visible in an already-open surface's sidebar. Use that same surface for any rename. */
+  /** Confirm or attach `[Tela Agent]` prefixes from a freshly loaded sidebar. A page that made the
+   * rename shows it even when the server did not keep it, so only a title present before any rename
+   * on this new page is confirmed. A rename made here is confirmed by a later pass. */
   async repairPendingHistoryPrefixes(
     records: readonly ArchivedDelegationTranscript[],
     onConfirmed: (record: ArchivedDelegationTranscript) => void,
     signal?: AbortSignal,
   ): Promise<void> {
     if (records.length === 0 || signal?.aborted) return;
-    const surface = this.sharedCleanupSurface ?? [...this.sessions.values()].find(s => !s.closing)?.surface;
+    const surface = this.sharedCleanupSurface;
     const page = surface?.capability(BROWSER_PAGE_AUTOMATION);
     if (!surface || !page) return;
-    const ownerSignal = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(15000)]);
+    const ownerSignal = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(30000)]);
+    if (!this.sharedCleanupNavigated) {
+      await surface.navigate(this.entrypoint);
+      this.sharedCleanupNavigated = true;
+      // The sidebar renders after navigation; the newest conversation is listed first.
+      const newest = records.filter(record => record.session.conversationId).reduce<ArchivedDelegationTranscript | undefined>((latest, record) =>
+        !latest || (record.session.lastActivityAt ?? "") > (latest.session.lastActivityAt ?? "") ? record : latest, undefined);
+      if (newest) await waitForPageTransition(page, async (_, waitSignal) =>
+        await observeGeminiHistoryTitle(surface, newest.session.conversationId!, this.entrypoint, waitSignal) ? true : undefined,
+      {}, AbortSignal.any([ownerSignal, AbortSignal.timeout(10000)])).catch(() => undefined);
+    }
     let attempts = 0;
     for (const record of records) {
       if (ownerSignal.aborted) break;
@@ -2649,6 +2660,12 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       try {
         const observed = await observeGeminiHistoryTitle(surface, id, this.entrypoint, ownerSignal);
         if (!observed) continue;
+        const conversationFingerprint = historyConversationFingerprint("gemini", id);
+        geminiDiagnostic("web_history_prefix_observed", {
+          observation_context: "verification_reopen", mode: record.session.mode,
+          prefix_state: historyPrefixState(observed), link_count: 1, title_length: observed.length,
+          ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+        });
         if (!hasAgentHistoryPrefix(observed)) {
           if (attempts >= 3 || !hasRemoteCleanupReceipt(record)) continue;
           if (!await clickGeminiSidebarConversation(surface, id, this.entrypoint, () => !ownerSignal.aborted, ownerSignal)) continue;
@@ -2663,16 +2680,13 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
           const owned = await waitForPageTransition(page, (_, signal) => inspect(signal), {}, ownerSignal);
           if (!owned) continue;
           attempts++;
-          let saveOutcome = "unknown" as "confirmed" | "rejected" | "unknown";
           await mutateGeminiHistory(surface, id, "rename", observed, this.entrypoint,
-            async () => await inspect(ownerSignal) === true, ownerSignal,
-            undefined, outcome => { saveOutcome = outcome; });
-          if (saveOutcome !== "confirmed") continue;
+            async () => await inspect(ownerSignal) === true, ownerSignal);
+          continue;
         }
         try {
           onConfirmed(record);
         } catch (error) {
-          const conversationFingerprint = historyConversationFingerprint("gemini", id);
           geminiDiagnostic("web_history_mutation_unproven", {
             action: "rename", phase: "archive_save", reason_class: geminiFailureReason(error, "archive_save"),
             ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
@@ -2871,7 +2885,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     const receipt = session.ownershipReceipt;
     if (!receipt || session.providerId !== this.id || session.kind !== "saved" || session.ownership !== "created"
       || receipt.authors.length !== session.usage?.submittedTurns
-      || turns.some((turn, index) => turnBlocksRemoteCleanup(turn, index === turns.length - 1))) {
+      || !hasRemoteCleanupReceipt(record)) {
       return { state: "unproven", reasonClass: "receipt_invalid" };
     }
     if (receipt.accountFingerprint !== accountFingerprint || session.accountFingerprint !== accountFingerprint) {
@@ -2882,7 +2896,10 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     }
     if (snapshot.loginRequired) return { state: "unproven", reasonClass: "login_required" };
     if (snapshot.pageError) return { state: "unproven", reasonClass: "page_error" };
-    const lastWaitingApproval = isAbandonedApprovalTurn(turns.at(-1));
+    const last = turns.at(-1);
+    const lastWaitingApproval = isAbandonedApprovalTurn(last);
+    // An expired running turn may have stopped at an approval Tela never saw.
+    const maxCards = last?.status === "running" ? 1 : 0;
     // Recorded approval choices continue the request before them, and its
     // answer is in the response after the last one.
     const requests = snapshot.userMessages.flatMap((_, index) =>
@@ -2910,7 +2927,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     if (snapshot.composerText.trim().length > 0 || snapshot.selectedConnectors.length > 0) {
       return { state: "unproven", reasonClass: "composer_not_empty", ...counts };
     }
-    if (lastWaitingApproval ? snapshot.approval.cards.length !== 1 : snapshot.approval.cards.length > 0) {
+    if (lastWaitingApproval ? snapshot.approval.cards.length !== 1 : snapshot.approval.cards.length > maxCards) {
       return { state: "unproven", reasonClass: "approval_open", ...counts };
     }
     return { state: "owned", ...counts };

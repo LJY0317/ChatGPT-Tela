@@ -513,7 +513,7 @@ function cleanupSummary(candidate: ReturnType<typeof remoteCleanupCandidates>[nu
 // Older Gemini archives retain input sizes while the Task store retains
 // confirmed instructions. Join them read-only, preserving the archive CAS token.
 function cleanupInputs(request: WebCleanupRequest, archive: WebCommandArchive,
-  listTasks: (slot: number) => readonly GeminiTask[] = readWebTasks) {
+  listTasks: (slot: number) => readonly GeminiTask[] = readWebTasks, now = Date.now()) {
   const originals = archive.list({ readOnly: true });
   if (request.providerId !== "gemini") return { records: originals, originals, protection: undefined };
   const tasks = listTasks(request.profileSlot);
@@ -529,7 +529,7 @@ function cleanupInputs(request: WebCleanupRequest, archive: WebCommandArchive,
     });
     return turns.some((turn, i) => turn !== record.turns[i]) ? { ...record, turns } : record;
   });
-  return { records, originals, protection: { isProtected: (record: ArchivedDelegationTranscript) => isGeminiTaskGroupProtected(record, tasks) } };
+  return { records, originals, protection: { isProtected: (record: ArchivedDelegationTranscript) => isGeminiTaskGroupProtected(record, tasks, now) } };
 }
 
 export function planWebCleanup(
@@ -540,12 +540,14 @@ export function planWebCleanup(
   if (!isRemoteCleanupSupportedProvider(request.providerId)) {
     return { ...request, dryRun: true, limit: REMOTE_CLEANUP_LIMIT, supported: false as const, candidates: [] };
   }
-  const { records, protection } = cleanupInputs(request, archive, options?.listGeminiTasks);
   const nowMs = (options?.now ?? Date.now)();
+  const { records, protection } = cleanupInputs(request, archive, options?.listGeminiTasks, nowMs);
   const candidates = remoteCleanupCandidates(records, request.providerId, request.profileSlot, nowMs, { ...protection, mode: "manual" });
   return { ...request, dryRun: true, limit: REMOTE_CLEANUP_LIMIT,
     candidates: candidates.map(cleanupSummary) };
 }
+
+const PREFIX_VERIFICATION_WINDOW_MS = 48 * 60 * 60 * 1000;
 
 /** Explicit and automatic cleanup share the same remote mutation boundary.
  * The broker reserves the entire profile; each candidate also gets a fresh
@@ -556,13 +558,21 @@ export async function runWebCleanup(request: WebCleanupRequest, options: WebExec
   }
   const now = options.now ?? Date.now;
   const selectCandidates = () => {
-    const { records, originals, protection } = cleanupInputs(request, options.archive, options.listGeminiTasks);
+    const { records, originals, protection } = cleanupInputs(request, options.archive, options.listGeminiTasks, now());
     return remoteCleanupCandidates(records, request.providerId, request.profileSlot, now(), { ...protection, mode })
       .map(candidate => ({ ...candidate, original: originals[records.indexOf(candidate.record)]! }));
   };
   const candidates = selectCandidates();
   const results: Array<ReturnType<typeof cleanupSummary> & { status: string; remoteOutcome?: string }> = [];
-  if (!candidates.length) return { ...request, limit: REMOTE_CLEANUP_LIMIT, results };
+  const pendingPrefixes = () => request.providerId !== "gemini" ? [] : options.archive.list({ readOnly: true }).filter(item =>
+    item.session.providerId === "gemini" && item.session.profileSlot === request.profileSlot
+    && item.session.kind === "saved" && item.session.ownership === "created"
+    && Boolean(item.session.conversationId) && !item.session.remoteDeletedAt && !item.session.historyPrefixConfirmedAt
+    && !item.turns.some(unresolvedDelegationTurn));
+  // Older unconfirmed titles are checked only when a page opens anyway.
+  const prefixDue = () => pendingPrefixes().some(item =>
+    now() - Date.parse(item.session.lastActivityAt ?? item.session.updatedAt) < PREFIX_VERIFICATION_WINDOW_MS);
+  if (!candidates.length && !prefixDue()) return { ...request, limit: REMOTE_CLEANUP_LIMIT, results };
   if (!options.createRuntime) throw Error("Web broker runtime is required");
   const runtime = await options.createRuntime({ ...request, mode: "chat" });
   try {
@@ -610,11 +620,8 @@ export async function runWebCleanup(request: WebCleanupRequest, options: WebExec
       }
     };
     const repairPending = async () => {
-      if (!runtime.provider.repairPendingHistoryPrefixes || request.providerId !== "gemini") return;
-      const pending = options.archive.list({ readOnly: true }).filter(item =>
-        item.session.providerId === "gemini" && item.session.profileSlot === request.profileSlot
-        && item.session.kind === "saved" && item.session.ownership === "created"
-        && Boolean(item.session.conversationId) && !item.session.remoteDeletedAt && !item.session.historyPrefixConfirmedAt);
+      if (!runtime.provider.repairPendingHistoryPrefixes) return;
+      const pending = pendingPrefixes();
       if (pending.length === 0) return;
       await runtime.provider.repairPendingHistoryPrefixes(pending, confirmed => {
         options.archive.save({
@@ -1165,36 +1172,15 @@ export async function runWebAsk(request: WebAskRequest, options: WebExecutionOpt
         // Best effort on an eligible Tela-created lease (first turn, or Gemini
         // follow-up prefix repair). A title/UI problem must never fail ask delivery.
         try {
-          const saveOutcome = await runtime.provider.renameCreatedConversation!(result.transcript!);
-          if (saveOutcome === "confirmed" && !result.transcript!.session.historyPrefixConfirmedAt) {
-            try {
-              options.archive.save({
-                session: { ...result.transcript!.session, historyPrefixConfirmedAt: new Date((options.now ?? Date.now)()).toISOString() },
-                turns: result.transcript!.turns,
-              }, result.transcript!);
-            } catch { /* ignore concurrent archive update */ }
-          }
+          // The page that renamed cannot prove the server kept the title. The
+          // cleanup pass confirms it, or repeats the rename, on a fresh page.
+          await runtime.provider.renameCreatedConversation!(result.transcript!);
         } catch (error) {
           emitDiagnosticEvent("chatgpt_tela_work", "web_history_mutation_unproven", {
             action: "rename", phase: "eligibility", provider_kind: selection.providerId, mode: selection.mode,
             reason_class: diagnosticFailureClass(error), turn_fingerprint: diagnosticFingerprint(result.turn.id),
             ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
           });
-        }
-        if (selection.providerId === "gemini" && runtime.provider.repairPendingHistoryPrefixes && !unresolvedDelegationTurn(result.turn)) {
-          const currentId = result.transcript?.session.id;
-          const pending = options.archive.list({ readOnly: true }).filter(item =>
-            item.session.id !== currentId && item.session.providerId === "gemini" && item.session.profileSlot === selection.profileSlot
-            && item.session.kind === "saved" && item.session.ownership === "created"
-            && Boolean(item.session.conversationId) && !item.session.remoteDeletedAt && !item.session.historyPrefixConfirmedAt);
-          if (pending.length > 0) {
-            await runtime.provider.repairPendingHistoryPrefixes(pending, confirmed => {
-              options.archive.save({
-                session: { ...confirmed.session, providerId: "gemini", historyPrefixConfirmedAt: new Date((options.now ?? Date.now)()).toISOString() },
-                turns: confirmed.turns,
-              }, confirmed);
-            }, options.signal).catch(() => {});
-          }
         }
       }
     }

@@ -533,12 +533,14 @@ test("records a confirmed pre-submit quota exhaustion separately from an uncerta
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-test("Task retention removes expired settled groups but keeps unresolved groups and their ancestors", async () => {
+test("Task retention removes groups past 60 days, unresolved ones included, and keeps younger unresolved groups with their ancestors", async () => {
   const directory = mkdtempSync(join(tmpdir(), "tela-task-retention-"));
   const backend = createBackend();
   const adapter = new GeminiTaskAdapter({ provider: new FakeGeminiProvider(backend), profileSlot: 2, storageDirectory: directory });
   try {
-    const old = new Date(Date.now() - 65 * 24 * 60 * 60 * 1000).toISOString();
+    const ago = (days: number) => new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+    const old = ago(65), recent = ago(55);
+    const abandonedId = randomUUID();
     const doneId = randomUUID();
     const parentId = randomUUID();
     const activeId = randomUUID();
@@ -546,10 +548,12 @@ test("Task retention removes expired settled groups but keeps unresolved groups 
     const base = { version: 1, profileSlot: 2, mode: "task", prompt: "old question", steeringCount: 0, createdAt: old, updatedAt: old };
     writeFileSync(join(directory, doneId + ".json"), JSON.stringify({ ...base, taskId: doneId, status: "completed", completedAt: old }));
     writeFileSync(join(directory, parentId + ".json"), JSON.stringify({ ...base, taskId: parentId, archiveSessionId: logical, status: "completed", completedAt: old }));
-    writeFileSync(join(directory, activeId + ".json"), JSON.stringify({ ...base, taskId: activeId, parentTaskId: parentId, archiveSessionId: logical, status: "interrupted" }));
+    writeFileSync(join(directory, activeId + ".json"), JSON.stringify({ ...base, taskId: activeId, parentTaskId: parentId, archiveSessionId: logical, status: "interrupted", updatedAt: recent }));
+    writeFileSync(join(directory, abandonedId + ".json"), JSON.stringify({ ...base, taskId: abandonedId, status: "running" }));
     await adapter.createTask({ prompt: "new question", archiveSessionId: randomUUID() });
     const ids = adapter.listTasks().map(task => task.taskId);
     expect(ids).not.toContain(doneId);
+    expect(ids).not.toContain(abandonedId);
     expect(ids).toContain(parentId);
     expect(ids).toContain(activeId);
     expect(backend.submitCount).toBe(1);

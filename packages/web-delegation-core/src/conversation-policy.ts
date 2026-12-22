@@ -168,7 +168,7 @@ export function isAbandonedApprovalTurn(turn: DelegationTurn | undefined): boole
     && !steeringBlocksCleanup(turn);
 }
 
-export function turnBlocksRemoteCleanup(turn: DelegationTurn, isLast: boolean): boolean {
+function turnBlocksRemoteCleanup(turn: DelegationTurn, isLast: boolean): boolean {
   if (steeringBlocksCleanup(turn)) return true;
   if (!unresolvedDelegationTurn(turn)) return false;
   return !(isLast && isAbandonedApprovalTurn(turn));
@@ -292,15 +292,22 @@ function validCleanupSession(session: DelegationSession<ArchivedWebProviderId>):
     && (session.mode === "chat" || session.mode === "task") && validGeminiConversationId(session.conversationId);
 }
 
+/** After this long without activity an uncertain outcome no longer protects a
+ * conversation. The provider page still decides whether it may be deleted. */
+export function unresolvedCleanupExpired(lastActivityAt: string, now = Date.now()): boolean {
+  return now - Date.parse(lastActivityAt) >= REMOTE_CLEANUP_INCOMPLETE_DAYS * DAY_MS;
+}
+
 /** Archive evidence is only an admission filter. Remote mutations also need
  * exact account/route/author proof in the provider's live document. */
-export function hasRemoteCleanupReceipt(record: Pick<ArchivedDelegationTranscript, "session" | "turns">): boolean {
+export function hasRemoteCleanupReceipt(record: Pick<ArchivedDelegationTranscript, "session" | "turns">, now = Date.now()): boolean {
   const { session, turns } = record;
-  if (session.remoteDeletedAt || !validCleanupSession(session)
-    || turns.some((turn, index) => turnBlocksRemoteCleanup(turn, index === turns.length - 1))) return false;
+  if (session.remoteDeletedAt || !validCleanupSession(session)) return false;
   const receipt = session.ownershipReceipt;
+  const uncertain = turns.some((turn, index) => turnBlocksRemoteCleanup(turn, index === turns.length - 1))
+    || receipt?.authors.some(a => a.steered && !turns.some(t => t.id === a.turnId && t.steeringProofs?.length));
+  if (uncertain && !unresolvedCleanupExpired(session.lastActivityAt ?? session.updatedAt, now)) return false;
   if (!receipt || receipt.version !== 1
-    || receipt.authors.some(a => a.steered && !turns.some(t => t.id === a.turnId && t.steeringProofs?.length))
     || receipt.conversationId !== session.conversationId || receipt.accountFingerprint !== session.accountFingerprint
     || receipt.authors.length === 0 || receipt.authors.length !== session.usage?.submittedTurns) return false;
   return true;
@@ -393,12 +400,13 @@ export function remoteCleanupReason(
   now = Date.now(),
   records?: readonly ArchivedDelegationTranscript[],
 ) {
-  if (!hasRemoteCleanupReceipt(record)) return;
+  if (!hasRemoteCleanupReceipt(record, now)) return;
   const { session, turns } = record;
   const lastActivityAt = session.lastActivityAt ?? session.updatedAt;
   const lastActivityMs = Date.parse(lastActivityAt);
   const waitingApproval = isAbandonedApprovalTurn(turns.at(-1));
-  const completed = !waitingApproval && (turns.at(-1)?.status ?? session.lastSettledOutcome) === "completed";
+  const uncertain = turns.some((turn, index) => turnBlocksRemoteCleanup(turn, index === turns.length - 1));
+  const completed = !waitingApproval && !uncertain && (turns.at(-1)?.status ?? session.lastSettledOutcome) === "completed";
   let replacedCompletedAt: number | undefined;
   if (!completed && records) {
     for (const other of records) {
