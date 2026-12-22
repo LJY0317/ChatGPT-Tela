@@ -10,7 +10,7 @@ import { WebAskRefusal, classifyDelegationFailure, DelegationProviderFailureErro
 import { BROWSER_PAGE_AUTOMATION, BROWSER_USER_HIDE, BROWSER_INSPECTION_INPUT, ControlledBrowserHost, type BrowserPageAutomation, type BrowserSurfaceCapability } from "@tela/browser-host";
 import { GeminiTaskAdapter, GeminiWebChatProvider, GEMINI_TASK_RECOVERY_WARNING, type GeminiTask, type GeminiTaskProvider } from "@tela/provider-gemini-web";
 import type { ElectronWebContentsLike } from "@tela/electron-host";
-import { looksLikePowerShellAsciiLoss, ownRemoteConnectorName, readStandardInput, runWebCli, runWebCommand, type WebAskCommandResult, type WebAskRequest, type WebConnectRequest, type WebExistingDraftResult, type WebModelsRequest } from "./web-command";
+import { looksLikePowerShellAsciiLoss, ownRemoteConnectorName, readStandardInput, runWebCli, WEB_USAGE, runWebCommand, type WebAskCommandResult, type WebAskRequest, type WebConnectRequest, type WebExistingDraftResult, type WebModelsRequest } from "./web-command";
 import { invokeProfileBroker, serveProfileBroker, type BrokerRequest, type ProfileScope } from "./web-broker";
 import { approvalContinuation, createElectronWebRuntime, createProfileWebHost, ProfileInputGate, type WebRuntimeFactory, type WebRuntimeRequest } from "./web-runtime";
 import { ignoreBrokenPipe, writeStreamIgnoringBrokenPipe } from "./web-runtime-output";
@@ -42,7 +42,7 @@ test("Gemini defaults to Task, and only a new Chat prompt warns that it may go u
     await runWebCli(["ask", "--mode", "chat"], options);
     expect(modes).toEqual(["task", "chat"]);
     expect(errors.filter(line => line.includes("Gemini chat mode is unreliable"))).toHaveLength(1);
-    expect(await runWebCommand(["--help"], options)).toContain("Use Gemini in its default task mode and omit --mode");
+    expect(await runWebCommand(["--help"], options)).toContain("Omit --mode: Gemini uses task mode");
   } finally {
     stderr.mockRestore();
     log.mockRestore();
@@ -72,15 +72,15 @@ test("web help describes each command without reading config or executing a runt
   expect(help).toContain("web disable --provider");
   expect(help).toContain("web approval [--set off|full_access]");
   expect(await runWebCommand(["steer", "--help"], options)).toContain("--prompt TEXT|--prompt-file PATH");
-  expect(help).toContain("Fresh installs start with all Web providers disabled");
-  expect(help).toContain("connect Tela Remote MCP in Gemini web");
-  expect(help).toContain("Tela Local MCP is for standalone local hosts");
-  expect(help).toContain("--model selects a model by ID or unique display name");
-  expect(help).toContain("--effort selects an exact Gemini thinking level label");
-  expect(help).toContain("Missing, locked, unavailable or ambiguous Gemini choices fail before prompt submission");
-  expect(help).toContain("For Codex and Claude use tela agent ask --provider codex or claude");
-  expect(help).toContain("Fallback defaults to ask-first");
-  expect(help).toContain("Submitted or unconfirmed turns are never automatically resent");
+  expect(help).toContain("a fresh install has none enabled");
+  expect(help).toContain("For Codex and Claude use tela agent ask");
+  expect(help).toContain("Never resend work whose delivery is uncertain");
+  for (const usage of WEB_USAGE) {
+    const details = String(await runWebCommand([usage.split(" ")[1]!, "--help"], options));
+    expect(details.startsWith(`Usage: tela ${usage}\n\n`)).toBe(true);
+    expect(details).not.toContain("undefined");
+  }
+  expect(await runWebCommand(["connect", "--help"], options)).toContain("connect Tela Remote MCP in Gemini web");
   expect(await runWebCommand(["ask", "--help"], options)).toContain("--session ID");
   expect(await runWebCommand(["connect", "--help"], options)).toContain("Usage: tela web connect --provider gemini|ai-studio [--slot N]");
   expect(await runWebCommand(["inspect", "--help"], options)).toContain("--session ID|--close");

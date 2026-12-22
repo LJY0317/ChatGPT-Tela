@@ -112,8 +112,8 @@ test("one compiled runtime dispatches isolated daemons, CLI and a real owned com
     expect(help.out).toContain("tela web ask");
     const webHelp = await run(["web", "--help"]);
     expect(webHelp.code).toBe(0);
-    expect(webHelp.out).toContain("Fresh installs start with all Web providers disabled");
-    expect(webHelp.out).toContain("Gemini task");
+    expect(webHelp.out).toContain("a fresh install has none enabled");
+    expect(webHelp.out).toContain("Gemini uses task mode");
     if (process.platform !== "win32") {
       // Exercise the compiled launcher with a stand-in Electron executable.
       // The real entrypoints are bundled and relocated by the package builder.

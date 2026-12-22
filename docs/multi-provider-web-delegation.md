@@ -108,7 +108,7 @@ Tool approval automation is independent of local MCP permissions and defaults to
 
 Failure codes are `quota_exhausted`, `rate_limited`, `model_unavailable`, `authentication_required`, `permission_denied`, `provider_error` and `submission_unconfirmed`. `submissionState` is `not_submitted`, `submitted` or `unconfirmed`; an HTTP 429 is rate limiting unless the provider explicitly reports exhausted quota, and an AI Studio HTTP 403/permission response is `permission_denied`.
 
-Use `tela web --help` for exact arguments. Source development uses
+Use `tela web --help` for an overview and `tela web <command> --help` for one command. Source development uses
 `bun run cli -- web ...`; the full installed package needs no source checkout.
 Principal commands:
 
@@ -416,7 +416,7 @@ With `cleanup: "auto"`, completed ask jobs for supported providers coalesce into
 
 `web ask` prints compact JSON. A clean completed turn omits the echoed prompt, the answer and the transcript summary, and adds `answerBytes` and a `retrieve` command; `--answer` includes the answer in the same call, and an answer that was not saved locally is always included. `web transcripts --session ID --turn ID` reads one saved turn without its prompt. Waiting-approval, failed, unconfirmed, `requiresAttention` and other error results are printed unchanged. Full retained prompts and answers remain accessible via `web transcripts --session ID`; `historyTruncated` indicates compaction in the session listing. Requested, verified model and reasoning effort remain optional snapshots.
 
-If commands started during the delegation are still running when it settles (for example a provider reached its own tool-call limit during a test run), the result has `runningCommands` with each folder and start time. The list covers every Tela Chat caller, so it can include another agent's command. Keep the listed folders until the commands end; `tela maintenance processes` shows what still runs. Tela never resends or continues the turn itself: the caller reads the answer and decides.
+If commands started during the delegation are still running when it settles (for example a provider reached its own tool-call limit during a test run), the result has `runningCommands` with each folder and start time. The list covers every Tela Chat caller, so it can include another agent's command. Removing a listed folder can break its command; `tela maintenance processes` shows what still runs. Tela never resends or continues the turn itself: the caller reads the answer and decides.
 
 ### Concurrent Web delegation
 
