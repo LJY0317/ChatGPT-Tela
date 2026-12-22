@@ -181,11 +181,19 @@ test("real Electron broker binds staggered asks to distinct composers and mutati
                 },
                 async submitTurn(session, input) {
                   await page.evaluate("() => { document.querySelector('input').focus(); }", null);
+                  // Input pacing is off here, so a key can reach the renderer after the first read.
+                  const composerBecomes = async expected => {
+                    for (let attempt = 0; attempt < 40; attempt++) {
+                      if (await page.evaluate("() => document.querySelector('input').value",null) === expected) return true;
+                      await new Promise(resolve => setTimeout(resolve, 50));
+                    }
+                    return false;
+                  };
                   if (input.prompt === "first") {
                     await page.typeFocusedEditable("@draft");
-                    if (await page.evaluate("() => document.querySelector('input').value",null) !== "@draft") throw Error("hidden trusted typing did not reach the owned composer");
+                    if (!await composerBecomes("@draft")) throw Error("hidden trusted typing did not reach the owned composer");
                     await page.clearFocusedEditable();
-                    if (await page.evaluate("() => document.querySelector('input').value",null) !== "") throw Error("hidden owned draft clear did not reach the composer");
+                    if (!await composerBecomes("")) throw Error("hidden owned draft clear did not reach the composer");
                   }
                   await page.insertFocusedText(input.prompt);
                   if (await page.evaluate("() => document.querySelector('input').value", null) !== input.prompt)
