@@ -12,22 +12,16 @@ import {
 import { AiStudioWebProvider, ensureAiStudioUserDataDirectory, resolveAiStudioWebProfile } from "@tela/provider-ai-studio-web";
 import { resolveProductPaths, type ProductPaths } from "@tela/product-lifecycle";
 import {
-  WebAskRefusal, requireActiveWebRecord, validateCallerReason, type WebAskNextAction, FileTranscriptArchive, readWebDelegationConfig, WebDelegationManager, WebDelegationOrchestrator,
+  DelegationProviderFailureError, WebAskRefusal, requireActiveWebRecord, validateCallerReason, type WebAskNextAction, FileTranscriptArchive, readWebDelegationConfig, WebDelegationManager, WebDelegationOrchestrator,
   isExistingDraftError, type ExistingDraftSummary,
-  conversationPolicy, cumulativeConversationUsage, unresolvedDelegationTurn, isRemoteCleanupSupportedProvider, partitionRemoteCleanupCandidates, remoteCleanupCandidates, REMOTE_CLEANUP_LIMIT,
-  type ActiveTurnIdentity, type WebDelegationAskResult, type WebDelegationConfig, type WebDelegationProvider, type WebDelegationSteerResult,
-  type WebApprovalAutomation, type WebExecutionMode, type WebProviderId, type DelegationSession, type DelegationTurn, type ArchivedDelegationTranscript,
+  conversationPolicy, cumulativeConversationUsage, unresolvedDelegationTurn, isRemoteCleanupSupportedProvider, remoteCleanupCandidates, REMOTE_CLEANUP_LIMIT,
+  type WebDelegationAskResult, type WebDelegationConfig, type WebDelegationProvider, type WebDelegationOrchestratorOptions,
+  type WebApprovalAutomation, type WebExecutionMode, type WebProviderId, type DelegationCleanupMode, type DelegationSession, type DelegationSubmissionState, type DelegationTurn, type ArchivedDelegationTranscript,
 } from "@tela/web-delegation-core";
 import type { WebAskRequest, WebCleanupRequest, WebModelsRequest } from "./web-command";
 export type LiveControlOperation =
   | { readonly command: "steer"; readonly instruction: string; readonly steeringId: string }
   | { readonly command: "cancel" };
-
-export type LiveTurnSteerOperation = {
-  readonly command: "steer";
-  readonly instruction: string;
-  readonly operationId: string;
-};
 
 export type WebRuntimeRequest = WebModelsRequest & Pick<WebAskRequest, "model" | "effort" | "connector" | "replaceDraft"> & { readonly approvalAutomation?: WebApprovalAutomation };
 export type WebCommandArchive = Pick<FileTranscriptArchive, "save" | "read" | "list" | "release" | "markRemoteDeleted" | "recordRemoteCleanupUnproven">;
@@ -84,7 +78,8 @@ export interface WebExecutionOptions {
   readonly signal?: AbortSignal;
   readonly eventDriven?: boolean;
   readonly onActiveTask?: (identity: { taskId: string; sessionId: string }, control: (operation: LiveControlOperation) => Promise<WebTaskControlResult>) => () => void;
-  readonly onActiveTurn?: (identity: ActiveTurnIdentity, control: (operation: LiveTurnSteerOperation) => Promise<WebDelegationSteerResult>) => () => void;
+  readonly onActiveTurn?: NonNullable<WebDelegationOrchestratorOptions["onActiveTurn"]>;
+  readonly onRunningTurn?: NonNullable<WebDelegationOrchestratorOptions["onRunningTurn"]>;
   readonly onSessionOwner?: (session: Pick<DelegationSession, "id" | "conversationId" | "conversationUrl">) => void;
   readonly onSubmittedTurn?: (result: WebAskResult) => void;
   readonly claimTask?: (identity: { taskId: string; sessionId: string }) => void;
@@ -98,7 +93,7 @@ export type WebTaskControlRequest = {
   readonly profileSlot: number;
   readonly sessionId: string;
 } & (
-  { readonly command: "steer"; readonly instruction: string } | { readonly command: "cancel" }
+  { readonly command: "steer"; readonly instruction: string } | { readonly command: "cancel"; readonly liveOnly?: true; readonly turnId?: string }
 );
 
 function steeringSummary(task: GeminiTask) {
@@ -174,7 +169,7 @@ function resolveTaskId(tasks: GeminiTaskAdapter, sessionId: string, profileSlot:
   return task.taskId;
 }
 
-export type WebTaskControlResult = ReturnType<typeof taskSummary> & { confirmed: boolean; steeringCount?: number; runtimeError?: string };
+export type WebTaskControlResult = ReturnType<typeof taskSummary> & { confirmed: boolean; submissionState?: DelegationSubmissionState; steeringCount?: number; runtimeError?: string };
 
 async function controlGeminiTask(adapter: GeminiTaskAdapter, taskId: string, operation: LiveControlOperation): Promise<WebTaskControlResult> {
   if (operation.command === "steer") {
@@ -189,7 +184,11 @@ async function controlGeminiTask(adapter: GeminiTaskAdapter, taskId: string, ope
         || (saved.lastSteeringStatus !== "unknown" && saved.lastSteeringStatus !== "not_submitted")) throw error;
       task = saved;
     }
-    return { ...taskSummary(task), confirmed: task.lastSteeringStatus === "accepted", steeringCount: task.steeringCount };
+    const submissionState: DelegationSubmissionState = task.lastSteeringStatus === "accepted"
+      ? "submitted"
+      : task.lastSteeringStatus === "not_submitted" ? "not_submitted" : "unconfirmed";
+    return { ...taskSummary(task), confirmed: task.lastSteeringStatus === "accepted", submissionState,
+      steeringCount: task.steeringCount };
   }
   const task = await adapter.cancelTask(taskId);
   return { ...taskSummary(task), confirmed: task.status === "cancelled" };
@@ -413,7 +412,7 @@ export function jobHost(host: RevealableHost, gate: ProfileInputGate, signal?: A
 
 /** Hold the gate across model/connector preparation through accepted Send. */
 export function serializeProviderPreparation<T extends WebDelegationProvider>(provider: T, gate: ProfileInputGate): T {
-  const names = ["getCapabilities", "openSession", "discoverModels", "submitTurn", "steerTask", "steerTurn", "cancelTurn", "approvePendingToolCall", "renameCreatedConversation", "cleanupConversation"];
+  const names = ["getCapabilities", "openSession", "discoverModels", "submitTurn", "steerTask", "steerTurn", "cancelTurn", "approvePendingToolCall", "renameCreatedConversation", "repairPendingHistoryPrefixes", "cleanupConversation"];
   return new Proxy(provider, {
     get(object, key) {
       const value = Reflect.get(object, key);
@@ -449,7 +448,8 @@ export async function createProfileWebHost(providerId: WebProviderId, slot: numb
 /** Explicit main-process composition; no automatic provider or executable fallback. */
 export async function createElectronWebRuntime(
   request: WebRuntimeRequest,
-  shared: { host: RevealableHost; input: ProfileInputGate; progress?: (message: string) => void; signal?: AbortSignal },
+  shared: { host: RevealableHost; input: ProfileInputGate; progress?: (message: string) => void; signal?: AbortSignal;
+    archive?: Pick<WebCommandArchive, "list"> },
 ): Promise<WebRuntime> {
   requireWebElectronMain(request.providerId);
   const physical = shared.host;
@@ -472,6 +472,7 @@ export async function createElectronWebRuntime(
   try {
     const runtime = createGeminiWebRuntime({
       profile, browserHost: host,
+      ...(shared.archive ? { listTranscripts: () => shared.archive!.list({ readOnly: true }) } : {}),
       wrapProvider: (provider: GeminiWebChatProvider) => serializeProviderPreparation(provider, shared.input),
       approvalPolicy: request.approvalAutomation === "full_access" ? "always" : "off",
       ...(request.connector !== undefined ? { connectorName: request.connector } : {}),
@@ -490,12 +491,8 @@ function orchestrator(runtime: WebRuntime, request: WebRuntimeRequest, options: 
     manager: new WebDelegationManager([runtime.provider]), profileSlot: request.profileSlot,
     config: options.config, archive: options.archive, ...(options.onSessionOwner ? { onSessionOwner: options.onSessionOwner } : {}),
     ...(options.onSubmittedTurn ? { onSubmittedTurn: options.onSubmittedTurn } : {}), ...(options.eventDriven === undefined ? {} : { eventDriven: options.eventDriven }),
-    ...(options.onActiveTurn ? {
-      onActiveTurn: (identity, steer) => options.onActiveTurn!(identity, operation => steer({
-        instruction: operation.instruction,
-        operationId: operation.operationId,
-      })),
-    } : {}),
+    ...(options.onActiveTurn ? { onActiveTurn: options.onActiveTurn } : {}),
+    ...(options.onRunningTurn ? { onRunningTurn: options.onRunningTurn } : {}),
   });
 }
 
@@ -545,73 +542,91 @@ export function planWebCleanup(
   }
   const { records, protection } = cleanupInputs(request, archive, options?.listGeminiTasks);
   const nowMs = (options?.now ?? Date.now)();
-  const plan = partitionRemoteCleanupCandidates(records, request.providerId, request.profileSlot, nowMs, protection);
-  const deferred = plan.deferred
-    .map(item => ({ ...cleanupSummary(item), unprovenCount: item.unprovenCount, lastAttemptAt: item.lastAttemptAt, deferredUntil: item.deferredUntil }));
-  const manualReview = plan.manualReview
-    .map(item => ({ ...cleanupSummary(item), unprovenCount: item.unprovenCount, lastAttemptAt: item.lastAttemptAt, manualReviewAt: item.manualReviewAt }));
+  const candidates = remoteCleanupCandidates(records, request.providerId, request.profileSlot, nowMs, { ...protection, mode: "manual" });
   return { ...request, dryRun: true, limit: REMOTE_CLEANUP_LIMIT,
-    candidates: plan.candidates.map(cleanupSummary),
-    ...(deferred.length ? { deferred } : {}),
-    ...(manualReview.length ? { manualReview } : {}) };
+    candidates: candidates.map(cleanupSummary) };
 }
 
 /** Explicit and automatic cleanup share the same remote mutation boundary.
  * The broker reserves the entire profile; each candidate also gets a fresh
  * archive/alias check immediately before the adapter's consequential input. */
-export async function runWebCleanup(request: WebCleanupRequest, options: WebExecutionOptions) {
+export async function runWebCleanup(request: WebCleanupRequest, options: WebExecutionOptions, mode: DelegationCleanupMode = "auto") {
   if (!isRemoteCleanupSupportedProvider(request.providerId)) {
     return { ...request, limit: REMOTE_CLEANUP_LIMIT, supported: false as const, results: [] };
   }
   const now = options.now ?? Date.now;
   const selectCandidates = () => {
     const { records, originals, protection } = cleanupInputs(request, options.archive, options.listGeminiTasks);
-    return remoteCleanupCandidates(records, request.providerId, request.profileSlot, now(), protection)
+    return remoteCleanupCandidates(records, request.providerId, request.profileSlot, now(), { ...protection, mode })
       .map(candidate => ({ ...candidate, original: originals[records.indexOf(candidate.record)]! }));
   };
   const candidates = selectCandidates();
-  const results: Array<ReturnType<typeof cleanupSummary> & { status: string; remoteOutcome?: string; manualReviewAt?: string }> = [];
+  const results: Array<ReturnType<typeof cleanupSummary> & { status: string; remoteOutcome?: string }> = [];
   if (!candidates.length) return { ...request, limit: REMOTE_CLEANUP_LIMIT, results };
   if (!options.createRuntime) throw Error("Web broker runtime is required");
   const runtime = await options.createRuntime({ ...request, mode: "chat" });
   try {
     if (runtime.provider.id !== request.providerId) throw Error("Web runtime returned a different provider");
     if (!runtime.provider.cleanupConversation) return { ...request, limit: REMOTE_CLEANUP_LIMIT, supported: false as const, results: [] };
-    for (const candidate of candidates) {
-      options.signal?.throwIfAborted();
-      let record = requireActiveWebRecord(candidate.record);
-      if (record !== candidate.original) {
-        try { record = options.archive.save(record, candidate.original); }
-        catch { results.push({ ...cleanupSummary(candidate), status: "archive_changed" }); continue; }
-      }
-      const stillCurrent = () => selectCandidates()
-        .some(item => item.record.session.id === record.session.id && JSON.stringify(item.original) === JSON.stringify(record));
-      if (!stillCurrent()) { results.push({ ...cleanupSummary(candidate), status: "archive_changed" }); continue; }
-      try {
-        const status = await runtime.provider.cleanupConversation(record, stillCurrent, options.signal);
-        if (status === "deleted" || status === "already_missing" || status === "user_continued") {
-          try {
-            if (status === "user_continued") options.archive.release(record);
-            else {
-              const deleted = options.archive.markRemoteDeleted(record);
-              if (record.session.providerId === "gemini") runtime.geminiTasks?.markRemoteDeleted(record, deleted.session.remoteDeletedAt!);
-            }
-          }
-          catch { results.push({ ...cleanupSummary(candidate), status: "archive_changed", remoteOutcome: status }); continue; }
-        }
-        if (status === "unproven") {
-          let updated;
-          try { updated = options.archive.recordRemoteCleanupUnproven(record, now()); }
-          catch { results.push({ ...cleanupSummary(candidate), status: "archive_changed", remoteOutcome: status }); continue; }
-          results.push({ ...cleanupSummary(candidate), status,
-            ...(updated.session.remoteCleanup?.manualReviewAt ? { manualReviewAt: updated.session.remoteCleanup.manualReviewAt } : {}) });
-          continue;
-        }
-        results.push({ ...cleanupSummary(candidate), status });
-      } catch {
+    const runBatch = async () => {
+      for (const candidate of candidates) {
         options.signal?.throwIfAborted();
-        results.push({ ...cleanupSummary(candidate), status: "unproven" });
+        let record = requireActiveWebRecord(candidate.record);
+        if (record !== candidate.original) {
+          try { record = options.archive.save(record, candidate.original); }
+          catch { results.push({ ...cleanupSummary(candidate), status: "archive_changed" }); continue; }
+        }
+        const stillCurrent = () => selectCandidates()
+          .some(item => item.record.session.id === record.session.id && JSON.stringify(item.original) === JSON.stringify(record));
+        if (!stillCurrent()) { results.push({ ...cleanupSummary(candidate), status: "archive_changed" }); continue; }
+        try {
+          const status = await runtime.provider.cleanupConversation!(record, stillCurrent, options.signal);
+          if (status === "unproven" && options.signal?.aborted) options.signal.throwIfAborted();
+          if (status === "deleted" || status === "already_missing" || status === "user_continued") {
+            try {
+              if (status === "user_continued") options.archive.release(record);
+              else {
+                const deleted = options.archive.markRemoteDeleted(record);
+                if (record.session.providerId === "gemini") runtime.geminiTasks?.markRemoteDeleted(record, deleted.session.remoteDeletedAt!);
+              }
+            }
+            catch { results.push({ ...cleanupSummary(candidate), status: "archive_changed", remoteOutcome: status }); continue; }
+          }
+          if (status === "unproven") {
+            try { options.archive.recordRemoteCleanupUnproven(record, now()); }
+            catch { results.push({ ...cleanupSummary(candidate), status: "archive_changed", remoteOutcome: status }); continue; }
+            results.push({ ...cleanupSummary(candidate), status });
+            continue;
+          }
+          results.push({ ...cleanupSummary(candidate), status });
+        } catch (error) {
+          options.signal?.throwIfAborted();
+          if (error instanceof DelegationProviderFailureError && error.failure.code === "authentication_required"
+            && error.failure.submissionState === "not_submitted" && error.failure.humanAction !== undefined) {
+            throw error;
+          }
+          results.push({ ...cleanupSummary(candidate), status: "unproven" });
+        }
       }
+    };
+    const repairPending = async () => {
+      if (!runtime.provider.repairPendingHistoryPrefixes || request.providerId !== "gemini") return;
+      const pending = options.archive.list({ readOnly: true }).filter(item =>
+        item.session.providerId === "gemini" && item.session.profileSlot === request.profileSlot
+        && item.session.kind === "saved" && item.session.ownership === "created"
+        && Boolean(item.session.conversationId) && !item.session.remoteDeletedAt && !item.session.historyPrefixConfirmedAt);
+      if (pending.length === 0) return;
+      await runtime.provider.repairPendingHistoryPrefixes(pending, confirmed => {
+        options.archive.save({
+          session: { ...confirmed.session, providerId: "gemini", historyPrefixConfirmedAt: new Date(now()).toISOString() },
+          turns: confirmed.turns,
+        }, confirmed);
+      }, options.signal).catch(() => {});
+    };
+    if (runtime.provider.runWithSharedCleanupSurface) {
+      await runtime.provider.runWithSharedCleanupSurface(async () => { await runBatch(); await repairPending(); }, options.signal);
+    } else {
+      await runBatch();
     }
     return { ...request, limit: REMOTE_CLEANUP_LIMIT, results };
   } finally { await runtime.close(); }
@@ -1120,26 +1135,19 @@ export async function runWebAsk(request: WebAskRequest, options: WebExecutionOpt
         runtimeError = runtimeError ? runtimeError + "; " + detail : detail;
       }
     }
-    if (result) {
+    if (result && !(selection.mode === "chat" && result.turn.status === "cancelled")) {
       const conversationId = result.transcript?.session.conversationId ?? result.session.conversationId;
       const conversationFingerprint = selection.providerId === "gemini"
         ? historyConversationFingerprint(selection.providerId, conversationId)
         : undefined;
-      const isContinuingFollowUp = selection.mode === "task"
-        ? request.followUp === true && Boolean(prompt.trim())
-        : Boolean(prompt.trim());
-      const canRepairReusedTitle = selection.providerId === "gemini"
-        && result.conversationPolicy?.reused === true
-        && isContinuingFollowUp
+      const isTelaCreatedGemini = selection.providerId === "gemini"
         && result.transcript?.session.kind === "saved"
         && result.transcript.session.ownership === "created";
       const renameSkipReason =
-        result.turn.status !== "completed" ? "turn_not_completed"
-        : !result.transcript ? "transcript_missing"
-        : result.conversationPolicy?.reused === true && !canRepairReusedTitle ? "reused_conversation"
+        !result.transcript ? "transcript_missing"
+        : result.conversationPolicy?.reused === true && !isTelaCreatedGemini ? "reused_conversation"
         : result.conversationPolicy?.reused !== true && result.conversationPolicy?.reused !== false ? "conversation_policy_unproven"
         : result.archiveError ? "archive_error"
-        : result.observationError ? "observation_error"
         : !runtime.provider.renameCreatedConversation ? "provider_unsupported"
         : undefined;
       if (renameSkipReason) {
@@ -1156,12 +1164,37 @@ export async function runWebAsk(request: WebAskRequest, options: WebExecutionOpt
       } else {
         // Best effort on an eligible Tela-created lease (first turn, or Gemini
         // follow-up prefix repair). A title/UI problem must never fail ask delivery.
-        try { await runtime.provider.renameCreatedConversation!(result.transcript!); } catch (error) {
+        try {
+          const saveOutcome = await runtime.provider.renameCreatedConversation!(result.transcript!);
+          if (saveOutcome === "confirmed" && !result.transcript!.session.historyPrefixConfirmedAt) {
+            try {
+              options.archive.save({
+                session: { ...result.transcript!.session, historyPrefixConfirmedAt: new Date((options.now ?? Date.now)()).toISOString() },
+                turns: result.transcript!.turns,
+              }, result.transcript!);
+            } catch { /* ignore concurrent archive update */ }
+          }
+        } catch (error) {
           emitDiagnosticEvent("chatgpt_tela_work", "web_history_mutation_unproven", {
             action: "rename", phase: "eligibility", provider_kind: selection.providerId, mode: selection.mode,
             reason_class: diagnosticFailureClass(error), turn_fingerprint: diagnosticFingerprint(result.turn.id),
             ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
           });
+        }
+        if (selection.providerId === "gemini" && runtime.provider.repairPendingHistoryPrefixes && !unresolvedDelegationTurn(result.turn)) {
+          const currentId = result.transcript?.session.id;
+          const pending = options.archive.list({ readOnly: true }).filter(item =>
+            item.session.id !== currentId && item.session.providerId === "gemini" && item.session.profileSlot === selection.profileSlot
+            && item.session.kind === "saved" && item.session.ownership === "created"
+            && Boolean(item.session.conversationId) && !item.session.remoteDeletedAt && !item.session.historyPrefixConfirmedAt);
+          if (pending.length > 0) {
+            await runtime.provider.repairPendingHistoryPrefixes(pending, confirmed => {
+              options.archive.save({
+                session: { ...confirmed.session, providerId: "gemini", historyPrefixConfirmedAt: new Date((options.now ?? Date.now)()).toISOString() },
+                turns: confirmed.turns,
+              }, confirmed);
+            }, options.signal).catch(() => {});
+          }
         }
       }
     }

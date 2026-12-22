@@ -144,7 +144,8 @@ test("one compiled runtime dispatches isolated daemons, CLI and a real owned com
         expect(disabledAsk.out).not.toContain("exact prompt");
         const flags = ["--provider", "gemini", "--slot", "2"];
         const setupResult = await run(["web", "connect", ...flags], env);
-        expect(setupResult).toEqual({ code: 7, out: [realpathSync(join(root, setup)), ...flags, ""].join("\n"), err: "" });
+        expect(setupResult.code).toBe(1);
+        expect(setupResult.err).toContain("installed ownership manifest");
         const webConfigRoot = resolveProductPaths({ home: webHome, environment: env }).configRoot;
         mkdirSync(webConfigRoot, { recursive: true });
         writeFileSync(join(webConfigRoot, "web-delegation.json"), JSON.stringify({ providers: { gemini: { enabled: true } } }));
@@ -471,7 +472,7 @@ test("compiled Tela Chat payload runs isolated local Chat and optional Gateway w
       return JSON.parse(raw);
     };
     const config = run(["local-mcp", "config"]);
-    expect(config.exitCode).toBe(0);
+    expect(config.exitCode, config.stderr.toString()).toBe(0);
     expect(JSON.parse(config.stdout.toString())).toEqual({ mcpServers: { "tela-local": { command: realpathSync(installed), args: ["local-mcp"] } } });
     const autoConfig = run(["local-mcp", "config", "--auto-start", "--permission", "files"]);
     expect(autoConfig.exitCode).toBe(0);

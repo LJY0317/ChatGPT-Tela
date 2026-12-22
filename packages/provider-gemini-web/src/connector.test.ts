@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { observeDiagnosticEvents, type StructuralDiagnosticEvent } from "@tela/core";
 import type { BrowserPageAutomation } from "@tela/browser-host";
+import { DelegationProviderFailureError, classifyDelegationFailure, webAskNextAction } from "@tela/web-delegation-core";
 import { observeGeminiConnectorSelection, selectGeminiConnector } from "./index";
 import { withGeminiDom } from "./dom-fixture";
 
@@ -86,7 +87,12 @@ test("does not overwrite composer text or choose an ambiguous connector suggesti
   await expect(selectGeminiConnector(nonEmpty.page, "Tela Remote", () => {})).rejects.toThrow("empty composer");
   expect(nonEmpty.typed).toEqual([]);
   const ambiguous = connectorPage({ suggestionCount: 2 });
-  await expect(selectGeminiConnector(ambiguous.page, "Tela Remote", () => {})).rejects.toThrow("not uniquely identifiable");
+  const error = await selectGeminiConnector(ambiguous.page, "Tela Remote", () => {}).catch((e: unknown) => e);
+  expect(error).toBeInstanceOf(DelegationProviderFailureError);
+  const refusal = error as DelegationProviderFailureError;
+  expect(refusal.failure.code).toBe("target_mismatch");
+  expect(refusal.failure.submissionState).toBe("not_submitted");
+  expect(webAskNextAction(refusal.failure.code, refusal.failure.submissionState)).toBe("correct_target");
   expect(ambiguous.clicks).toEqual([]);
 });
 
@@ -169,6 +175,8 @@ test("counts a nested suggestion action and a nested mention chip once", async (
 test.each([
   { kind: "duplicates", html: '<div role="option" data-connector-name="Tela Remote"><button role="option">Tela Remote</button></div><button role="option" aria-disabled="true">Tela Remote</button>',
     stage: "web_connector_suggestion_rejected", evidence: { suggestion_count: 2, matched_count: 3, disabled_candidate_count: 1, reason_class: "suggestion_ambiguous" } },
+  { kind: "absent", html: '<button role="option">Private other connector</button>',
+    stage: "web_connector_suggestion_timeout", evidence: { suggestion_count: 0, matched_count: 0, reason_class: "missing" } },
   { kind: "label disagreement", html: '<button role="option" aria-label="Tela Remote private suffix">Tela Remote</button><button role="option" hidden>Tela Remote</button>',
     stage: "web_connector_suggestion_timeout", evidence: { suggestion_count: 0, option_count: 2, visible_count: 1, matched_count: 0, hidden_candidate_count: 1,
       partial_match_count: 1, alternate_match_count: 1, reason_class: "missing" } },
@@ -201,7 +209,25 @@ test.each([
       },
     };
     try {
-      await expect(selectGeminiConnector(guarded, "Tela Remote", () => {})).rejects.toThrow("not uniquely identifiable");
+      const error = await selectGeminiConnector(guarded, "Tela Remote", () => {}).catch((e: unknown) => e);
+      // A hidden exact match is still loading, not a wrong connector name.
+      const absent = evidence.reason_class === "missing" && !("hidden_candidate_count" in evidence);
+      if (absent || evidence.reason_class === "suggestion_ambiguous") {
+        expect(error).toBeInstanceOf(DelegationProviderFailureError);
+        const refusal = error as DelegationProviderFailureError;
+        expect(refusal.failure.code).toBe("target_mismatch");
+        expect(refusal.failure.submissionState).toBe("not_submitted");
+        expect(webAskNextAction(refusal.failure.code, refusal.failure.submissionState)).toBe("correct_target");
+        if (absent) {
+          expect(refusal.message).toContain("not found in the Gemini web connector list");
+          expect(refusal.message).toContain("Local connectors");
+        }
+      } else {
+        expect(error).not.toBeInstanceOf(DelegationProviderFailureError);
+        const failure = classifyDelegationFailure({ detail: error instanceof Error ? error.message : String(error), submissionState: "not_submitted" });
+        expect(failure.submissionState).toBe("not_submitted");
+        expect(webAskNextAction(failure.code, failure.submissionState)).toBe("retry_once");
+      }
       expect(clicks).toBe(0);
       expect(events.find(row => row.stage === stage)).toMatchObject({ ...evidence, hit: false });
       expect(JSON.stringify(events)).not.toContain("Tela Remote");

@@ -19,7 +19,6 @@ import {
   nativeProductConfigPath,
   readEffectiveProductConfig,
 } from "./product-config-selection";
-import { inspectNativeThreadHistoricalEvidence } from "@tela/core";
 import {
   readChatApprovedRootsConfig,
   manageChatApprovedRoots,
@@ -484,21 +483,6 @@ async function main(): Promise<void> {
     await manageIngress(productPaths);
     return;
   }
-  if (command === "thread") {
-    if (process.argv[3] !== "evidence") {
-      throw new Error("usage: tela thread evidence --thread UUID [--turn UUID] [--minutes 1-360]");
-    }
-    const threadId = option("--thread");
-    if (!threadId) throw new Error("thread evidence requires --thread UUID");
-    // Historical logs are useful after Native termination, and cannot prove
-    // current profile ownership. Never connect, act, or show content here.
-    console.log(JSON.stringify(inspectNativeThreadHistoricalEvidence({
-      threadId, ...(option("--turn") ? { turnId: option("--turn")! } : {}),
-      diagnosticPaths: diagnosticSourcePaths(productPaths.logsRoot),
-      ...(option("--minutes") ? { minutes: Number(option("--minutes")) } : {}),
-    }), null, 2));
-    return;
-  }
   if (command === "shutdown") {
     const failures: unknown[] = [];
     const manifest = readOwnershipManifest(productPaths.installManifest);
@@ -562,7 +546,6 @@ async function main(): Promise<void> {
     + "  doctor\n"
     + "  diagnostics\n"
     + "  diagnostics workload [--minutes <1-120>]\n"
-    + "  diagnostics context [--scope <fingerprint>] [--at <ISO-time>] [--minutes <1-120>] [--view summary|full] [--limit <1-64>]\n"
     + "  diagnostics incident [--minutes <1-120>]\n"
     + "  diagnostics trace [--minutes <1-120>]\n"
     + "  diagnostics desktop [--seconds <5-60>] (macOS)\n"

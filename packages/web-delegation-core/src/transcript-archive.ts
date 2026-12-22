@@ -155,7 +155,7 @@ function validRemoteCleanupState(value: unknown): value is RemoteCleanupState {
   if (value.manualReviewAt !== undefined) {
     return value.unprovenCount >= REMOTE_CLEANUP_MAX_UNPROVEN_ATTEMPTS && value.deferredUntil === undefined;
   }
-  return value.unprovenCount < REMOTE_CLEANUP_MAX_UNPROVEN_ATTEMPTS && value.deferredUntil !== undefined;
+  return value.deferredUntil !== undefined;
 }
 
 function validateTranscript(value: unknown): ArchivedDelegationTranscript {
@@ -192,6 +192,7 @@ function validateTranscript(value: unknown): ArchivedDelegationTranscript {
     || (session.lastActivityAt !== undefined && !validDate(session.lastActivityAt))
     || (session.contextLimitObserved !== undefined && typeof session.contextLimitObserved !== "boolean")
     || (session.conversationUnavailableObserved !== undefined && typeof session.conversationUnavailableObserved !== "boolean")
+    || (session.historyPrefixConfirmedAt !== undefined && !validDate(session.historyPrefixConfirmedAt))
     || (session.contextLimitUsage !== undefined && (!isRecord(session.contextLimitUsage)
       || !validDate(session.contextLimitUsage.observedAt)
       || !isDelegationSubmissionState(session.contextLimitUsage.submissionState)
@@ -352,14 +353,11 @@ export class FileTranscriptArchive {
       const prev = activeRemoteCleanup(entry.record.session);
       const unprovenCount = (prev?.unprovenCount ?? 0) + 1;
       const activityAt = entry.record.session.lastActivityAt ?? entry.record.session.updatedAt;
-      const manualReview = unprovenCount >= REMOTE_CLEANUP_MAX_UNPROVEN_ATTEMPTS;
       const remoteCleanup: RemoteCleanupState = {
         unprovenCount,
         lastAttemptAt: nowIso,
         activityAt,
-        ...(manualReview
-          ? { manualReviewAt: nowIso }
-          : { deferredUntil: new Date(nowMs + REMOTE_CLEANUP_UNPROVEN_DEFER_MS).toISOString() }),
+        deferredUntil: new Date(nowMs + REMOTE_CLEANUP_UNPROVEN_DEFER_MS).toISOString(),
       };
       const record: ArchivedDelegationTranscript = { ...entry.record, session: { ...entry.record.session, remoteCleanup } };
       validateTranscript(record);

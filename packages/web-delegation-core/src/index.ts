@@ -98,6 +98,8 @@ export interface DelegationSession<P extends ArchivedWebProviderId = WebProvider
   readonly usage?: WebConversationUsage;
   readonly contextLimitObserved?: boolean;
   readonly conversationUnavailableObserved?: boolean;
+  /** Confirmed server-side persistence of the `[Tela Agent]` history prefix. */
+  readonly historyPrefixConfirmedAt?: string;
   readonly contextLimitUsage?: WebContextLimitUsageObservation;
   readonly historyTruncated?: boolean;
   readonly createdAt: string;
@@ -142,6 +144,8 @@ export interface DelegationTurn {
   readonly lastSteeringError?: string;
   readonly lastSteeredAt?: string;
   readonly answer?: string;
+  /** Observed answer growth for a submitted turn. An empty object means no answer text has appeared. */
+  readonly answerProgress?: { readonly lastGrowthAt?: string };
   readonly pendingApproval?: DelegationPendingApproval;
   readonly error?: string;
   readonly code?: import("./failure").DelegationFailureCode;
@@ -193,6 +197,7 @@ export interface WebDelegationProvider {
   /** Read once, after a proven pre-submit refusal; never persisted in the transcript. */
   consumeExistingDraft?(): ExistingDraftSummary | undefined;
   observeTurn(session: DelegationSession, turnId: string): Promise<DelegationTurn | undefined>;
+  cancelTurn?(session: DelegationSession, turnId: string): Promise<boolean>;
   /** Optional live steering on the exact active turn via the provider's native composer. */
   steerTurn?(
     session: DelegationSession,
@@ -212,9 +217,17 @@ export interface WebDelegationProvider {
   getTranscript?(session: DelegationSession): SaveDelegationTranscriptInput;
   /** Read-only, positive proof that the owner has continued a created conversation. */
   inspectConversation?(session: DelegationSession, record: import("./transcript-archive").ArchivedDelegationTranscript): Promise<"owned" | "user_continued" | "unproven">;
-  renameCreatedConversation?(record: import("./transcript-archive").ArchivedDelegationTranscript): Promise<void>;
+  renameCreatedConversation?(record: import("./transcript-archive").ArchivedDelegationTranscript): Promise<"confirmed" | "rejected" | "unknown" | void>;
+  /** Opportunistically repair pending `[Tela Agent]` prefixes on an already-open surface. Never opens a new window. */
+  repairPendingHistoryPrefixes?(
+    records: readonly import("./transcript-archive").ArchivedDelegationTranscript[],
+    onConfirmed: (record: import("./transcript-archive").ArchivedDelegationTranscript) => void,
+    signal?: AbortSignal,
+  ): Promise<void>;
   cleanupConversation?(record: import("./transcript-archive").ArchivedDelegationTranscript,
     stillCurrent: () => boolean, signal?: AbortSignal): Promise<"deleted" | "already_missing" | "user_continued" | "unproven">;
+  /** Optional batch scope so cleanup reuses one browser surface across candidates. */
+  runWithSharedCleanupSurface?(fn: () => Promise<void>, signal?: AbortSignal): Promise<void>;
 }
 
 /** Provider registry and session ownership for optional web delegation runtimes. */
@@ -332,6 +345,13 @@ export class WebDelegationManager {
       throw new Error(`${session.providerId} returned an observation for a different turn`);
     }
     return turn;
+  }
+
+  async cancelTurn(sessionId: string, turnId: string): Promise<boolean> {
+    const session = this.requireOpenSession(sessionId);
+    const provider = this.requireProvider(session.providerId);
+    if (!provider.cancelTurn) throw new Error(`${session.providerId} (${session.mode}) does not support live turn cancellation`);
+    return provider.cancelTurn(session, turnId);
   }
 
   supportsSteerTurn(sessionId: string): boolean {

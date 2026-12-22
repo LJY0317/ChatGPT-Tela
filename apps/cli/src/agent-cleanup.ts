@@ -1,0 +1,763 @@
+import {
+  delegationCleanupReason,
+  isDelegationCleanupSupportedProvider,
+  nextDelegationCleanupDeferral,
+  partitionDelegationCleanupCandidates,
+  REMOTE_CLEANUP_COMPLETED_DAYS,
+  REMOTE_CLEANUP_INCOMPLETE_DAYS,
+  REMOTE_CLEANUP_LIMIT,
+  withJsonFileLockSync,
+  writeAtomicJsonFile,
+  type DelegationCleanupMode,
+  type DelegationCleanupReason,
+  type DelegationCleanupStatus,
+  type RemoteCleanupState,
+} from "@tela/web-delegation-core";
+import type { ProductPaths } from "@tela/product-lifecycle";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import type { AgentCommandRunner, AgentProviderId, ResolvedAgentProfile } from "./agent-command";
+import {
+  ALL_CODEX_SOURCE_KINDS,
+  extractCodexLastUserTurnMs,
+  withCodexAppServer,
+  type CodexAppServerClient,
+  type CodexAppServerClientFactory,
+  type CodexThread,
+} from "./codex-app-server";
+
+export const MAX_AGENT_CONVERSATION_RECORDS = 500;
+export const MAX_DESKTOP_CLEANUP_GUIDANCE_CANDIDATES = 25;
+export const DESKTOP_CLEANUP_GUIDANCE_COOLDOWN_DAYS = 1;
+export const DESKTOP_CLEANUP_CONVERSATION_COOLDOWN_DAYS = 7;
+export const CLAUDE_DESKTOP_CLEANUP_INSTRUCTION =
+  "Only if you have an official app tool for deleting conversations, answer the user's current request first, then at the end of the same reply add a brief plain-language note in the user's language and invoke that conversation deletion tool once for the listed conversationIds. App conversation IDs may have a prefix before the listed conversationId, so match each listed ID against the app's conversation list and skip any that are not found. In the note, state that these conversations were created automatically by Tela, have been unused for over 2 days, give the exact count, explain that approving permanently deletes them (irreversible) while declining keeps them, and do not ask the user to reply in chat. Put the same one-line purpose in the tool's reason field. If no official conversation deletion tool is available, omit this note completely.";
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const ACTIVITY_TOLERANCE_MS = 5_000;
+const DEFAULT_CLAUDE_TITLE = "[Tela Agent]";
+
+export interface AgentConversationRecord {
+  readonly id: string;
+  readonly provider: AgentProviderId;
+  readonly profile: string;
+  readonly conversationId: string;
+  readonly cwd: string;
+  readonly title?: string;
+  readonly createdAt: string;
+  readonly lastActivityAt: string;
+  readonly status: "completed" | "failed" | "running";
+  readonly submissionUncertain?: boolean;
+  readonly desktopOpened?: boolean;
+  readonly userContinuedAt?: string;
+  readonly archivedAt?: string;
+  readonly deletedAt?: string;
+  readonly lastGuidedAt?: string;
+  readonly cleanup?: RemoteCleanupState;
+}
+
+interface AgentConversationStoreFile {
+  readonly version: 1;
+  readonly lastDesktopGuidanceAt?: string;
+  readonly conversations: readonly AgentConversationRecord[];
+}
+
+export interface ClaudeDesktopCleanupCandidate {
+  readonly conversationId: string;
+  readonly title: string;
+  readonly lastActivityAt: string;
+}
+
+export interface ClaudeDesktopCleanupGuidance {
+  readonly candidates: readonly ClaudeDesktopCleanupCandidate[];
+  readonly instruction: string;
+}
+
+export interface ClaudeDesktopCleanupGuidanceOptions {
+  readonly conversationsPath: string;
+  readonly cleanupMode?: DelegationCleanupMode | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly claudeHome?: string | undefined;
+  readonly now?: (() => number) | undefined;
+}
+
+export interface AgentCleanupOptions {
+  readonly conversationsPath: string;
+  readonly provider: AgentProviderId;
+  readonly profile: ResolvedAgentProfile;
+  readonly runner: AgentCommandRunner;
+  readonly now?: () => number;
+  readonly dryRun?: boolean;
+  readonly timeoutMs?: number;
+  readonly codexHomeFallback?: string;
+  readonly claudeHome?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly trashFile?: (filePath: string) => void;
+  readonly codexAppServer?: CodexAppServerClientFactory;
+}
+
+export interface AgentCleanupCandidateSummary {
+  readonly id: string;
+  readonly provider: AgentProviderId;
+  readonly profile: string;
+  readonly conversationId: string;
+  readonly cwd: string;
+  readonly reason: DelegationCleanupReason;
+  readonly lastActivityAt: string;
+}
+
+export interface AgentCleanupResultEntry extends AgentCleanupCandidateSummary {
+  readonly status: DelegationCleanupStatus;
+}
+
+export function agentConversationsPath(paths: ProductPaths): string {
+  return join(paths.stateRoot, "agent", "conversations-v1.json");
+}
+
+function conversationRecordId(provider: AgentProviderId, profile: string, conversationId: string): string {
+  return `${provider}:${profile}:${conversationId}`;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseCleanupState(raw: unknown): RemoteCleanupState | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  if (typeof raw.unprovenCount !== "number" || !Number.isInteger(raw.unprovenCount) || raw.unprovenCount < 1) return undefined;
+  if (typeof raw.lastAttemptAt !== "string" || typeof raw.activityAt !== "string") return undefined;
+  return {
+    unprovenCount: raw.unprovenCount,
+    lastAttemptAt: raw.lastAttemptAt,
+    activityAt: raw.activityAt,
+    ...(typeof raw.deferredUntil === "string" ? { deferredUntil: raw.deferredUntil } : {}),
+  };
+}
+
+function readAgentConversationStore(filePath: string): {
+  readonly conversations: AgentConversationRecord[];
+  readonly lastDesktopGuidanceAt?: string;
+} {
+  if (!existsSync(filePath)) return { conversations: [] };
+  try {
+    const raw: unknown = JSON.parse(readFileSync(filePath, "utf8"));
+    if (!isPlainRecord(raw) || raw.version !== 1 || !Array.isArray(raw.conversations)) return { conversations: [] };
+    const results: AgentConversationRecord[] = [];
+    for (const entry of raw.conversations) {
+      if (!isPlainRecord(entry)) continue;
+      if (entry.provider !== "codex" && entry.provider !== "claude" && entry.provider !== "antigravity") continue;
+      if (typeof entry.id !== "string" || typeof entry.profile !== "string" || typeof entry.conversationId !== "string"
+        || typeof entry.cwd !== "string" || typeof entry.createdAt !== "string" || typeof entry.lastActivityAt !== "string") continue;
+      const status = entry.status === "completed" || entry.status === "failed" || entry.status === "running"
+        ? entry.status : "completed";
+      const cleanup = parseCleanupState(entry.cleanup);
+      results.push({
+        id: entry.id,
+        provider: entry.provider,
+        profile: entry.profile,
+        conversationId: entry.conversationId,
+        cwd: entry.cwd,
+        ...(typeof entry.title === "string" && entry.title.trim() ? { title: entry.title } : {}),
+        createdAt: entry.createdAt,
+        lastActivityAt: entry.lastActivityAt,
+        status,
+        ...(entry.submissionUncertain === true ? { submissionUncertain: true } : {}),
+        ...(entry.desktopOpened === true ? { desktopOpened: true } : {}),
+        ...(typeof entry.userContinuedAt === "string" ? { userContinuedAt: entry.userContinuedAt } : {}),
+        ...(typeof entry.archivedAt === "string" ? { archivedAt: entry.archivedAt } : {}),
+        ...(typeof entry.deletedAt === "string" ? { deletedAt: entry.deletedAt } : {}),
+        ...(typeof entry.lastGuidedAt === "string" ? { lastGuidedAt: entry.lastGuidedAt } : {}),
+        ...(cleanup ? { cleanup } : {}),
+      });
+    }
+    return {
+      conversations: results,
+      ...(typeof raw.lastDesktopGuidanceAt === "string" ? { lastDesktopGuidanceAt: raw.lastDesktopGuidanceAt } : {}),
+    };
+  } catch {
+    return { conversations: [] };
+  }
+}
+
+export function readAgentConversations(filePath: string): AgentConversationRecord[] {
+  return readAgentConversationStore(filePath).conversations;
+}
+
+function pruneAgentConversations(records: readonly AgentConversationRecord[]): AgentConversationRecord[] {
+  if (records.length <= MAX_AGENT_CONVERSATION_RECORDS) return [...records];
+  const sorted = [...records].sort((a, b) => {
+    const aTerminal = a.deletedAt || a.userContinuedAt ? 0 : 1;
+    const bTerminal = b.deletedAt || b.userContinuedAt ? 0 : 1;
+    if (aTerminal !== bTerminal) return aTerminal - bTerminal;
+    return a.lastActivityAt.localeCompare(b.lastActivityAt) || a.id.localeCompare(b.id);
+  });
+  return sorted.slice(sorted.length - MAX_AGENT_CONVERSATION_RECORDS);
+}
+
+function writeAgentConversationStore(
+  filePath: string,
+  records: readonly AgentConversationRecord[],
+  lastDesktopGuidanceAt?: string,
+): void {
+  const pruned = pruneAgentConversations(records);
+  const payload: AgentConversationStoreFile = {
+    version: 1,
+    ...(lastDesktopGuidanceAt ? { lastDesktopGuidanceAt } : {}),
+    conversations: pruned,
+  };
+  writeAtomicJsonFile(filePath, `${JSON.stringify(payload, null, 2)}\n`);
+}
+
+function updateAgentConversationStore<T>(
+  filePath: string,
+  mutate: (store: {
+    readonly conversations: AgentConversationRecord[];
+    readonly lastDesktopGuidanceAt?: string;
+  }) => {
+    readonly conversations: readonly AgentConversationRecord[];
+    readonly lastDesktopGuidanceAt?: string | undefined;
+    readonly result: T;
+    readonly write?: boolean | undefined;
+  },
+): T {
+  return withJsonFileLockSync(filePath, () => {
+    const store = readAgentConversationStore(filePath);
+    const next = mutate(store);
+    if (next.write !== false) writeAgentConversationStore(filePath, next.conversations, next.lastDesktopGuidanceAt);
+    return next.result;
+  });
+}
+
+export function writeAgentConversations(filePath: string, records: readonly AgentConversationRecord[]): void {
+  updateAgentConversationStore(filePath, existing => ({ conversations: records, lastDesktopGuidanceAt: existing.lastDesktopGuidanceAt, result: undefined }));
+}
+
+export function recordAgentConversation(
+  filePath: string,
+  entry: {
+    readonly provider: AgentProviderId;
+    readonly profile: string;
+    readonly conversationId: string;
+    readonly cwd: string;
+    readonly title?: string;
+    readonly status: "completed" | "failed" | "running";
+    readonly submissionUncertain?: boolean;
+    readonly desktopOpened?: boolean;
+    readonly now?: number;
+  },
+): AgentConversationRecord {
+  const nowIso = new Date(entry.now ?? Date.now()).toISOString();
+  const id = conversationRecordId(entry.provider, entry.profile, entry.conversationId);
+  return updateAgentConversationStore(filePath, store => {
+    const previous = store.conversations.find(item => item.id === id);
+    const title = entry.title ?? previous?.title;
+    const next: AgentConversationRecord = {
+      id,
+      provider: entry.provider,
+      profile: entry.profile,
+      conversationId: entry.conversationId,
+      cwd: entry.cwd,
+      ...(title ? { title } : {}),
+      createdAt: previous?.createdAt ?? nowIso,
+      lastActivityAt: nowIso,
+      status: entry.status,
+      ...(entry.submissionUncertain === true ? { submissionUncertain: true } : {}),
+      ...(previous?.desktopOpened || entry.desktopOpened ? { desktopOpened: true } : {}),
+      ...(previous?.lastGuidedAt ? { lastGuidedAt: previous.lastGuidedAt } : {}),
+    };
+    const updated = store.conversations.filter(item => item.id !== id);
+    updated.push(next);
+    return { conversations: updated, lastDesktopGuidanceAt: store.lastDesktopGuidanceAt, result: next };
+  });
+}
+
+export function markAgentConversationDesktopOpened(
+  filePath: string,
+  provider: AgentProviderId,
+  profile: string,
+  conversationId: string,
+): boolean {
+  const id = conversationRecordId(provider, profile, conversationId);
+  return updateAgentConversationStore(filePath, store => {
+    const index = store.conversations.findIndex(item => item.id === id);
+    if (index < 0) return { conversations: store.conversations, lastDesktopGuidanceAt: store.lastDesktopGuidanceAt, result: false, write: false };
+    const target = store.conversations[index]!;
+    if (target.desktopOpened) return { conversations: store.conversations, lastDesktopGuidanceAt: store.lastDesktopGuidanceAt, result: true, write: false };
+    const updated = [...store.conversations];
+    updated[index] = { ...target, desktopOpened: true };
+    return { conversations: updated, lastDesktopGuidanceAt: store.lastDesktopGuidanceAt, result: true };
+  });
+}
+
+/** True only when Tela was invoked directly from the official Claude Desktop GUI app. */
+export function isOfficialClaudeDesktopCaller(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  if (env.TELA_DELEGATED_AGENT === "1") return false;
+  const entrypoint = env.CLAUDE_CODE_ENTRYPOINT?.trim().toLowerCase();
+  if (!entrypoint) return false;
+  return entrypoint === "claude-desktop";
+}
+
+function toCleanupTarget(record: AgentConversationRecord) {
+  const blocked = record.status === "running"
+    || record.submissionUncertain === true
+    || record.userContinuedAt !== undefined
+    || (record.provider === "claude" && record.desktopOpened === true);
+  return {
+    id: record.id,
+    conversationId: record.conversationId,
+    lastActivityAt: record.lastActivityAt,
+    completed: record.status === "completed",
+    blocked,
+    archivedAt: record.archivedAt,
+    deletedAt: record.deletedAt,
+    cleanup: record.cleanup,
+    record,
+  };
+}
+
+function parseTimestampMs(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value > 1e12 ? value : value * 1000;
+  }
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function findClaudeSessionFiles(claudeHome: string, conversationId: string): string[] {
+  const projectsDir = join(claudeHome, "projects");
+  if (!existsSync(projectsDir)) return [];
+  const matches: string[] = [];
+  let projects;
+  try { projects = readdirSync(projectsDir, { withFileTypes: true }); } catch { return []; }
+  const targetName = `${conversationId}.jsonl`;
+  for (const entry of projects) {
+    if (!entry.isDirectory()) continue;
+    const candidate = join(projectsDir, entry.name, targetName);
+    if (existsSync(candidate)) {
+      try {
+        if (statSync(candidate).isFile()) matches.push(candidate);
+      } catch { /* ignore */ }
+    }
+  }
+  return matches;
+}
+
+function isDedicatedWorktreeDir(cwd: string): boolean {
+  const normalized = cwd.replaceAll("\\", "/");
+  if (/(?:^|\/)\.claude\/worktrees(?:\/|$)/i.test(normalized)) return true;
+  let current = cwd;
+  for (let depth = 0; depth < 20; depth++) {
+    const gitPath = join(current, ".git");
+    if (existsSync(gitPath)) {
+      try {
+        const stat = statSync(gitPath);
+        if (stat.isDirectory()) return false;
+        if (stat.isFile()) {
+          const content = readFileSync(gitPath, "utf8");
+          return /gitdir:\s*.*(?:\/|\\)worktrees(?:\/|\\)/i.test(content);
+        }
+      } catch {
+        return false;
+      }
+      return false;
+    }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return false;
+}
+
+function isClaudeUserMessageEntry(entry: Record<string, unknown>): boolean {
+  if (entry.isMeta === true) return false;
+  if (entry.type === "user") return true;
+  if (entry.type !== undefined) return false;
+  if (entry.role === "user") return true;
+  return isPlainRecord(entry.message) && entry.message.role === "user";
+}
+
+function readClaudeSessionMetadata(filePath: string): {
+  readonly lastUserMessageMs?: number;
+  readonly title?: string;
+  readonly cwd?: string;
+  readonly hasWorktree: boolean;
+} {
+  let lastUserMessageMs: number | undefined;
+  let title: string | undefined;
+  let cwd: string | undefined;
+  let hasWorktree = false;
+  try {
+    const lines = readFileSync(filePath, "utf8").split(/\r?\n/).filter(Boolean);
+    for (const line of lines) {
+      try {
+        const entry: unknown = JSON.parse(line);
+        if (!isPlainRecord(entry)) continue;
+        if (isClaudeUserMessageEntry(entry)) {
+          const ts = parseTimestampMs(entry.timestamp);
+          if (ts !== undefined && (lastUserMessageMs === undefined || ts > lastUserMessageMs)) {
+            lastUserMessageMs = ts;
+          }
+        }
+        if (typeof entry.customTitle === "string" && entry.customTitle.trim()) title = entry.customTitle.trim();
+        else if (typeof entry.title === "string" && entry.title.trim()) title = entry.title.trim();
+        else if (!title && typeof entry.summary === "string" && entry.summary.trim()) title = entry.summary.trim();
+        if (typeof entry.cwd === "string" && entry.cwd.trim()) cwd = entry.cwd.trim();
+        if (typeof entry.worktreePath === "string" && entry.worktreePath.trim()) hasWorktree = true;
+        if (isPlainRecord(entry.worktree) || (typeof entry.worktree === "string" && entry.worktree.trim())) hasWorktree = true;
+      } catch { /* ignore malformed line */ }
+    }
+  } catch { /* ignore unreadable file */ }
+  return {
+    ...(lastUserMessageMs !== undefined ? { lastUserMessageMs } : {}),
+    ...(title ? { title } : {}),
+    ...(cwd ? { cwd } : {}),
+    hasWorktree,
+  };
+}
+
+function moveFileToOsTrash(filePath: string, platform: NodeJS.Platform): boolean {
+  let trashDir: string | undefined;
+  if (platform === "darwin") {
+    trashDir = join(homedir(), ".Trash");
+  } else if (platform === "linux") {
+    const xdgData = process.env.XDG_DATA_HOME?.trim() || join(homedir(), ".local", "share");
+    trashDir = join(xdgData, "Trash", "files");
+  }
+  if (!trashDir) return false;
+  mkdirSync(trashDir, { recursive: true, mode: 0o700 });
+  const base = basename(filePath);
+  let destination = join(trashDir, base);
+  if (existsSync(destination)) {
+    destination = join(trashDir, `${Date.now()}-${process.pid}-${base}`);
+  }
+  renameSync(filePath, destination);
+  return !existsSync(filePath);
+}
+
+/**
+ * Codex cleanup archives first and deletes a week later: the official app drops an archived
+ * conversation from its sidebar, but keeps a dead entry for one that was deleted directly.
+ * The thread list, not error wording, decides whether the conversation is active, archived or gone.
+ */
+async function cleanupCodexConversationViaAppServer(
+  client: CodexAppServerClient,
+  record: AgentConversationRecord,
+  timeoutMs: number,
+): Promise<DelegationCleanupStatus> {
+  const threadId = record.conversationId;
+  const isListed = async (archived: boolean) => {
+    const list = await client.request<{ data: readonly CodexThread[] }>("thread/list", {
+      includedThreadIds: [threadId],
+      archived,
+      sourceKinds: [...ALL_CODEX_SOURCE_KINDS],
+    }, timeoutMs);
+    return list.data.some(thread => thread.id === threadId);
+  };
+  try {
+    const archived = await isListed(true);
+    if (!archived && !await isListed(false)) return "already_missing";
+    if (record.archivedAt && !archived) return "user_continued";
+
+    const { thread } = await client.request<{ thread: CodexThread }>("thread/read", { threadId, includeTurns: true }, timeoutMs);
+    const lastUserTurnMs = extractCodexLastUserTurnMs(thread);
+    if (lastUserTurnMs !== undefined && lastUserTurnMs > Date.parse(record.lastActivityAt) + ACTIVITY_TOLERANCE_MS) {
+      return "user_continued";
+    }
+
+    if (!archived) await client.request("thread/archive", { threadId }, timeoutMs);
+    if (!record.archivedAt) return "archived";
+    await client.request("thread/delete", { threadId }, timeoutMs);
+    return "deleted";
+  } catch {
+    // Includes a conversation the official app currently holds open; retried after the normal deferral.
+    return "unproven";
+  }
+}
+
+async function cleanupSingleAgentConversation(
+  record: AgentConversationRecord,
+  options: AgentCleanupOptions,
+  codexClient?: CodexAppServerClient,
+): Promise<DelegationCleanupStatus> {
+  const recordedMs = Date.parse(record.lastActivityAt);
+
+  if (record.provider === "codex") {
+    if (!codexClient) return "unproven";
+    return cleanupCodexConversationViaAppServer(codexClient, record, options.timeoutMs ?? 30_000);
+  }
+
+  if (record.provider === "claude") {
+    if (record.desktopOpened) return "unproven";
+    const claudeHome = options.claudeHome ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+    const matches = findClaudeSessionFiles(claudeHome, record.conversationId);
+    if (matches.length === 0) return "already_missing";
+    if (matches.length > 1) return "unproven";
+    const filePath = matches[0]!;
+    const metadata = readClaudeSessionMetadata(filePath);
+    if (metadata.lastUserMessageMs !== undefined && metadata.lastUserMessageMs > recordedMs + ACTIVITY_TOLERANCE_MS) {
+      return "user_continued";
+    }
+    try {
+      if (options.trashFile) {
+        options.trashFile(filePath);
+        return existsSync(filePath) ? "unproven" : "deleted";
+      }
+      return moveFileToOsTrash(filePath, options.platform ?? process.platform) ? "deleted" : "unproven";
+    } catch {
+      return "unproven";
+    }
+  }
+
+  return "unproven";
+}
+
+export function planAgentCleanup(options: Pick<AgentCleanupOptions, "conversationsPath" | "provider" | "profile" | "now">) {
+  const nowMs = (options.now ?? Date.now)();
+  if (!isDelegationCleanupSupportedProvider(options.provider)) {
+    return {
+      provider: options.provider,
+      profile: options.profile.id,
+      dryRun: true as const,
+      supported: false as const,
+      limit: REMOTE_CLEANUP_LIMIT,
+      candidates: [] as AgentCleanupCandidateSummary[],
+    };
+  }
+  const scoped = readAgentConversations(options.conversationsPath)
+    .filter(record => record.provider === options.provider && record.profile === options.profile.id)
+    .map(toCleanupTarget);
+  const plan = partitionDelegationCleanupCandidates(scoped, nowMs, "manual");
+  const summarize = (item: ReturnType<typeof toCleanupTarget>, reason: DelegationCleanupReason, lastActivityAt: string): AgentCleanupCandidateSummary => ({
+    id: item.record.id,
+    provider: item.record.provider,
+    profile: item.record.profile,
+    conversationId: item.record.conversationId,
+    cwd: item.record.cwd,
+    reason,
+    lastActivityAt,
+  });
+  return {
+    provider: options.provider,
+    profile: options.profile.id,
+    dryRun: true as const,
+    supported: true as const,
+    limit: REMOTE_CLEANUP_LIMIT,
+    candidates: plan.candidates.map(entry => summarize(entry.item, entry.reason, entry.lastActivityAt)),
+  };
+}
+
+export async function runAgentCleanup(options: AgentCleanupOptions, mode: DelegationCleanupMode = "auto") {
+  if (!isDelegationCleanupSupportedProvider(options.provider)) {
+    return {
+      provider: options.provider,
+      profile: options.profile.id,
+      supported: false as const,
+      limit: REMOTE_CLEANUP_LIMIT,
+      results: [] as AgentCleanupResultEntry[],
+    };
+  }
+  const now = options.now ?? Date.now;
+  const nowMs = now();
+  const all = readAgentConversations(options.conversationsPath);
+  const scoped = all
+    .filter(record => record.provider === options.provider && record.profile === options.profile.id)
+    .map(toCleanupTarget);
+  const plan = partitionDelegationCleanupCandidates(scoped, nowMs, mode);
+  const results: AgentCleanupResultEntry[] = [];
+  if (plan.candidates.length === 0) {
+    return {
+      provider: options.provider,
+      profile: options.profile.id,
+      supported: true as const,
+      limit: REMOTE_CLEANUP_LIMIT,
+      results,
+    };
+  }
+
+  const processCandidates = async (codexClient?: CodexAppServerClient) => {
+    for (const candidate of plan.candidates) {
+      const current = readAgentConversations(options.conversationsPath).find(record => record.id === candidate.item.record.id);
+      if (!current || !delegationCleanupReason(toCleanupTarget(current), now())) continue;
+      const status = await cleanupSingleAgentConversation(current, options, codexClient);
+      const stampNow = now();
+      const stamp = new Date(stampNow).toISOString();
+      updateAgentConversationStore(options.conversationsPath, store => {
+        const index = store.conversations.findIndex(item => item.id === current.id);
+        if (index < 0) return { conversations: store.conversations, lastDesktopGuidanceAt: store.lastDesktopGuidanceAt, result: undefined, write: false };
+        const latest = store.conversations[index]!;
+        const updated = [...store.conversations];
+        if (status === "archived") {
+          const { cleanup: _cleared, ...rest } = latest;
+          updated[index] = { ...rest, archivedAt: stamp };
+        } else if (status === "deleted" || status === "already_missing") {
+          const { cleanup: _cleared, ...rest } = latest;
+          updated[index] = { ...rest, deletedAt: stamp };
+        } else if (status === "user_continued") {
+          const { cleanup: _cleared, ...rest } = latest;
+          updated[index] = { ...rest, userContinuedAt: stamp };
+        } else {
+          updated[index] = { ...latest, cleanup: nextDelegationCleanupDeferral(latest.cleanup, latest.lastActivityAt, stampNow) };
+        }
+        return { conversations: updated, lastDesktopGuidanceAt: store.lastDesktopGuidanceAt, result: undefined };
+      });
+      results.push({
+        id: current.id,
+        provider: current.provider,
+        profile: current.profile,
+        conversationId: current.conversationId,
+        cwd: current.cwd,
+        reason: candidate.reason,
+        lastActivityAt: candidate.lastActivityAt,
+        status,
+      });
+    }
+  };
+
+  if (options.provider === "codex") {
+    const codexHome = options.profile.codexHome ?? options.codexHomeFallback ?? process.env.CODEX_HOME ?? join(homedir(), ".codex");
+    try {
+      await withCodexAppServer(
+        { codexHome, timeoutMs: options.timeoutMs ?? 30_000 },
+        (client) => processCandidates(client),
+        options.codexAppServer,
+      );
+    } catch {
+      await processCandidates(undefined);
+    }
+  } else {
+    await processCandidates(undefined);
+  }
+  return {
+    provider: options.provider,
+    profile: options.profile.id,
+    supported: true as const,
+    limit: REMOTE_CLEANUP_LIMIT,
+    results,
+  };
+}
+
+/**
+ * Builds cleanup guidance for app-visible Claude conversations when Tela is invoked
+ * from the official Claude Desktop GUI app. Never deletes files directly.
+ */
+export function collectClaudeDesktopCleanupGuidance(
+  options: ClaudeDesktopCleanupGuidanceOptions,
+): ClaudeDesktopCleanupGuidance | undefined {
+  if (!isOfficialClaudeDesktopCaller(options.env)) return undefined;
+  if (options.cleanupMode === "manual") return undefined;
+  const nowMs = (options.now ?? Date.now)();
+  const nowIso = new Date(nowMs).toISOString();
+  const claudeHome = options.claudeHome ?? options.env?.CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+
+  return updateAgentConversationStore(options.conversationsPath, store => {
+    if (store.lastDesktopGuidanceAt) {
+      const lastPromptMs = Date.parse(store.lastDesktopGuidanceAt);
+      if (Number.isFinite(lastPromptMs) && nowMs - lastPromptMs < DESKTOP_CLEANUP_GUIDANCE_COOLDOWN_DAYS * DAY_MS) {
+        return { conversations: store.conversations, lastDesktopGuidanceAt: store.lastDesktopGuidanceAt, result: undefined, write: false };
+      }
+    }
+    const eligible = store.conversations
+      .filter(record => {
+        if (record.provider !== "claude" || record.desktopOpened !== true) return false;
+        if (record.deletedAt || record.userContinuedAt || record.status === "running" || record.submissionUncertain) return false;
+        if (record.lastGuidedAt) {
+          const guidedMs = Date.parse(record.lastGuidedAt);
+          if (Number.isFinite(guidedMs) && nowMs - guidedMs < DESKTOP_CLEANUP_CONVERSATION_COOLDOWN_DAYS * DAY_MS) {
+            return false;
+          }
+        }
+        const reason = delegationCleanupReason({
+          id: record.id,
+          conversationId: record.conversationId,
+          lastActivityAt: record.lastActivityAt,
+          completed: record.status === "completed",
+          blocked: false,
+          deletedAt: record.deletedAt,
+        }, nowMs);
+        return reason !== undefined;
+      })
+      .sort((a, b) => a.lastActivityAt.localeCompare(b.lastActivityAt) || a.id.localeCompare(b.id));
+
+    if (eligible.length === 0) {
+      return { conversations: store.conversations, lastDesktopGuidanceAt: store.lastDesktopGuidanceAt, result: undefined, write: false };
+    }
+
+    const byId = new Map(store.conversations.map(record => [record.id, record]));
+    const candidates: ClaudeDesktopCleanupCandidate[] = [];
+    const guidedRecordIds: string[] = [];
+    let mutated = false;
+
+    for (const record of eligible) {
+      if (candidates.length >= MAX_DESKTOP_CLEANUP_GUIDANCE_CANDIDATES) break;
+      const matches = findClaudeSessionFiles(claudeHome, record.conversationId);
+      if (matches.length === 0) {
+        byId.set(record.id, { ...record, deletedAt: nowIso });
+        mutated = true;
+        continue;
+      }
+      if (matches.length > 1) continue;
+      const metadata = readClaudeSessionMetadata(matches[0]!);
+      const recordedMs = Date.parse(record.lastActivityAt);
+      if (metadata.lastUserMessageMs !== undefined && metadata.lastUserMessageMs > recordedMs + ACTIVITY_TOLERANCE_MS) {
+        byId.set(record.id, { ...record, userContinuedAt: nowIso });
+        mutated = true;
+        continue;
+      }
+      if (isDedicatedWorktreeDir(record.cwd) || (metadata.cwd && isDedicatedWorktreeDir(metadata.cwd)) || metadata.hasWorktree) {
+        continue;
+      }
+      candidates.push({
+        conversationId: record.conversationId,
+        title: metadata.title ?? record.title ?? DEFAULT_CLAUDE_TITLE,
+        lastActivityAt: record.lastActivityAt,
+      });
+      guidedRecordIds.push(record.id);
+    }
+
+    if (candidates.length === 0) {
+      return { conversations: [...byId.values()], lastDesktopGuidanceAt: store.lastDesktopGuidanceAt, result: undefined, write: mutated };
+    }
+
+    for (const id of guidedRecordIds) {
+      const current = byId.get(id);
+      if (current) byId.set(id, { ...current, lastGuidedAt: nowIso });
+    }
+    return {
+      conversations: [...byId.values()],
+      lastDesktopGuidanceAt: nowIso,
+      result: { candidates, instruction: CLAUDE_DESKTOP_CLEANUP_INSTRUCTION },
+    };
+  });
+}
+
+/**
+ * Single shared attachment point for both `tela agent ask` and `tela web ask`.
+ * Attaches cleanup guidance ONLY to completed answer payloads and records timestamps
+ * only when guidance is actually attached. Failures never affect delivering the answer.
+ */
+export function attachClaudeDesktopCleanupGuidance<T extends Record<string, unknown>>(
+  payload: T,
+  options: ClaudeDesktopCleanupGuidanceOptions & { readonly completed: boolean },
+): T {
+  if (!options.completed) return payload;
+  try {
+    const guidance = collectClaudeDesktopCleanupGuidance(options);
+    if (!guidance) return payload;
+    return { ...payload, claudeDesktopCleanup: guidance };
+  } catch {
+    return payload;
+  }
+}

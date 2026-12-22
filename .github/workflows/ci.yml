@@ -19,7 +19,13 @@ jobs:
       - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
+      - name: Allow the Chromium sandbox used by the Electron tests
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: bun run verify
+        if: runner.os != 'Linux'
+      - run: xvfb-run -a bun run verify
+        if: runner.os == 'Linux'
       - name: Remove Windows test fixtures after Bun exits
         if: ${{ always() && runner.os == 'Windows' }}
         shell: pwsh

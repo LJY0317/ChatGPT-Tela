@@ -27,6 +27,29 @@ function enabledConfig(
   return parseWebDelegationConfig({ ...extra, providers: merged });
 }
 
+test("Gemini defaults to Task, and only a new Chat prompt warns that it may go unanswered", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-chat-notice-"));
+  const errors: string[] = [];
+  const modes: string[] = [];
+  const stderr = spyOn(process.stderr, "write").mockImplementation(((value: unknown) => { errors.push(String(value)); return true; }) as typeof process.stderr.write);
+  const log = spyOn(console, "log").mockImplementation(() => {});
+  try {
+    const options = { archive: new FileTranscriptArchive({ directory: root }), config: enabledConfig(["gemini"]),
+      readPrompt: async () => "question", listPresentProfiles: () => [1],
+      handlers: { ask: async (request: WebAskRequest) => { modes.push(request.mode); return {}; } } };
+    await runWebCli(["ask"], options);
+    expect(errors.join("")).not.toContain("chat mode");
+    await runWebCli(["ask", "--mode", "chat"], options);
+    expect(modes).toEqual(["task", "chat"]);
+    expect(errors.filter(line => line.includes("Gemini chat mode is unreliable"))).toHaveLength(1);
+    expect(await runWebCommand(["--help"], options)).toContain("Use Gemini in its default task mode and omit --mode");
+  } finally {
+    stderr.mockRestore();
+    log.mockRestore();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("web help describes each command without reading config or executing a runtime", async () => {
   const options = { paths: { configRoot: "/nonexistent" }, handlers: {
     ask() { throw new Error("unexpected ask"); },
@@ -546,7 +569,7 @@ test("web steer and cancel use the real Task adapter to recover the exact existi
     const requests: WebRuntimeRequest[] = [];
     const instructions: string[] = [];
     let restores = 0, closed = 0, stopCalls = 0, launches = 0;
-    let stopConfirmed = false, steeringUncertain = false;
+    let stopConfirmed = false, steeringNotSubmitted = false, steeringUncertain = false;
     let savedTurn = original.turn!;
     const provider: GeminiTaskProvider & WebDelegationProvider = {
       id: "gemini",
@@ -567,6 +590,8 @@ test("web steer and cancel use the real Task adapter to recover the exact existi
       restoreTurn(_session, checkpoint) { expect(checkpoint).toEqual(savedTurn); restores++; },
       async steerTask(_session, id, instruction, steeringId) {
         expect(id).toBe(turnId); instructions.push(instruction);
+        if (steeringNotSubmitted) throw new DelegationProviderFailureError("composer busy",
+          classifyDelegationFailure({ code: "provider_error", detail: "composer busy", submissionState: "not_submitted" }));
         if (steeringUncertain) throw new Error("steering acceptance could not be observed");
         savedTurn = { ...savedTurn, steering: [{ prompt: instruction, steeringId: steeringId!, baselineUserCount: 1, baselineAssistantCount: 1 }] };
       },
@@ -588,20 +613,25 @@ test("web steer and cancel use the real Task adapter to recover the exact existi
     await expect(runWebCommand(["steer", "--session", "saved-session", "--slot", "2"], options)).rejects.toThrow("ambiguous");
     expect(restores).toBe(0); expect(stopCalls).toBe(0); expect(instructions).toEqual([]);
     const steered = await runWebCommand(["steer", "--session", taskId, "--slot", "2"], options);
-    expect(steered).toMatchObject({ taskId, status: "running", confirmed: true, steeringCount: 1, lastSteeringStatus: "accepted" });
+    expect(steered).toMatchObject({ taskId, status: "running", confirmed: true, submissionState: "submitted", steeringCount: 1, lastSteeringStatus: "accepted" });
     expect(instructions).toEqual([instruction]);
     const currentSessionId = JSON.parse(readFileSync(join(directory, taskId + ".json"), "utf8")).sessionId as string;
-    steeringUncertain = true;
+    steeringNotSubmitted = true;
     expect(await runWebCommand(["steer", "--session", currentSessionId, "--slot", "2"], options)).toMatchObject({
-      taskId, status: "running", confirmed: false, lastSteeringStatus: "unknown", lastSteeringError: "steering acceptance could not be observed" });
-    expect(instructions).toEqual([instruction, instruction]);
+      taskId, status: "running", confirmed: false, submissionState: "not_submitted", lastSteeringStatus: "not_submitted", lastSteeringError: "composer busy" });
+    steeringNotSubmitted = false;
+    steeringUncertain = true;
+    const nextSessionId = JSON.parse(readFileSync(join(directory, taskId + ".json"), "utf8")).sessionId as string;
+    expect(await runWebCommand(["steer", "--session", nextSessionId, "--slot", "2"], options)).toMatchObject({
+      taskId, status: "running", confirmed: false, submissionState: "unconfirmed", lastSteeringStatus: "unknown", lastSteeringError: "steering acceptance could not be observed" });
+    expect(instructions).toEqual([instruction, instruction, instruction]);
     expect(JSON.parse(readFileSync(join(directory, taskId + ".json"), "utf8"))).toMatchObject({ lastSteeringStatus: "unknown", steeringCount: 1 });
     expect(await runWebCommand(["cancel", "--session", taskId, "--slot", "2"], options)).toMatchObject({ taskId, status: "running", confirmed: false });
     stopConfirmed = true;
     expect(await runWebCommand(["cancel", "--session", taskId, "--slot", "2"], options)).toMatchObject({ taskId, status: "cancelled", confirmed: true });
     expect(await runWebCommand(["cancel", "--session", taskId, "--slot", "2"], options)).toMatchObject({ taskId, status: "cancelled", confirmed: true });
     expect(stopCalls).toBe(2);
-    expect(restores).toBe(4); expect(closed).toBe(4);
+    expect(restores).toBe(5); expect(closed).toBe(5);
     expect(requests.every(request => request.providerId === "gemini" && request.mode === "task")).toBe(true);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -1319,6 +1349,12 @@ test("web sessions and close are local, filter owners, expose idle state, and re
       turns: [{ id: "sent", sessionId: "lost", prompt: "sent once", status: "running", submissionState: "submitted", createdAt: now, updatedAt: now }] });
     expect(await runWebCommand(["close", "--session", "lost"], options)).toMatchObject({ conversationPolicy: { state: "closed" } });
     expect(archive.read("lost")?.turns[0]).toMatchObject({ status: "failed", submissionState: "submitted", completedAt: expect.any(String) });
+    // A Chat whose broker died keeps its observed conversation, so later cleanup can still delete it.
+    archive.save({ session: { ...session, id: "orphan", conversationId: "orphaned", createdAt: now, updatedAt: now },
+      turns: [{ id: "asked", sessionId: "orphan", prompt: "never answered", status: "running", submissionState: "submitted", createdAt: now, updatedAt: now }] });
+    expect(await runWebCommand(["close", "--session", "orphan"], { ...options, broker: async () => ({ status: "not_running" }) }))
+      .toMatchObject({ conversationPolicy: { state: "closed" } });
+    expect(archive.read("orphan")).toMatchObject({ session: { conversationId: "orphaned" }, turns: [{ status: "cancelled", submissionState: "submitted" }] });
     expect(await runWebCommand(["close", "--session", "saved"], options)).toMatchObject({ conversationPolicy: { state: "closed", reopenable: false } });
     await expect(runWebCommand(["ask", "--session", "saved"], options)).rejects.toThrow("closed");
     expect(archive.read("saved")?.session.conversationId).toBe("owned");
@@ -1685,7 +1721,12 @@ test("web steer resolves saved non-task sessions by provider, mode and slot, sup
       createRuntime: async () => { runtimeCalls++; throw new Error("unexpected runtime"); },
     })).rejects.toThrow("No active live turn");
     expect(runtimeCalls).toBe(0);
-    // web cancel remains Gemini Task only and rejects --provider.
+    // Cancellation resolves the Gemini owner from the archive and rejects --provider.
+    await runWebCommand(["cancel", "--session", "gemini-chat-s1"], options);
+    expect(brokerCalls.at(-1)).toEqual({
+      scope: { providerId: "gemini", profileSlot: 2 },
+      request: { kind: "control", request: { command: "cancel", mode: "chat", profileSlot: 2, sessionId: "gemini-chat-s1" } },
+    });
     await expect(runWebCommand(["cancel", "--session", "studio-s1", "--provider", "ai-studio"], options)).rejects.toThrow("Unknown web option");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -2038,7 +2079,8 @@ test("Gemini Task --follow-up invokes the real connector selector on inherited t
     expect(blocked.turn).toMatchObject({
       status: "failed",
       submissionState: "not_submitted",
-      error: expect.stringContaining("connector"),
+      code: "target_mismatch",
+      error: expect.stringContaining("Connector"),
     });
     expect(connectorSelectorCalls).toBeGreaterThan(selectorCallsBeforeFailure);
     expect(promptInserts).toBe(insertsBeforeFailure);
@@ -2340,7 +2382,7 @@ test("fresh pre-send provider-open and provider-submit failures record correlate
             taskOpenAttempt += 1;
             if (taskOpenAttempt === 2) {
               const message = "Google human verification is required in the Gemini browser profile (https://www.google.com). Run `tela web inspect --provider gemini --slot 1`, complete the check manually, close that window, and try again manually.";
-              throw new DelegationProviderFailureError(message, classifyDelegationFailure({ code: "authentication_required", detail: message, submissionState: "not_submitted" }));
+              throw new DelegationProviderFailureError(message, classifyDelegationFailure({ code: "authentication_required", detail: message, submissionState: "not_submitted", humanAction: "verification" }));
             }
             throw new DelegationProviderFailureError("composer origin transient", classifyDelegationFailure({ code: "provider_error", submissionState: "not_submitted" }));
           }
@@ -2421,16 +2463,18 @@ test("fresh pre-send provider-open and provider-submit failures record correlate
       expect.objectContaining({ outcome: "pre_send_refusal", failure_stage: "provider_submit", reason_class: "authentication_required", state: "not_submitted", submitted: false }),
     ]);
 
-    // 2b) Fresh Gemini Task human verification refusal preserves inspect guidance and avoids retry_once.
+    // 2b) Fresh Gemini Task human verification queues the unsubmitted request and preserves inspect guidance without retry_once.
     await runWebCli(["ask", "--provider", "gemini"], baseOptions);
     const verifyOut = JSON.parse(printed.at(-1)!);
     expect(verifyOut).toMatchObject({
-      error: "authentication_required",
+      status: "waiting_verification",
+      queued: true,
       submissionState: "not_submitted",
-      nextAction: "correct_target",
+      inspectCommand: "tela web inspect --provider gemini --slot 1",
     });
-    expect(verifyOut.message).toContain("tela web inspect --provider gemini --slot 1");
-    expect(verifyOut.message).toContain("Nothing was sent.");
+    expect(typeof verifyOut.queueId).toBe("string");
+    expect(typeof verifyOut.userMessage).toBe("string");
+    expect(verifyOut.agentGuidance).toMatchObject({ doNotResend: true, reopenCommand: "tela web inspect --provider gemini --slot 1" });
     expect(verifyOut.message).not.toContain("Send the same request again once.");
 
     // 3) Fresh non-provider refusals must NOT create web_ask_presend_failed incidents.

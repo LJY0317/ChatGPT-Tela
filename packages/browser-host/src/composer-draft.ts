@@ -240,7 +240,7 @@ export interface TextComposerDraftView {
   readonly chipSeparator?: boolean;
 }
 
-function matchesText(record: ComposerDraftRecord, view: TextComposerDraftView): boolean {
+function matchesText(record: Pick<ComposerDraftRecord, "route" | "kind" | "text" | "connectorName">, view: TextComposerDraftView): boolean {
   if (view.route !== record.route || !view.editable) return false;
   const connectors = view.connectors ?? [];
   if (connectors.length > 1 || (connectors.length === 1 && connectors[0] !== record.connectorName)) return false;
@@ -253,7 +253,7 @@ function matchesText(record: ComposerDraftRecord, view: TextComposerDraftView): 
 /** Use the provider's exact semantic composer observation and focus operation.
  * The second read prevents a changed route/text/focus from authorizing a clear.
  * Never invoke after dispatch; a caller must retain the uncertain send receipt. */
-export async function clearOwnedTextDraft<T>(record: ComposerDraftRecord, initial: T,
+export async function clearOwnedTextDraft<T>(record: Parameters<typeof matchesText>[0], initial: T,
   view: (snapshot: T) => TextComposerDraftView, read: (focus: boolean) => Promise<T>,
   clear: () => Promise<void>): Promise<T | undefined> {
   const before = view(initial);

@@ -1,5 +1,6 @@
 import { BROWSER_INPUT_OWNERSHIP, BROWSER_PAGE_AUTOMATION, BrowserPointerTargetChangedError, type BrowserPageAutomation, type BrowserSurfaceLease } from "@tela/browser-host";
 import { diagnosticFailureClass, diagnosticFingerprint } from "@tela/core";
+import { DELEGATION_TITLE_PREFIX, formatDelegationConversationTitle, hasDelegationTitlePrefix } from "@tela/web-delegation-core";
 
 // Read an exact title large enough to cover even an archived full-prompt title.
 // By default the full editor value must fit together with the prefix; truncation
@@ -28,9 +29,9 @@ export class HistoryRenameFence {
   }
 }
 
-export const AGENT_HISTORY_PREFIX = "[Tela Agent] ";
+export const AGENT_HISTORY_PREFIX = DELEGATION_TITLE_PREFIX;
 export function hasAgentHistoryPrefix(title: string): boolean {
-  return title.trimStart().startsWith(AGENT_HISTORY_PREFIX) || title.trim() === AGENT_HISTORY_PREFIX.trimEnd();
+  return hasDelegationTitlePrefix(title);
 }
 export function historyPrefixState(title: string | undefined): "present" | "absent" | "unobserved" {
   if (title === undefined || !title.trim()) return "unobserved";
@@ -48,36 +49,11 @@ export interface AgentHistoryTitleOptions {
   readonly truncateToMaxLength?: boolean;
 }
 
-function sliceUtf16CodeUnits(value: string, maxCodeUnits: number): string {
-  if (maxCodeUnits <= 0) return "";
-  if (value.length <= maxCodeUnits) return value;
-  if (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function") {
-    let end = 0;
-    const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-    for (const { index, segment } of segmenter.segment(value)) {
-      const next = index + segment.length;
-      if (next > maxCodeUnits) break;
-      end = next;
-    }
-    return value.slice(0, end);
-  }
-  const lastCode = value.charCodeAt(maxCodeUnits - 1);
-  const nextCode = value.charCodeAt(maxCodeUnits);
-  if (lastCode >= 0xD800 && lastCode <= 0xDBFF && nextCode >= 0xDC00 && nextCode <= 0xDFFF) {
-    return value.slice(0, maxCodeUnits - 1);
-  }
-  return value.slice(0, maxCodeUnits);
-}
-
 export function agentHistoryTitle(title: string, maxLength?: number, options?: AgentHistoryTitleOptions): string | undefined {
-  if (!title.trim()) return undefined;
-  const renamed = AGENT_HISTORY_PREFIX + title;
-  if (maxLength === undefined || maxLength < 0 || renamed.length <= maxLength) return renamed;
-  if (!options?.truncateToMaxLength) return undefined;
-  const budget = Math.floor(maxLength) - AGENT_HISTORY_PREFIX.length;
-  if (!Number.isFinite(budget) || budget <= 0) return undefined;
-  const body = sliceUtf16CodeUnits(title.trimStart(), budget).trimEnd();
-  return body ? AGENT_HISTORY_PREFIX + body : undefined;
+  return formatDelegationConversationTitle(title, {
+    maxLength,
+    rejectIfOverMaxLength: !options?.truncateToMaxLength,
+  });
 }
 
 export function historyEditorEvidence(value: { value?: string; maxLength?: number } | null, expected: string) {

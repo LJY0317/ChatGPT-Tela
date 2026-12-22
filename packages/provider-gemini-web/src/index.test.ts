@@ -10,7 +10,7 @@ import {
 } from "./index";
 
 test("resolves a Gemini-only profile id, persistent partition and userData directory", () => {
-  const profile = resolveGeminiWebProfile({ slot: 2, homeDirectory: "/Users/test", platform: "darwin" });
+  const profile = resolveGeminiWebProfile({ slot: 2, homeDirectory: "/Users/test", platform: "darwin", environment: {} });
   expect(profile.profileId).toBe("Profile2-Gemini-Tela");
   expect(profile.userDataDir).toBe(join(resolve("/Users/test"), "Library", "Application Support", "Tela", "Gemini-Profile2"));
   expect(profile.partition).toMatch(/^persist:tela-gemini-[a-f0-9]{24}$/);

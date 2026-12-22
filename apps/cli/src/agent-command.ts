@@ -1,6 +1,13 @@
 import { CliRefusalError } from "@tela/core";
 import { resolveProductPaths, type ProductPaths } from "@tela/product-lifecycle";
 import {
+  DEFAULT_DELEGATION_TITLE,
+  DELEGATION_TITLE_PREFIX,
+  formatDelegationConversationTitle,
+  isDelegationCleanupSupportedProvider,
+  type DelegationCleanupMode,
+} from "@tela/web-delegation-core";
+import {
   existsSync,
   mkdirSync,
   readFileSync,
@@ -9,25 +16,44 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import {
+  agentConversationsPath,
+  attachClaudeDesktopCleanupGuidance,
+  markAgentConversationDesktopOpened,
+  planAgentCleanup,
+  recordAgentConversation,
+  runAgentCleanup,
+} from "./agent-cleanup";
+import {
+  runCodexAppServerTurn,
+  CodexAppServerRequestTimeoutError,
+  setCodexThreadTitleViaClient,
+  withCodexAppServer,
+  type CodexAppServerClientFactory,
+} from "./codex-app-server";
+import { loadWebDelegationConfig } from "./web-runtime";
 
 export type AgentProviderId = "codex" | "antigravity" | "claude";
 
 export const AGENT_PROVIDERS: readonly AgentProviderId[] = Object.freeze(["codex", "antigravity", "claude"]);
 
+const DEFAULT_TIMEOUT_MS = 120_000;
+const MAX_TIMEOUT_MS = 900_000;
+const MAX_ASK_TIMEOUT_MS = 24 * 60 * 60 * 1000;
+
 export const AGENT_USAGE: readonly string[] = Object.freeze([
   "agent auth --provider <codex|antigravity|claude> [--profile <name|alias>]",
   "agent models --provider <codex|antigravity|claude> [--profile <name|alias>]",
   "agent usage --provider <codex|antigravity|claude> [--profile <name|alias>]",
-  "agent ask --provider <codex|antigravity|claude> --cwd <dir> [--profile <name|alias>] [--model <id>] [--effort <level>] [--session <id>] [--prompt <text>] [--timeout-ms <ms>]",
+  `agent ask --provider <codex|antigravity|claude> --cwd <dir> [--profile <name|alias>] [--model <id>] [--effort <level>] [--session <id>] [--prompt <text>] [--timeout-ms <ms>] [--desktop-open | --no-desktop-open] (timeout defaults to ${DEFAULT_TIMEOUT_MS} ms, maximum ${MAX_ASK_TIMEOUT_MS} ms)`,
   "agent open --provider <codex|claude> --session <id> [--cwd <dir>] [--profile <name|alias>] [--timeout-ms <ms>]",
+  "agent cleanup --provider <codex|antigravity|claude> [--profile <name|alias>] [--dry-run] [--timeout-ms <ms>]",
   "agent profiles [--provider <codex|antigravity|claude>]",
-  "agent profile set --provider <codex|antigravity|claude> --profile <name> [--enabled <true|false>] [--codex-home <dir>] [--default-model <id>] [--alias <alias>] [--make-default]",
+  "agent profile set --provider <codex|antigravity|claude> --profile <name> [--enabled <true|false>] [--codex-home <dir>] [--default-model <id>] [--alias <alias>] [--desktop-open <true|false>] [--make-default]",
   "agent profile remove --provider <codex|antigravity|claude> --profile <name>",
 ]);
 
 const DEFAULT_PROFILE_ID = "default";
-const DEFAULT_TIMEOUT_MS = 120_000;
-const MAX_TIMEOUT_MS = 900_000;
 const PROFILE_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const EFFORT_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$/;
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
@@ -47,12 +73,15 @@ export interface AgentProfileConfig {
   defaultModel?: string;
   /** Codex only: isolated CODEX_HOME directory path. */
   codexHome?: string;
+  /** Claude only: auto-open successful ask sessions in Claude Desktop (default true). */
+  desktopOpen?: boolean;
 }
 
 export interface AgentConfig {
   version: 1;
   defaults?: Partial<Record<AgentProviderId, string>>;
   profiles?: Partial<Record<AgentProviderId, Record<string, AgentProfileConfig>>>;
+  conversationPolicy?: { cleanup?: DelegationCleanupMode };
 }
 
 export interface ResolvedAgentProfile {
@@ -62,6 +91,7 @@ export interface ResolvedAgentProfile {
   alias?: string;
   defaultModel?: string;
   codexHome?: string;
+  desktopOpen?: boolean;
   isDefault: boolean;
   source: "builtin" | "configured";
 }
@@ -82,6 +112,7 @@ export interface AgentCommandResult {
   stderr: string;
   timedOut: boolean;
   spawnError?: string;
+  ptyUnavailable?: boolean;
 }
 
 export type AgentCommandRunner = (spec: AgentCommandSpec) => Promise<AgentCommandResult>;
@@ -107,6 +138,7 @@ export interface AgentUsageGroup {
 export interface AgentDeps {
   paths?: ProductPaths;
   configPath?: string;
+  conversationsPath?: string;
   runner?: AgentCommandRunner;
   interactiveRunner?: AgentCommandRunner;
   isInteractive?: boolean;
@@ -114,6 +146,13 @@ export interface AgentDeps {
   writeStdout?: (text: string) => void;
   cwdFallback?: () => string;
   platform?: NodeJS.Platform;
+  now?: () => number;
+  cleanupMode?: DelegationCleanupMode;
+  codexHomeFallback?: string;
+  claudeHome?: string;
+  trashFile?: (filePath: string) => void;
+  env?: Readonly<Record<string, string | undefined>>;
+  codexAppServer?: CodexAppServerClientFactory;
 }
 
 export function agentConfigPath(paths: ProductPaths): string {
@@ -177,6 +216,15 @@ export function buildClaudeOpenArgs(sessionId: string): readonly string[] {
   return Object.freeze(["--desktop", "--resume", validateSessionId(sessionId)]);
 }
 
+export function formatAgentConversationTitle(prompt: string): string {
+  return formatDelegationConversationTitle(prompt, {
+    firstLineOnly: true,
+    maxLength: DELEGATION_TITLE_PREFIX.length + 40,
+    ellipsis: true,
+    fallbackToPrefixOnly: true,
+  }) ?? DEFAULT_DELEGATION_TITLE;
+}
+
 function assertDirectoryPath(dir: string, label: string): string {
   const resolved = resolve(dir);
   if (!isAbsolute(dir)) {
@@ -209,7 +257,7 @@ export function parseAgentConfig(raw: unknown): AgentConfig {
   }
   assertNoForbiddenKeys(raw, "agent config");
   for (const key of Object.keys(raw)) {
-    if (key !== "version" && key !== "defaults" && key !== "profiles") {
+    if (key !== "version" && key !== "defaults" && key !== "profiles" && key !== "conversationPolicy") {
       throw new CliRefusalError(`unknown agent config field "${key}"`);
     }
   }
@@ -260,7 +308,7 @@ export function parseAgentConfig(raw: unknown): AgentConfig {
         }
         assertNoForbiddenKeys(entryRaw, `profiles.${provider}.${profileName}`);
         for (const field of Object.keys(entryRaw)) {
-          if (field !== "enabled" && field !== "alias" && field !== "defaultModel" && field !== "codexHome") {
+          if (field !== "enabled" && field !== "alias" && field !== "defaultModel" && field !== "codexHome" && field !== "desktopOpen") {
             throw new CliRefusalError(
               `unknown field "${field}" in profiles.${provider}.${profileName}`,
             );
@@ -299,6 +347,17 @@ export function parseAgentConfig(raw: unknown): AgentConfig {
           }
           entry.codexHome = entryRaw.codexHome;
         }
+        if (entryRaw.desktopOpen !== undefined) {
+          if (provider !== "claude") {
+            throw new CliRefusalError(
+              `desktopOpen is only supported for provider "claude" (not "${provider}")`,
+            );
+          }
+          if (typeof entryRaw.desktopOpen !== "boolean") {
+            throw new CliRefusalError(`profiles.${provider}.${profileName}.desktopOpen must be a boolean`);
+          }
+          entry.desktopOpen = entryRaw.desktopOpen;
+        }
         if (provider === "codex" && profileName !== DEFAULT_PROFILE_ID && !entry.codexHome) {
           throw new CliRefusalError(`Codex profile "${profileName}" requires its own --codex-home directory`);
         }
@@ -308,9 +367,26 @@ export function parseAgentConfig(raw: unknown): AgentConfig {
     }
   }
 
+  let conversationPolicy: { cleanup?: DelegationCleanupMode } | undefined;
+  if (raw.conversationPolicy !== undefined) {
+    if (!isPlainRecord(raw.conversationPolicy)) {
+      throw new CliRefusalError("agent config conversationPolicy must be an object");
+    }
+    for (const key of Object.keys(raw.conversationPolicy)) {
+      if (key !== "cleanup") throw new CliRefusalError(`unknown agent config conversationPolicy field "${key}"`);
+    }
+    if (raw.conversationPolicy.cleanup !== undefined) {
+      if (raw.conversationPolicy.cleanup !== "auto" && raw.conversationPolicy.cleanup !== "manual") {
+        throw new CliRefusalError("agent config conversationPolicy.cleanup must be auto or manual");
+      }
+      conversationPolicy = { cleanup: raw.conversationPolicy.cleanup };
+    }
+  }
+
   const config: AgentConfig = { version: 1 };
   if (Object.keys(defaults).length > 0) config.defaults = defaults;
   if (Object.keys(profiles).length > 0) config.profiles = profiles;
+  if (conversationPolicy) config.conversationPolicy = conversationPolicy;
   return config;
 }
 
@@ -352,6 +428,7 @@ export function listProviderProfiles(config: AgentConfig, provider: AgentProvide
     if (entry?.alias !== undefined) profile.alias = entry.alias;
     if (entry?.defaultModel !== undefined) profile.defaultModel = entry.defaultModel;
     if (entry?.codexHome !== undefined) profile.codexHome = entry.codexHome;
+    if (provider === "claude") profile.desktopOpen = entry?.desktopOpen ?? true;
     results.push(profile);
   }
   return results;
@@ -387,28 +464,6 @@ export function resolveAgentProfile(
 
 export function buildCodexAuthArgs(): readonly string[] {
   return Object.freeze(["login", "status"]);
-}
-
-export function buildCodexAskArgs(params: {
-  cwd: string;
-  model?: string;
-  effort?: string;
-  sessionId?: string;
-}): readonly string[] {
-  const args: string[] = ["exec", "--ignore-user-config"];
-  args.push("--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "--json", "--cd", params.cwd);
-  if (params.model) {
-    args.push("--model", params.model);
-  }
-  if (params.effort) {
-    args.push("-c", `model_reasoning_effort=${JSON.stringify(params.effort)}`);
-  }
-  if (params.sessionId) {
-    args.push("resume", params.sessionId, "-");
-  } else {
-    args.push("-");
-  }
-  return Object.freeze(args);
 }
 
 export function buildAgyAuthArgs(): readonly string[] {
@@ -525,76 +580,6 @@ export function normalizeAgyUsage(stdout: string): {
   return { status, groups };
 }
 
-export function parseCodexJsonl(stdout: string): {
-  threadId?: string;
-  response: string;
-  turnCompleted: boolean;
-  usage?: unknown;
-  errorMessage?: string;
-  eventCount: number;
-} {
-  const lines = stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-  let threadId: string | undefined;
-  const messages: string[] = [];
-  let turnCompleted = false;
-  let usage: unknown;
-  let errorMessage: string | undefined;
-  let eventCount = 0;
-
-  for (const line of lines) {
-    let event: unknown;
-    try {
-      event = JSON.parse(line);
-    } catch {
-      throw new Error(`codex exec --json returned non-JSONL line: ${line.slice(0, 160)}`);
-    }
-    if (!isPlainRecord(event)) continue;
-    eventCount += 1;
-    const type = event.type;
-    if (type === "thread.started" && typeof event.thread_id === "string") {
-      threadId = event.thread_id;
-    } else if (type === "item.completed" && isPlainRecord(event.item)) {
-      const item = event.item;
-      if (item.type === "agent_message" && typeof item.text === "string") {
-        messages.push(item.text);
-      }
-    } else if (type === "turn.completed") {
-      turnCompleted = true;
-      if (event.usage !== undefined) usage = event.usage;
-    } else if (type === "turn.failed") {
-      if (isPlainRecord(event.error) && typeof event.error.message === "string") {
-        errorMessage = event.error.message;
-      } else if (typeof event.message === "string") {
-        errorMessage = event.message;
-      } else {
-        errorMessage = "codex turn failed";
-      }
-    } else if (type === "error") {
-      if (typeof event.message === "string") errorMessage = event.message;
-      else if (isPlainRecord(event.error) && typeof event.error.message === "string") {
-        errorMessage = event.error.message;
-      }
-    }
-  }
-
-  const result: {
-    threadId?: string;
-    response: string;
-    turnCompleted: boolean;
-    usage?: unknown;
-    errorMessage?: string;
-    eventCount: number;
-  } = {
-    response: messages.join("\n"),
-    turnCompleted,
-    eventCount,
-  };
-  if (threadId !== undefined) result.threadId = threadId;
-  if (usage !== undefined) result.usage = usage;
-  if (errorMessage !== undefined) result.errorMessage = errorMessage;
-  return result;
-}
-
 export function parseAgyJson(stdout: string): {
   status: string;
   response?: string;
@@ -649,6 +634,10 @@ export async function runSystemAgentCommand(
   for (const [k, v] of Object.entries(process.env)) {
     if (v !== undefined) env[k] = v;
   }
+  if (!inheritStdio) {
+    env.TELA_DELEGATED_AGENT = "1";
+    delete env.CLAUDE_CODE_ENTRYPOINT;
+  }
   if (spec.env) {
     for (const [k, v] of Object.entries(spec.env)) {
       env[k] = v;
@@ -695,6 +684,92 @@ export async function runSystemAgentCommand(
   }
 }
 
+function quotePosixShellArg(arg: string): string {
+  return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+function isMissingExecutableError(error: unknown): boolean {
+  if (typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === "ENOENT") {
+    return true;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return /ENOENT|Executable not found|No such file or directory/i.test(message);
+}
+
+export async function runSystemPtyAgentCommand(
+  spec: AgentCommandSpec,
+  platform: NodeJS.Platform = process.platform,
+): Promise<AgentCommandResult> {
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined) env[k] = v;
+  }
+  if (spec.env) {
+    for (const [k, v] of Object.entries(spec.env)) {
+      env[k] = v;
+    }
+  }
+
+  const chunks: Buffer[] = [];
+  try {
+    const proc = Bun.spawn([spec.executable, ...spec.args], {
+      cwd: spec.cwd,
+      env,
+      terminal: {
+        cols: 80,
+        rows: 24,
+        data(_terminal, chunk) {
+          chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk));
+        },
+      },
+    });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { proc.kill(); } catch { /* ignore */ }
+    }, spec.timeoutMs);
+    try {
+      const exitCode = await proc.exited;
+      return { exitCode, stdout: Buffer.concat(chunks).toString("utf8"), stderr: "", timedOut };
+    } finally {
+      clearTimeout(timer);
+      try { proc.terminal?.close(); } catch { /* ignore */ }
+    }
+  } catch (error) {
+    if (isMissingExecutableError(error)) {
+      return {
+        exitCode: null,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+        spawnError: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  if (platform === "darwin" || platform === "linux") {
+    const scriptArgs = platform === "darwin"
+      ? ["-q", "/dev/null", spec.executable, ...spec.args]
+      : ["-q", "-e", "-c", [spec.executable, ...spec.args].map(quotePosixShellArg).join(" "), "/dev/null"];
+    const { stdin: _ignoredStdin, ...restSpec } = spec;
+    const fallback = await runSystemAgentCommand({
+      ...restSpec,
+      executable: "script" as AgentCommandSpec["executable"],
+      args: scriptArgs,
+    }, false);
+    if (!fallback.spawnError || !isMissingExecutableError(fallback.spawnError)) return fallback;
+  }
+
+  return {
+    exitCode: null,
+    stdout: "",
+    stderr: "",
+    timedOut: false,
+    spawnError: "PTY is unavailable in this environment",
+    ptyUnavailable: true,
+  };
+}
+
 async function readStdinText(): Promise<string> {
   if (process.stdin.isTTY) return "";
   const chunks: Buffer[] = [];
@@ -733,11 +808,11 @@ function parseFlags(
   return { values, bools };
 }
 
-function parseTimeoutMs(raw: string | undefined): number {
+function parseTimeoutMs(raw: string | undefined, max = MAX_TIMEOUT_MS): number {
   if (raw === undefined) return DEFAULT_TIMEOUT_MS;
   const n = Number(raw);
-  if (!Number.isInteger(n) || n < 1000 || n > MAX_TIMEOUT_MS) {
-    throw new CliRefusalError(`--timeout-ms must be an integer between 1000 and ${MAX_TIMEOUT_MS}`);
+  if (!Number.isInteger(n) || n < 1000 || n > max) {
+    throw new CliRefusalError(`--timeout-ms must be an integer between 1000 and ${max}`);
   }
   return n;
 }
@@ -762,13 +837,43 @@ function failureSummary(result: AgentCommandResult): string {
 export async function runAgentCli(args: readonly string[], deps: AgentDeps = {}): Promise<void> {
   const paths = deps.paths ?? resolveProductPaths();
   const configFile = deps.configPath ?? agentConfigPath(paths);
+  const conversationsFile = deps.conversationsPath ?? (deps.configPath ? join(dirname(deps.configPath), "conversations-v1.json") : agentConversationsPath(paths));
+  const now = deps.now ?? Date.now;
   const runner = deps.runner ?? runSystemAgentCommand;
-  const interactiveRunner = deps.interactiveRunner ?? ((spec) => runSystemAgentCommand(spec, true));
   const isInteractive = deps.isInteractive ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  const platform = deps.platform ?? process.platform;
+  const ptyRunner = deps.interactiveRunner ?? ((spec) => runSystemPtyAgentCommand(spec, platform));
+  const interactiveRunner = deps.interactiveRunner ?? (isInteractive
+    ? ((spec) => runSystemAgentCommand(spec, true))
+    : ((spec) => runSystemPtyAgentCommand(spec, platform)));
   const writeStdout = deps.writeStdout ?? ((text: string) => { process.stdout.write(text); });
   const readPrompt = deps.readPrompt ?? readStdinText;
   const cwdFallback = deps.cwdFallback ?? (() => process.cwd());
-  const platform = deps.platform ?? process.platform;
+
+  const resolveCleanupMode = (config: AgentConfig): DelegationCleanupMode => {
+    if (deps.cleanupMode) return deps.cleanupMode;
+    if (config.conversationPolicy?.cleanup) return config.conversationPolicy.cleanup;
+    try {
+      return loadWebDelegationConfig(paths).conversationPolicy.cleanup;
+    } catch {
+      return "auto";
+    }
+  };
+
+  const runPostAskCleanup = async (config: AgentConfig, provider: AgentProviderId, profile: ResolvedAgentProfile): Promise<void> => {
+    if (resolveCleanupMode(config) !== "auto" || !isDelegationCleanupSupportedProvider(provider)) return;
+    try {
+      await runAgentCleanup({
+        conversationsPath: conversationsFile, provider, profile, runner, now, platform,
+        ...(deps.codexHomeFallback ? { codexHomeFallback: deps.codexHomeFallback } : {}),
+        ...(deps.claudeHome ? { claudeHome: deps.claudeHome } : {}),
+        ...(deps.trashFile ? { trashFile: deps.trashFile } : {}),
+        ...(deps.codexAppServer ? { codexAppServer: deps.codexAppServer } : {}),
+      });
+    } catch {
+      // Cleanup failure must never affect ask results.
+    }
+  };
 
   const emit = (payload: unknown, exitCode = 0) => {
     writeStdout(`${JSON.stringify(payload, null, 2)}\n`);
@@ -776,7 +881,8 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
   };
 
   const subcommand = args[0];
-  if (!subcommand || subcommand === "help" || subcommand === "--help" || subcommand === "-h") {
+  if (!subcommand || subcommand === "help" || subcommand === "--help" || subcommand === "-h"
+    || (subcommand === "ask" && args.length === 2 && (args[1] === "--help" || args[1] === "-h"))) {
     writeStdout(
       "Tela Agent CLI delegation pilot (codex, antigravity, claude)\n\nUsage:\n" +
         AGENT_USAGE.map(line => `  tela ${line}\n`).join(""),
@@ -801,7 +907,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
     if (action === "set") {
       const { values, bools } = parseFlags(
         args.slice(2),
-        new Set(["--provider", "--profile", "--enabled", "--codex-home", "--default-model", "--alias"]),
+        new Set(["--provider", "--profile", "--enabled", "--codex-home", "--default-model", "--alias", "--desktop-open"]),
         new Set(["--make-default"]),
       );
       const providerRaw = values.get("--provider");
@@ -837,6 +943,14 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
       if (defaultModel !== undefined) existing.defaultModel = defaultModel.trim();
       const alias = values.get("--alias");
       if (alias !== undefined) existing.alias = alias.trim();
+      const desktopOpen = values.get("--desktop-open");
+      if (desktopOpen !== undefined) {
+        if (provider !== "claude") {
+          throw new CliRefusalError(`--desktop-open is only supported for provider "claude"`);
+        }
+        if (desktopOpen !== "true" && desktopOpen !== "false") throw new CliRefusalError("--desktop-open must be true or false");
+        existing.desktopOpen = desktopOpen === "true";
+      }
 
       providerMap[profileName] = existing;
       nextProfiles[provider] = providerMap;
@@ -846,6 +960,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
       }
       const updated: AgentConfig = { version: 1, profiles: nextProfiles };
       if (Object.keys(nextDefaults).length > 0) updated.defaults = nextDefaults;
+      if (config.conversationPolicy) updated.conversationPolicy = config.conversationPolicy;
       writeAgentConfig(configFile, updated);
       emit({
         ok: true,
@@ -878,6 +993,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
       const updated: AgentConfig = { version: 1 };
       if (Object.keys(nextDefaults).length > 0) updated.defaults = nextDefaults;
       if (Object.keys(nextProfiles).length > 0) updated.profiles = nextProfiles;
+      if (config.conversationPolicy) updated.conversationPolicy = config.conversationPolicy;
       writeAgentConfig(configFile, updated);
       emit({ ok: true, configPath: configFile, provider, profile: profileName, removed: existed });
       return;
@@ -1043,10 +1159,10 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
   }
 
   if (subcommand === "ask") {
-    const { values } = parseFlags(
+    const { values, bools } = parseFlags(
       args.slice(1),
       new Set(["--provider", "--cwd", "--profile", "--model", "--effort", "--session", "--prompt", "--timeout-ms"]),
-      new Set(),
+      new Set(["--desktop-open", "--no-desktop-open"]),
     );
     const providerRaw = values.get("--provider");
     const cwdRaw = values.get("--cwd");
@@ -1054,6 +1170,12 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
     if (!cwdRaw) throw new CliRefusalError("agent ask requires explicit --cwd <dir>");
     const provider = resolveProviderId(providerRaw);
     const cwd = assertDirectoryPath(cwdRaw, "--cwd");
+    if (bools.has("--desktop-open") && bools.has("--no-desktop-open")) {
+      throw new CliRefusalError("--desktop-open and --no-desktop-open are mutually exclusive");
+    }
+    if (bools.has("--desktop-open") && provider !== "claude") {
+      throw new CliRefusalError(`--desktop-open is currently supported only for provider "claude" (not "${provider}")`);
+    }
     const config = readAgentConfig(configFile);
     const profile = resolveAgentProfile(config, provider, values.get("--profile"));
     if (!profile.enabled) {
@@ -1070,81 +1192,166 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
     if (values.has("--session") && !sessionId) {
       throw new CliRefusalError("--session must be a non-empty provider session ID");
     }
-    const timeoutMs = parseTimeoutMs(values.get("--timeout-ms"));
+    const timeoutMs = parseTimeoutMs(values.get("--timeout-ms"), MAX_ASK_TIMEOUT_MS);
+    const timeoutContinuation = (id: string | undefined) => {
+      if (!id) return {};
+      const quote = platform === "win32"
+        ? (arg: string) => `'${arg.replace(/'/g, "''")}'`
+        : quotePosixShellArg;
+      return {
+        sessionId: id,
+        nextAction: {
+          command: `tela agent ask --provider ${provider} --profile ${profile.id} --cwd ${quote(cwd)} --session ${quote(id)} --timeout-ms ${timeoutMs}`,
+          note: "Check the last turn in the provider session, then supply a follow-up via stdin or --prompt.",
+        },
+      };
+    };
 
     const prompt = values.has("--prompt") ? values.get("--prompt")! : await readPrompt();
     if (!prompt.trim()) {
       throw new CliRefusalError("agent ask requires a non-empty prompt via stdin or --prompt");
     }
 
-    const env = buildProfileEnv(profile);
     if (provider === "codex") {
-      const result = await runner({
-        provider,
-        executable: "codex",
-        args: buildCodexAskArgs({
-          cwd,
-          ...(model ? { model } : {}),
-          ...(effort ? { effort } : {}),
-          ...(sessionId ? { sessionId } : {}),
-        }),
-        cwd,
-        stdin: prompt,
-        timeoutMs,
-        ...(env ? { env } : {}),
-      });
-      if (result.spawnError || result.timedOut || result.exitCode !== 0) {
-        emit({
-          ok: false,
-          provider,
-          profile: profile.id,
-          cwd,
-          ...(model ? { model } : {}),
-          ...(effort ? { effort } : {}),
-          exitCode: result.exitCode,
-          timedOut: result.timedOut,
-          error: failureSummary(result),
-        }, 1);
-        return;
-      }
+      let emitted = false;
+      let startedThreadId: string | undefined = sessionId;
       try {
-        const parsed = parseCodexJsonl(result.stdout);
-        const ok = !parsed.errorMessage && parsed.turnCompleted && parsed.response.length > 0;
-        emit({
-          ok,
-          provider,
-          profile: profile.id,
-          cwd,
-          ...(model ? { model } : {}),
-          ...(effort ? { effort } : {}),
-          ...(parsed.threadId ? { sessionId: parsed.threadId } : {}),
-          response: parsed.response,
-          turnCompleted: parsed.turnCompleted,
-          ...(parsed.usage !== undefined ? { usage: parsed.usage } : {}),
-          ...(parsed.errorMessage ? { error: parsed.errorMessage } : {}),
-          exitCode: result.exitCode,
-        }, ok ? 0 : 1);
+        await withCodexAppServer(
+          {
+            cwd,
+            ...(profile.codexHome ? { codexHome: profile.codexHome } : {}),
+            timeoutMs,
+          },
+          async (client) => {
+            const turnResult = await runCodexAppServerTurn(client, {
+              prompt,
+              cwd,
+              ...(model ? { model } : {}),
+              ...(effort ? { effort } : {}),
+              ...(sessionId ? { sessionId } : {}),
+              timeoutMs,
+              onThreadStarted: (threadId) => {
+                startedThreadId = threadId;
+                try {
+                  recordAgentConversation(conversationsFile, {
+                    provider,
+                    profile: profile.id,
+                    conversationId: threadId,
+                    cwd,
+                    status: "running",
+                    now: now(),
+                  });
+                } catch { /* ignore metadata store errors */ }
+              },
+            });
+
+            const recordedSessionId = turnResult.threadId ?? startedThreadId;
+            if (recordedSessionId) {
+              try {
+                recordAgentConversation(conversationsFile, {
+                  provider,
+                  profile: profile.id,
+                  conversationId: recordedSessionId,
+                  cwd,
+                  status: turnResult.ok ? "completed" : "failed",
+                  ...(turnResult.submissionUncertain ? { submissionUncertain: true } : {}),
+                  now: now(),
+                });
+              } catch { /* ignore metadata store errors */ }
+            }
+
+            if (turnResult.timedOut) {
+              emit({
+                ok: false,
+                provider,
+                profile: profile.id,
+                cwd,
+                ...(model ? { model } : {}),
+                ...(effort ? { effort } : {}),
+                ...timeoutContinuation(recordedSessionId),
+                response: turnResult.response,
+                turnCompleted: false,
+                exitCode: turnResult.exitCode,
+                timedOut: true,
+                error: turnResult.errorMessage ?? "command timed out",
+              }, 1);
+              emitted = true;
+              return;
+            }
+
+            emit(attachClaudeDesktopCleanupGuidance({
+              ok: turnResult.ok,
+              provider,
+              profile: profile.id,
+              cwd,
+              ...(model ? { model } : {}),
+              ...(effort ? { effort } : {}),
+              ...(recordedSessionId ? { sessionId: recordedSessionId } : {}),
+              response: turnResult.response,
+              turnCompleted: turnResult.turnCompleted,
+              ...(turnResult.usage !== undefined ? { usage: turnResult.usage } : {}),
+              ...(turnResult.errorMessage ? { error: turnResult.errorMessage } : {}),
+              exitCode: turnResult.exitCode,
+            }, {
+              completed: turnResult.ok,
+              conversationsPath: conversationsFile,
+              cleanupMode: resolveCleanupMode(config),
+              env: deps.env,
+              claudeHome: deps.claudeHome,
+              now,
+            }), turnResult.ok ? 0 : 1);
+            emitted = true;
+
+            if (!sessionId && turnResult.ok && turnResult.threadId) {
+              await setCodexThreadTitleViaClient(client, turnResult.threadId, prompt).catch(() => {});
+            }
+          },
+          deps.codexAppServer,
+        );
+        if (emitted) {
+          await runPostAskCleanup(config, provider, profile);
+        }
       } catch (error) {
-        emit({
-          ok: false,
-          provider,
-          profile: profile.id,
-          cwd,
-          ...(model ? { model } : {}),
-          ...(effort ? { effort } : {}),
-          exitCode: result.exitCode,
-          error: error instanceof Error ? error.message : String(error),
-        }, 1);
+        if (!emitted) {
+          const timedOut = error instanceof CodexAppServerRequestTimeoutError;
+          if (startedThreadId) {
+            try {
+              recordAgentConversation(conversationsFile, {
+                provider,
+                profile: profile.id,
+                conversationId: startedThreadId,
+                cwd,
+                status: "failed",
+                now: now(),
+              });
+            } catch { /* ignore metadata store errors */ }
+          }
+          emit({
+            ok: false,
+            provider,
+            profile: profile.id,
+            cwd,
+            ...(model ? { model } : {}),
+            ...(effort ? { effort } : {}),
+            ...(startedThreadId ? { sessionId: startedThreadId } : {}),
+            exitCode: null,
+            timedOut,
+            ...(timedOut ? timeoutContinuation(startedThreadId) : {}),
+            error: error instanceof Error ? error.message : String(error),
+          }, 1);
+        }
       }
       return;
     }
 
+    const claudeTitle = provider === "claude" && !sessionId ? formatAgentConversationTitle(prompt) : undefined;
     const result = await runner({
       provider,
       executable: provider === "claude" ? "claude" : "agy",
       ...(provider === "claude" ? { stdin: prompt } : {}),
       args: provider === "claude" ? ["-p", "--output-format", "json", "--dangerously-skip-permissions",
         ...(model ? ["--model", model] : []),
+        ...(claudeTitle ? ["--name", claudeTitle] : []),
         ...(effort ? ["--effort", effort] : []),
         ...(sessionId ? ["--resume", sessionId] : [])] : buildAgyAskArgs({
         prompt,
@@ -1155,6 +1362,20 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
       timeoutMs,
     });
     if (result.spawnError || result.timedOut || result.exitCode !== 0) {
+      let recordedSessionId = sessionId;
+      if (result.timedOut && !recordedSessionId && result.stdout) {
+        try {
+          recordedSessionId = (provider === "claude" ? parseClaudeResult(result.stdout) : parseAgyJson(result.stdout)).conversationId;
+        } catch { /* No complete provider receipt arrived before the timeout. */ }
+      }
+      if (recordedSessionId) {
+        try {
+          recordAgentConversation(conversationsFile, {
+            provider, profile: profile.id, conversationId: recordedSessionId, cwd,
+            status: "failed", submissionUncertain: Boolean(result.timedOut), now: now(),
+          });
+        } catch { /* ignore metadata store errors */ }
+      }
       emit({
         ok: false,
         provider,
@@ -1164,6 +1385,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
         ...(effort ? { effort } : {}),
         exitCode: result.exitCode,
         timedOut: result.timedOut,
+        ...(result.timedOut ? timeoutContinuation(recordedSessionId) : {}),
         error: failureSummary(result),
       }, 1);
       return;
@@ -1171,7 +1393,54 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
     try {
       const parsed = provider === "claude" ? parseClaudeResult(result.stdout) : parseAgyJson(result.stdout);
       const ok = parsed.status === "SUCCESS" && !parsed.errorMessage;
-      emit({
+      let desktopOpen: {
+        attempted: boolean;
+        opened: boolean;
+        manualCommand: string;
+        reason?: string;
+        error?: string;
+      } | undefined;
+      if (provider === "claude" && ok && parsed.conversationId) {
+        const shouldDesktopOpen = bools.has("--desktop-open")
+          ? true
+          : bools.has("--no-desktop-open")
+            ? false
+            : (profile.desktopOpen ?? true);
+        const claudeArgs = buildClaudeOpenArgs(parsed.conversationId);
+        const manualCommand = `claude ${claudeArgs.join(" ")}`;
+        if (shouldDesktopOpen) {
+          const openResult = await ptyRunner({
+            provider,
+            executable: "claude",
+            args: claudeArgs,
+            cwd,
+            timeoutMs: Math.min(timeoutMs, 30_000),
+          });
+          const opened = !openResult.spawnError && !openResult.timedOut && openResult.exitCode === 0;
+          desktopOpen = {
+            attempted: true,
+            opened,
+            manualCommand,
+            ...(!opened ? {
+              ...(openResult.ptyUnavailable ? { reason: "pty_unavailable" } : {}),
+              error: failureSummary(openResult),
+            } : {}),
+          };
+        } else {
+          desktopOpen = { attempted: false, opened: false, manualCommand };
+        }
+      }
+      const recordedSessionId = parsed.conversationId ?? sessionId;
+      if (recordedSessionId) {
+        try {
+          recordAgentConversation(conversationsFile, {
+            provider, profile: profile.id, conversationId: recordedSessionId, cwd,
+            status: ok ? "completed" : "failed",
+            ...(desktopOpen?.opened ? { desktopOpened: true } : {}), now: now(),
+          });
+        } catch { /* ignore metadata store errors */ }
+      }
+      emit(attachClaudeDesktopCleanupGuidance({
         ok,
         provider,
         profile: profile.id,
@@ -1182,8 +1451,17 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
         ...(parsed.conversationId ? { sessionId: parsed.conversationId } : {}),
         ...(parsed.response !== undefined ? { response: parsed.response } : {}),
         ...(parsed.errorMessage ? { error: parsed.errorMessage } : {}),
+        ...(desktopOpen ? { desktopOpen } : {}),
         exitCode: result.exitCode,
-      }, ok ? 0 : 1);
+      }, {
+        completed: ok,
+        conversationsPath: conversationsFile,
+        cleanupMode: resolveCleanupMode(config),
+        env: deps.env,
+        claudeHome: deps.claudeHome,
+        now,
+      }), ok ? 0 : 1);
+      await runPostAskCleanup(config, provider, profile);
     } catch (error) {
       emit({
         ok: false,
@@ -1266,20 +1544,6 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
 
     const claudeArgs = buildClaudeOpenArgs(sessionId);
     const manualCommand = `claude ${claudeArgs.join(" ")}`;
-    if (!isInteractive && !deps.interactiveRunner) {
-      emit({
-        ok: false,
-        launched: false,
-        reason: "tty_required",
-        provider,
-        profile: profile.id,
-        sessionId,
-        cwd,
-        handoff: { mode: "cli", executable: "claude", args: claudeArgs, manualCommand },
-        error: "claude --desktop --resume requires an interactive TTY; run the manual command in a terminal",
-      }, 1);
-      return;
-    }
     const result = await interactiveRunner({
       provider,
       executable: "claude",
@@ -1288,9 +1552,13 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
       timeoutMs,
     });
     const ok = !result.spawnError && !result.timedOut && result.exitCode === 0;
+    if (ok) {
+      try { markAgentConversationDesktopOpened(conversationsFile, provider, profile.id, sessionId); } catch { /* ignore */ }
+    }
     emit({
       ok,
       launched: ok,
+      ...(!ok && result.ptyUnavailable ? { reason: "pty_unavailable" } : {}),
       provider,
       profile: profile.id,
       sessionId,
@@ -1298,8 +1566,45 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
       handoff: { mode: "cli", executable: "claude", args: claudeArgs, manualCommand },
       exitCode: result.exitCode,
       timedOut: result.timedOut,
-      ...(!ok ? { error: failureSummary(result) } : {}),
+      ...(!ok ? {
+        error: result.ptyUnavailable
+          ? `PTY is unavailable in this environment; run the manual command in a terminal: ${manualCommand}`
+          : failureSummary(result),
+      } : {}),
     }, ok ? 0 : 1);
+    return;
+  }
+
+  if (subcommand === "cleanup") {
+    const { values, bools } = parseFlags(
+      args.slice(1),
+      new Set(["--provider", "--profile", "--timeout-ms"]),
+      new Set(["--dry-run"]),
+    );
+    const providerRaw = values.get("--provider");
+    if (!providerRaw) throw new CliRefusalError("agent cleanup requires --provider <codex|antigravity|claude>");
+    const provider = resolveProviderId(providerRaw);
+    const config = readAgentConfig(configFile);
+    const profile = resolveAgentProfile(config, provider, values.get("--profile"));
+    const timeoutMs = parseTimeoutMs(values.get("--timeout-ms"));
+    if (bools.has("--dry-run")) {
+      emit(planAgentCleanup({ conversationsPath: conversationsFile, provider, profile, now }));
+      return;
+    }
+    const result = await runAgentCleanup({
+      conversationsPath: conversationsFile,
+      provider,
+      profile,
+      runner,
+      now,
+      timeoutMs,
+      platform,
+      ...(deps.codexHomeFallback ? { codexHomeFallback: deps.codexHomeFallback } : {}),
+      ...(deps.claudeHome ? { claudeHome: deps.claudeHome } : {}),
+      ...(deps.trashFile ? { trashFile: deps.trashFile } : {}),
+      ...(deps.codexAppServer ? { codexAppServer: deps.codexAppServer } : {}),
+    }, "manual");
+    emit(result);
     return;
   }
 

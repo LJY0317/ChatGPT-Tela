@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { diagnosticFingerprint, emitDiagnosticEvent, observeDiagnosticEvents,
-  summarizeContextContinuity, withDiagnosticContext, type StructuralDiagnosticEvent } from "@tela/core";
+  withDiagnosticContext, type StructuralDiagnosticEvent } from "@tela/core";
 import { createElectronBrowserHost, type ElectronBrowserWindowLike } from "./host";
 import type { ElectronWebContentsLike } from "./page-automation";
 
@@ -65,13 +65,6 @@ test("production Electron host lease reaches renderer failure attribution throug
     const network = rows.find(row => row.stage === "renderer_request_failed");
     expect(network).toMatchObject({ surface_fingerprint: bound?.surface_fingerprint,
       lease_fingerprint: bound?.lease_fingerprint, browser_response: "event_stream", failure_class: "err_aborted" });
-    const report = summarizeContextContinuity({ events: rows, atMs: Date.now(), scope });
-    expect(report.turns).toHaveLength(1);
-    expect(report.turns[0]?.turnFingerprint).toBe(turn);
-    expect(report.turns[0]?.browserNetworkFailures).toHaveLength(1);
-    expect(report.turns[0]?.browserNetworkFailures[0]).toMatchObject({
-      failureClass: "err_aborted", httpStatus: 200, attribution: "surface_lease_and_active_plan",
-    });
   } finally {
     if (leaseId) await host.release(leaseId);
     await host.close();

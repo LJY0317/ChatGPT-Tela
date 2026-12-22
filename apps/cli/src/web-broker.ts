@@ -1,4 +1,4 @@
-import { WebAskRefusal, type DelegationSubmissionState, type WebAskFailureStage } from "@tela/web-delegation-core";
+import { WebAskRefusal, type DelegationHumanAction, type DelegationSubmissionState, type WebAskFailureStage } from "@tela/web-delegation-core";
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, watch, writeFileSync, type FSWatcher } from "node:fs";
@@ -14,9 +14,25 @@ import {
 } from "@tela/web-delegation-core";
 import type { WebAskRequest, WebCleanupRequest, WebInspectRequest, WebModelsRequest } from "./web-command";
 import { findSavedWebTask, isWebExistingDraftResult, resolveWebProfile, runWebAsk, runWebCleanup, runWebModels, runWebTaskControl, type WebAskResult, type WebExecutionOptions, type WebExistingDraftResult, type WebTaskControlRequest } from "./web-runtime";
-import type { LiveControlOperation, LiveTurnSteerOperation } from "./web-runtime";
+import type { LiveControlOperation } from "./web-runtime";
 import { withWebInspectionHint } from "./web-inspect";
-import { webInspectionUrl, type WebInspectionWindow } from "./web-inspection-window";
+import { webInspectionUrl, type WebInspectionOpenOptions, type WebInspectionWindow } from "./web-inspection-window";
+import {
+  activateVerificationGate,
+  buildHumanActionWaitingResult,
+  cancelQueuedVerificationRequest,
+  clearVerificationGate,
+  enqueueVerificationRequest,
+  findQueuedVerificationBySession,
+  hasInteractiveDisplay,
+  humanActionFromAskResult,
+  humanActionFromError,
+  humanActionWindowCopy,
+  isVerifiedInspectionUrl,
+  readVerificationGate,
+  setVerificationUserClosedWindow,
+  updateQueuedVerificationStatus,
+} from "./web-verification-gate";
 import type { App } from "electron";
 
 export type ProfileScope = { providerId: WebProviderId; profileSlot: number };
@@ -56,8 +72,8 @@ export function normalizeWebOwner(raw: string | undefined, source: "--owner" | "
 }
 type ActiveControl = NonNullable<WebExecutionOptions["onActiveTask"]> extends
   (identity: infer I, control: infer C) => () => void ? { identity: I; control: C } : never;
-type ActiveTurnControl = NonNullable<WebExecutionOptions["onActiveTurn"]> extends
-  (identity: infer I, control: infer C) => () => void ? { identity: I; control: C } : never;
+type ActiveTurnCallbacks = Parameters<NonNullable<WebExecutionOptions["onActiveTurn"]>>;
+type ActiveTurnControl = { identity: ActiveTurnCallbacks[0]; steer: ActiveTurnCallbacks[1]; cancel: ActiveTurnCallbacks[2]; ask: AskJob };
 
 function isLiveOnlyControl(message: BrokerRequest): boolean {
   return message.kind === "control"
@@ -68,7 +84,7 @@ export function isReadOnlyAskObservation(
   request: Pick<WebAskRequest, "providerId" | "mode" | "sessionId" | "prompt" | "followUp" | "rotate">,
 ): boolean {
   if (request.sessionId === undefined || request.followUp || request.rotate) return false;
-  return request.providerId === "gemini" && request.mode === "task";
+  return request.providerId === "gemini" && (request.mode === "task" || (request.mode === "chat" && !request.prompt.trim()));
 }
 
 export function presentWebProfileSlots(providerId: WebProviderId): number[] {
@@ -78,12 +94,15 @@ export function presentWebProfileSlots(providerId: WebProviderId): number[] {
 type AskJob = {
   mode: WebAskRequest["mode"];
   kind: string;
+  queuedSessionId?: string;
   requestFingerprint: string;
   controller: AbortController;
   listeners: Set<(line: string) => void>;
   receipt?: { sessionId: string; runtimeSessionId?: string; taskId?: string; turnId: string; status: string; submittedAt: string };
+  runningTurn?: WebAskResult;
   result?: Promise<unknown>;
   detachedTimer?: ReturnType<typeof setTimeout>;
+  silentTimer?: ReturnType<typeof setTimeout>;
 };
 
 const FINGERPRINT = /^[a-f0-9]{24}$/;
@@ -110,6 +129,25 @@ function askRequestKind(request: Pick<WebAskRequest, "sessionId" | "rotate" | "f
 
 function submittedReceiptLine(receipt: NonNullable<AskJob["receipt"]>): string {
   return `submitted session_id=${receipt.sessionId} turn_id=${receipt.turnId}${receipt.taskId ? ` task_id=${receipt.taskId}` : ""} at=${receipt.submittedAt}`;
+}
+
+function chatAnswerActivity(ask: AskJob) {
+  const growth = ask.runningTurn?.turn.answerProgress;
+  if (!growth || !ask.receipt) return undefined;
+  const elapsed = (since: string) => Math.max(0, Math.floor((Date.now() - Date.parse(since)) / 1_000));
+  return growth.lastGrowthAt
+    ? { answerStarted: true, secondsSinceLastGrowth: elapsed(growth.lastGrowthAt) }
+    : { answerStarted: false, secondsSinceSubmission: elapsed(ask.receipt.submittedAt) };
+}
+
+type AnswerActivity = NonNullable<ReturnType<typeof chatAnswerActivity>>;
+
+function chatProgressLine(ask: AskJob): string | undefined {
+  const activity = chatAnswerActivity(ask);
+  if (!activity) return undefined;
+  return activity.answerStarted
+    ? `Submission confirmed. Answer text observed. Last growth ${activity.secondsSinceLastGrowth}s ago.`
+    : `Submission confirmed. No answer text observed yet. Elapsed ${activity.secondsSinceSubmission}s.`;
 }
 
 function emitBrokerAskOutcome(
@@ -240,16 +278,18 @@ function emitBrokerAskThrownOutcome(
 }
 
 /** Observe existing brokers only. An unavailable broker never proves that a turn is live. */
-export async function runningWebSessions(scopes: readonly ProfileScope[]): Promise<ReadonlySet<string>> {
+export async function runningWebSessions(scopes: readonly ProfileScope[]): Promise<ReadonlyMap<string, AnswerActivity | undefined>> {
   const unique = new Map(scopes.map(scope => [`${scope.providerId}:${scope.profileSlot}`, scope]));
   const observations = await Promise.allSettled([...unique.values()].map(async scope => {
     const descriptor = readDescriptor(scope);
     const result = descriptor && (await send(descriptor, { kind: "status", includeSubmittedSessions: true }))?.result;
     if (!result || typeof result !== "object" || !("submittedSessions" in result)
       || !Array.isArray(result.submittedSessions)) return [];
-    return result.submittedSessions.filter((id): id is string => typeof id === "string");
+    const activities = "answerActivity" in result ? result.answerActivity as Record<string, AnswerActivity> : undefined;
+    return result.submittedSessions.filter((id): id is string => typeof id === "string")
+      .map(id => [id, activities?.[id]] as const);
   }));
-  return new Set(observations.flatMap(item => item.status === "fulfilled" ? item.value : []));
+  return new Map(observations.flatMap(item => item.status === "fulfilled" ? item.value : []));
 }
 
 const providers = WEB_PROVIDER_IDS;
@@ -317,7 +357,7 @@ function send(d: Descriptor, message: BrokerRequest, progress?: (message: string
             }
             else if (typeof value.error === "string") {
               final = true;
-              reject(value.askRefusal ? new WebAskRefusal(value.askRefusal.code, value.error, value.askRefusal.stage, value.askRefusal.submissionState, fp)
+              reject(value.askRefusal ? new WebAskRefusal(value.askRefusal.code, value.error, value.askRefusal.stage, value.askRefusal.submissionState, fp, value.askRefusal.humanAction)
                 : message.kind === "ask" ? uncertain(value.error, fp)
                   : value.refusal === true ? new CliRefusalError(value.error) : Error(value.error));
             }
@@ -477,9 +517,10 @@ export async function invokeProfileBroker(scope: ProfileScope, message: BrokerRe
   }
   // Closing an absent inspection is a successful no-op, never a startup.
   if (message.kind === "inspect" && message.request.close) return { status: "inspect_not_open", providerId: scope.providerId, profileSlot: scope.profileSlot };
+  if (message.kind === "control" && message.request.command === "cancel" && message.request.liveOnly) return { status: "not_running" };
   // Live conversation steering never opens a new browser or falls back to another Task.
   if (isLiveOnlyControl(message)) {
-    throw new CliRefusalError("No active live turn is running for this session; steering requires an active browser session and will not open a new browser");
+    throw new CliRefusalError("No active live turn is running for this session; the control will not open a new browser");
   }
   // Only a missing endpoint or proven pre-connect refusal authorizes startup.
   await start(scope);
@@ -565,11 +606,13 @@ export interface ProfileBrokerOptions {
   archive: WebExecutionOptions["archive"];
   runtime: (signal: AbortSignal, progress: (line: string) => void) => NonNullable<WebExecutionOptions["createRuntime"]>;
   /** A separate, human-only visible window; not a BrowserHost delegation lease. */
-  inspect?: (url: string) => Pick<WebInspectionWindow, "ready" | "closed" | "close">;
+  inspect?: (url: string, options?: WebInspectionOpenOptions) => Pick<WebInspectionWindow, "ready" | "closed" | "close" | "lastUrl">;
   close: () => Promise<void>;
   idleMilliseconds?: number;
   /** In-process test clock override; not a user configuration setting. */
   detachedObservationMilliseconds?: number;
+  /** In-process test clock override; not a user configuration setting. */
+  silentAnswerMilliseconds?: number;
 }
 
 /** Called only by the owner of the existing Electron profile singleton lock. */
@@ -583,10 +626,147 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
   const controls = new Map<string, ActiveControl>();
   const turnControls = new Map<string, ActiveTurnControl>();
   let inspecting = false;
+  let inspectionIsHumanAction = false;
   let cleaning = false;
   let autoCleanupPending = false;
   let automaticCleanup: { controller: AbortController; done: Promise<void> } | undefined;
+  let preempting = 0;
   let inspection: ReturnType<NonNullable<ProfileBrokerOptions["inspect"]>> | undefined;
+  let verificationFlush: Promise<void> | undefined;
+  const openVerificationGate = (action: DelegationHumanAction = "verification") => {
+    const { state, newlyActivated } = activateVerificationGate(scope, action);
+    if (newlyActivated) {
+      emitDiagnosticEvent("chatgpt_tela_work", "web_verification_gate_opened", {
+        provider_kind: scope.providerId,
+        profile_slot: scope.profileSlot,
+      });
+    }
+    return state;
+  };
+  const launchHumanActionWindow = (action: DelegationHumanAction): { readonly windowOpened: boolean; readonly userClosed: boolean } => {
+    if (inspection) return { windowOpened: true, userClosed: false };
+    const gate = readVerificationGate(scope);
+    if (gate.userClosedWindow) return { windowOpened: false, userClosed: true };
+    if (!options.inspect || !hasInteractiveDisplay() || closing) return { windowOpened: false, userClosed: false };
+    const profile = resolveWebProfile(scope.providerId, scope.profileSlot);
+    const copy = humanActionWindowCopy(action);
+    let autoClosed = false;
+    let sawNonVerifiedOrLoaded = false;
+    try {
+      const window = options.inspect(profile.entrypoint, {
+        title: copy.title,
+        notice: copy.notice,
+        onUrlChange(navUrl: string) {
+          if (inspection !== window || autoClosed) return;
+          if (!isVerifiedInspectionUrl(navUrl, profile.entrypoint)) {
+            sawNonVerifiedOrLoaded = true;
+            return;
+          }
+          if (!sawNonVerifiedOrLoaded) return;
+          autoClosed = true;
+          window.close();
+        },
+      });
+      inspection = window;
+      inspecting = true;
+      inspectionIsHumanAction = true;
+      clearTimeout(idle);
+      const release = () => {
+        if (inspection !== window) return;
+        inspecting = false;
+        inspectionIsHumanAction = false;
+        inspection = undefined;
+        const currentGate = readVerificationGate(scope);
+        if (currentGate.active) {
+          const observedUrl = window.lastUrl?.();
+          const verified = autoClosed
+            || isVerifiedInspectionUrl(observedUrl, profile.entrypoint);
+          if (verified) {
+            clearVerificationGate(scope);
+            emitDiagnosticEvent("chatgpt_tela_work", "web_verification_gate_cleared", {
+              provider_kind: scope.providerId, profile_slot: scope.profileSlot,
+            });
+            flushVerificationQueue();
+          } else {
+            setVerificationUserClosedWindow(scope, true);
+          }
+        }
+        scheduleIdle();
+      };
+      void window.closed.then(release, () => { release(); });
+      void window.ready.catch(() => { release(); });
+      return { windowOpened: true, userClosed: false };
+    } catch {
+      return { windowOpened: false, userClosed: false };
+    }
+  };
+  const queueForVerification = (request: WebAskRequest, action: DelegationHumanAction = "verification") => {
+    const { state, entry, newlyActivated } = enqueueVerificationRequest(scope, request, action);
+    if (newlyActivated) {
+      emitDiagnosticEvent("chatgpt_tela_work", "web_verification_gate_opened", {
+        provider_kind: scope.providerId,
+        profile_slot: scope.profileSlot,
+      });
+    }
+    const { windowOpened, userClosed } = launchHumanActionWindow(action);
+    return buildHumanActionWaitingResult({
+      scope, entry, state, action, windowOpened, windowClosedByUser: userClosed,
+    });
+  };
+  let runAdmittedAsk!: (
+    askRequest: WebAskRequest,
+    opts: {
+      readonly config: WebDelegationConfig;
+      readonly limit: number;
+      readonly write: (value: unknown) => void;
+      readonly controller: AbortController;
+      readonly setDisconnect?: (fn: () => void) => void;
+      readonly fromQueueId?: string;
+      readonly queuedSessionId?: string;
+    },
+  ) => Promise<{ readonly result: unknown; readonly requestFingerprint?: string }>;
+  const flushVerificationQueue = () => {
+    if (verificationFlush || closing || inspecting) return;
+    const pending = readVerificationGate(scope).queue.filter(item => item.status === "queued");
+    if (!pending.length) return;
+    const flushController = new AbortController();
+    verificationFlush = (async () => {
+      try {
+        for (const item of pending) {
+          if (closing || inspecting || readVerificationGate(scope).active) break;
+          const current = readVerificationGate(scope).queue.find(q => q.queueId === item.queueId);
+          if (!current || current.status !== "queued") continue;
+          updateQueuedVerificationStatus(scope, item.queueId, "running");
+          try {
+            const config = options.config();
+            const limit = webConcurrency(config, scope.providerId, scope.profileSlot);
+            const { result } = await runAdmittedAsk(item.request, {
+              config, limit, write: () => {}, controller: flushController,
+              fromQueueId: item.queueId, queuedSessionId: item.sessionId,
+            });
+            if (result && typeof result === "object" && (result as Record<string, unknown>).status === "waiting_verification") {
+              break;
+            }
+            const resolvedSessionId = result && typeof result === "object" && "session" in result
+              ? (result as { session?: { id?: string } }).session?.id : undefined;
+            updateQueuedVerificationStatus(scope, item.queueId, "completed", undefined, Date.now(), resolvedSessionId);
+          } catch (error) {
+            const action = humanActionFromError(error);
+            if (action) {
+              updateQueuedVerificationStatus(scope, item.queueId, "queued");
+              openVerificationGate(action);
+              launchHumanActionWindow(action);
+              break;
+            }
+            updateQueuedVerificationStatus(scope, item.queueId, "failed", error instanceof Error ? error.message : String(error));
+          }
+        }
+      } finally {
+        verificationFlush = undefined;
+        scheduleIdle();
+      }
+    })();
+  };
   const closeInspection = async () => {
     const window = inspection;
     if (!window) return false;
@@ -639,8 +819,8 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
     } catch (error) { failed(error); throw error; }
   };
   const retire = async () => {
-    if (jobs.size || inspecting || cleaning || closing) return;
-    if (autoCleanupPending && isRemoteCleanupSupportedProvider(scope.providerId)) {
+    if (jobs.size || inspecting || cleaning || closing || verificationFlush) return;
+    if (autoCleanupPending && isRemoteCleanupSupportedProvider(scope.providerId) && !readVerificationGate(scope).active) {
       autoCleanupPending = false;
       try {
         // Read the live setting at retirement, not the earlier ask's snapshot.
@@ -659,7 +839,13 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
                   released: result.results.filter(item => item.status === "user_continued").length,
                 });
               });
-            } catch { emitDiagnosticEvent("chatgpt_tela_work", "web_automatic_cleanup_failed", {}); }
+            } catch (error) {
+              const action = humanActionFromError(error);
+              if (action) {
+                openVerificationGate(action);
+              }
+              if (!controller.signal.aborted) emitDiagnosticEvent("chatgpt_tela_work", "web_automatic_cleanup_failed", {});
+            }
           })();
           automaticCleanup = { controller, done };
           await done;
@@ -667,11 +853,11 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
       } catch { emitDiagnosticEvent("chatgpt_tela_work", "web_automatic_cleanup_failed", {}); }
       finally { automaticCleanup = undefined; cleaning = false; }
     }
-    if (!jobs.size && !inspecting && !closing) await close();
+    if (!jobs.size && !inspecting && !closing && !preempting && !verificationFlush) await close();
   };
   const scheduleIdle = () => {
     clearTimeout(idle);
-    if (!jobs.size && !inspecting && !cleaning && !closing) idle = setTimeout(() => { void retire().catch(() => {}); }, options.idleMilliseconds ?? idleMs);
+    if (!jobs.size && !inspecting && !cleaning && !closing && !preempting && !verificationFlush) idle = setTimeout(() => { void retire().catch(() => {}); }, options.idleMilliseconds ?? idleMs);
   };
   const aliases = (sessionId: string | undefined): Set<string> => {
     const keys = new Set<string>();
@@ -690,6 +876,200 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
     }
     return keys;
   };
+  runAdmittedAsk = async (askRequest, opts) => {
+    const { config, limit, write, controller, setDisconnect, fromQueueId, queuedSessionId } = opts;
+    let askOwner: string | undefined;
+    if (askRequest.owner !== undefined) {
+      try { askOwner = normalizeWebOwner(askRequest.owner); }
+      catch (error) { throw new WebAskRefusal("invalid_request", error instanceof Error ? error.message : String(error), "broker_admission"); }
+    }
+    if (jobs.size >= limit) {
+      const active = jobs.size;
+      write({ progress: `capacity_full provider=${scope.providerId} slot=${scope.profileSlot} active=${active}/${limit} not_submitted` });
+      const ownerActive = askOwner !== undefined ? countOwnerActive(askOwner) : undefined;
+      const alternatives = (await webCapacity(config, scope.providerId, askOwner))
+        .filter(row => row.profileSlot !== scope.profileSlot && isWebProfileEnabled(config, row.providerId, row.profileSlot) && (row.free ?? 0) > 0);
+      return {
+        result: {
+          error: "profile_capacity", ...scope, active,
+          ...(askOwner !== undefined ? { owner: askOwner, ownerActive } : {}),
+          limit, submissionState: "not_submitted", alternatives,
+        },
+      };
+    }
+    const keys = aliases(askRequest.sessionId);
+    if (queuedSessionId) keys.add(queuedSessionId);
+    if ([...jobs.values()].some(owned => [...keys].some(key => owned.keys.has(key)))) {
+      return { result: { error: "session_busy", ...scope, submissionState: "not_submitted" } };
+    }
+    clearTimeout(idle);
+    const jobId = randomUUID();
+    const requestFingerprint = diagnosticFingerprint(jobId);
+    const ask: AskJob = {
+      mode: askRequest.mode,
+      kind: askRequestKind(askRequest),
+      requestFingerprint,
+      ...(queuedSessionId ? { queuedSessionId } : {}),
+      controller,
+      listeners: new Set(),
+    };
+    jobs.set(jobId, { keys, ...(askOwner !== undefined ? { owner: askOwner } : {}), ask });
+    setDisconnect?.(subscribe(ask, line => write({ progress: line })));
+    liveOwners.set(jobId, {});
+    const claim = (aliasesToAdd: (string | undefined)[]) => {
+      for (const key of aliasesToAdd) {
+        if (!key) continue;
+        if ([...jobs.entries()].some(([id, owned]) => id !== jobId && owned.keys.has(key))) throw new WebAskRefusal("session_busy", "Conversation is already owned by another Web job", "broker_admission");
+        keys.add(key);
+      }
+    };
+    const execution: WebExecutionOptions = {
+      config, archive, eventDriven: true, signal: controller.signal,
+      createRuntime: options.runtime(controller.signal, line => {
+        for (const listener of ask.listeners) listener(line);
+      }),
+      onSubmittedTurn(result) {
+        if (ask.receipt?.turnId === result.turn.id) return;
+        ask.receipt = {
+          sessionId: result.session.id, turnId: result.turn.id, status: result.turn.status, submittedAt: result.turn.updatedAt,
+          ...(result.runtimeSessionId ? { runtimeSessionId: result.runtimeSessionId } : {}),
+          ...(result.taskId ? { taskId: result.taskId } : {}),
+        };
+        emitDiagnosticEvent("chatgpt_tela_work", "web_ask_submitted_receipt", {
+          provider_kind: scope.providerId, profile_slot: scope.profileSlot,
+          mode: ask.mode, kind: ask.kind,
+          delegation_fingerprint: diagnosticFingerprint(ask.receipt.sessionId),
+          turn_fingerprint: diagnosticFingerprint(ask.receipt.turnId),
+          ...(ask.receipt.taskId ? { task_fingerprint: diagnosticFingerprint(ask.receipt.taskId) } : {}),
+          status: ask.receipt.status, state: "submitted", submitted: true,
+          archive_error: Boolean(result.archiveError),
+        });
+        for (const listener of ask.listeners) listener(submittedReceiptLine(ask.receipt));
+        if (ask.mode === "chat" && result.turn.status === "running") {
+          ask.runningTurn = result;
+          const line = chatProgressLine(ask);
+          if (line) for (const listener of ask.listeners) listener(line);
+          ask.silentTimer = setTimeout(() => {
+            if (!ask.runningTurn || ask.runningTurn.turn.answerProgress?.lastGrowthAt) return;
+            const line = `${chatProgressLine(ask)} Gemini accepted the prompt but has not started answering. Keep waiting, or cancel with: tela web cancel --session ${ask.receipt!.sessionId}`;
+            for (const listener of ask.listeners) listener(line);
+          }, options.silentAnswerMilliseconds ?? 60_000);
+        }
+      },
+      onRunningTurn(result) {
+        if (ask.mode !== "chat") return;
+        const started = Boolean(ask.runningTurn?.turn.answerProgress?.lastGrowthAt);
+        ask.runningTurn = result;
+        if (!started && result.turn.answerProgress?.lastGrowthAt) {
+          const line = chatProgressLine(ask);
+          if (line) for (const listener of ask.listeners) listener(line);
+        }
+      },
+      onSessionOwner(session) {
+        liveOwners.get(jobId)!.sessionId = session.id;
+        claim([session.id, session.conversationId && "conversation:" + session.conversationId,
+          session.conversationUrl && "url:" + session.conversationUrl]);
+      },
+      claimTask(identity) { claim([identity.taskId, identity.sessionId]); },
+      onActiveTask(identity, control) {
+        liveOwners.get(jobId)!.taskId = identity.taskId;
+        claim([...aliases(identity.taskId), identity.taskId, identity.sessionId]);
+        controls.set(identity.taskId, { identity, control });
+        return () => { controls.delete(identity.taskId); };
+      },
+      onActiveTurn(identity, steer, cancel) {
+        const key = jobId + ":" + identity.turnId;
+        turnControls.set(key, { identity, steer, cancel, ask });
+        return () => { turnControls.delete(key); delete ask.runningTurn; clearTimeout(ask.silentTimer); };
+      },
+    };
+    let clearedGateAfterSuccess = false;
+    const resultPromise = withDiagnosticContext({
+      request_fingerprint: requestFingerprint,
+      scope_fingerprint: diagnosticFingerprint(scope.providerId + ":" + scope.profileSlot),
+    }, async () => {
+      if (isRemoteCleanupSupportedProvider(scope.providerId)) autoCleanupPending = true;
+      try {
+        const askResult = await runWebAsk(askRequest, execution);
+        const action = humanActionFromAskResult(askResult);
+        if (action) {
+          emitBrokerAskOutcome(scope, askRequest, ask, askResult);
+          if (fromQueueId) {
+            updateQueuedVerificationStatus(scope, fromQueueId, "queued");
+            const state = openVerificationGate(action);
+            const { windowOpened, userClosed } = launchHumanActionWindow(action);
+            const entry = state.queue.find(q => q.queueId === fromQueueId)!;
+            return buildHumanActionWaitingResult({ scope, entry, state, action, windowOpened, windowClosedByUser: userClosed });
+          }
+          return queueForVerification(askRequest, action);
+        }
+        if (!fromQueueId && readVerificationGate(scope).active) {
+          clearedGateAfterSuccess = true;
+        }
+        if (isWebExistingDraftResult(askResult)) {
+          emitBrokerAskOutcome(scope, askRequest, ask, askResult);
+          return askResult;
+        }
+        const { transcript, ...rest } = askResult;
+        const result = {
+          ...withWebInspectionHint(rest),
+          ...(transcript ? {
+            transcript: {
+              sessionId: transcript.session.id, providerId: transcript.session.providerId, mode: transcript.session.mode,
+              profileSlot: transcript.session.profileSlot, conversationId: transcript.session.conversationId, conversationUrl: transcript.session.conversationUrl,
+              status: transcript.session.status, updatedAt: transcript.session.updatedAt, turnCount: transcript.turns.length,
+              model: transcript.model, reasoningEffort: transcript.reasoningEffort,
+              ...(transcript.session.callerReason !== undefined ? { callerReason: transcript.session.callerReason } : {}),
+              archivedAt: transcript.archivedAt,
+            },
+          } : {}),
+        };
+        emitBrokerAskOutcome(scope, askRequest, ask, askResult);
+        return result;
+      } catch (error) {
+        const action = humanActionFromError(error);
+        if (action && !ask.receipt) {
+          if (fromQueueId) {
+            updateQueuedVerificationStatus(scope, fromQueueId, "queued");
+            const state = openVerificationGate(action);
+            const { windowOpened, userClosed } = launchHumanActionWindow(action);
+            const entry = state.queue.find(q => q.queueId === fromQueueId)!;
+            return buildHumanActionWaitingResult({ scope, entry, state, action, windowOpened, windowClosedByUser: userClosed });
+          }
+          return queueForVerification(askRequest, action);
+        }
+        emitBrokerAskThrownOutcome(scope, askRequest, ask, liveOwners.get(jobId), controller.signal.aborted, error);
+        if (error instanceof WebAskRefusal && !error.requestFingerprint) {
+          throw new WebAskRefusal(error.code, error.message, error.stage, error.submissionState, requestFingerprint, error.humanAction);
+        }
+        throw error;
+      }
+    });
+    ask.result = resultPromise;
+    try {
+      return { result: await resultPromise, requestFingerprint };
+    } finally {
+      clearDetachedTimer(ask);
+      ask.listeners.clear();
+      jobs.delete(jobId);
+      liveOwners.delete(jobId);
+      if (clearedGateAfterSuccess) {
+        if (inspection && inspectionIsHumanAction) {
+          const activeWindow = inspection;
+          inspection = undefined;
+          inspecting = false;
+          inspectionIsHumanAction = false;
+          activeWindow.close();
+        }
+        clearVerificationGate(scope);
+        emitDiagnosticEvent("chatgpt_tela_work", "web_verification_gate_cleared", {
+          provider_kind: scope.providerId, profile_slot: scope.profileSlot,
+        });
+        flushVerificationQueue();
+      }
+      scheduleIdle();
+    }
+  };
   const server = createServer(async (incoming, response) => {
     response.setHeader("Content-Type", "application/x-ndjson");
     const write = (value: unknown) => { if (!response.destroyed && !response.writableEnded) response.write(JSON.stringify(value) + "\n"); };
@@ -699,6 +1079,7 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
     }
     let jobId: string | undefined;
     let requestFingerprint: string | undefined;
+    let preempted = false;
     const controller = new AbortController();
     let disconnect = () => controller.abort();
     response.once("close", () => { if (!response.writableEnded) disconnect(); });
@@ -715,26 +1096,52 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
       const limit = webConcurrency(config, scope.providerId, scope.profileSlot);
       if (message.kind === "status") {
         const requestedOwner = normalizeWebOwner(message.owner);
+        const gate = readVerificationGate(scope);
+        const queuedVerificationCount = gate.queue.filter(item => item.status === "queued").length;
         end({ result: { ...scope, active: jobs.size,
           ...(requestedOwner !== undefined ? { ownerActive: countOwnerActive(requestedOwner) } : {}),
           inspectActive: inspecting, ...(cleaning ? { cleanupActive: true } : {}), limit,
+          ...(gate.active ? { verificationPaused: true } : {}),
+          ...(queuedVerificationCount > 0 ? { queuedVerificationCount } : {}),
           ...(message.includeSubmittedSessions ? { submittedSessions: [...jobs.values()].flatMap(({ ask }) =>
             !ask || ask.controller.signal.aborted || !ask.receipt
-              ? [] : [ask.receipt.turnId, ...(ask.receipt.taskId ? [ask.receipt.taskId] : [])]) } : {}) } });
+              ? [] : [ask.receipt.turnId, ...(ask.receipt.taskId ? [ask.receipt.taskId] : [])]),
+            answerActivity: Object.fromEntries([...turnControls.values()].flatMap(({ identity, ask }) => {
+              const activity = chatAnswerActivity(ask);
+              return activity ? [[identity.turnId, activity]] : [];
+            })) } : {}) } });
         return;
       }
       if (closing) throw new WebAskRefusal("broker_unavailable", "Web broker is closing; request was not submitted", "broker_admission");
       controller.signal.throwIfAborted();
-      if (inspecting && !(message.kind === "inspect" && message.request.close)) { end({ result: { error: "inspect_active", ...scope, submissionState: "not_submitted" } }); return; }
+      if (cleaning && message.kind === "ask" && automaticCleanup) {
+        preempted = true;
+        preempting++;
+        autoCleanupPending = true;
+        const active = automaticCleanup;
+        active.controller.abort();
+        await active.done;
+        if (closing) throw new WebAskRefusal("broker_unavailable", "Web broker is closing; request was not submitted", "broker_admission");
+        controller.signal.throwIfAborted();
+      }
+      if (inspecting && !(message.kind === "inspect" && message.request.close)
+        && !(inspectionIsHumanAction && (message.kind === "ask" || message.kind === "models" || message.kind === "inspect" || message.kind === "cleanup"
+          || (message.kind === "control" && message.request.command === "cancel")))) {
+        end({ result: { error: "inspect_active", ...scope, submissionState: "not_submitted" } }); return;
+      }
       if (cleaning) { end({ result: { error: "cleanup_active", ...scope, submissionState: "not_submitted" } }); return; }
       if (!["ask", "models", "control", "inspect", "cleanup"].includes(message.kind)) throw Error("Unknown Web broker operation");
       const request = message.request;
       const controlProvider = message.kind === "control" ? (message.request.providerId ?? "gemini") : undefined;
       const controlMode = message.kind === "control" ? (message.request.mode ?? "task") : undefined;
+      if (message.kind === "control" && message.request.command === "cancel" && cancelQueuedVerificationRequest(scope, message.request.sessionId)) {
+        end({ result: { ok: true, status: "cancelled", queueId: message.request.sessionId, sessionId: message.request.sessionId, submissionState: "not_submitted" } });
+        return;
+      }
       if (request.profileSlot !== scope.profileSlot
         || ("providerId" in request && request.providerId !== undefined && request.providerId !== scope.providerId)
         || (controlProvider !== undefined && controlProvider !== scope.providerId)
-        || (message.kind === "control" && message.request.command === "cancel" && (scope.providerId !== "gemini" || controlMode !== "task"))) {
+        || (message.kind === "control" && message.request.command === "cancel" && scope.providerId !== "gemini")) {
         throw new WebAskRefusal("target_mismatch", "Web broker profile does not match", "broker_admission");
       }
       let askOwner: string | undefined;
@@ -759,6 +1166,11 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
           end({ result: { ...message.request, limit: REMOTE_CLEANUP_LIMIT, supported: false, results: [] } });
           return;
         }
+        const gate = readVerificationGate(scope);
+        if (gate.active) {
+          end({ result: { error: "verification_required", ...scope, submissionState: "not_submitted", inspectCommand: gate.inspectCommand } });
+          return;
+        }
         try {
           resolveWebDelegationTarget(config, { providerId: scope.providerId, mode: "chat", profileSlot: scope.profileSlot });
         } catch (error) {
@@ -773,8 +1185,16 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
         jobId = randomUUID(); jobs.set(jobId, { keys: new Set() });
         try {
           const result = await runWebCleanup(message.request, { config, archive, signal: controller.signal,
-            createRuntime: options.runtime(controller.signal, line => write({ progress: line })) });
+            createRuntime: options.runtime(controller.signal, line => write({ progress: line })) }, "manual");
           end({ result });
+        } catch (error) {
+          const action = humanActionFromError(error);
+          if (action) {
+            const opened = openVerificationGate(action);
+            end({ result: { error: "verification_required", ...scope, submissionState: "not_submitted", inspectCommand: opened.inspectCommand } });
+            return;
+          }
+          throw error;
         } finally { cleaning = false; }
         return;
       }
@@ -795,6 +1215,11 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
           end({ result: { status: didClose ? "inspect_closed" : "inspect_not_open", ...scope } });
           return;
         }
+        if (inspection && inspectionIsHumanAction && !message.request.sessionId) {
+          end({ result: { status: "inspect_open", ...scope, url: resolveWebProfile(scope.providerId, scope.profileSlot).entrypoint } });
+          return;
+        }
+        setVerificationUserClosedWindow(scope, false);
         // An unresolved (e.g. unconfirmed) turn has no live observer; inspecting it is
         // the point. Its result is still adopted only through read-only reconcile.
         const selection = message.request;
@@ -809,12 +1234,28 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
         const url = webInspectionUrl(resolveWebProfile(scope.providerId, scope.profileSlot), observedUrl);
         if (!options.inspect) throw new CliRefusalError("Web inspection window is unavailable");
         inspecting = true; clearTimeout(idle);
+        inspectionIsHumanAction = false;
         try {
           const window = options.inspect(url);
           inspection = window;
           const release = () => {
             if (inspection !== window) return;
-            inspecting = false; inspection = undefined; scheduleIdle();
+            inspecting = false; inspection = undefined;
+            inspectionIsHumanAction = false;
+            const gate = readVerificationGate(scope);
+            if (gate.active) {
+              const observedUrl = window.lastUrl?.();
+              const verified = observedUrl === undefined
+                || isVerifiedInspectionUrl(observedUrl, resolveWebProfile(scope.providerId, scope.profileSlot).entrypoint);
+              if (verified) {
+                clearVerificationGate(scope);
+                emitDiagnosticEvent("chatgpt_tela_work", "web_verification_gate_cleared", {
+                  provider_kind: scope.providerId, profile_slot: scope.profileSlot,
+                });
+                flushVerificationQueue();
+              }
+            }
+            scheduleIdle();
           };
           void window.closed.then(release, error => {
             release();
@@ -856,24 +1297,34 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
             end({ result: await active.control(operation) }); return;
           }
         } else {
-          if (message.request.command !== "steer") {
-            throw new CliRefusalError("web cancel is supported only for Gemini Task");
-          }
+          const operation = message.request;
           const matches = [...turnControls.values()].filter(item =>
             item.identity.mode === controlMode
-            && (item.identity.sessionId === message.request.sessionId || item.identity.runtimeSessionId === message.request.sessionId));
+            && (item.identity.sessionId === operation.sessionId || item.identity.runtimeSessionId === operation.sessionId));
           if (matches.length === 0) {
-            throw new CliRefusalError("No active live turn is running for session " + message.request.sessionId + "; steering was not submitted");
+            if (operation.command === "cancel" && operation.liveOnly) {
+              if ([...jobs.values()].some(job => [...keys].some(key => job.keys.has(key)))) {
+                throw new CliRefusalError("The session still owns a browser job that is settling; retry close after it releases");
+              }
+              end({ result: { status: "not_running" } }); return;
+            }
+            throw new CliRefusalError("No active live turn is running for session " + operation.sessionId);
           }
           if (matches.length > 1) {
             throw new CliRefusalError("Multiple active live turns match session " + message.request.sessionId);
           }
-          const operation: LiveTurnSteerOperation = {
-            command: "steer",
-            instruction: message.request.instruction,
-            operationId: randomUUID(),
-          };
-          end({ result: await matches[0]!.control(operation) }); return;
+          const active = matches[0]!;
+          if (operation.command === "cancel") {
+            if (operation.turnId !== undefined && operation.turnId !== active.identity.turnId) {
+              throw new CliRefusalError("The live turn changed while closing its session");
+            }
+            const result = await active.cancel();
+            const finished = await active.ask.result as WebAskResult | undefined;
+            end({ result: { ...result, ...(finished?.runtimeError ? { runtimeError: finished.runtimeError } : {}) } });
+          } else {
+            end({ result: await active.steer({ instruction: operation.instruction, operationId: randomUUID() }) });
+          }
+          return;
         }
       }
       if (message.kind === "ask" && message.request.sessionId !== undefined && !message.request.prompt.trim()
@@ -881,9 +1332,18 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
         const { sessionId, mode } = message.request;
         // A saved Task ID selects that exact attempt, not a newer follow-up
         // sharing its conversation. Join only the live receipt's identities.
-        const active = [...jobs.values()].map(job => job.ask).find(ask => ask?.mode === mode && !ask.controller.signal.aborted && ask.receipt
-          && [ask.receipt.sessionId, ask.receipt.taskId, ask.receipt.runtimeSessionId].includes(sessionId));
+        const active = [...jobs.values()].map(job => job.ask).find(ask => ask?.mode === mode && !ask.controller.signal.aborted
+          && (ask.queuedSessionId === sessionId
+            || (ask.receipt && [ask.receipt.sessionId, ask.receipt.taskId, ask.receipt.runtimeSessionId].includes(sessionId))));
         if (active?.result) {
+          if (mode === "chat" && active.runningTurn) {
+            const { transcript: _transcript, ...result } = active.runningTurn;
+            const line = chatProgressLine(active);
+            if (line) write({ progress: line });
+            end({ result: { ...withWebInspectionHint(result), answerActivity: chatAnswerActivity(active), nextAction: "wait" },
+              requestFingerprint: active.requestFingerprint });
+            return;
+          }
           disconnect = subscribe(active, line => write({ progress: line }));
           if (active.receipt) write({ progress: submittedReceiptLine(active.receipt) });
           requestFingerprint = active.requestFingerprint;
@@ -891,15 +1351,51 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
           finally { disconnect(); }
           return;
         }
+        const queued = findQueuedVerificationBySession(scope, sessionId);
+        if (queued) {
+          if (queued.status === "queued") {
+            const gate = readVerificationGate(scope);
+            const action = gate.action ?? "verification";
+            end({ result: buildHumanActionWaitingResult({
+              scope, entry: queued, state: gate, action,
+              windowOpened: Boolean(inspection),
+              windowClosedByUser: gate.userClosedWindow === true,
+            }) });
+            return;
+          }
+          if (queued.status === "completed" && queued.resolvedSessionId) {
+            const saved = archive.read(queued.resolvedSessionId);
+            if (saved && saved.turns.length > 0) {
+              end({ result: { session: saved.session, turn: saved.turns.at(-1)! } });
+              return;
+            }
+          }
+          if (queued.status === "running") {
+            throw new WebAskRefusal("submission_unconfirmed",
+              `Queued request (${sessionId}) was in flight before restart and was not resent; outcome is unknown. Check saved sessions or recover the Task before retrying.`,
+              "broker_admission", "unconfirmed");
+          }
+          if (queued.status === "cancelled") {
+            throw new WebAskRefusal("invalid_request", `Queued request (${sessionId}) was cancelled; nothing was sent.`, "broker_admission", "not_submitted");
+          }
+          throw new WebAskRefusal("provider_error", queued.error ?? `Queued request (${sessionId}) failed; nothing was sent.`, "broker_admission", "not_submitted");
+        }
         if (!(scope.providerId === "gemini" && mode === "task")) {
           // Refused before any provider input: report it as not submitted.
           throw new WebAskRefusal("invalid_request", "No live delegation to resume for this session; nothing was sent. "
             + "Read its saved answers with web transcripts --session " + sessionId + " --full, or pass a prompt to send a new turn", "broker_admission");
         }
       }
+      if (message.kind === "ask") {
+        const out = await runAdmittedAsk(message.request, {
+          config, limit, write, controller, setDisconnect: fn => { disconnect = fn; },
+        });
+        requestFingerprint = out.requestFingerprint;
+        end({ result: out.result, ...(out.requestFingerprint ? { requestFingerprint: out.requestFingerprint } : {}) });
+        return;
+      }
       if (jobs.size >= limit) {
         const active = jobs.size;
-        if (message.kind === "ask") write({ progress: `capacity_full provider=${scope.providerId} slot=${scope.profileSlot} active=${active}/${limit} not_submitted` });
         const ownerActive = askOwner !== undefined ? countOwnerActive(askOwner) : undefined;
         const alternatives = (await webCapacity(config, scope.providerId, askOwner))
           .filter(row => row.profileSlot !== scope.profileSlot && isWebProfileEnabled(config, row.providerId, row.profileSlot) && (row.free ?? 0) > 0);
@@ -915,90 +1411,22 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
       clearTimeout(idle);
       jobId = randomUUID();
       requestFingerprint = diagnosticFingerprint(jobId);
-      const ask: AskJob | undefined = message.kind === "ask"
-        ? { mode: message.request.mode, kind: askRequestKind(message.request), requestFingerprint, controller, listeners: new Set() } : undefined;
-      jobs.set(jobId, { keys, ...(askOwner !== undefined ? { owner: askOwner } : {}), ...(ask ? { ask } : {}) });
-      if (ask) disconnect = subscribe(ask, line => write({ progress: line }));
+      jobs.set(jobId, { keys, ...(askOwner !== undefined ? { owner: askOwner } : {}) });
       liveOwners.set(jobId, {});
-      const claim = (aliasesToAdd: (string | undefined)[]) => {
-        for (const key of aliasesToAdd) {
-          if (!key) continue;
-          if ([...jobs.entries()].some(([id, owned]) => id !== jobId && owned.keys.has(key))) throw new WebAskRefusal("session_busy", "Conversation is already owned by another Web job", "broker_admission");
-          keys.add(key);
-        }
-      };
       const execution: WebExecutionOptions = { config, archive, eventDriven: true, signal: controller.signal,
-        createRuntime: options.runtime(controller.signal, line => {
-          if (ask) for (const listener of ask.listeners) listener(line);
-          else write({ progress: line });
-        }),
-        onSubmittedTurn(result) {
-          if (!ask || ask.receipt?.turnId === result.turn.id) return;
-          ask.receipt = { sessionId: result.session.id, turnId: result.turn.id, status: result.turn.status, submittedAt: result.turn.updatedAt,
-            ...(result.runtimeSessionId ? { runtimeSessionId: result.runtimeSessionId } : {}),
-            ...(result.taskId ? { taskId: result.taskId } : {}) };
-          emitDiagnosticEvent("chatgpt_tela_work", "web_ask_submitted_receipt", {
-            provider_kind: scope.providerId,
-            profile_slot: scope.profileSlot,
-            mode: ask.mode,
-            kind: ask.kind,
-            delegation_fingerprint: diagnosticFingerprint(ask.receipt.sessionId),
-            turn_fingerprint: diagnosticFingerprint(ask.receipt.turnId),
-            ...(ask.receipt.taskId ? { task_fingerprint: diagnosticFingerprint(ask.receipt.taskId) } : {}),
-            status: ask.receipt.status,
-            state: "submitted",
-            submitted: true,
-            archive_error: Boolean(result.archiveError),
-          });
-          for (const listener of ask.listeners) listener(submittedReceiptLine(ask.receipt));
-        },
-        onSessionOwner(session) { liveOwners.get(jobId!)!.sessionId = session.id;
-          claim([session.id, session.conversationId && "conversation:" + session.conversationId,
-          session.conversationUrl && "url:" + session.conversationUrl]); },
-        claimTask(identity) { claim([identity.taskId, identity.sessionId]); },
-        onActiveTask(identity, control) {
-          liveOwners.get(jobId!)!.taskId = identity.taskId;
-          claim([...aliases(identity.taskId), identity.taskId, identity.sessionId]);
-          controls.set(identity.taskId, { identity, control });
-          return () => { controls.delete(identity.taskId); };
-        },
-        onActiveTurn(identity, control) {
-          const key = jobId! + ":" + identity.turnId;
-          turnControls.set(key, { identity, control });
-          return () => { turnControls.delete(key); };
-        } };
+        createRuntime: options.runtime(controller.signal, line => write({ progress: line })) };
       const resultPromise = withDiagnosticContext({ request_fingerprint: requestFingerprint,
         scope_fingerprint: diagnosticFingerprint(scope.providerId + ":" + scope.profileSlot) }, async () => {
-        if (message.kind === "ask") {
-          if (isRemoteCleanupSupportedProvider(scope.providerId)) autoCleanupPending = true;
-          try {
-            const askResult = await runWebAsk(message.request, execution);
-            if (isWebExistingDraftResult(askResult)) {
-              emitBrokerAskOutcome(scope, message.request, ask!, askResult);
-              return askResult;
-            }
-            const { transcript, ...rest } = askResult;
-            const result = { ...withWebInspectionHint(rest), ...(transcript ? { transcript: {
-              sessionId: transcript.session.id, providerId: transcript.session.providerId, mode: transcript.session.mode,
-              profileSlot: transcript.session.profileSlot, conversationId: transcript.session.conversationId, conversationUrl: transcript.session.conversationUrl,
-              status: transcript.session.status, updatedAt: transcript.session.updatedAt, turnCount: transcript.turns.length,
-              model: transcript.model, reasoningEffort: transcript.reasoningEffort, ...(transcript.session.callerReason !== undefined ? { callerReason: transcript.session.callerReason } : {}),
-              archivedAt: transcript.archivedAt,
-            } } : {}) };
-            emitBrokerAskOutcome(scope, message.request, ask!, askResult);
-            return result;
-          } catch (error) {
-            emitBrokerAskThrownOutcome(scope, message.request, ask!, liveOwners.get(jobId!), controller.signal.aborted, error);
-            throw error;
-          }
-        }
         if (message.kind === "models") return runWebModels(message.request, execution);
         return runWebTaskControl(message.request, execution.createRuntime, { config, archive });
       });
-      if (ask) ask.result = resultPromise;
       end({ result: await resultPromise, ...(requestFingerprint ? { requestFingerprint } : {}) });
-    } catch (error) { end({ error: error instanceof Error ? error.message : String(error), ...(isCliRefusalError(error) ? { refusal: true } : {}), ...(error instanceof WebAskRefusal ? { askRefusal: { code: error.code, stage: error.stage, submissionState: error.submissionState } } : {}), ...(requestFingerprint ? { requestFingerprint } : {}) }); }
+    } catch (error) { const fp = requestFingerprint ?? (error instanceof WebAskRefusal ? error.requestFingerprint : undefined); end({ error: error instanceof Error ? error.message : String(error), ...(isCliRefusalError(error) ? { refusal: true } : {}), ...(error instanceof WebAskRefusal ? { askRefusal: { code: error.code, stage: error.stage, submissionState: error.submissionState, ...(error.humanAction ? { humanAction: error.humanAction } : {}) } } : {}), ...(fp ? { requestFingerprint: fp } : {}) }); }
     finally {
+      if (preempted) {
+        preempting--;
+        if (!jobId) scheduleIdle();
+      }
       if (jobId) {
         const ask = jobs.get(jobId)?.ask;
         if (ask) { clearDetachedTimer(ask); ask.listeners.clear(); }
@@ -1015,8 +1443,12 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
   } catch (error) { server.close(); await options.close(); throw error; }
   finally { rmSync(temporary, { force: true }); }
   scheduleIdle();
+  const startupGate = readVerificationGate(scope);
+  if (!startupGate.active && startupGate.queue.some(item => item.status === "queued")) {
+    flushVerificationQueue();
+  }
   return { closed, close, async requestShutdown() {
-    if (cleaning || [...jobs.values()].some(job => !job.ask || job.ask.listeners.size)) return false;
+    if (cleaning || preempting || [...jobs.values()].some(job => !job.ask || job.ask.listeners.size)) return false;
     await close();
     return true;
   } };

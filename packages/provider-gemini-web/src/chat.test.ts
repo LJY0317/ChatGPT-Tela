@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { GeminiTaskAdapter, GeminiWebChatProvider, selectGeminiConnector, type GeminiApprovalPolicy } from "./index";
 import { geminiEffortComposerFixture, geminiPickerFixture, withGeminiDom } from "./dom-fixture";
 import { geminiAccountFingerprintFromEmail } from "./history-ui";
-import { GEMINI_WEB_ENTRYPOINT, classifyGeminiSurfaceOrigin, observeTaskCompletion, shiftedTaskAuthorContent } from "./chat";
+import { GEMINI_WEB_ENTRYPOINT, classifyGeminiSurfaceOrigin, observeTaskCompletion, shiftedTaskAuthorContent, type GeminiWebChatProviderOptions } from "./chat";
 
 const emptyHistory = { userCount: 0, assistantCount: 0 };
 
@@ -456,6 +456,24 @@ test("sends the exact prompt once and returns only a completed assistant respons
   });
 });
 
+test("Gemini Chat stops the exact first turn on the landing route and observes answer growth", async () => {
+  const initial = pageSnapshot({ mode: "chat", conversationId: null, url: "https://gemini.google.com/app" });
+  const accepted = { ...initial, userMessages: ["Original"], generating: true, stopControlCount: 1, stopControlPoint: { x: 5, y: 10 } };
+  const partial = { ...accepted, assistantMessages: [{ text: "Partial", complete: false, failed: false, busy: true }] };
+  const stopped = { ...partial, generating: false, stopControlCount: 0 };
+  const harness = providerHarness([initial, initial, { ...initial, composerText: "Original", composerFocused: true },
+    accepted, accepted, partial, partial, partial, stopped]);
+  const session = await harness.provider.openSession({ mode: "chat", profileSlot: 1 });
+  try {
+    const turn = await harness.provider.submitTurn(session, { prompt: "Original" });
+    expect(await harness.provider.observeTurn(session, turn.id)).toMatchObject({ answerProgress: {} });
+    expect(await harness.provider.observeTurn(session, turn.id)).toMatchObject({ answerProgress: { lastGrowthAt: expect.any(String) } });
+    expect(await harness.provider.cancelTurn(session, turn.id)).toBe(true);
+    expect(harness.clicked).toEqual([{ x: 5, y: 10 }]);
+    expect(harness.provider.getConversationId(session)).toBeUndefined();
+  } finally { await harness.provider.closeSession(session); }
+});
+
 test.each(["accepted", "no-send", "external-input", "account", "settled-before-click", "unknown", "edited-draft", "account-after-input"] as const)(
   "Gemini Chat native steering preserves the original turn (%s)", async scenario => {
     const owner = { accountEmail: "owner@example.com" };
@@ -760,7 +778,8 @@ test("rejects a session request for a different profile than the bound browser h
     .rejects.toThrow("bound to a different profile slot");
 });
 
-function realDomProvider(page: BrowserPageAutomation, model?: string, effort?: string, draftOptions?: { profileUserDataDir?: string; connectorName?: string; approvalPolicy?: GeminiApprovalPolicy }) {
+function realDomProvider(page: BrowserPageAutomation, model?: string, effort?: string,
+  draftOptions?: Pick<GeminiWebChatProviderOptions, "profileUserDataDir" | "connectorName" | "approvalPolicy" | "listTranscripts">) {
   const navigated: string[] = [];
   const surface = {
     leaseId: "gemini-dom-fixture",
@@ -789,6 +808,31 @@ const quillFixture = `
   <div class="ql-clipboard" contenteditable="true"></div>
   <div class="ql-editor" contenteditable="true"><p><br></p></div>
 </rich-textarea>`;
+
+test.each(["submitted", "unconfirmed", "edited"] as const)("a %s prompt restored on Gemini's landing page", async scenario => {
+  const directory = mkdtempSync(join(tmpdir(), "tela-gemini-restored-prompt-"));
+  try {
+    const archive = new FileTranscriptArchive({ directory });
+    const now = new Date().toISOString();
+    archive.save({
+      session: { id: "sent", providerId: "gemini", mode: "chat", profileSlot: 1, status: "ready", createdAt: now, updatedAt: now },
+      turns: [{ id: "turn", sessionId: "sent", prompt: "Archived prompt", status: "running",
+        submissionState: scenario === "unconfirmed" ? "unconfirmed" : "submitted", createdAt: now, updatedAt: now }],
+    });
+    await withGeminiDom(quillFixture + '<button aria-pressed="true">Chat</button>', async page => {
+      const text = scenario === "edited" ? "Archived prompt!" : "Archived prompt";
+      await page.evaluate(`text => { document.querySelector(".ql-editor").textContent = text; }`, text);
+      const { provider } = realDomProvider(page, undefined, undefined, { listTranscripts: () => archive.list({ readOnly: true }) });
+      const opened = provider.openSession({ mode: "chat", profileSlot: 1 });
+      if (scenario === "submitted") {
+        const session = await opened;
+        await provider.closeSession(session);
+      } else await expect(opened).rejects.toBeInstanceOf(ExistingDraftError);
+      expect(await page.evaluate<undefined, string>('() => document.querySelector(".ql-editor").textContent', undefined))
+        .toBe(scenario === "submitted" ? "" : text);
+    }, GEMINI_WEB_ENTRYPOINT);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}, 20_000);
 
 test("waits for both the Task mode and a recreated composer after transient removal", async () => {
   await withGeminiDom(quillFixture + `
@@ -2228,7 +2272,7 @@ test.each(["mode-reveal", "mode-hidden", "connector-reveal", "connector-hidden"]
       } else {
         await expect(operation).rejects.toThrow(kind === "mode"
           ? "Gemini mode control for task is not uniquely identifiable or is covered (visible: 0, hidden: 1, covered: false)"
-          : "Gemini connector suggestion is not uniquely identifiable");
+          : "Gemini connector suggestion could not be activated");
         expect(clicks).toBe(0);
         expect(await page.mutationRevision()).toBe(initialRevision!);
         const timeouts = events.filter(event => event.stage === timeoutStage);
@@ -3215,4 +3259,71 @@ test("settled unproven Task does not promote 0/0->1/1 mismatch, wakes turnRevisi
       expect(harness.clicked).toEqual([]);
     } finally { await harness.provider.closeSession(session); }
   } finally { setSystemTime(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("live Task steering succeeds on third steer when earlier prompt is collapsed in DOM, and rejects mismatched conversationId or inactive turn", async () => {
+  const url = "https://gemini.google.com/app/live-steer-collapsed";
+  const initialReady = pageSnapshot({ mode: "task", url, conversationId: "live-steer-collapsed", users: [], assistants: [], generating: false });
+  const afterInitial = pageSnapshot({ mode: "task", url, conversationId: "live-steer-collapsed", users: ["Original prompt"], assistants: [{ text: "", complete: false, failed: false, busy: true }], generating: true });
+  const afterSteer1 = pageSnapshot({ mode: "task", url, conversationId: "live-steer-collapsed", users: ["Original prompt", "Steer 1"], assistants: [{ text: "", complete: false, failed: false, busy: true }], generating: true });
+  const afterSteer2 = pageSnapshot({ mode: "task", url, conversationId: "live-steer-collapsed", users: ["Original prompt", "Steer 1", "Steer 2"], assistants: [{ text: "", complete: false, failed: false, busy: true }], generating: true });
+  // Third steer observes earlier prompt collapsed with 0 shared text while generating=true on the same conversationId.
+  const collapsedBeforeSteer3 = {
+    ...pageSnapshot({ mode: "task", url, conversationId: "live-steer-collapsed", users: ["", "Steer 1", "Steer 2"], assistants: [{ text: "", complete: false, failed: false, busy: true }], generating: true }),
+    userMessageDetails: [
+      { content: "", collapsed: true },
+      { content: "Steer 1", collapsed: false },
+      { content: "Steer 2", collapsed: false },
+    ],
+  };
+  const collapsedAfterSteer3 = {
+    ...pageSnapshot({ mode: "task", url, conversationId: "live-steer-collapsed", users: ["", "Steer 1", "Steer 2", "Steer 3"], assistants: [{ text: "", complete: false, failed: false, busy: true }], generating: true }),
+    userMessageDetails: [
+      { content: "", collapsed: true },
+      { content: "Steer 1", collapsed: false },
+      { content: "Steer 2", collapsed: false },
+      { content: "Steer 3", collapsed: false },
+    ],
+  };
+  const afterSecondTurn = pageSnapshot({
+    mode: "task", url, conversationId: "live-steer-collapsed",
+    users: ["", "Steer 1", "Steer 2", "Steer 3", "Follow-up turn"],
+    assistants: [{ text: "Done", complete: true, failed: false, busy: false }, { text: "", complete: false, failed: false, busy: true }],
+    generating: true,
+  });
+  let current = initialReady;
+  let typedAtLastPress = 0;
+  const harness = providerHarness([initialReady], 1, [], undefined, () => {
+    if (harness.pressed.length === 1 && current === initialReady) { current = afterInitial; typedAtLastPress = harness.typed.length; }
+    else if (harness.pressed.length === 2 && current === afterInitial) { current = afterSteer1; typedAtLastPress = harness.typed.length; }
+    else if (harness.pressed.length === 3 && current === afterSteer1) { current = afterSteer2; typedAtLastPress = harness.typed.length; }
+    else if (harness.pressed.length === 4 && current === collapsedBeforeSteer3) { current = collapsedAfterSteer3; typedAtLastPress = harness.typed.length; }
+    else if (harness.pressed.length === 5) { current = afterSecondTurn; typedAtLastPress = harness.typed.length; }
+    const composerText = harness.typed.length > typedAtLastPress ? harness.typed.at(-1)! : "";
+    return { ...current, composerText, composerFocused: true };
+  });
+  const session = await harness.provider.openSession({ mode: "task", profileSlot: 1 });
+  try {
+    const turn = await harness.provider.submitTurn(session, { prompt: "Original prompt" });
+    await harness.provider.steerTask(session, turn.id, "Steer 1");
+    await harness.provider.steerTask(session, turn.id, "Steer 2");
+    current = collapsedBeforeSteer3;
+    await harness.provider.steerTask(session, turn.id, "Steer 3");
+    expect(harness.typed).toContain("Steer 3");
+
+    // Steering an older (inactive) turn after a new turn is submitted must be rejected without typing.
+    current = { ...collapsedAfterSteer3, generating: false };
+    const turn2 = await harness.provider.submitTurn(session, { prompt: "Follow-up turn" });
+    expect(turn2.id).not.toBe(turn.id);
+    current = afterSecondTurn;
+    const typedBefore = harness.typed.length;
+    await expect(harness.provider.steerTask(session, turn.id, "Stale steer")).rejects.toMatchObject({
+      message: "Gemini Task steering requires the original owned conversation history",
+      failure: { submissionState: "not_submitted" },
+    });
+    expect(harness.typed).not.toContain("Stale steer");
+    expect(harness.typed.length).toBe(typedBefore);
+  } finally {
+    await harness.provider.closeSession(session);
+  }
 });

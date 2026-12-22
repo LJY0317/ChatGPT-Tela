@@ -1,4 +1,5 @@
 import { BrowserPointerTargetChangedError, waitForDomMutationOrRecheck, type BrowserPageAutomation } from "@tela/browser-host";
+import { classifyDelegationFailure, DelegationProviderFailureError } from "@tela/web-delegation-core";
 import { settleHistoryAnimations } from "./history-title";
 import { GEMINI_UI_SELECTION_TIMEOUT_MS } from "./model-discovery";
 import { geminiDiagnostic, geminiFailureReason } from "./diagnostics";
@@ -193,6 +194,11 @@ export async function observeGeminiConnectorSelection(
   return page.evaluate<undefined, GeminiComposerSnapshot>(inspectGeminiComposer.toString(), undefined);
 }
 
+function targetMismatch(detail: string): DelegationProviderFailureError {
+  return new DelegationProviderFailureError(detail,
+    classifyDelegationFailure({ code: "target_mismatch", detail, submissionState: "not_submitted" }));
+}
+
 export async function selectGeminiConnector(
   page: BrowserPageAutomation,
   connectorName: string,
@@ -342,12 +348,17 @@ export async function selectGeminiConnector(
       if (signal?.aborted || !deadline.aborted) throw error;
     }
     if (deadline.aborted) {
+      const reason = suggestion.reasonClass ?? "missing";
       geminiDiagnostic("web_connector_suggestion_timeout", { ...evidence(suggestion), target_count: suggestion.count,
-        observation_count: observations, reason_class: suggestion.reasonClass ?? "missing" });
+        observation_count: observations, reason_class: reason });
+      if (reason === "missing" && !suggestion.hiddenCount) {
+        throw targetMismatch(`Connector "${normalizedName}" was not found in the Gemini web connector list. Check the connector name or connect it in Gemini web (app-only Local connectors are not visible in Gemini web). Nothing was sent.`);
+      }
+      throw new Error("Gemini connector suggestion could not be activated (" + reason + ")");
     } else {
       geminiDiagnostic("web_connector_suggestion_rejected", { ...evidence(suggestion), reason_class: "suggestion_ambiguous" });
+      throw targetMismatch(`Connector "${normalizedName}" matched multiple suggestions in Gemini web and could not be uniquely selected. Check the connector name in Gemini web. Nothing was sent.`);
     }
-    throw new Error("Gemini connector suggestion is not uniquely identifiable");
   };
   const waitForChip = async () => {
     boundary = "chip";

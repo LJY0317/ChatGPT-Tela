@@ -117,6 +117,10 @@ tela agent models --provider antigravity
 tela agent usage --provider antigravity
 ```
 
+`tela agent ask` defaults to 120,000 ms (2 minutes). Set `--timeout-ms` to
+allow up to 86,400,000 ms (24 hours). If a timed-out request has a known
+session, its `nextAction` gives the command for continuing that session.
+
 Use `tela agent profiles` to see available profiles. A second Codex login needs
 its own Codex home directory, which you can select with `--codex-home`. The
 Antigravity and Claude Code adapters use their native CLI logins. Antigravity's usage command returns the

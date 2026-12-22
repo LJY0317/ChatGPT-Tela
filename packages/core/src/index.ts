@@ -6,11 +6,8 @@ export * from "./diagnostic-trace";
 export * from "./network-failure";
 export * from "./diagnostic-private";
 export * from "./diagnostic-center";
-export * from "./diagnostic-context-continuity";
 export * from "./diagnostic-tool-evidence";
 
-export * from "./diagnostic-turn-summary";
-export * from "./native-thread-inspection";
 
 export * from "./cli-refusal-error";
 export * from "./profile-browser-error";

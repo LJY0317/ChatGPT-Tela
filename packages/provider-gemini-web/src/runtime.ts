@@ -1,11 +1,11 @@
 import { join } from "node:path";
 import type { BrowserHost } from "@tela/browser-host";
-import { GeminiWebChatProvider } from "./chat";
+import { GeminiWebChatProvider, type GeminiWebChatProviderOptions } from "./chat";
 import type { GeminiApprovalPolicy } from "./approval";
 import type { GeminiWebProfile } from "./index";
 import { GeminiTaskAdapter } from "./task";
 
-export interface GeminiWebRuntimeOptions {
+export interface GeminiWebRuntimeOptions extends Pick<GeminiWebChatProviderOptions, "listTranscripts"> {
   readonly profile: GeminiWebProfile;
   readonly browserHost: BrowserHost;
   readonly connectorName?: string;
@@ -33,6 +33,7 @@ export function createGeminiWebRuntime(options: GeminiWebRuntimeOptions): Gemini
     ...(options.connectorName ? { connectorName: options.connectorName } : {}),
     ...(options.model ? { model: options.model } : {}),
     ...(options.effort !== undefined ? { effort: options.effort } : {}),
+    ...(options.listTranscripts ? { listTranscripts: options.listTranscripts } : {}),
     entrypoint: profile.entrypoint,
   });
   const provider = options.wrapProvider?.(rawProvider) ?? rawProvider;

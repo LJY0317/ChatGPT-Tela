@@ -104,11 +104,8 @@ struct TelaWebProfiles: Decodable, Equatable {
 struct TelaWebProviderPresentation: Equatable {
   let enabled: Bool?
   var statusLabel: String {
-    switch enabled {
-    case true: return "Connected"
-    case false: return "Not connected"
-    case nil: return "Status unavailable"
-    }
+    guard let enabled else { return "Status unavailable" }
+    return enabled ? "Connected" : "Not connected"
   }
   var primaryActionTitle: String { enabled == true ? "Sign in again…" : "Connect…" }
   var canDisable: Bool { enabled == true }

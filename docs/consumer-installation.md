@@ -139,7 +139,7 @@ provider is connected, optional file and command tool guidance with a single
 **Auto-approve tool requests** switch, and a collapsible **Advanced** section
 for concurrency limits, profile slots, inspection, and manual status refresh.
 Settings includes diagnostics and maintenance. Provider login alone supports
-chat delegation, while connecting MCP is optional for file or command tasks
+text delegation, while connecting MCP is optional for file or command tasks
 (Gemini web connects to Tela Remote MCP; Tela Local MCP is for standalone local
 hosts). Closing the UI is not stopping accepted work.
 

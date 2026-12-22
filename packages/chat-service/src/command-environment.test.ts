@@ -86,3 +86,29 @@ test("real commands find fixture tools without shell startup or unrelated variab
     expect(result.stderr).toContain("tela-fixture-nonexistent-tool");
   } finally { removeFixture(root); }
 });
+
+test("installed Tela executable appends its own CLI directory at the end of PATH, while dev bun does not", () => {
+  const macInstalled = commandInvocation("tela --version", {
+    platform: "darwin", home: "/home/fixture", cwd: "/project", workspaceRoot: "/project",
+    environment: { PATH: "/usr/bin:/bin" },
+    execPath: "/Applications/Tela.app/Contents/MacOS/tela",
+  });
+  const macPaths = macInstalled.env.PATH!.split(":");
+  expect(macPaths.at(-1)).toBe("/Applications/Tela.app/Contents/MacOS");
+  expect(macPaths.indexOf("/usr/bin")).toBeLessThan(macPaths.indexOf("/Applications/Tela.app/Contents/MacOS"));
+
+  const winInstalled = commandInvocation("tela --version", {
+    platform: "win32", home: "C:\\Users\\fixture", cwd: "D:\\project", workspaceRoot: "D:\\project",
+    environment: { Path: "C:\\Windows\\System32", SystemRoot: "C:\\Windows" },
+    execPath: "C:\\Users\\fixture\\AppData\\Local\\Tela\\bin\\tela.exe",
+  });
+  const winPaths = winInstalled.env.PATH!.split(";");
+  expect(winPaths.at(-1)).toBe("C:\\Users\\fixture\\AppData\\Local\\Tela\\bin");
+
+  const devBun = commandInvocation("tela --version", {
+    platform: "darwin", home: "/home/fixture", cwd: "/project", workspaceRoot: "/project",
+    environment: { PATH: "/usr/bin:/bin" },
+    execPath: "/custom/dev-bun/bin/bun",
+  });
+  expect(devBun.env.PATH!.split(":")).not.toContain("/custom/dev-bun/bin");
+});

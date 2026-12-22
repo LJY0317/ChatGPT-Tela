@@ -119,6 +119,20 @@ function enabledConfig(
   return parseWebDelegationConfig({ ...extra, providers: merged });
 }
 
+test("a conversation observed before the answer is saved while the turn is still running", () => withArchive(async archive => {
+  const fake = provider("gemini", "gemini", false);
+  let conversationId: string | undefined;
+  const adapter = { ...fake.adapter, getConversationId: () => conversationId };
+  const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([adapter]), archive,
+    config: enabledConfig(["gemini"], { providers: { gemini: { mode: "chat" } } }), pollIntervalMs: 1 });
+  let whileRunning: unknown;
+  fake.steps.push("running",
+    async turn => { conversationId = "assigned-early"; return turn; },
+    async turn => { whileRunning = archive.list()[0]; return turn; });
+  await orchestrator.ask({ prompt: "slow answer" });
+  expect(whileRunning).toMatchObject({ session: { conversationId: "assigned-early" }, turns: [{ status: "running" }] });
+}));
+
 test("ask applies defaults, preserves exact content, and reuses the owning live session", () => withArchive(async archive => {
   const aiStudio = provider("ai-studio");
   const gemini = provider("gemini");
@@ -779,7 +793,7 @@ test("live turn steering serializes observation and control, records pending/out
   const queued = await orchestrator.steerTurn("live-session", "turn-live", "queue-me", "op-1");
   expect(queued).toMatchObject({
     sessionId: "live-session", turnId: "turn-live", providerId: "ai-studio", mode: "playground",
-    confirmed: true, steeringStatus: "queued", lastSteeringStatus: "queued",
+    confirmed: true, submissionState: "submitted", steeringStatus: "queued", lastSteeringStatus: "queued",
     steeringCount: 1, steeringInputBytes: Buffer.byteLength("queue-me", "utf8"),
   });
   // Idempotent retry with same operationId + instruction returns without re-calling provider.
@@ -789,7 +803,7 @@ test("live turn steering serializes observation and control, records pending/out
 
   const accepted = await orchestrator.steerTurn("live-session", "turn-live", "accept-me", "op-2");
   expect(accepted).toMatchObject({
-    confirmed: true, steeringStatus: "accepted", lastSteeringStatus: "accepted",
+    confirmed: true, submissionState: "submitted", steeringStatus: "accepted", lastSteeringStatus: "accepted",
     steeringCount: 2,
     steeringInputBytes: Buffer.byteLength("queue-me", "utf8") + Buffer.byteLength("accept-me", "utf8"),
   });
@@ -797,13 +811,13 @@ test("live turn steering serializes observation and control, records pending/out
   expect(archive.read("live-session")?.turns[0]?.steeringProofs).toHaveLength(2);
   const notSubmitted = await orchestrator.steerTurn("live-session", "turn-live", "not-sent", "op-3");
   expect(notSubmitted).toMatchObject({
-    confirmed: false, steeringStatus: "not_submitted", lastSteeringStatus: "not_submitted",
+    confirmed: false, submissionState: "not_submitted", steeringStatus: "not_submitted", lastSteeringStatus: "not_submitted",
     lastSteeringError: "composer busy", steeringCount: 2,
   });
 
   const uncertain = await orchestrator.steerTurn("live-session", "turn-live", "uncertain-throw", "op-4");
   expect(uncertain).toMatchObject({
-    confirmed: false, steeringStatus: "unknown", lastSteeringStatus: "unknown",
+    confirmed: false, submissionState: "unconfirmed", steeringStatus: "unknown", lastSteeringStatus: "unknown",
     lastSteeringError: "disconnect after click", steeringCount: 2,
   });
   // Duplicate retry of an unknown instruction is refused even with a new operationId.

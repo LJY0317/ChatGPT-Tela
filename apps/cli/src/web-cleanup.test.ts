@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { conversationBodyFingerprint, FileTranscriptArchive, parseWebDelegationConfig, type DelegationSession, type DelegationTurn } from "@tela/web-delegation-core";
 import { runWebCommand } from "./web-command";
-import type { WebRuntimeFactory } from "./web-runtime";
+import { runWebCleanup, type WebRuntimeFactory } from "./web-runtime";
 import { GeminiTaskAdapter, type GeminiTask } from "@tela/provider-gemini-web";
 
 const DAY = 86400000;
@@ -195,23 +195,20 @@ test("confirmed remote deletion cancels an abandoned waiting_approval turn and i
       geminiTasks: adapter,
       async close() {},
     });
-    let now = Date.now();
+    const now = Date.now();
     await runWebCommand(["cleanup", "--provider", "gemini", "--slot", "2"], { archive, createRuntime, config, listGeminiTasks: () => adapter.listTasks(), now: () => now });
     expect(archive.read("g-wait")?.turns[0]?.status).toBe("waiting_approval");
     expect(adapter.listTasks()[0]?.status).toBe("waiting_approval");
-    // Immediately retrying while deferred skips g-wait.
+    // Explicit cleanup retries g-wait immediately, while the auto cooldown is active.
+    expect(Date.parse(archive.read("g-wait")!.session.remoteCleanup!.deferredUntil!)).toBeGreaterThan(now);
     outcome = "deleted";
-    await runWebCommand(["cleanup", "--provider", "gemini", "--slot", "2"], { archive, createRuntime, config, listGeminiTasks: () => adapter.listTasks(), now: () => now });
-    expect(archive.read("g-wait")?.turns[0]?.status).toBe("waiting_approval");
-    // After deferral expires, confirmed deletion succeeds.
-    now += DAY;
     await runWebCommand(["cleanup", "--provider", "gemini", "--slot", "2"], { archive, createRuntime, config, listGeminiTasks: () => adapter.listTasks(), now: () => now });
     expect(archive.read("g-wait")).toMatchObject({ session: { status: "closed", remoteDeletedAt: expect.any(String) }, turns: [{ id: turnId, status: "cancelled", completedAt: expect.any(String) }] });
     expect(adapter.listTasks()[0]).toMatchObject({ taskId, status: "cancelled", completedAt: expect.any(String) });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("cleanup defers unproven candidates across restarts, surfaces deferred/manualReview in dry-run and sessions, and does not count exceptions or aborts as unproven", async () => {
+test("automatic cleanup respects deferrals across restarts and exceptions do not increment unproven attempts", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-cleanup-fairness-cli-"));
   try {
     const dir = join(root, "archive");
@@ -228,60 +225,50 @@ test("cleanup defers unproven candidates across restarts, surfaces deferred/manu
       },
       async close() {},
     });
+    const automatic = () => runWebCleanup({ providerId: "gemini", profileSlot: 2 }, { archive, createRuntime, config, now: () => now });
     // Pass 1: oldest 5 (session-1..5) return unproven and are deferred.
-    const pass1 = await runWebCommand(["cleanup", "--provider", "gemini", "--slot", "2"], { archive, createRuntime, config, now: () => now }) as { results: Array<{ sessionId: string; status: string }> };
+    const pass1 = await automatic();
     expect(pass1.results.map(r => [r.sessionId, r.status])).toEqual([
       ["session-1", "unproven"], ["session-2", "unproven"], ["session-3", "unproven"], ["session-4", "unproven"], ["session-5", "unproven"],
     ]);
 
-    // Restart: dry-run shows deferred + trailing candidates (6, 7) without mutating files.
+    // After restart, explicit dry-run offers the untouched rows first, then deferred rows.
     archive = new FileTranscriptArchive({ directory: dir, now: () => now });
     const dryRun1 = await runWebCommand(["cleanup", "--provider", "gemini", "--slot", "2", "--dry-run"], { archive, config, now: () => now }) as {
-      candidates: Array<{ sessionId: string }>; deferred?: Array<{ sessionId: string; unprovenCount: number }>;
+      candidates: Array<{ sessionId: string }>;
     };
-    expect(dryRun1.candidates.map(c => c.sessionId)).toEqual(["session-6", "session-7"]);
-    expect(dryRun1.deferred?.map(d => [d.sessionId, d.unprovenCount])).toEqual([
-      ["session-1", 1], ["session-2", 1], ["session-3", 1], ["session-4", 1], ["session-5", 1],
-    ]);
+    expect(dryRun1.candidates.map(c => c.sessionId)).toEqual(["session-6", "session-7", "session-1", "session-2", "session-3"]);
     const brief1 = await runWebCommand(["sessions", "--provider", "gemini", "--slot", "2", "--brief"], { archive, config, now: () => now }) as {
       sessions: Array<{ sessionId: string; cleanupStatus?: string }>;
     };
     expect(brief1.sessions.find(s => s.sessionId === "session-1")?.cleanupStatus).toBe("deferred");
 
     // Pass 2: advances to session-6 and session-7 and deletes them.
-    const pass2 = await runWebCommand(["cleanup", "--provider", "gemini", "--slot", "2"], { archive, createRuntime, config, now: () => now }) as { results: Array<{ sessionId: string; status: string }> };
+    const pass2 = await automatic();
     expect(pass2.results.map(r => [r.sessionId, r.status])).toEqual([["session-6", "deleted"], ["session-7", "deleted"]]);
 
-    // Drive session-1..5 to manualReviewAt after 2 more deferral windows (3 unproven total).
+    // Drive session-1..5 through 3 unproven attempts: they remain deferred (not permanently excluded).
     behavior = async () => "unproven";
     now += DAY;
-    await runWebCommand(["cleanup", "--provider", "gemini", "--slot", "2"], { archive, createRuntime, config, now: () => now });
+    await automatic();
     now += DAY;
-    const pass4 = await runWebCommand(["cleanup", "--provider", "gemini", "--slot", "2"], { archive, createRuntime, config, now: () => now }) as {
-      results: Array<{ sessionId: string; status: string; manualReviewAt?: string }>;
-    };
-    expect(pass4.results.every(r => r.status === "unproven" && typeof r.manualReviewAt === "string")).toBe(true);
-
-    // Manual-review records are excluded from candidates (no infinite loop) and surfaced in dry-run + sessions --brief.
-    now += 5 * DAY;
-    const dryRun2 = await runWebCommand(["cleanup", "--provider", "gemini", "--slot", "2", "--dry-run"], { archive, config, now: () => now }) as {
-      candidates: Array<{ sessionId: string }>; manualReview?: Array<{ sessionId: string; unprovenCount: number }>;
-    };
-    expect(dryRun2.candidates).toEqual([]);
-    expect(dryRun2.manualReview?.map(m => [m.sessionId, m.unprovenCount])).toEqual([
-      ["session-1", 3], ["session-2", 3], ["session-3", 3], ["session-4", 3], ["session-5", 3],
-    ]);
-    const brief2 = await runWebCommand(["sessions", "--provider", "gemini", "--slot", "2", "--brief"], { archive, config, now: () => now }) as {
+    const pass4 = await automatic();
+    expect(pass4.results.map(r => r.status)).toEqual(Array(5).fill("unproven"));
+    const briefDeferred = await runWebCommand(["sessions", "--provider", "gemini", "--slot", "2", "--brief"], { archive, config, now: () => now }) as {
       sessions: Array<{ sessionId: string; cleanupStatus?: string }>;
     };
-    expect(brief2.sessions.find(s => s.sessionId === "session-1")?.cleanupStatus).toBe("manual_review");
+    expect(briefDeferred.sessions.find(s => s.sessionId === "session-1")?.cleanupStatus).toBe("deferred");
 
-    // Thrown runtime errors or aborts must NOT increment unprovenCount.
+    for (const id of ["session-1", "session-2", "session-3", "session-4", "session-5"]) {
+      expect(archive.read(id)?.session.remoteCleanup?.unprovenCount).toBe(3);
+    }
+
+    // Thrown runtime errors must not increment unprovenCount.
     seed(archive, 8, 5, "completed");
     behavior = async () => { throw new Error("transient browser error"); };
-    const errPass = await runWebCommand(["cleanup", "--provider", "gemini", "--slot", "2"], { archive, createRuntime, config, now: () => now });
-    expect(errPass).toMatchObject({
-      results: [{ sessionId: "session-8", conversationId: "00000000-1111-2222-3333-000000000008", reason: "completed_2_days", status: "unproven" }],
+    const errPass = await automatic();
+    expect(errPass.results[0]).toMatchObject({
+      sessionId: "session-8", conversationId: "00000000-1111-2222-3333-000000000008", reason: "completed_2_days", status: "unproven",
     });
     expect(archive.read("session-8")?.session.remoteCleanup).toBeUndefined();
   } finally { rmSync(root, { recursive: true, force: true }); }

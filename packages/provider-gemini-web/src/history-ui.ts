@@ -2,8 +2,10 @@ import { createHash } from "node:crypto";
 import {
   BROWSER_DOCUMENT_LIFETIME,
   BROWSER_INPUT_OWNERSHIP,
+  BROWSER_MUTATING_NETWORK_OBSERVER,
   BROWSER_PAGE_AUTOMATION,
   waitForDomMutationOrRecheck,
+  type BrowserMutatingRequestOutcome,
   type BrowserSurfaceLease,
 } from "@tela/browser-host";
 import {
@@ -60,8 +62,8 @@ function classifyProvisionalGeminiHistoryTitle(title: string, settle?: GeminiHis
 }
 
 type Point = { readonly x: number; readonly y: number };
-type GeminiHistoryStage = "title" | "reveal" | "trigger" | "menu" | "editor" | "dialog" | "deleteSettled" | "sidebarPresence";
-type GeminiHistoryDiagnosticPhase = "title" | "reveal" | "trigger" | "menu" | "editor" | "dialog" | "readback" | "delete_settled";
+type GeminiHistoryStage = "title" | "reveal" | "paginate" | "trigger" | "menu" | "editor" | "dialog" | "deleteSettled" | "sidebarPresence";
+type GeminiHistoryDiagnosticPhase = "title" | "reveal" | "paginate" | "trigger" | "menu" | "editor" | "dialog" | "readback" | "delete_settled";
 export interface GeminiHistoryTitleProbe {
   readonly title?: string;
   readonly titleLength?: number;
@@ -93,6 +95,8 @@ type GeminiHistoryProbe = {
   readonly controlCount?: number;
   readonly triggerState?: HistoryTriggerState;
   readonly scroll?: HistoryScroll;
+  readonly rowCount?: number;
+  readonly scrollerFound?: boolean;
 };
 
 /** Browser-side: the one account named by Gemini's own account control, if unambiguous.
@@ -123,9 +127,9 @@ export function geminiAccountFingerprintFromEmail(email: string | undefined): st
 }
 
 // Only the explicit reveal stage scrolls; all observations and click
-// revalidation are read-only. Every action is scoped to the exact
-// canonical conversation route, its unique sidebar row, its ARIA-linked menu,
-// and the newly opened confirmation dialog or rename editor.
+// revalidation are read-only. Title and reveal use the unique sidebar link.
+// Rename and delete controls also require the canonical conversation route,
+// its ARIA-linked menu, and the newly opened confirmation dialog or rename editor.
 // Unrecognized localizations, controls, and ambiguous targets fail closed.
 const GEMINI_HISTORY_ACTION = String.raw`function (request) {
   const { id, stage, action, title, expectedOrigin } = request;
@@ -166,6 +170,23 @@ const GEMINI_HISTORY_ACTION = String.raw`function (request) {
   const matchingLinks = allConvLinks(document).filter(e => parseConvId(e.getAttribute("href")) === id);
   const dialogs = [...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')].filter(visible);
   const menus = [...document.querySelectorAll('[role="menu"]')].filter(visible);
+  const findScrollViewport = element => {
+    for (let ancestor = element?.parentElement; ancestor && ancestor !== document.body && ancestor !== document.documentElement; ancestor = ancestor.parentElement) {
+      if (ancestor.clientHeight > 0 && ancestor.scrollHeight > ancestor.clientHeight
+        && /^(auto|scroll|overlay)$/.test(getComputedStyle(ancestor).overflowY)) {
+        return ancestor;
+      }
+    }
+    return undefined;
+  };
+  const readLinkTitle = el => {
+    const clone = el.cloneNode(true);
+    for (const btn of [...clone.querySelectorAll('button,[role="button"]')]) btn.remove();
+    const value = norm(clone.textContent || "");
+    const rej = !value ? "empty" : value.length > ${HISTORY_TITLE_READ_LIMIT} ? "too_long"
+      : ["new chat", "새 채팅", "gemini"].includes(lowered(value)) ? "default_title" : undefined;
+    return { currentTitle: value, rejection: rej };
+  };
 
   if (stage === "sidebarPresence") {
     return { linkCount: matchingLinks.filter(visible).length };
@@ -174,7 +195,7 @@ const GEMINI_HISTORY_ACTION = String.raw`function (request) {
     const onLanding = /^\/(?:app|task|tasks)?\/?$/.test(location.pathname) && !currentConvId;
     return { settled: !dialogs.length && (onLanding || (currentConvId === id && !matchingLinks.filter(visible).length)) };
   }
-  if (currentConvId !== id) {
+  if (currentConvId !== id && stage !== "title" && stage !== "reveal") {
     return stage === "trigger"
       ? { triggerState: "route_mismatch", linkCount: 0, visibleLinkCount: 0, triggerCount: 0, visibleTriggerCount: 0, menuCount: menus.length, dialogCount: dialogs.length }
       : null;
@@ -182,6 +203,56 @@ const GEMINI_HISTORY_ACTION = String.raw`function (request) {
 
   const visibleMatchingLinks = matchingLinks.filter(visible);
   const link = one(visibleMatchingLinks);
+  if (stage === "paginate") {
+    const visibleConvLinks = allConvLinks(document).filter(visible);
+    if (link) {
+      const { currentTitle, rejection } = readLinkTitle(link);
+      const reason = rejection || (menus.length ? "menu_open" : dialogs.length ? "dialog_open" : undefined);
+      if (reason) {
+        return {
+          titleLength: currentTitle.length, titleRejection: reason,
+          linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length,
+          rowCount: visibleConvLinks.length,
+        };
+      }
+      return {
+        title: currentTitle,
+        linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length,
+        rowCount: visibleConvLinks.length,
+      };
+    }
+    if (visibleMatchingLinks.length > 1) {
+      return {
+        linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length,
+        rowCount: visibleConvLinks.length, scrollerFound: false,
+      };
+    }
+    let viewport;
+    let bestCount = 0;
+    const checked = new Set();
+    for (const item of visibleConvLinks) {
+      const candidate = findScrollViewport(item);
+      if (!candidate || checked.has(candidate)) continue;
+      checked.add(candidate);
+      const count = visibleConvLinks.filter(el => candidate.contains(el)).length;
+      if (count > bestCount) {
+        bestCount = count;
+        viewport = candidate;
+      }
+    }
+    if (!viewport) {
+      return {
+        linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length,
+        rowCount: visibleConvLinks.length, scrollerFound: false,
+      };
+    }
+    const scroll = { top: viewport.scrollTop, height: viewport.scrollHeight, distance: 0 };
+    if (request.scroll === true) viewport.scrollTop = viewport.scrollHeight;
+    return {
+      linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length,
+      rowCount: visibleConvLinks.length, scrollerFound: true, scroll,
+    };
+  }
   if (!link) {
     if (stage === "trigger") {
       const triggerState = visibleMatchingLinks.length > 1 ? "link_ambiguous" : matchingLinks.length > 0 ? "link_hidden" : "link_missing";
@@ -208,9 +279,7 @@ const GEMINI_HISTORY_ACTION = String.raw`function (request) {
     if (!row && stage !== "trigger") return { linkCount: 1, visibleLinkCount: 1, triggerCount: 0, menuCount: menus.length, dialogCount: dialogs.length };
   }
 
-  const linkClone = link.cloneNode(true);
-  for (const btn of [...linkClone.querySelectorAll('button,[role="button"]')]) btn.remove();
-  const currentTitle = norm(linkClone.textContent || "");
+  const { currentTitle, rejection } = readLinkTitle(link);
 
   const deleteLabels = ["delete", "delete chat", "delete conversation", "삭제", "채팅 삭제", "대화 삭제"];
   const renameLabels = ["rename", "rename chat", "rename conversation", "이름 바꾸기", "이름 변경", "채팅 이름 바꾸기", "채팅 이름 변경", "대화 이름 바꾸기", "대화 이름 변경"];
@@ -269,8 +338,6 @@ const GEMINI_HISTORY_ACTION = String.raw`function (request) {
     };
   }
 
-  const rejection = !currentTitle ? "empty" : currentTitle.length > ${HISTORY_TITLE_READ_LIMIT} ? "too_long"
-    : ["new chat", "새 채팅", "gemini"].includes(lowered(currentTitle)) ? "default_title" : undefined;
   if (title !== undefined && currentTitle !== title) {
     return stage === "trigger"
       ? { triggerState: "title_changed", titleLength: currentTitle.length, titleRejection: "title_changed",
@@ -281,18 +348,11 @@ const GEMINI_HISTORY_ACTION = String.raw`function (request) {
     const reason = rejection || (menus.length ? "menu_open" : dialogs.length ? "dialog_open" : undefined);
     if (reason) return { titleLength: currentTitle.length, titleRejection: reason, linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length, menuCount: menus.length, dialogCount: dialogs.length };
     const entry = { title: currentTitle, linkCount: matchingLinks.length, visibleLinkCount: visibleMatchingLinks.length, menuCount: menus.length, dialogCount: dialogs.length, point: point(link) };
-    if (entry.point || title === undefined) return entry;
+    if (entry.point) return entry;
     // An offscreen, uniquely identified row may belong to an infinite list.
     // Do not scroll a guessed list, a missing row, or an already-visible
     // control whose hit test failed for another reason.
-    let viewport;
-    for (let ancestor = link.parentElement; ancestor && ancestor !== document.body && ancestor !== document.documentElement; ancestor = ancestor.parentElement) {
-      if (ancestor.clientHeight > 0 && ancestor.scrollHeight > ancestor.clientHeight
-        && /^(auto|scroll|overlay)$/.test(getComputedStyle(ancestor).overflowY)) {
-        viewport = ancestor;
-        break;
-      }
-    }
+    const viewport = findScrollViewport(link);
     if (!viewport) return entry;
     const bounds = viewport.getBoundingClientRect();
     const top = Math.max(0, bounds.top + viewport.clientTop);
@@ -583,6 +643,151 @@ export async function observeGeminiSidebarLinkCount(
   return typeof result?.linkCount === "number" ? result.linkCount : undefined;
 }
 
+/** Locate a conversation's sidebar row for cleanup, scrolling the sidebar's
+ * scrollable conversation list to load older batches when the row is not in
+ * the initially rendered recent slice. */
+export async function findGeminiHistoryTitleForCleanup(
+  surface: BrowserSurfaceLease,
+  id: string,
+  entrypoint: string,
+  stillCurrent: () => boolean,
+  signal: AbortSignal,
+  batchTimeoutMs = 3000,
+): Promise<string | undefined> {
+  const page = surface.capability(BROWSER_PAGE_AUTOMATION);
+  if (!page) return undefined;
+  const expectedOrigin = new URL(entrypoint).origin;
+  const conversationFingerprint = historyConversationFingerprint("gemini", id);
+  const initialDeadline = AbortSignal.any([signal, AbortSignal.timeout(15000)]);
+  let initial: GeminiHistoryProbe | null | undefined;
+  while (stillCurrent() && !initialDeadline.aborted) {
+    const revision = await page.mutationRevision(initialDeadline);
+    initial = await page.evaluate<unknown, GeminiHistoryProbe | null>(
+      GEMINI_HISTORY_ACTION,
+      { id, stage: "paginate", scroll: false, expectedOrigin },
+      initialDeadline,
+    );
+    if (initial === null) return undefined;
+    const direct = readableGeminiHistoryTitle(initial);
+    if (direct) return direct;
+    if ((initial?.rowCount ?? 0) > 0 && (initial?.visibleLinkCount ?? 0) === 0) break;
+    try { await waitForDomMutationOrRecheck(page, revision, initialDeadline); } catch { break; }
+  }
+  if ((initial?.visibleLinkCount ?? 0) > 0) return undefined;
+  const initialRowCount = initial?.rowCount ?? 0;
+  let finalRowCount = initialRowCount;
+  let loadCount = 0;
+  const report = (outcome: "found" | "end_of_list" | "no_scroller" | "deadline" | "route_mismatch") => {
+    geminiDiagnostic("web_history_sidebar_scroll", {
+      load_count: loadCount,
+      initial_row_count: initialRowCount,
+      final_row_count: finalRowCount,
+      outcome,
+      ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
+    });
+  };
+  if (signal.aborted || !stillCurrent()) { report("deadline"); return undefined; }
+  if (initialRowCount === 0) { report("no_scroller"); return undefined; }
+  try {
+    while (stillCurrent() && !signal.aborted) {
+      let revision = await page.mutationRevision(signal);
+      const step = await page.evaluate<unknown, GeminiHistoryProbe | null>(
+        GEMINI_HISTORY_ACTION,
+        { id, stage: "paginate", scroll: true, expectedOrigin },
+        signal,
+        "input",
+      );
+      if (step === null) { report("route_mismatch"); return undefined; }
+      finalRowCount = step.rowCount ?? finalRowCount;
+      const foundOnStep = readableGeminiHistoryTitle(step);
+      if (foundOnStep) { report("found"); return foundOnStep; }
+      if (!step.scrollerFound) { report("no_scroller"); return undefined; }
+      loadCount++;
+      const prevRowCount = step.rowCount ?? 0;
+      const prevHeight = step.scroll?.height ?? 0;
+      const batchDeadline = AbortSignal.any([signal, AbortSignal.timeout(batchTimeoutMs)]);
+      let grew = false;
+      while (stillCurrent() && !batchDeadline.aborted) {
+        const check = await page.evaluate<unknown, GeminiHistoryProbe | null>(
+          GEMINI_HISTORY_ACTION,
+          { id, stage: "paginate", scroll: false, expectedOrigin },
+          batchDeadline,
+        );
+        if (check === null) { report("route_mismatch"); return undefined; }
+        finalRowCount = check.rowCount ?? finalRowCount;
+        const found = readableGeminiHistoryTitle(check);
+        if (found) { report("found"); return found; }
+        if ((check.rowCount ?? 0) > prevRowCount || (check.scroll?.height ?? 0) > prevHeight) {
+          grew = true;
+          break;
+        }
+        try {
+          await waitForDomMutationOrRecheck(page, revision, batchDeadline);
+          revision = await page.mutationRevision(batchDeadline);
+        } catch {
+          break;
+        }
+      }
+      if (signal.aborted || !stillCurrent()) { report("deadline"); return undefined; }
+      if (!grew) { report("end_of_list"); return undefined; }
+    }
+    report("deadline");
+    return undefined;
+  } catch (error) {
+    if (signal.aborted || !stillCurrent()) { report("deadline"); return undefined; }
+    throw error;
+  }
+}
+
+/** Navigate to a conversation by clicking its sidebar link via pointerClick (browserInput).
+ * Returns false if the link is not currently reachable in the sidebar so the caller can fall back to navigate(). */
+export async function clickGeminiSidebarConversation(
+  surface: BrowserSurfaceLease,
+  id: string,
+  entrypoint: string,
+  stillCurrent: () => boolean,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const page = surface.capability(BROWSER_PAGE_AUTOMATION);
+  if (!page || !stillCurrent() || signal.aborted) return false;
+  const expectedOrigin = new URL(entrypoint).origin;
+  try {
+    let entry = await page.evaluate<unknown, GeminiHistoryProbe | null>(
+      GEMINI_HISTORY_ACTION,
+      { id, stage: "title", expectedOrigin },
+      signal,
+    );
+    if (!entry) return false;
+    if (!entry.point && entry.title && entry.scroll) {
+      const title = entry.title;
+      await page.evaluate<unknown, GeminiHistoryProbe | null>(
+        GEMINI_HISTORY_ACTION,
+        { id, stage: "reveal", title, expectedOrigin },
+        signal,
+        "input",
+      );
+      await settleHistoryAnimations(page, signal);
+      entry = await page.evaluate<unknown, GeminiHistoryProbe | null>(
+        GEMINI_HISTORY_ACTION,
+        { id, stage: "title", title, expectedOrigin },
+        signal,
+      );
+    }
+    if (!entry?.point || !stillCurrent() || signal.aborted) return false;
+    const { point, title } = entry;
+    await page.pointerClick(point, signal, async () => {
+      if (!stillCurrent()) return false;
+      const current = await page.evaluate<unknown, GeminiHistoryProbe | null>(
+        GEMINI_HISTORY_ACTION, { id, stage: "title", title, expectedOrigin }, signal,
+      );
+      return current?.point?.x === point.x && current.point.y === point.y && stillCurrent();
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Execute official Gemini conversation rename or delete UI with exact-target
  * proof, revalidation before every consequential click, and content-free
  * diagnostics at each stage. Never retries a destructive click. */
@@ -595,6 +800,7 @@ export async function mutateGeminiHistory(
   prove: () => Promise<boolean>,
   signal: AbortSignal,
   ownershipDiagnostic?: () => string | undefined,
+  onSaveOutcome?: (outcome: BrowserMutatingRequestOutcome) => void,
 ): Promise<boolean> {
   const page = surface.capability(BROWSER_PAGE_AUTOMATION);
   const docLifetime = surface.capability(BROWSER_DOCUMENT_LIFETIME)?.current();
@@ -728,6 +934,7 @@ export async function mutateGeminiHistory(
           editor_mode: current.inDialog ? "dialog" : "inline", title_length: current.value.length,
           ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
         });
+        onSaveOutcome?.("confirmed");
         return true;
       }
       const renamed = agentHistoryTitle(current.value, current.maxLength, { truncateToMaxLength: true });
@@ -750,6 +957,8 @@ export async function mutateGeminiHistory(
         ...(current.maxLength !== undefined ? { editor_max_length: current.maxLength } : {}),
         ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
       });
+      const netObserver = surface.capability(BROWSER_MUTATING_NETWORK_OBSERVER);
+      const saveMark = netObserver?.mark();
       if (current.inDialog) {
         await click(current.confirmPoint, async () => {
           const next = await probe("editor", renamed);
@@ -765,17 +974,25 @@ export async function mutateGeminiHistory(
       }
       const normalizedRenamed = renamed.normalize("NFKC").replace(/\s+/g, " ").trim();
       await wait("title", value => value.title === normalizedRenamed, null, "readback");
+      const saveResult = netObserver && saveMark !== undefined
+        ? await netObserver.waitForSaveOutcome(saveMark, expectedOrigin, 5000, fenced)
+        : { outcome: "unknown" as const, durationMs: 0 };
+      onSaveOutcome?.(saveResult.outcome);
       const editorMode = current.inDialog ? "dialog" : "inline";
       geminiDiagnostic("web_history_mutation_verified", {
         action,
-        verified: true,
+        verified: saveResult.outcome === "confirmed",
         verification_scope: "immediate_dom_readback",
+        save_outcome: saveResult.outcome,
         prefix_state: "present",
         editor_mode: editorMode,
         title_length: title.length,
         renamed_length: renamed.length,
         truncated,
         ...(current.maxLength !== undefined ? { editor_max_length: current.maxLength } : {}),
+        ...(saveResult.httpStatus !== undefined ? { http_status: saveResult.httpStatus } : {}),
+        ...(saveResult.routeFingerprint ? { route_fingerprint: saveResult.routeFingerprint } : {}),
+        ...(saveResult.failureClass ? { failure_class: saveResult.failureClass } : {}),
         ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
       });
       return true;

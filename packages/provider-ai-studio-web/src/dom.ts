@@ -27,6 +27,7 @@ export interface AiStudioSnapshot {
   readonly composerText: string;
   readonly runCount: number;
   readonly runPoint?: Point;
+  readonly cookieRejectPoint?: Point;
   readonly generating: boolean;
   readonly messages: readonly Message[];
   readonly error: boolean;
@@ -37,7 +38,7 @@ export interface AiStudioSnapshot {
   readonly models: readonly ModelRow[];
 }
 
-type DomAction = { readonly rejectCookies?: boolean; readonly focus?: boolean; readonly modelId?: string; readonly scrollModelTrigger?: boolean };
+type DomAction = { readonly focus?: boolean; readonly modelId?: string; readonly scrollModelTrigger?: boolean };
 
 /** Runs entirely in the owned renderer. Only text, semantic state and click coordinates cross the boundary. */
 export function observeAiStudioDom(action: DomAction): AiStudioSnapshot {
@@ -70,10 +71,8 @@ export function observeAiStudioDom(action: DomAction): AiStudioSnapshot {
   const conversationId = route && route[1] !== "new_chat" ? decodeURIComponent(route[1]!) : undefined;
   const candidates = Array.from(document.querySelectorAll("ms-prompt-box textarea, ms-prompt-input-wrapper textarea, textarea[aria-label='Type something'], textarea[aria-label='Enter a prompt']"))
     .filter(visible).filter(element => !element.closest("ms-chat-turn, ms-system-instructions"));
-  if (action.rejectCookies) {
-    const cookieReject = document.querySelector(".glue-cookie-notification-bar.visible .glue-cookie-notification-bar__reject");
-    if (cookieReject instanceof HTMLElement && visible(cookieReject)) cookieReject.click();
-  }
+  const cookieReject = document.querySelector(".glue-cookie-notification-bar.visible .glue-cookie-notification-bar__reject");
+  const cookieRejectPoint = cookieReject instanceof HTMLElement && visible(cookieReject) ? point(cookieReject) : undefined;
   const composer = candidates.length === 1 ? candidates[0] as HTMLTextAreaElement : undefined;
   if (action.focus && composer && !disabled(composer) && !composer.readOnly) composer.focus();
   const controls = Array.from(document.querySelectorAll("ms-prompt-box button, ms-run-button button, button.run-button")).filter(visible);
@@ -173,7 +172,7 @@ export function observeAiStudioDom(action: DomAction): AiStudioSnapshot {
     url: url.href, playground: Boolean(route), ...(conversationId ? { conversationId } : {}), loginRequired,
     composerCount: candidates.length, composerEditable: Boolean(composer && !disabled(composer) && !composer.readOnly),
     composerFocused: Boolean(composer && document.activeElement === composer), composerText: composer?.value ?? "",
-    runCount: run.length, ...(runPoint ? { runPoint } : {}),
+    runCount: run.length, ...(runPoint ? { runPoint } : {}), ...(cookieRejectPoint ? { cookieRejectPoint } : {}),
     generating: stop || messages.some(message => message.busy), messages,
     error: errorDetail !== undefined,
     ...(errorDetail !== undefined ? { errorDetail: errorDetail.slice(0, 512) } : {}),
@@ -183,7 +182,10 @@ export function observeAiStudioDom(action: DomAction): AiStudioSnapshot {
 }
 
 export async function inspectAiStudioPage(page: BrowserPageAutomation, signal: AbortSignal, action: DomAction = {}): Promise<AiStudioSnapshot> {
-  if (action.focus) await page.evaluate(observeAiStudioDom.toString(), { rejectCookies: true }, signal, "click");
+  if (action.focus) {
+    const { cookieRejectPoint } = await page.evaluate<DomAction, AiStudioSnapshot>(observeAiStudioDom.toString(), {}, signal);
+    if (cookieRejectPoint) await page.pointerClick(cookieRejectPoint, signal);
+  }
   return page.evaluate<DomAction, AiStudioSnapshot>(observeAiStudioDom.toString(), action, signal,
     action.focus || action.modelId || action.scrollModelTrigger ? "input" : undefined);
 }

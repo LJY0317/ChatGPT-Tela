@@ -6,10 +6,13 @@ export const CLICK_DELAY_RANGE_MS = INPUT_DELAY_RANGE_MS;
 
 export const CHARACTER_DELAY_RANGE_MS = Object.freeze({ min: 20, max: 30 });
 
+export const HOLD_DELAY_RANGE_MS = Object.freeze({ min: 40, max: 60 });
+
 export interface InputTiming {
   readonly random?: () => number;
   readonly wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly profileId?: string;
+  readonly onInputStart?: () => void;
 }
 
 export function pauseForRange(
@@ -56,6 +59,7 @@ export async function browserInput<T>(dispatch: () => Promise<T>, signal?: Abort
     await pause(signal);
     signal?.throwIfAborted();
     try {
+      timing.onInputStart?.();
       return await dispatch();
     } finally {
       // A partial dispatch still needs its full trailing interval on abort.

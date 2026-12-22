@@ -333,6 +333,10 @@ macOnlyTest.each([false, true])("Sparkle replacement restores only prior running
   const root = mkdtempSync(join(tmpdir(), "tela-sparkle-settlement-"));
   try {
     const f = await fixture(root);
+    // The plugin refresh asks the host's Codex CLI; never depend on ChatGPT being installed here.
+    const codex = join(root, "codex-fixture");
+    writeFileSync(codex, "#!/bin/sh\nprintf '{\"installed\":[]}'\n", { mode: 0o755 });
+    f.input.options.environment = { CHATGPT_EXECUTABLE: codex, CODEX_EXECUTABLE: codex };
     f.runner.jobs.get("io.tela.chat")!.running = chatRunning;
     const launcher = join(f.sourceRoot, f.manifest.launcher.executable);
     await registerDeviceLocalChatPlugin({ paths: f.paths, launcherExecutablePath: launcher,

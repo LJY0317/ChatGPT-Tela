@@ -3,7 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { CliRefusalError } from "@tela/core";
 import { DEFAULT_WEB_DELEGATION_CONFIG, resolveWebDelegationTarget, type WebDelegationConfig } from "./config";
 import { FileTranscriptArchive, type ArchivedDelegationTranscript } from "./transcript-archive";
-import type { WebCallerReason, DelegationSession, DelegationSteeringOutcome, DelegationSteeringResult, DelegationTurn, ProviderModel, WebDelegationManager, WebExecutionMode } from "./index";
+import type { WebCallerReason, DelegationSession, DelegationSteeringOutcome, DelegationSteeringResult, DelegationSubmissionState, DelegationTurn, ProviderModel, WebDelegationManager, WebExecutionMode } from "./index";
 import type { ArchivedWebProviderId, WebProviderId } from "./provider";
 import { steeringProof, conversationPolicy, cumulativeConversationUsage, measuredRotationReason, unresolvedDelegationTurn,
   type MeasuredRotationReason, type WebConversationPolicyResult } from "./conversation-policy";
@@ -71,9 +71,11 @@ export interface WebDelegationOrchestratorOptions {
   readonly eventDriven?: boolean;
   readonly onSessionOwner?: (session: Pick<DelegationSession, "id" | "conversationId" | "conversationUrl">) => void;
   readonly onSubmittedTurn?: (result: WebDelegationAskResult) => void;
+  readonly onRunningTurn?: (result: WebDelegationAskResult) => void;
   readonly onActiveTurn?: (
     identity: ActiveTurnIdentity,
     steer: (input: WebDelegationSteerInput) => Promise<WebDelegationSteerResult>,
+    cancel: () => Promise<WebDelegationCancelResult>,
   ) => (() => void) | void;
 }
 
@@ -84,6 +86,14 @@ export interface ActiveTurnIdentity {
   readonly providerId: WebProviderId;
   readonly mode: WebExecutionMode;
   readonly profileSlot: number;
+}
+
+export interface WebDelegationCancelResult {
+  readonly status: "cancelled";
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly providerStopConfirmed: boolean;
+  readonly archiveError?: string;
 }
 
 export interface WebDelegationSteerInput {
@@ -99,6 +109,7 @@ export interface WebDelegationSteerResult {
   readonly profileSlot: number;
   readonly status: DelegationTurn["status"];
   readonly confirmed: boolean;
+  readonly submissionState: DelegationSubmissionState;
   readonly steeringStatus: DelegationSteeringOutcome;
   readonly lastSteeringStatus: DelegationSteeringOutcome;
   readonly lastSteeringError?: string;
@@ -216,6 +227,7 @@ export class WebDelegationOrchestrator {
   private readonly onSessionOwner: WebDelegationOrchestratorOptions["onSessionOwner"];
   private readonly onSubmittedTurn: WebDelegationOrchestratorOptions["onSubmittedTurn"];
   private readonly onActiveTurn: WebDelegationOrchestratorOptions["onActiveTurn"];
+  private readonly onRunningTurn: WebDelegationOrchestratorOptions["onRunningTurn"];
   private readonly progress = new Map<string, SessionProgress>();
   private readonly runtimeSessions = new Map<string, string>();
   private readonly busySessions = new Set<string>();
@@ -232,6 +244,7 @@ export class WebDelegationOrchestrator {
     this.onSessionOwner = options.onSessionOwner;
     this.onSubmittedTurn = options.onSubmittedTurn;
     this.onActiveTurn = options.onActiveTurn;
+    this.onRunningTurn = options.onRunningTurn;
     if (!Number.isSafeInteger(this.profileSlot) || this.profileSlot < 1 || this.profileSlot > 99) {
       throw new Error("web delegation profile slot must be an integer from 1 to 99");
     }
@@ -386,7 +399,7 @@ export class WebDelegationOrchestrator {
           } else {
             if (error instanceof WebAskRefusal || isExistingDraftError(error)) throw error;
             if (error instanceof DelegationProviderFailureError) {
-              throw new WebAskRefusal(error.failure.code, error.message, "provider_open", error.failure.submissionState);
+              throw new WebAskRefusal(error.failure.code, error.message, "provider_open", error.failure.submissionState, undefined, error.failure.humanAction);
             }
             throw new WebAskRefusal("provider_error", message(error), "provider_open");
           }
@@ -549,6 +562,9 @@ export class WebDelegationOrchestrator {
     steeringStatus: DelegationSteeringOutcome,
     archiveError?: string,
   ): WebDelegationSteerResult {
+    const submissionState: DelegationSubmissionState = steeringStatus === "accepted" || steeringStatus === "queued"
+      ? "submitted"
+      : steeringStatus === "not_submitted" ? "not_submitted" : "unconfirmed";
     return Object.freeze({
       sessionId: session.id,
       turnId: turn.id,
@@ -557,6 +573,7 @@ export class WebDelegationOrchestrator {
       profileSlot: session.profileSlot,
       status: turn.status,
       confirmed: steeringStatus === "accepted" || steeringStatus === "queued",
+      submissionState,
       steeringStatus,
       lastSteeringStatus: steeringStatus,
       ...((steeringStatus === "unknown" || steeringStatus === "not_submitted") && turn.lastSteeringError !== undefined
@@ -899,7 +916,27 @@ export class WebDelegationOrchestrator {
         providerId: progress.logicalSession.providerId,
         mode: progress.logicalSession.mode,
         profileSlot: progress.logicalSession.profileSlot,
-      }, input => this.steerActiveTurn(active, input));
+      }, input => this.steerActiveTurn(active, input), () => this.withTurnOperation(active, async () => {
+        const prior = active.latestResult.turn;
+        if (active.settled || prior.status !== "running" || prior.submissionState !== "submitted") {
+          throw new CliRefusalError("No submitted live turn is available to cancel");
+        }
+        // A provider can lose its Stop control while the broker still owns the lease.
+        // Always release the exact local turn, with separate evidence of a remote stop.
+        let providerStopConfirmed = false;
+        try {
+          providerStopConfirmed = await this.manager.cancelTurn(active.runtimeSessionId, active.turnId);
+        } catch { /* The result below reports that the provider stop is unconfirmed. */ }
+        const now = new Date().toISOString();
+        active.latestResult = this.record(active.latestResult.session, progress, {
+          ...prior, status: "cancelled", updatedAt: now, completedAt: now,
+          ...(!providerStopConfirmed ? { error: "Local observation cancelled; provider stop unconfirmed" } : {}),
+        });
+        active.settled = true;
+        active.settledWake.abort();
+        return { status: "cancelled", sessionId: progress.logicalSession.id, turnId: active.turnId, providerStopConfirmed,
+          ...(active.latestResult.archiveError ? { archiveError: active.latestResult.archiveError } : {}) };
+      }));
       if (typeof detach === "function") unregister = detach;
     };
     if (initial.turn.status === "running") registerActive();
@@ -912,7 +949,11 @@ export class WebDelegationOrchestrator {
           const observed = await this.manager.observeTurn(progress.runtimeSessionId, active.turnId);
           if (!observed || observed.prompt !== initial.turn.prompt) throw new Error("Provider could not observe the exact submitted turn");
           const turn = preserveSteeringMetadata(progress.turns.get(active.turnId), observed);
-          if (turn.status !== active.latestResult.turn.status || turn.status !== "running") {
+          // The provider can assign the conversation long before it answers. Save it then,
+          // so an interrupted observation still leaves a conversation to recover or delete.
+          const identified = active.latestResult.session.conversationId === undefined
+            && this.manager.getSessionSnapshot(progress.runtimeSessionId).conversationId !== undefined;
+          if (identified || turn.status !== active.latestResult.turn.status || turn.status !== "running") {
             active.latestResult = this.record(active.latestResult.session, progress, turn);
           } else {
             const current = normalizeTurn({ ...turn, sessionId: progress.logicalSession.id });
@@ -924,6 +965,7 @@ export class WebDelegationOrchestrator {
             return { done: true as const, result: active.latestResult };
           }
           registerActive();
+          this.onRunningTurn?.(active.latestResult);
           return { done: false as const, revision, turnId: turn.id };
         });
         if (step.done) return step.result;

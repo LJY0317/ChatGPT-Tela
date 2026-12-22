@@ -59,6 +59,21 @@ export const BROWSER_MAIN_FRAME_HTTP_STATUS = createBrowserSurfaceCapability<{
   current(): { readonly url: string; readonly status: number } | undefined;
 }>("browser-main-frame-http-status");
 
+export type BrowserMutatingRequestOutcome = "confirmed" | "rejected" | "unknown";
+
+export interface BrowserMutatingSaveResult {
+  readonly outcome: BrowserMutatingRequestOutcome;
+  readonly httpStatus?: number;
+  readonly routeFingerprint?: string;
+  readonly failureClass?: string;
+  readonly durationMs: number;
+}
+
+export const BROWSER_MUTATING_NETWORK_OBSERVER = createBrowserSurfaceCapability<{
+  mark(): number;
+  waitForSaveOutcome(sinceMark: number, expectedOrigin: string, capMs: number, signal?: AbortSignal): Promise<BrowserMutatingSaveResult>;
+}>("browser-mutating-network-observer");
+
 export interface BrowserHost {
   /** All surfaces owned by this profile host, including non-task operations. */
   readonly activeSurfaceCount?: number;

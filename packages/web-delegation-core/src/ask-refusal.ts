@@ -1,6 +1,6 @@
 import { CliRefusalError, diagnosticFingerprint, emitDiagnosticIncident } from "@tela/core";
 import { isWebCallerReason, isWebCallerReasonNote } from "./caller-reason";
-import { isDelegationFailureCode, type DelegationSubmissionState, type DelegationFailureCode } from "./failure";
+import { isDelegationFailureCode, type DelegationHumanAction, type DelegationSubmissionState, type DelegationFailureCode } from "./failure";
 import type { WebExecutionMode } from "./index";
 import { isRetiredWebProviderId, type ArchivedWebProviderId, type WebProviderId } from "./provider";
 import type { ArchivedDelegationTranscript } from "./transcript-archive";
@@ -29,7 +29,8 @@ const FINGERPRINT = /^[a-f0-9]{24}$/;
 export class WebAskRefusal extends CliRefusalError {
   constructor(readonly code: WebAskErrorCode, message: string, readonly stage: WebAskFailureStage,
     readonly submissionState: DelegationSubmissionState = "not_submitted",
-    readonly requestFingerprint?: string) {
+    readonly requestFingerprint?: string,
+    readonly humanAction?: DelegationHumanAction) {
     super(message);
     this.name = "WebAskRefusal";
   }

@@ -11,7 +11,7 @@ Tela Work is included in Tela, not standalone Tela Chat. The coordinating host o
 
 ## Browser input
 
-Tela queues automated page actions across all tabs within each profile. Different slots and providers can act concurrently. Each automated page action—clicks as well as navigation, hover, typing a string, keyboard shortcuts, scrolling and file selection—has an independent 400–600 ms delay before and after it. A click includes its pointer move, press and release, and typing a string is one logical action. When typing character-by-character, each character's `keyDown`/`char`/`keyUp` sequence is one unit with an independent 20–30 ms delay before and after each character (40–60 ms combined per character; no delay between raw events inside a single character or key press). The trailing delay of one action and the leading delay of the next both apply, so consecutive automated actions have 800–1,200 ms of combined delay.
+Tela queues automated page actions across all tabs within each profile. Different slots and providers can act concurrently. Each automated page action—clicks as well as navigation, hover, typing a string, keyboard shortcuts, scrolling and file selection—has an independent 400–600 ms delay before and after it. A click includes its pointer move, press and release, and typing a string is one logical action. Pointer clicks hold 40–60 ms between `mouseDown` and `mouseUp`, and key presses hold 40–60 ms between `keyDown` (or `char` when typing character-by-character) and `keyUp`, releasing even if interrupted. When typing character-by-character, each character's `keyDown`/`char`/`keyUp` sequence also has an independent 20–30 ms delay before and after it. Normal surface release waits for in-flight mutating requests started after the last automated input (up to a short cap) and follows the same profile input queue before destroying the window, while force-close and broker shutdown bypass that wait. The trailing delay of one action and the leading delay of the next both apply, so consecutive automated actions have 800–1,200 ms of combined delay.
 
 The provider locates the control when the page is ready for that action. Immediately before a pointer click, Tela rechecks the provider target or confirms the same visible node at the same point. It cancels dispatch if that check fails. Page loading, queueing and provider checks can add time. Read-only observation, concurrent answer generation and manual interaction in inspection windows have no artificial delay.
 
@@ -39,7 +39,7 @@ proof leaves setup available and does not enable the provider; cancellation is
 not verified sign-in. On verified sign-in, Tela enables only that provider and
 signed-in profile slot in `web-delegation.json` without overwriting other
 profiles' disabled overrides, aliases, or concurrency limits. Provider login
-alone is enough for chat delegation; connecting MCP is optional when delegating file or command work. In Gemini web, connect **Tela
+alone is enough for text delegation; connecting MCP is optional when delegating file or command work. In Gemini web, connect **Tela
 Remote MCP** (which is separate from **Tela Local MCP** for standalone local
 hosts). Gemini setup verifies Google sign-in only without recording connector
 confirmation; each request that passes `--connector "Tela Remote"` verifies the
@@ -95,8 +95,12 @@ connector breaks the chain. Use `--connector NAME` to override the choice or
 `--no-connector` to skip inheritance, never both. This setting does not revoke
 provider consent. New conversations, rotation and observation do not inherit
 a connector. For other providers, specify the connector when needed.
-Gemini Chat may answer without calling a connector's tools; use the default
-Task mode for work that needs Tela Remote.
+
+Use Gemini in its default Task mode; new requests do not need `--mode`. Chat
+mode (`--mode chat`) is kept as a fallback only. Gemini may accept a Chat prompt
+and never answer it, or answer without calling a connector's tools. An
+unanswered Chat may also have no recorded conversation, so automatic cleanup
+cannot delete it. Tela prints a warning before sending in Chat mode.
 
 Tool approval automation is independent of local MCP permissions and defaults to `"full_access"` on fresh installs while preserving any explicit `"off"` across re-login and upgrades. Turn it off or back on with `tela web approval --set off|full_access` or the single **Auto-approve tool requests** switch in macOS Control Center → Work. When enabled, Gemini prefers conversation-scoped consent, then **Always Allow**, then one-time consent. Gemini's Always Allow may persist in the provider beyond this task. Use `--no-auto-approval` on an individual `web ask` to disable Tela clicks for that invocation without changing saved config; it does not revoke already granted provider permissions. A pending, ambiguous, or unverified approval returns `waiting_approval` (with observed Gemini connector/tool names when available); the prompt is not resent. Gemini Task remains the default mode. No connector-name allowlist is inferred from display labels.
 
@@ -271,6 +275,12 @@ the window before new work, or run `tela web inspect --provider P --slot N --clo
 Resume the original Gemini Task,
 not inspection, to adopt a verified answer.
 
+### Human verification and sign-in recovery
+
+When a live Web ask encounters a pre-submit Google human verification challenge or sign-in page (`not_submitted`), Tela pauses Tela-initiated background maintenance for that profile, queues the unsubmitted request under a retrievable `sessionId`, and opens one visible window for that profile with a localized title and banner explaining what to click (or to sign in directly) and that the window closes automatically when finished. The `web ask` command returns immediately with `status: "waiting_verification"`, a plain-language `userMessage` (free of internal terms or CLI commands), and a self-contained `agentGuidance` object (`doNotResend`, `retrieveCommand`, `cancelCommand`, and `reopenCommand`).
+
+Once the human completes verification or sign-in and the browser returns to the verified service origin, Tela closes the window automatically, clears the pause, and dispatches queued requests one by one through the normal broker ask admission path (preserving concurrency, shutdown/update protection, `web sessions`, `web cancel --session ID`, and `web ask --session ID` retrieval). If the human closes the window before finishing, queued requests remain stored and Tela does not reopen the window automatically; callers can reopen it with the returned `reopenCommand`. User-initiated `web ask` calls continue to attempt normally rather than being pre-blocked by a stale pause; a successful ask clears the pause and flushes any remaining queued requests. Raw prompts are stripped from the local queue file once a queued entry reaches a terminal state (`completed`, `failed`, or `cancelled`), and entries left `running` across a broker restart are never resent automatically.
+
 ### Conversation lifecycle
 
 Reuse a known conversation whenever earlier research, decisions or work
@@ -299,11 +309,11 @@ tasks by provider and mode. Track input/output bytes, elapsed time and failures
 separately from submission counts. Only report cache hits, tokens or quota
 savings when the provider exposes those measurements.
 
-Use `web ask --session ID` for follow-ups on the same topic; requests without a session start a new conversation. In Gemini Task mode a session observes the existing attempt unless `--follow-up` is supplied. The stable logical session ID is preserved across browser restarts; a changed physical ID is returned separately as `runtimeSessionId`. `web ask --session ID --rotate` explicitly starts a fresh conversation with only the caller-supplied stdin. The common orchestrator also rotates settled saved sessions on observed context-limit/missing-conversation evidence, configured context budget, or idle expiry; a pre-submit provider failure permits at most one automatic retry in the new conversation. Rotation records `predecessorSessionId` and `rotationReason`. Active or uncertain submissions cannot be rotated or closed, except that `web close` settles a submitted turn as failed when the provider never showed a conversation to recover it from. Gemini Task's separate recovery/follow-up path still requires explicit rotation.
+Use `web ask --session ID` for follow-ups on the same topic; requests without a session start a new conversation. In Gemini Task mode a session observes the existing attempt unless `--follow-up` is supplied. The stable logical session ID is preserved across browser restarts; a changed physical ID is returned separately as `runtimeSessionId`. `web ask --session ID --rotate` explicitly starts a fresh conversation with only the caller-supplied stdin. The common orchestrator also rotates settled saved sessions on observed context-limit/missing-conversation evidence, configured context budget, or idle expiry; a pre-submit provider failure permits at most one automatic retry in the new conversation. Rotation records `predecessorSessionId` and `rotationReason`. Active or uncertain submissions block rotation. Close cancels a live Gemini Chat before closing the session and can settle a submitted turn as failed if there is no live lease or observed provider conversation to recover it from. Gemini Task's separate recovery/follow-up path still requires explicit rotation.
 
 In `web-delegation.json`, `conversationPolicy.idleDays` defaults to 2 (1–365). The current parser normalizes 30 to 2. `conversationPolicy.cleanup` defaults to `"auto"`; an explicit `"manual"` disables automatic deletion. A cleanup-due conversation for a supported provider (Gemini) is ineligible for reuse even if the configured idle window is longer, irrespective of automatic cleanup being enabled or the five-candidate limit. Verified remotely deleted sessions rotate rather than reopen.
 
-`web sessions [--provider ID] [--slot N]` shows local conversation identity, observed usage and lifecycle state. `web close --session ID` marks the local session closed, without deleting the remote conversation. Each common-orchestrator ask result includes `conversationPolicy`: reuse, reopenability, state, reason, recommended next action and observed submitted-turn/input/output bytes. Steering input bytes are included when observed. These measurements are not token-window estimates; `providers.<provider>.contextBudgetBytes` optionally sets a calibrated soft byte threshold for the common orchestrator (unset by default). Account fingerprints are retained when verified by the provider's account-binding probe. When a saved conversation has a verified creation/author receipt, the reopened lease checks for a positively proven external continuation before another submission. If proven, it releases local ownership and refuses the send; ambiguous observations do not authorize release or deletion.
+`web sessions [--provider ID] [--slot N]` shows local conversation identity, observed usage and lifecycle state. For a live Gemini Chat, `web sessions --brief`, `web transcripts` and an empty `web ask --session ID` report whether answer text has appeared and the time since submission or the last observed text growth. `web cancel --session ID` releases its browser lease and slot. `web close --session ID` uses the same cancellation path before closing the local session. Both report whether Gemini's Stop was confirmed. Closing retains the remote conversation. Each common-orchestrator ask result includes `conversationPolicy`: reuse, reopenability, state, reason, recommended next action and observed submitted-turn/input/output bytes. Steering input bytes are included when observed. These measurements are not token-window estimates; `providers.<provider>.contextBudgetBytes` optionally sets a calibrated soft byte threshold for the common orchestrator (unset by default). Account fingerprints are retained when verified by the provider's account-binding probe. When a saved conversation has a verified creation/author receipt, the reopened lease checks for a positively proven external continuation before another submission. If proven, it releases local ownership and refuses the send; ambiguous observations do not authorize release or deletion.
 
 The transcript archive keeps settled managed history for 30 days by default, compact identity, bounded ownership/author receipts and cumulative usage for a further 30 days. Its unified retention policy enforces 32 MiB aggregate, 2 MiB per session, 1,000 sessions and 256 retained turns per session. Released ownership leaves a payload-free tombstone for at most seven days. Unresolved intents and turns are protected against automatic eviction; if protected records exhaust capacity, a new submission is refused. A local intent is persisted before ordinary web submission; Gemini Task already persists its own attempt and checkpoint before dispatch. Gemini Task metadata uses the same byte limits per profile, with a 60-day settled-group lifetime; unresolved groups and ancestors are protected. No background retention worker is introduced.
 
@@ -324,14 +334,14 @@ tela web cleanup --provider gemini --slot 1
 
 Each pass checks up to five conversations per profile. Tela checks untried
 conversations first, oldest activity first, then retries the least recently
-checked ones. When the provider returns `unproven`, Tela defers that
-conversation for 24 hours. After three such results, Tela leaves it for
-manual review. New activity clears the previous deferral or review status.
+checked ones. When the provider returns `unproven`, automatic cleanup
+defers that conversation for 24 hours. Explicit `tela web cleanup` and
+`tela agent cleanup` skip this wait and still require proof of ownership
+and no user continuation. New activity clears the deferral.
 
 Use `web cleanup --dry-run` with the provider and slot to see the next
-`candidates` and, when present, the `deferred` and `manualReview` lists.
-The preview leaves the records unchanged. `web sessions --brief` shows
-`cleanupStatus` as `deferred` or `manual_review` while either applies.
+explicit pass's candidates. `web sessions --brief` shows `cleanupStatus`
+as `deferred` while the automatic deferral is active.
 
 | Owned conversation state | Earliest eligible cleanup |
 | --- | --- |
@@ -339,6 +349,9 @@ The preview leaves the records unchanged. `web sessions --brief` shows
 | Replaced by a new saved conversation with a completed answer | 2 days from the later of replacement completion and old last activity; no subsequent old activity |
 | Settled failed/cancelled | 7 days from last activity |
 | Abandoned waiting_approval | 7 days from last activity, subject to live approval proof |
+| Archived Codex CLI conversation | 7 days from `archivedAt` (stage 2 deletion) |
+
+Codex CLI cleanup uses a two-stage `codex app-server` flow because deleting directly leaves a dead entry in the official app's sidebar. An archived entry disappears when clicked or the next time the app starts: stage 1 calls `thread/archive` once a Tela-recorded conversation meets the 2-day (or 7-day failed/cancelled) threshold with no newer user turn (clicking or viewing does not count as continuation) and records `archivedAt`; stage 2 calls `thread/delete` 7 days after `archivedAt` if the thread is still archived and has no new user turn (unarchiving or adding a user turn marks it `user_continued`, and an active writer defers for 24 hours as `unproven`). Continuing an archived conversation with `--session` restores it first. Cleanup results distinguish `archived` from `deleted`.
 
 The caller reason is independent of observed failures and does not change cleanup. Follow the JSON `nextAction` on refusal; retry temporary refusals rather than opening another conversation. `retry_once` permits one retry of a confirmed pre-submission provider error; if the same error recurs, stop and tell the user. Recover uncertain submissions before sending again. `resolve_draft` means the conversation's input box holds text Tela cannot prove it wrote: with the owner's consent repeat the request with `--replace-draft`, otherwise start a new conversation with `--replaces`.
 

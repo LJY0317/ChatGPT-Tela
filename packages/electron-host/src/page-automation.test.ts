@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createContext, runInContext } from "node:vm";
-import { browserInput, CHARACTER_DELAY_RANGE_MS, CLICK_DELAY_RANGE_MS, INPUT_DELAY_RANGE_MS } from "./input-pacing";
+import { browserInput, CHARACTER_DELAY_RANGE_MS, CLICK_DELAY_RANGE_MS, HOLD_DELAY_RANGE_MS, INPUT_DELAY_RANGE_MS } from "./input-pacing";
 import { dispatchOwnedInput, ElectronWebContentsPageAutomation, type ElectronWebContentsLike } from "./page-automation";
 
 const instant = { wait: async () => {} };
@@ -182,7 +182,7 @@ describe("Electron WebContents page automation", () => {
     });
 
     await automation.pointerClick({ x: 12.4, y: 45.6 });
-    expect(delays).toEqual([CLICK_DELAY_RANGE_MS.min, CLICK_DELAY_RANGE_MS.min]);
+    expect(delays).toEqual([CLICK_DELAY_RANGE_MS.min, HOLD_DELAY_RANGE_MS.min, CLICK_DELAY_RANGE_MS.min]);
     expect(webContents.inputEvents).toEqual([
       { type: "mouseMove", x: 12, y: 46 },
       { type: "mouseDown", x: 12, y: 46, button: "left", clickCount: 1 },
@@ -196,14 +196,14 @@ describe("Electron WebContents page automation", () => {
     const observed: string[] = [];
     const automation = new ElectronWebContentsPageAutomation(webContents, undefined, {
       random: () => 0.999999,
-      wait: async ms => { expect(ms).toBe(600); observed.push("wait"); },
+      wait: async ms => { observed.push(`wait:${ms}`); },
     });
     await automation.pointerClick({ x: 12, y: 34 }, undefined, async () => {
       observed.push("proof");
       expect(webContents.inputEvents).toEqual([]);
       return true;
     });
-    expect(observed).toEqual(["wait", "proof", "wait"]);
+    expect(observed).toEqual(["wait:600", "proof", "wait:60", "wait:600"]);
     expect(webContents.inputEvents).toHaveLength(3);
     await expect(automation.pointerClick({ x: 12, y: 34 }, undefined, async () => false))
       .rejects.toThrow("target changed");
@@ -278,10 +278,11 @@ describe("Electron WebContents page automation", () => {
     ]);
   });
 
-  test("character-by-character typing uses 20-30ms leading/trailing pacing per character with no raw internal delay", async () => {
+  test("character-by-character typing uses 20-30ms leading/trailing pacing and 40-60ms hold before keyUp", async () => {
     expect(CHARACTER_DELAY_RANGE_MS).toEqual({ min: 20, max: 30 });
+    expect(HOLD_DELAY_RANGE_MS).toEqual({ min: 40, max: 60 });
     const events: string[] = [];
-    const randomValues = [0, 0, 0.999999, 0.999999, 0, 0.999999];
+    const randomValues = [0, 0, 0, 0.999999, 0.999999, 0.999999, 0, 0.999999];
     const automation = new ElectronWebContentsPageAutomation(
       new FakeWebContents(),
       event => { events.push(`${event.type}:${"keyCode" in event ? event.keyCode : ""}`); },
@@ -290,8 +291,8 @@ describe("Electron WebContents page automation", () => {
     await automation.typeFocusedEditable("ab");
     expect(events).toEqual([
       "wait:400",
-      "wait:20", "keyDown:a", "char:a", "keyUp:a", "wait:30",
-      "wait:30", "keyDown:b", "char:b", "keyUp:b", "wait:20",
+      "wait:20", "keyDown:a", "char:a", "wait:40", "keyUp:a", "wait:30",
+      "wait:30", "keyDown:b", "char:b", "wait:60", "keyUp:b", "wait:20",
       "wait:600",
     ]);
   });
@@ -308,12 +309,44 @@ describe("Electron WebContents page automation", () => {
         wait: async (ms, signal) => {
           waits += 1;
           events.push(`wait:${ms}`);
-          if (waits === 4) { controller.abort(new DOMException("aborted", "AbortError")); signal?.throwIfAborted(); }
+          if (waits === 5) { controller.abort(new DOMException("aborted", "AbortError")); signal?.throwIfAborted(); }
         },
       },
     );
     await expect(automation.typeFocusedEditable("ab", controller.signal)).rejects.toThrow("aborted");
-    expect(events).toEqual(["wait:400", "wait:20", "keyDown:a", "char:a", "keyUp:a", "wait:20", "wait:20", "wait:400"]);
+    expect(events).toEqual(["wait:400", "wait:20", "keyDown:a", "char:a", "wait:40", "keyUp:a", "wait:20", "wait:20", "wait:400"]);
+  });
+
+  test("pointerClick, keyStroke, and typeFocusedEditable hold 40-60ms and always release on abort during hold", async () => {
+    for (const kind of ["click", "key", "type"] as const) {
+      const controller = new AbortController();
+      const events: string[] = [];
+      const wc = new FakeWebContents();
+      const automation = new ElectronWebContentsPageAutomation(
+        wc,
+        event => { events.push(event.type); },
+        {
+          random: () => 0.5,
+          wait: async (ms, signal) => {
+            events.push(`wait:${ms}`);
+            if (ms === 50) {
+              controller.abort(new DOMException("aborted", "AbortError"));
+              signal?.throwIfAborted();
+            }
+          },
+        },
+      );
+      if (kind === "click") {
+        await expect(automation.pointerClick({ x: 10, y: 20 }, controller.signal, async () => true)).rejects.toThrow("aborted");
+        expect(events).toEqual(["wait:500", "mouseMove", "mouseDown", "wait:50", "mouseUp", "wait:500"]);
+      } else if (kind === "key") {
+        await expect(automation.pressKey("Enter", controller.signal)).rejects.toThrow("aborted");
+        expect(events).toEqual(["wait:500", "keyDown", "wait:50", "keyUp", "wait:500"]);
+      } else {
+        await expect(automation.typeFocusedEditable("a", controller.signal)).rejects.toThrow("aborted");
+        expect(events).toEqual(["wait:500", "wait:25", "keyDown", "char", "wait:50", "keyUp", "wait:25", "wait:500"]);
+      }
+    }
   });
 
   test("trusted key press emits one keyDown/keyUp pair", async () => {
@@ -401,7 +434,7 @@ describe("Electron WebContents page automation", () => {
       { type: "mouseDown", x: 22, y: 32, button: "left", clickCount: 1 },
       { type: "mouseUp", x: 22, y: 32, button: "left", clickCount: 1 },
     ]);
-    expect(delays).toEqual([400, 400, 400, 400]);
+    expect(delays).toEqual([400, 40, 400, 400, 400]);
     expect(webContents.debuggerCalls.map(call => call.method)).toEqual([
       "Page.enable",
       "Page.setInterceptFileChooserDialog",
@@ -536,7 +569,7 @@ describe("Electron WebContents page automation", () => {
 
 test("tabs within one profile serialize gestures through both delays while reads remain available", async () => {
   const events: string[] = [];
-  const values = [0, 0.999999, 0.999999, 0];
+  const values = [0, 0, 0.999999, 0.999999, 0.999999, 0];
   const timing = { random: () => values.shift()!, wait: async (ms: number) => { events.push(String(ms)); } };
   const first = new ElectronWebContentsPageAutomation(new FakeWebContents(), event => { events.push(event.type); }, timing);
   const second = new ElectronWebContentsPageAutomation(new FakeWebContents(), event => { events.push(event.type); }, timing);
@@ -544,7 +577,7 @@ test("tabs within one profile serialize gestures through both delays while reads
     expect(await second.evaluate<null, string>("() => true", null)).toBe("evaluated");
     return true;
   }), second.pressKey("Enter")]);
-  expect(events).toEqual(["400", "mouseMove", "mouseDown", "mouseUp", "600", "600", "keyDown", "keyUp", "400"]);
+  expect(events).toEqual(["400", "mouseMove", "mouseDown", "40", "mouseUp", "600", "600", "keyDown", "60", "keyUp", "400"]);
 });
 
 test("click and other automated input actions share the 400-600ms leading and trailing pacing range", async () => {

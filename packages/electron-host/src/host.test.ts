@@ -569,3 +569,106 @@ test("surface.navigate honors AbortSignal while queued and actively stops an in-
     expect(second.events).toEqual(["load:https://gemini.google.com/app/c"]);
   } finally { await host.close(); }
 });
+
+test("surface release drains post-input mutating requests with cap and browserInput ordering, while host close bypasses wait", async () => {
+  let onSendHeaders: ((details: any) => void) | null = null;
+  let onCompleted: ((details: any) => void) | null = null;
+  let onErrorOccurred: ((details: any) => void) | null = null;
+  const webRequest = {
+    onSendHeaders(listener: any) { onSendHeaders = listener; },
+    onCompleted(listener: any) { onCompleted = listener; },
+    onErrorOccurred(listener: any) { onErrorOccurred = listener; },
+  };
+  let nextId = 10;
+  const createTrackedWindow = () => {
+    const win = new FakeWindow();
+    const id = nextId++;
+    Object.assign(win.webContents, { id, session: { webRequest } });
+    return { win, id };
+  };
+  const events: StructuralDiagnosticEvent[] = [];
+  const stop = observeDiagnosticEvents(row => {
+    if (row.stage === "renderer_release_network_drain") events.push(row);
+  });
+  const waitLog: number[] = [];
+  let activeWindows: Array<{ win: FakeWindow; id: number }> = [];
+  const host = createElectronBrowserHost({
+    profileId: "release-drain-fixture",
+    releaseDrainCapMs: 60,
+    timing: { random: () => 0, wait: async ms => { waitLog.push(ms); } },
+    createWindow: () => {
+      const entry = createTrackedWindow();
+      activeWindows.push(entry);
+      return entry.win;
+    },
+  });
+  try {
+    // 1. In-flight POST started after automated input blocks destroy until completed, then closes via browserInput.
+    const s1 = await host.acquire({ taskId: "drain-1", epochId: "one" });
+    const { win: w1, id: id1 } = activeWindows.at(-1)!;
+    await s1.capability(BROWSER_PAGE_AUTOMATION)!.evaluate("() => true", null, undefined, "input");
+    onSendHeaders!({ id: 101, webContentsId: id1, method: "POST", resourceType: "xhr", url: "https://gemini.google.com/save", timestamp: Date.now() });
+    onSendHeaders!({ id: 102, webContentsId: id1, method: "GET", resourceType: "xhr", url: "https://gemini.google.com/poll", timestamp: Date.now() });
+    waitLog.length = 0;
+    const release1 = host.release(s1.leaseId);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    expect(w1.isDestroyed()).toBe(false);
+    onCompleted!({ id: 101, webContentsId: id1, method: "POST", resourceType: "xhr", url: "https://gemini.google.com/save", statusCode: 200, timestamp: Date.now() });
+    await release1;
+    expect(w1.isDestroyed()).toBe(true);
+    expect(waitLog).toEqual([400, 400]);
+    expect(events.at(-1)).toMatchObject({
+      timed_out: false,
+      initial_count: 1,
+      remaining_count: 0,
+    });
+
+    // 2. Persistent POST hits short cap, logs diagnostic, and closes cleanly without failing.
+    events.length = 0;
+    const s2 = await host.acquire({ taskId: "drain-2", epochId: "one" });
+    const { win: w2, id: id2 } = activeWindows.at(-1)!;
+    await s2.capability(BROWSER_PAGE_AUTOMATION)!.evaluate("() => true", null, undefined, "input");
+    onSendHeaders!({ id: 201, webContentsId: id2, method: "POST", resourceType: "xhr", url: "https://gemini.google.com/stream", timestamp: Date.now() });
+    await host.release(s2.leaseId);
+    expect(w2.isDestroyed()).toBe(true);
+    expect(events.at(-1)).toMatchObject({
+      timed_out: true,
+      initial_count: 1,
+      remaining_count: 1,
+    });
+  } finally {
+    await host.close();
+    stop?.();
+  }
+
+  // 3. Broker/host close bypasses drain cap and browserInput wait immediately.
+  let shutdownWin: FakeWindow | undefined;
+  let shutdownId = 99;
+  let slowWaitStarted = false;
+  const shutdownHost = createElectronBrowserHost({
+    profileId: "release-shutdown-fixture",
+    releaseDrainCapMs: 5_000,
+    timing: {
+      wait: async (_ms, signal) => {
+        slowWaitStarted = true;
+        await new Promise<void>((resolve, reject) => {
+          if (signal?.aborted) { reject(signal.reason); return; }
+          signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+          setTimeout(resolve, 5_000);
+        });
+      },
+    },
+    createWindow: () => {
+      shutdownWin = new FakeWindow();
+      Object.assign(shutdownWin.webContents, { id: shutdownId, session: { webRequest } });
+      return shutdownWin;
+    },
+  });
+  const s3 = await shutdownHost.acquire({ taskId: "drain-3", epochId: "one" });
+  onSendHeaders!({ id: 301, webContentsId: shutdownId, method: "POST", resourceType: "xhr", url: "https://gemini.google.com/stream", timestamp: Date.now() });
+  const startedAt = Date.now();
+  await shutdownHost.close();
+  expect(Date.now() - startedAt).toBeLessThan(1_000);
+  expect(shutdownWin?.isDestroyed()).toBe(true);
+  expect(slowWaitStarted).toBe(false);
+});

@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { parseWebDelegationConfig } from "@tela/web-delegation-core";
 import { runWebCli, runWebCommand } from "./web-command";
 
 const answer = "Finding: ".concat("the retry path reuses the saved receipt. ".repeat(30));
@@ -19,7 +20,8 @@ async function print(result: unknown, args: readonly string[] = []) {
   const printed: string[] = [];
   const log = spyOn(console, "log").mockImplementation(value => { printed.push(String(value)); });
   const exit = process.exitCode;
-  try { await runWebCli(["ask", "--provider", "gemini", ...args], { handlers: { ask: () => result } as never, readPrompt: async () => "p" }); }
+  try { await runWebCli(["ask", "--provider", "gemini", ...args], { config: parseWebDelegationConfig({ providers: { gemini: { enabled: true } } }),
+    listPresentProfiles: () => [1], handlers: { ask: () => result } as never, readPrompt: async () => "p" }); }
   finally { log.mockRestore(); process.exitCode = exit ?? 0; }
   return printed.join("\n");
 }

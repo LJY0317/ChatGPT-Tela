@@ -9,15 +9,17 @@ import {
   BROWSER_DOCUMENT_LIFETIME,
   BROWSER_INPUT_OWNERSHIP,
   BROWSER_MAIN_FRAME_HTTP_STATUS,
+  BROWSER_MUTATING_NETWORK_OBSERVER,
   BROWSER_PAGE_AUTOMATION,
   ControlledBrowserHost,
+  type BrowserMutatingSaveResult,
   type BrowserPageAutomation,
 } from "@tela/browser-host";
 import { FileTranscriptArchive, type ArchivedDelegationTranscript, type WebProviderId } from "@tela/web-delegation-core";
 import { agentHistoryTitle, historyConversationFingerprint, prependFocusedHistoryTitle, settleHistoryAnimations } from "./history-title";
 import { withGeminiDom } from "./dom-fixture";
 import { observeGeminiPageSource } from "./chat";
-import { mutateGeminiHistory, observeGeminiHistoryPrefix, observeGeminiHistoryTitle, waitForGeminiHistoryTitle } from "./history-ui";
+import { clickGeminiSidebarConversation, findGeminiHistoryTitleForCleanup, mutateGeminiHistory, observeGeminiHistoryPrefix, observeGeminiHistoryTitle, waitForGeminiHistoryTitle } from "./history-ui";
 import { GeminiWebChatProvider, geminiConnectorBodyFingerprint, isGeminiTaskGroupProtected, readGeminiAccountEmail, type GeminiTask } from "./index";
 
 const EMAIL = "owner@example.com";
@@ -81,6 +83,7 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
   readonly editorValueOnOpen?: (title: string) => string;
   readonly triggerFailure?: GeminiTriggerFailureMode;
   readonly readbackStalls?: boolean;
+  readonly saveOutcome?: BrowserMutatingSaveResult;
   readonly onNavigate?: (next: string, state: { setTitle: (value: string) => void; humanInput: () => void; setDuplicateLinks: () => void; signal?: AbortSignal }) => Promise<void> | void;
   readonly onObserve?: (signal?: AbortSignal) => Promise<void> | void } = {}) {
   const locale = options.locale ?? "en";
@@ -334,7 +337,9 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
       if (point.x === 51 && options.changeConfirm) editorValue = "Different editor";
       if (revalidate && !await revalidate()) throw new Error("target changed");
       clicks.push(point.x);
-      if (point.x === 10 && phase === "closed") {
+      if (point.x === 2 && phase === "closed") {
+        route = CONV_URL;
+      } else if (point.x === 10 && phase === "closed") {
         phase = "menu";
       } else if (point.x === 20 && phase === "menu") {
         phase = "delete_dialog";
@@ -433,6 +438,12 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
         if (cap.key === BROWSER_DOCUMENT_LIFETIME.key) return { current: () => ({ generation: 1, signal: boundary.signal }) } as T;
         if (cap.key === BROWSER_INPUT_OWNERSHIP.key) return { current: () => ({ revision: inputRevision, available: true, signal: inputBoundary.signal }) } as T;
         if (cap.key === BROWSER_MAIN_FRAME_HTTP_STATUS.key) return { current: () => http404 && route === CONV_URL ? { url: CONV_URL, status: 404 } : undefined } as T;
+        if (cap.key === BROWSER_MUTATING_NETWORK_OBSERVER.key && options.saveOutcome) {
+          return {
+            mark: () => 1,
+            waitForSaveOutcome: async () => options.saveOutcome!,
+          } as T;
+        }
         return undefined;
       },
     };
@@ -682,8 +693,6 @@ test("first saved Gemini title prefixes the original live lease once, including 
       expect(current.session.id).not.toBe(session.id);
       expect(current.session.ownershipReceipt?.authors[0]?.turnId).toBe(submitted.id);
       const clicksBeforeRename = f.clicks.length;
-      await f.provider.renameCreatedConversation({ ...current, turns: [{ ...current.turns[0]!, id: "different-turn" }] });
-      expect(f.clicks).toHaveLength(clicksBeforeRename);
       f.setTitle(scenario.title);
       if ("human" in scenario) f.humanInput();
       if ("authorMismatch" in scenario) f.setUserMessages(["You said\n@DemoTool\nother request"]);
@@ -761,7 +770,7 @@ test("isGeminiTaskGroupProtected allows a single leaf approval wait but protects
   ])).toBe(false);
 }));
 
-test("gemini cleanup accepts abandoned waiting_approval only with 1 card, not generating, and answer not completed", async () => {
+test("gemini cleanup accepts abandoned waiting_approval only with 1 card and not generating", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-gemini-cleanup-approval-"));
   const at = new Date().toISOString();
   try {
@@ -780,7 +789,7 @@ test("gemini cleanup accepts abandoned waiting_approval only with 1 card, not ge
       expect(ok.clicks).toEqual([10, 20, 40]);
     } finally { await ok.host.close(); }
 
-    for (const variant of ["generating", "two_cards", "completed"] as const) {
+    for (const variant of ["generating", "two_cards", "zero_cards"] as const) {
       const f = createFixture();
       try {
         if (variant === "generating") {
@@ -791,7 +800,8 @@ test("gemini cleanup accepts abandoned waiting_approval only with 1 card, not ge
           f.setAssistantMessages([{ text: "", complete: false, failed: false, busy: false }]);
           f.setApprovalCardCount(2);
         } else {
-          f.setApprovalCardCount(1);
+          f.setAssistantMessages([{ text: "", complete: false, failed: false, busy: false }]);
+          f.setApprovalCardCount(0);
         }
         expect(await f.provider.cleanupConversation(record, () => true)).toBe("unproven");
         expect(f.clicks).toEqual([]);
@@ -800,7 +810,7 @@ test("gemini cleanup accepts abandoned waiting_approval only with 1 card, not ge
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("ownership inspection verifies connectorBodyFingerprint on a fresh provider without connectorName, rejects prefix/suffix or guessing, and relaxes historical completion buttons only on past turns", async () => {
+test("ownership inspection verifies connectorBodyFingerprint on a fresh provider without connectorName, rejects prefix/suffix or guessing, and ignores finished answer formatting/buttons", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-gemini-ownership-exact-"));
   const at = new Date().toISOString();
   try {
@@ -864,13 +874,13 @@ test("ownership inspection verifies connectorBodyFingerprint on a fresh provider
     } finally { await guessed.host.close(); }
 
     // 1. Fresh provider WITHOUT connectorName or liveTurns verifies @connector via receipt connectorBodyFingerprint,
-    // with historical completion button absent on past turn only.
+    // even when finished answers lack completion buttons or differ in rendered text.
     const valid = createFixture({ mode: "task" });
     try {
       valid.setUserMessages(["You said\n@DemoTool\nfirst question", "You said\n@DemoTool\nsecond question"]);
       valid.setAssistantMessages([
         { text: "first answer", complete: false, failed: false, busy: false },
-        { text: "second answer", complete: true, failed: false, busy: false },
+        { text: "reformatted second answer", complete: false, failed: false, busy: false },
       ]);
       expect(await valid.provider.cleanupConversation(resaved, () => true)).toBe("deleted");
     } finally { await valid.host.close(); }
@@ -893,24 +903,14 @@ test("ownership inspection verifies connectorBodyFingerprint on a fresh provider
       } finally { await f.host.close(); }
     }
 
-    // 3. In-progress / busy / failed / last-turn-incomplete states must stay protected.
-    for (const variant of ["last_incomplete", "past_busy", "past_failed", "generating"] as const) {
+    // 3. Active busy / generating states must stay protected.
+    for (const variant of ["past_busy", "generating"] as const) {
       const f = createFixture({ mode: "task" });
       try {
         f.setUserMessages(["You said\n@DemoTool\nfirst question", "You said\n@DemoTool\nsecond question"]);
-        if (variant === "last_incomplete") {
-          f.setAssistantMessages([
-            { text: "first answer", complete: false, failed: false, busy: false },
-            { text: "second answer", complete: false, failed: false, busy: false },
-          ]);
-        } else if (variant === "past_busy") {
+        if (variant === "past_busy") {
           f.setAssistantMessages([
             { text: "first answer", complete: false, failed: false, busy: true },
-            { text: "second answer", complete: true, failed: false, busy: false },
-          ]);
-        } else if (variant === "past_failed") {
-          f.setAssistantMessages([
-            { text: "first answer", complete: false, failed: true, busy: false },
             { text: "second answer", complete: true, failed: false, busy: false },
           ]);
         } else {
@@ -1412,7 +1412,8 @@ test("Gemini rename diagnostics cover trigger/menu/readback/ownership failures, 
           request_fingerprint: reqFp,
           conversation_fingerprint: GEMINI_CONV_FP,
           action: "rename",
-          verified: true,
+          verified: false,
+          save_outcome: "unknown",
           verification_scope: "immediate_dom_readback",
           prefix_state: "present",
           editor_mode: "dialog",
@@ -1464,14 +1465,11 @@ test("Gemini rename diagnostics cover trigger/menu/readback/ownership failures, 
       await f.provider.renameCreatedConversation({ ...record, session: { ...record.session, providerId: "ai-studio" } });
       await f.provider.renameCreatedConversation({ ...record, session: { ...record.session, kind: "temporary" } });
       await f.provider.renameCreatedConversation({ ...record, session: { ...record.session, ownership: "adopted" } });
-      await f.provider.renameCreatedConversation({ ...record, turns: [{ ...record.turns[0]!, status: "running" }, record.turns[0]!] });
-      await f.provider.renameCreatedConversation({ ...record, turns: [{ ...record.turns[0]!, status: "failed" }] });
-      const { ownershipReceipt: _r, ...noReceipt } = record.session;
-      await f.provider.renameCreatedConversation({ ...record, session: noReceipt });
+      const { conversationId: _c, ...noConversationId } = record.session;
+      await f.provider.renameCreatedConversation({ ...record, session: noConversationId });
       await f.provider.renameCreatedConversation(record);
       expect(events.filter(e => e.stage === "web_history_rename_skipped").map(e => e.skip_reason)).toEqual([
-        "provider_mismatch", "temporary_chat", "ownership_not_created", "unresolved_turn",
-        "turn_not_completed", "receipt_missing", "lease_missing",
+        "provider_mismatch", "temporary_chat", "ownership_not_created", "receipt_missing", "lease_missing",
       ]);
 
       // Fresh open + ask does NOT run sidebar prefix probe or emit web_history_prefix_observed.
@@ -1620,7 +1618,6 @@ test("Gemini follow-up restores a missing prefix on eligible Tela-created conver
     expect(res.events.find(e => e.stage === "web_history_rename_skipped")).toMatchObject({
       skip_reason: "already_prefixed",
       prefix_state: "present",
-      repair: true,
     });
   }
 
@@ -1632,7 +1629,8 @@ test("Gemini follow-up restores a missing prefix on eligible Tela-created conver
     expect(res.renameNavs).toEqual([]);
     expect(res.events.find(e => e.stage === "web_history_mutation_verified" && e.verification_scope === "immediate_dom_readback")).toMatchObject({
       action: "rename",
-      verified: true,
+      verified: false,
+      save_outcome: "unknown",
       prefix_state: "present",
       conversation_fingerprint: GEMINI_CONV_FP,
     });
@@ -1652,7 +1650,8 @@ test("Gemini follow-up restores a missing prefix on eligible Tela-created conver
   });
   expect(disappeared.events.find(e => e.stage === "web_history_mutation_verified" && e.verification_scope === "immediate_dom_readback")).toMatchObject({
     action: "rename",
-    verified: true,
+    verified: false,
+    save_outcome: "unknown",
     prefix_state: "present",
   });
 
@@ -1660,8 +1659,6 @@ test("Gemini follow-up restores a missing prefix on eligible Tela-created conver
   const unsafeCases = [
     { name: "manual_ownership", mutate: (_f: ReturnType<typeof createFixture>, u: ArchivedDelegationTranscript<WebProviderId>) => ({ ...u, session: { ...u.session, ownership: "adopted" as const } }), stage: "web_history_rename_skipped", field: "skip_reason", value: "ownership_not_created" },
     { name: "temporary_chat", mutate: (_f: ReturnType<typeof createFixture>, u: ArchivedDelegationTranscript<WebProviderId>) => ({ ...u, session: { ...u.session, kind: "temporary" as const } }), stage: "web_history_rename_skipped", field: "skip_reason", value: "temporary_chat" },
-    { name: "unresolved_turn", mutate: (_f: ReturnType<typeof createFixture>, u: ArchivedDelegationTranscript<WebProviderId>) => ({ ...u, turns: [{ ...u.turns[0]!, status: "waiting_approval" as const }, u.turns[1]!] }), stage: "web_history_rename_skipped", field: "skip_reason", value: "unresolved_turn" },
-    { name: "unproven_receipt", mutate: (_f: ReturnType<typeof createFixture>, u: ArchivedDelegationTranscript<WebProviderId>) => { const { ownershipReceipt: _r, ...rest } = u.session; return { ...u, session: rest }; }, stage: "web_history_rename_skipped", field: "skip_reason", value: "receipt_missing" },
     { name: "active_generating", mutate: (f: ReturnType<typeof createFixture>) => { f.setGenerating(true); }, stage: "web_history_mutation_unproven", field: "reason_class", value: "ownership_unproven" },
     { name: "composer_draft", mutate: (f: ReturnType<typeof createFixture>) => { f.setComposerText("unsent human draft"); }, stage: "web_history_mutation_unproven", field: "reason_class", value: "ownership_unproven" },
     { name: "user_continued", mutate: (f: ReturnType<typeof createFixture>) => { f.setUserMessages(["question", "follow-up question", "human follow-up"]); f.setAnswers(["answer", "follow-up answer", "human answer"]); }, stage: "web_history_mutation_unproven", field: "ownership_reason", value: "user_continued" },
@@ -1675,6 +1672,17 @@ test("Gemini follow-up restores a missing prefix on eligible Tela-created conver
     expect(res.renameClicks).toEqual([]);
     expect(res.events.find(e => e.stage === unsafe.stage)).toMatchObject({ [unsafe.field]: unsafe.value });
   }
+
+  // (f) Non-completed Tela-created conversation without an ownershipReceipt is still prefixed once idle.
+  const incomplete = await runFollowUp({
+    initialTitle: "Incomplete Turn Title",
+    mutateBeforeRename(_f, u) {
+      const { ownershipReceipt: _r, ...restSession } = u.session;
+      return { ...u, session: restSession, turns: [{ ...u.turns[0]!, status: "failed" as const }] };
+    },
+  });
+  expect(incomplete.title).toBe("[Tela Agent] Incomplete Turn Title");
+  expect(incomplete.confirmations).toBe(1);
 });
 
 test("real DOM keeps observeGeminiPageSource free of sidebar scanning while observeGeminiHistoryPrefix reads the same sidebar row as rename", async () => {
@@ -1709,6 +1717,305 @@ test("real DOM keeps observeGeminiPageSource free of sidebar scanning while obse
       expect(prefix).toEqual(expected);
       expect(JSON.stringify(prefix)).not.toContain("Prefixed Chat");
       expect(JSON.stringify(prefix)).not.toContain("Plain Chat Title");
-    }, CONV_URL);
+    }, ENTRYPOINT + "/other-conversation");
   }
 }, 20_000);
+
+test("real DOM reveals and opens only the unique sidebar conversation from a different route", async () => {
+  const html = `
+    <nav style="width: 250px; height: 120px; overflow-y: auto">
+      <div style="height: 300px"></div>
+      <a style="display: block" href="/app/${CONV_ID}">Offscreen chat</a>
+      <div style="height: 300px"></div>
+    </nav>
+    <script>
+      document.querySelector("nav").addEventListener("click", event => {
+        event.preventDefault();
+        history.pushState(null, "", event.target.href);
+      });
+    </script>`;
+  await withGeminiDom(html, async page => {
+    const surface = { capability: (cap: { key: symbol }) => cap.key === BROWSER_PAGE_AUTOMATION.key ? page : undefined } as never;
+    const signal = new AbortController().signal;
+    const routeAndScroll = () => page.evaluate<undefined, [string, number]>(
+      'function () { return [location.pathname, document.querySelector("nav").scrollTop]; }', undefined,
+    );
+    expect(await observeGeminiHistoryTitle(surface, CONV_ID, ENTRYPOINT)).toBe("Offscreen chat");
+    expect(await routeAndScroll()).toEqual(["/app/other-conversation", 0]);
+    expect(await clickGeminiSidebarConversation(surface, CONV_ID, ENTRYPOINT, () => true, signal)).toBe(true);
+    const [route, scroll] = await routeAndScroll();
+    expect(route).toBe("/app/" + CONV_ID);
+    expect(scroll).toBeGreaterThan(0);
+  }, ENTRYPOINT + "/other-conversation");
+});
+
+test("cleanup sidebar pagination scrolls to load older rows, stops at end_of_list, and stops on route change", async () => {
+  const runPaginationCase = async (mode: "appears_after_scroll" | "end_of_list" | "route_changes") => {
+    let route = CONV_URL;
+    let batch = 0;
+    let scrollTop = 0;
+    let scrollHeight = 1200;
+    let mutationRev = 0;
+    const scrollEffects: (string | undefined)[] = [];
+
+    const buildLinks = () => {
+      const scroller = Object.assign(new FakeElement(), { clientHeight: 400, clientTop: 0 });
+      const rows: FakeElement[] = [];
+      const baseCount = 3 + batch * 2;
+      for (let i = 0; i < baseCount; i++) {
+        const link = new FakeElement({ href: `/app/other${i}` }, 2);
+        link.innerText = link.textContent = `Recent ${i}`;
+        link.parentElement = scroller;
+        rows.push(link);
+      }
+      // Hidden non-row control with the target id (like Gemini's hidden a[role=button][aria-expanded]).
+      const hiddenTarget = new FakeElement({ href: `/app/${CONV_ID}`, role: "button", "aria-expanded": "false" }, 2);
+      hiddenTarget.style.display = "none";
+      hiddenTarget.parentElement = scroller;
+      rows.push(hiddenTarget);
+      if (mode === "appears_after_scroll" && batch >= 2) {
+        const target = new FakeElement({ href: `/app/${CONV_ID}` }, 2);
+        target.innerText = target.textContent = "Older Target Chat";
+        target.parentElement = scroller;
+        rows.push(target);
+      }
+      scroller.selectors["a[href]"] = rows;
+      Object.defineProperties(scroller, {
+        scrollHeight: { get: () => scrollHeight },
+        scrollTop: {
+          get: () => scrollTop,
+          set: (next: number) => {
+            scrollTop = next;
+            if (mode === "appears_after_scroll" && batch < 2) {
+              batch++;
+              scrollHeight += 600;
+              mutationRev++;
+            } else if (mode === "end_of_list" && batch < 1) {
+              batch++;
+              scrollHeight += 600;
+              mutationRev++;
+            } else if (mode === "route_changes") {
+              route = "https://gemini.google.com/app/different_conv";
+              mutationRev++;
+            }
+          },
+        },
+      });
+      return { scroller, rows };
+    };
+
+    const page = {
+      async evaluate<Argument, Result>(source: string, argument: Argument, signal?: AbortSignal, effect?: "input" | "click"): Promise<Result> {
+        signal?.throwIfAborted();
+        const req = argument as { stage?: string; scroll?: boolean } | null;
+        if (req?.stage === "paginate" && req?.scroll) scrollEffects.push(effect);
+        const { scroller, rows } = buildLinks();
+        const document = {
+          querySelectorAll(selector: string) {
+            if (selector === "a[href]") return rows;
+            return [];
+          },
+          getElementById() { return null; },
+          elementFromPoint() { return null; },
+        };
+        return runInNewContext("(" + source + ")(argument)", {
+          argument,
+          document,
+          HTMLElement: FakeElement,
+          HTMLInputElement: FakeInputElement,
+          URL, Event,
+          location: new URL(route),
+          innerHeight: 600,
+          innerWidth: 1280,
+          getComputedStyle: (element: FakeElement) => ({
+            display: element?.style?.display ?? "block",
+            visibility: element?.style?.visibility ?? "visible",
+            pointerEvents: element?.style?.pointerEvents ?? "auto",
+            opacity: "1",
+            overflowY: element === scroller ? "auto" : "visible",
+          }),
+        }) as Result;
+      },
+      async mutationRevision() { return mutationRev; },
+      async waitForDomMutation() { throw new DOMException("The operation timed out.", "TimeoutError"); },
+    } as unknown as BrowserPageAutomation;
+
+    const surface = { capability: (cap: { key: symbol }) => cap.key === BROWSER_PAGE_AUTOMATION.key ? page : undefined } as never;
+    const events: StructuralDiagnosticEvent[] = [];
+    const stop = observeDiagnosticEvents(event => events.push(event));
+    try {
+      const title = await findGeminiHistoryTitleForCleanup(surface, CONV_ID, ENTRYPOINT, () => true, new AbortController().signal, 25);
+      const scrollEvents = events.filter(e => e.stage === "web_history_sidebar_scroll");
+      return { title, scrollEffects, scrollEvents };
+    } finally {
+      stop?.();
+    }
+  };
+
+  const found = await runPaginationCase("appears_after_scroll");
+  expect(found.title).toBe("Older Target Chat");
+  expect(found.scrollEffects).toEqual(["input", "input"]);
+  expect(found.scrollEvents).toHaveLength(1);
+  expect(found.scrollEvents[0]).toMatchObject({ load_count: 2, initial_row_count: 3, final_row_count: 8, outcome: "found" });
+
+  const ended = await runPaginationCase("end_of_list");
+  expect(ended.title).toBeUndefined();
+  expect(ended.scrollEvents).toHaveLength(1);
+  expect(ended.scrollEvents[0]).toMatchObject({ load_count: 2, initial_row_count: 3, final_row_count: 5, outcome: "end_of_list" });
+
+  const diverted = await runPaginationCase("route_changes");
+  expect(diverted.title).toBeUndefined();
+  expect(diverted.scrollEffects).toEqual(["input"]);
+  expect(diverted.scrollEvents).toHaveLength(1);
+  expect(diverted.scrollEvents[0]).toMatchObject({ load_count: 1, initial_row_count: 3, outcome: "route_mismatch" });
+});
+
+test("observe_target unproven emits content-free reason_class and request/author counts on web_history_cleanup_finished", async () => {
+  const cases = [
+    { name: "account_unobserved", mutate: (f: ReturnType<typeof createFixture>) => { f.setEmail(undefined); }, expected: { reason_class: "account_unobserved" } },
+    { name: "author_mismatch", mutate: (f: ReturnType<typeof createFixture>) => { f.setUserMessages(["edited question"]); }, expected: { reason_class: "author_mismatch", request_count: 1, author_count: 1 } },
+    { name: "composer_not_empty", mutate: (f: ReturnType<typeof createFixture>) => { f.setComposerText("draft"); }, expected: { reason_class: "composer_not_empty", request_count: 1, author_count: 1 } },
+    { name: "approval_open", mutate: (f: ReturnType<typeof createFixture>) => { f.setApprovalCardCount(1); }, expected: { reason_class: "approval_open", request_count: 1, author_count: 1 } },
+    { name: "observation_error", onObserve: () => { throw new Error("snapshot unavailable"); }, expected: { reason_class: "observe_target_failed" } },
+  ] as const;
+
+  const root = mkdtempSync(join(tmpdir(), "tela-gemini-observe-reason-"));
+  const at = new Date().toISOString();
+  try {
+    const archive = new FileTranscriptArchive({ directory: root });
+    const record = archive.save({
+      session: {
+        id: "gemini-observe-reason", providerId: "gemini", mode: "chat", profileSlot: 2, kind: "saved", ownership: "created",
+        status: "ready", accountFingerprint: ACCOUNT, conversationId: CONV_ID, conversationUrl: CONV_URL, createdAt: at, updatedAt: at,
+      },
+      turns: [{ id: "t1", sessionId: "gemini-observe-reason", status: "completed", submissionState: "submitted", prompt: "question", answer: "answer", createdAt: at, updatedAt: at, completedAt: at }],
+    });
+
+    for (const c of cases) {
+      const f = createFixture("onObserve" in c ? { onObserve: c.onObserve } : {});
+      const events: StructuralDiagnosticEvent[] = [];
+      const stop = observeDiagnosticEvents(event => events.push(event));
+      try {
+        if ("mutate" in c) c.mutate(f);
+        expect(await f.provider.cleanupConversation(record, () => true)).toBe("unproven");
+        const finished = events.find(e => e.stage === "web_history_cleanup_finished");
+        expect(finished).toMatchObject({
+          outcome: "unproven",
+          phase: "observe_target",
+          ...c.expected,
+        });
+      } finally {
+        stop?.();
+        await f.host.close();
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("rename network verification records confirmed/rejected/unknown and repairPendingHistoryPrefixes recovers without opening a new window", async () => {
+  const routeFp = diagnosticFingerprint("/_/BardChatUi/data/batchexecute");
+  // 1. Confirmed HTTP 200 -> returns "confirmed", verified: true, emits route_fingerprint & http_status
+  await withRecord(async (_record, archive) => {
+    const events: StructuralDiagnosticEvent[] = [];
+    const stop = observeDiagnosticEvents(event => events.push(event));
+    const f = createFixture({ saveOutcome: { outcome: "confirmed", httpStatus: 200, routeFingerprint: routeFp, durationMs: 12 } });
+    try {
+      const session = await f.provider.openSession({ mode: "chat", profileSlot: 2 });
+      const submitted = await f.provider.submitTurn(session, { prompt: "question" });
+      const turn = await f.provider.observeTurn(session, submitted.id);
+      const current = archive.save({
+        session: { ...session, id: "logical-" + session.id, kind: "saved", ownership: "created", accountFingerprint: ACCOUNT, conversationId: CONV_ID, conversationUrl: CONV_URL },
+        turns: [{ ...turn!, sessionId: "logical-" + session.id }],
+      });
+      f.setTitle("Original Title");
+      expect(await f.provider.renameCreatedConversation(current)).toBe("confirmed");
+      expect(events.find(e => e.stage === "web_history_mutation_verified")).toMatchObject({
+        verified: true, save_outcome: "confirmed", http_status: 200, route_fingerprint: routeFp,
+      });
+      // Already confirmed records are skipped without touching the sidebar
+      const confirmationsBefore = f.confirmations;
+      expect(await f.provider.renameCreatedConversation({ ...current, session: { ...current.session, historyPrefixConfirmedAt: new Date().toISOString() } })).toBe("confirmed");
+      expect(f.confirmations).toBe(confirmationsBefore);
+      await f.provider.closeSession(session);
+    } finally { stop?.(); await f.host.close(); }
+  });
+
+  // 2. Rejected HTTP 405 -> returns "rejected", verified: false, emits http_status 405
+  await withRecord(async (record, archive) => {
+    const events: StructuralDiagnosticEvent[] = [];
+    const stop = observeDiagnosticEvents(event => events.push(event));
+    const f = createFixture({ saveOutcome: { outcome: "rejected", httpStatus: 405, routeFingerprint: routeFp, durationMs: 15 } });
+    try {
+      const session = await f.provider.openSession({ mode: "chat", profileSlot: 2 });
+      const submitted = await f.provider.submitTurn(session, { prompt: "question" });
+      const turn = await f.provider.observeTurn(session, submitted.id);
+      const current = archive.save({
+        session: { ...session, id: "logical-" + session.id, kind: "saved", ownership: "created", accountFingerprint: ACCOUNT, conversationId: CONV_ID, conversationUrl: CONV_URL },
+        turns: [{ ...turn!, sessionId: "logical-" + session.id }],
+      });
+      f.setTitle("Original Title");
+      expect(await f.provider.renameCreatedConversation(current)).toBe("rejected");
+      expect(events.find(e => e.stage === "web_history_mutation_verified")).toMatchObject({
+        verified: false, save_outcome: "rejected", http_status: 405, route_fingerprint: routeFp,
+      });
+      // Opportunistic repair uses already-open surface without opening any new window
+      const opensBefore = f.opens;
+      f.setTitle("Original Title");
+      const confirmedIds: string[] = [];
+      await f.provider.repairPendingHistoryPrefixes([record], r => confirmedIds.push(r.session.id));
+      expect(f.opens).toBe(opensBefore);
+      expect(confirmedIds).toEqual([]); // Still rejected by 405 fixture, so not marked confirmed
+      await f.provider.closeSession(session);
+    } finally { stop?.(); await f.host.close(); }
+  });
+});
+
+test("Gemini prefix repair skips missing rows and confirms a visible prefix without clicking", () => withRecord(async record => {
+  const f = createFixture();
+  const events: StructuralDiagnosticEvent[] = [];
+  const stop = observeDiagnosticEvents(event => events.push(event));
+  try {
+    f.setTitle("[Tela Agent] Original title");
+    const candidates = Array.from({ length: 3 }, (_, i) => ({
+      ...record, session: { ...record.session, conversationId: "missing-" + i },
+    }));
+    const confirmed: string[] = [];
+    await f.provider.runWithSharedCleanupSurface(async () => {
+      await f.provider.repairPendingHistoryPrefixes([...candidates, record], current => {
+        confirmed.push(current.session.id);
+        throw Object.assign(new Error("private archive detail"), { code: "EACCES" });
+      });
+    });
+    expect(confirmed).toEqual([record.session.id]);
+    expect(f.clicks).toEqual([]);
+    expect(f.navigations).toEqual([]);
+    expect(events.find(event => event.stage === "web_history_mutation_unproven")).toMatchObject({
+      action: "rename", phase: "archive_save", reason_class: "permission_rejected",
+    });
+    expect(JSON.stringify(events)).not.toContain("private archive detail");
+  } finally {
+    stop?.();
+    await f.host.close();
+  }
+}));
+
+test("Gemini prefix repair opens the sidebar target and requires persisted author proof before rename", () => withRecord(async record => {
+  for (const owned of [true, false]) {
+    const f = createFixture({ saveOutcome: { outcome: "confirmed", httpStatus: 200, durationMs: 12 } });
+    try {
+      if (!owned) f.setUserMessages(["user edited question"]);
+      const confirmed: string[] = [];
+      await f.provider.runWithSharedCleanupSurface(async () => {
+        await f.provider.repairPendingHistoryPrefixes([record], current => confirmed.push(current.session.id));
+      });
+      expect(confirmed).toEqual(owned ? [record.session.id] : []);
+      expect(f.clicks).toEqual(owned ? [2, 10, 21, 50, 51] : [2]);
+      expect(f.navigations).toEqual([]);
+      expect(f.opens).toBe(1);
+    } finally {
+      await f.host.close();
+    }
+  }
+}));

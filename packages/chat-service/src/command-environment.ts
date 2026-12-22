@@ -23,6 +23,7 @@ interface CommandContext {
   readonly platform?: NodeJS.Platform;
   readonly home?: string;
   readonly environment?: Readonly<NodeJS.ProcessEnv>;
+  readonly execPath?: string;
 }
 
 /** Resolve one command without invoking user startup code or probing for tools. */
@@ -93,6 +94,9 @@ export function commandInvocation(command: string, context: CommandContext) {
     }
     for (const dir of ["/usr/local/bin", "/usr/local/sbin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]) add(dir);
   }
+  const execPath = context.execPath ?? process.execPath;
+  const execName = path.basename(execPath).toLowerCase();
+  if (windows ? execName === "tela.exe" : execName === "tela") add(path.dirname(execPath));
   env.PATH = entries.join(path.delimiter);
   return windows
     ? { executable: env.COMSPEC || "cmd.exe", args: ["/d", "/s", "/c", windowsCommandLine(command)], env }

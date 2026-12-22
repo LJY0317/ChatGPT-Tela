@@ -1,6 +1,6 @@
 import { createComposerDraftOwner } from "@tela/browser-host";
 import { join } from "node:path";
-import { app, BrowserWindow, screen } from "electron";
+import { app, BrowserWindow, screen, WebContentsView } from "electron";
 import { FileTranscriptArchive, isWebProviderId } from "@tela/web-delegation-core";
 import { configureProductBrowserStorage } from "@tela/electron-host";
 import { isCliRefusalError, ProfileBrowserInUseError } from "@tela/core";
@@ -48,19 +48,22 @@ async function main() {
     const physical = host!;
     if (process.platform === "darwin") app.dock?.hide();
     const input = new ProfileInputGate();
+    const archive = new FileTranscriptArchive();
     const broker = await serveProfileBroker({
-      scope, ...(installId && version ? { installation: { installId, version } } : {}), config: () => loadWebDelegationConfig(paths), archive: new FileTranscriptArchive(),
+      scope, ...(installId && version ? { installation: { installId, version } } : {}), config: () => loadWebDelegationConfig(paths), archive,
       runtime: (signal, progress) => async request => input.run(async () => {
         const owner = createComposerDraftOwner();
         try {
           const runtime = serializeWebPreparation(await owner.run(() =>
-            createElectronWebRuntime(request, { host: physical, input, signal, progress })), input);
+            createElectronWebRuntime(request, { host: physical, input, signal, progress, archive })), input);
           return { ...runtime, async close() { try { await runtime.close(); } finally { owner.release(); } } };
         } catch (error) { owner.release(); throw error; }
       }),
-      inspect: url => openWebInspectionWindow({ BrowserWindow,
+      inspect: (url, opts) => openWebInspectionWindow({ BrowserWindow, WebContentsView,
         profile: resolveWebProfile(providerId, profileSlot), url,
-        title: `Tela ${providerId} Profile ${profileSlot} Inspect` }),
+        title: opts?.title ?? `Tela ${providerId} Profile ${profileSlot} Inspect`,
+        ...(opts?.notice ? { notice: opts.notice } : {}),
+        ...(opts?.onUrlChange ? { onUrlChange: opts.onUrlChange } : {}) }),
       close: () => physical.close(),
     });
     const unbind = bindProfileBrokerShutdown(app, broker);

@@ -88,7 +88,7 @@ const SAFE_WEB_CONTEXT_PLANNER_SUBSTAGES = new Set<string>(WEB_CONTEXT_PLANNER_S
 export function isWebContextPlannerSubstage(value: unknown): value is WebContextPlannerSubstage {
   return typeof value === "string" && SAFE_WEB_CONTEXT_PLANNER_SUBSTAGES.has(value);
 }
-const STRINGS = new Set(["cancellation_source", "observation_failure", "failure_class", "failure_stage", "service", "capability", "turn_phase", "assistant_phase", "context_mode", "approval_mode", "outcome", "network_kind", "method_class", "resource_class", "reason_class", "first_reason_class", "ownership_reason", "delivery", "trigger", "state", "phase", "boundary", "mode", "kind", "result_kind", "target_kind", "provider_kind", "platform", "policy", "route_kind", "route_class", "action", "status", "environment", "native_signin", "web_signin", "comparison", "payload_state", "anchor_state", "remote_outcome", "request_ownership", "request_role", "browser_response", "next_action", "probe_kind", "auth_state", "entry_class", "removal_cause", "expiry_class", "domain_class", "storage_state", "observation_source", "accepted_observation_source"]);
+const STRINGS = new Set(["cancellation_source", "observation_failure", "failure_class", "failure_stage", "service", "capability", "turn_phase", "assistant_phase", "context_mode", "approval_mode", "outcome", "network_kind", "method_class", "resource_class", "reason_class", "first_reason_class", "ownership_reason", "delivery", "trigger", "state", "phase", "boundary", "mode", "transport", "kind", "result_kind", "target_kind", "provider_kind", "platform", "policy", "route_kind", "route_class", "action", "status", "environment", "native_signin", "web_signin", "comparison", "payload_state", "anchor_state", "remote_outcome", "request_ownership", "request_role", "rpc_name", "browser_response", "next_action", "probe_kind", "auth_state", "entry_class", "removal_cause", "expiry_class", "domain_class", "storage_state", "observation_source", "accepted_observation_source"]);
 const PROJECTION_ENUMS: Readonly<Record<string, readonly string[]>> = {
   author_first_kind: ["at", "letter", "digit", "space", "format", "other"],
   web_completion_state: ["final_received", "final_observed", "execution_failed", "accepted_terminal_unobserved", "not_observed"],
@@ -113,6 +113,7 @@ const PROJECTION_ENUMS: Readonly<Record<string, readonly string[]>> = {
   target_state: ["moved", "missing"],
   editor_mode: ["inline", "dialog"],
   verification_scope: ["immediate_dom_readback", "delete_settled_dom", "reopen_route_absence"],
+  save_outcome: ["confirmed", "rejected", "unknown"],
   prefix_state: ["present", "absent", "unobserved"],
   observation_context: ["rename_readback", "follow_up_reopen", "cleanup_reopen"],
   settle_outcome: ["immediate", "settled_after_wait", "deadline_fallback", "already_prefixed", "aborted_by_input", "unproven"],
@@ -244,7 +245,7 @@ export function readDiagnosticTail(path: string, maxBytes = DIAGNOSTIC_LIMITS.ta
   finally { if (fd !== undefined) closeSync(fd); }
 }
 
-export function readDiagnosticSources(paths: readonly string[], window?: DiagnosticWindow, incidentRoots: readonly string[] = []) {
+export function readDiagnosticSources(paths: readonly string[], window?: DiagnosticWindow) {
   const selected = [...new Set(paths)];
   let remaining = DIAGNOSTIC_LIMITS.scanBytes;
   const sources = selected.map((path, index) => {
@@ -253,25 +254,6 @@ export function readDiagnosticSources(paths: readonly string[], window?: Diagnos
     remaining -= coverage.bytesRead;
     return { index, coverage, events };
   });
-  // Canonical incidents outlive rotated logs. Reuse their structural timelines
-  // under the same window, origin filtering and deduplication as log evidence.
-  const archived: StructuralDiagnosticEvent[] = [];
-  let incidentsRead = 0, incidentsUnavailable = 0;
-  for (const root of new Set(incidentRoots)) {
-    try {
-      for (const item of listDiagnosticIncidents(root, true)) {
-        try {
-          const record = readDiagnosticIncident(root, item.ref) as { timeline?: unknown };
-          if (!Array.isArray(record.timeline)) { incidentsUnavailable++; continue; }
-          incidentsRead++;
-          for (const row of record.timeline) {
-            const event = structuralDiagnosticEvent(row);
-            if (event && (!window || Date.parse(event.ts) >= window.fromMs && Date.parse(event.ts) <= window.toMs)) archived.push(event);
-          }
-        } catch { incidentsUnavailable++; }
-      }
-    } catch { incidentsUnavailable++; }
-  }
   const excluded = new Set<string>();
   for (const parent of new Set(selected.map(path=>dirname(path)))) {
     try {
@@ -284,14 +266,13 @@ export function readDiagnosticSources(paths: readonly string[], window?: Diagnos
   }
   const seen = new Set<string>();
   let excludedTestEvents=0;
-  const events = [...sources.flatMap(source => source.events), ...archived].sort((a,b) => a.ts.localeCompare(b.ts)).filter(event => {
+  const events = sources.flatMap(source => source.events).sort((a,b) => a.ts.localeCompare(b.ts)).filter(event => {
     if(event.environment==="test" || excluded.has(String(event.instance_fingerprint))) { excludedTestEvents++;return false; }
     const key = JSON.stringify(Object.entries(event).sort(([a], [b]) => a.localeCompare(b)));
     if (seen.has(key)) return false; seen.add(key); return true;
   });
   const coverage = sources.map(({ index, coverage }) => ({ source: index, ...coverage }));
-  return { events, excludedTestEvents, coverage, incidentsRead, incidentsUnavailable,
-    archivedEvents: archived.length, sourceLimitReached: false, byteLimitReached: coverage.some(source => source.truncated || source.state === "not_scanned") };
+  return { events, excludedTestEvents, coverage, sourceLimitReached: false, byteLimitReached: coverage.some(source => source.truncated || source.state === "not_scanned") };
 }
 
 export const HOST_SYMPTOMS = ["stream-failure", "connection-interrupted", "response-stalled", "additional-review", "response-recovered", "approval-stalled", "tool-review-blocked", "missing-models", "startup-stalled", "ui-anomaly", "unknown"] as const;

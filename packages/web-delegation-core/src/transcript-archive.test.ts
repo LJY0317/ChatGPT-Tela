@@ -435,7 +435,7 @@ test("cleanup rules cover abandoned waiting_approval (7d), replaced sessions (2d
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("remote cleanup deferral rotates fairly across restarts, separates repeated unproven into manual review, and invalidates on new activity", () => {
+test("remote cleanup deferral rotates fairly across restarts and clears on new activity", () => {
   const root = mkdtempSync(join(tmpdir(), "tela-cleanup-fairness-"));
   const day = 86400000;
   const t0 = Date.parse("2026-12-01T00:00:00.000Z");
@@ -463,7 +463,6 @@ test("remote cleanup deferral rotates fairly across restarts, separates repeated
     const plan1 = partitionRemoteCleanupCandidates(reloaded.list({ readOnly: true }), "gemini", 2, now);
     expect(plan1.candidates.map(c => c.record.session.id)).toEqual(["s5", "s6"]);
     expect(plan1.deferred.map(d => d.record.session.id)).toEqual(["s0", "s1", "s2", "s3", "s4"]);
-    expect(plan1.manualReview).toEqual([]);
     // Timestamp & turns remain untouched by deferral persistence.
     expect(reloaded.read("s0")?.session.lastActivityAt).toBe(records[0]!.session.lastActivityAt);
 
@@ -475,13 +474,16 @@ test("remote cleanup deferral rotates fairly across restarts, separates repeated
     now += day;
     const s0After2 = reloaded.read("s0")!;
     const s0Manual = reloaded.recordRemoteCleanupUnproven(s0After2, now);
-    expect(s0Manual.session.remoteCleanup).toMatchObject({ unprovenCount: 3, manualReviewAt: new Date(now).toISOString() });
+    expect(s0Manual.session.remoteCleanup).toMatchObject({
+      unprovenCount: 3,
+      deferredUntil: new Date(now + day).toISOString(),
+    });
 
-    // s0 is now in manualReview and excluded from candidates even after more time passes.
+    // After the cooldown interval passes, s0 returns to candidates instead of being permanently excluded.
     now += 10 * day;
-    const planManual = partitionRemoteCleanupCandidates(reloaded.list({ readOnly: true }), "gemini", 2, now);
-    expect(planManual.candidates.map(c => c.record.session.id)).not.toContain("s0");
-    expect(planManual.manualReview.map(m => m.record.session.id)).toEqual(["s0"]);
+    const planAfterCooldown = partitionRemoteCleanupCandidates(reloaded.list({ readOnly: true }), "gemini", 2, now);
+    expect(planAfterCooldown.deferred).toEqual([]);
+    expect(planAfterCooldown.candidates.map(c => c.record.session.id)).toHaveLength(5);
 
     // Valid new activity on ready session s0 invalidates stale deferral/manual-review state.
     const newActivityAt = new Date(now).toISOString();
@@ -492,7 +494,7 @@ test("remote cleanup deferral rotates fairly across restarts, separates repeated
     });
     expect(resumed.session.remoteCleanup).toBeUndefined();
     now += 2 * day;
-    expect(partitionRemoteCleanupCandidates(reloaded.list({ readOnly: true }), "gemini", 2, now).manualReview).toEqual([]);
+    expect(partitionRemoteCleanupCandidates(reloaded.list({ readOnly: true }), "gemini", 2, now).deferred).toEqual([]);
 
     // Metadata-only save (e.g. web close) on s1 preserves remoteCleanup, and confirmed remote deletion clears it.
     const s1 = reloaded.read("s1")!;

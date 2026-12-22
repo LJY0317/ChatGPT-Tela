@@ -408,6 +408,41 @@ async function withWebDelegationConfigLock<T>(
   }
 }
 
+/** Synchronous OS-backed SQLite writer lock scoped to a JSON file path. */
+export function withJsonFileLockSync<T>(
+  path: string,
+  action: () => T,
+  timeoutMs = 5_000,
+): T {
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+    throw new Error("JSON file lock timeout must be a non-negative finite number");
+  }
+  assertRegularConfigTarget(path);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const lockPath = `${path}.lock.sqlite`;
+  try { closeSync(openSync(lockPath, "wx", 0o600)); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+  const stat = lstatSync(lockPath);
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    throw new Error("JSON file lock path must be a regular non-symlink file");
+  }
+  const database = new DatabaseSync(lockPath);
+  let locked = false;
+  try {
+    database.exec(`PRAGMA busy_timeout=${Math.ceil(timeoutMs)}`);
+    database.exec("BEGIN IMMEDIATE");
+    locked = true;
+    const current = lstatSync(lockPath);
+    if (current.dev !== stat.dev || current.ino !== stat.ino || current.isSymbolicLink()) {
+      throw new Error("JSON file lock file was replaced");
+    }
+    return action();
+  } finally {
+    try { if (locked) database.exec("ROLLBACK"); }
+    finally { database.close(); }
+  }
+}
+
 function assertRegularConfigTarget(path: string): void {
   let stat;
   try {
@@ -447,6 +482,11 @@ function writeAtomicWebDelegationConfig(
   } finally {
     if (created) rmSync(temporary, { force: true });
   }
+}
+
+export function writeAtomicJsonFile(path: string, content: string): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeAtomicWebDelegationConfig(path, content);
 }
 
 async function updateWebDelegationConfig(

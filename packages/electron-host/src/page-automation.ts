@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { BrowserPointerTargetChangedError, observePageTransition, type BrowserMemoryFile, type BrowserPageAutomation,
   type BrowserPageInspection, type BrowserPageNavigation, type BrowserPageTransitionOptions } from "@tela/browser-host";
-import { browserInput, CHARACTER_DELAY_RANGE_MS, pauseForRange, type InputTiming } from "./input-pacing";
+import { browserInput, CHARACTER_DELAY_RANGE_MS, HOLD_DELAY_RANGE_MS, pauseForRange, type InputTiming } from "./input-pacing";
 
 export interface ElectronWebContentsLike {
   executeJavaScript(code: string, userGesture?: boolean): Promise<unknown>;
@@ -429,7 +429,11 @@ export class ElectronWebContentsPageAutomation implements BrowserPageAutomation 
       assertActive(this.webContents);
       await sendInputEvent({ type: "mouseMove", x, y });
       await sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 });
-      await sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: 1 });
+      try {
+        await pauseForRange(HOLD_DELAY_RANGE_MS, this.timing, signal);
+      } finally {
+        if (!this.webContents.isDestroyed()) await sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: 1 });
+      }
     }, signal, this.timing, "click");
   }
 
@@ -557,8 +561,12 @@ export class ElectronWebContentsPageAutomation implements BrowserPageAutomation 
         if (signal?.aborted) throw abortError();
         try {
           await sendInputEvent({ type: "keyDown", keyCode: character });
-          await sendInputEvent({ type: "char", keyCode: character });
-          await sendInputEvent({ type: "keyUp", keyCode: character });
+          try {
+            await sendInputEvent({ type: "char", keyCode: character });
+            await pauseForRange(HOLD_DELAY_RANGE_MS, this.timing, signal);
+          } finally {
+            if (!this.webContents.isDestroyed()) await sendInputEvent({ type: "keyUp", keyCode: character });
+          }
         } finally {
           // A partial character still needs its trailing interval on abort.
           await pauseForRange(CHARACTER_DELAY_RANGE_MS, this.timing);
@@ -598,7 +606,11 @@ export class ElectronWebContentsPageAutomation implements BrowserPageAutomation 
       const modifier = process.platform === "darwin" ? "meta" : "control";
       const key = primary ? { keyCode, modifiers: [modifier] } : { keyCode };
       await sendInputEvent({ type: "keyDown", ...key });
-      await sendInputEvent({ type: "keyUp", ...key });
+      try {
+        await pauseForRange(HOLD_DELAY_RANGE_MS, this.timing, signal);
+      } finally {
+        if (!this.webContents.isDestroyed()) await sendInputEvent({ type: "keyUp", ...key });
+      }
     }, signal, this.timing);
   }
 

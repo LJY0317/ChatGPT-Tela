@@ -2,11 +2,12 @@ import { isArchivedWebProviderId, type ArchivedWebProviderId } from "./provider"
 
 export const DELEGATION_FAILURE_CODES = [
   "quota_exhausted", "rate_limited", "model_unavailable", "authentication_required",
-  "permission_denied", "provider_error", "submission_unconfirmed", "context_limit", "conversation_unavailable",
+  "permission_denied", "provider_error", "submission_unconfirmed", "context_limit", "conversation_unavailable", "target_mismatch",
 ] as const;
 
 export type DelegationFailureCode = typeof DELEGATION_FAILURE_CODES[number];
 export type DelegationSubmissionState = "not_submitted" | "submitted" | "unconfirmed";
+export type DelegationHumanAction = "verification" | "sign_in";
 export type DelegationFallbackMode = "ask-first" | "auto";
 export type DelegationFallbackAction = "none" | "user_approval_required" | "no_candidates"
   | "auto_failover_available" | "blocked_by_submission" | "blocked_by_session_owner";
@@ -23,6 +24,7 @@ export interface DelegationFailure {
   readonly remainingPercent: number | null;
   readonly resetAt: string | null;
   readonly submissionState: DelegationSubmissionState;
+  readonly humanAction?: DelegationHumanAction;
   readonly fallback?: DelegationFallback;
 }
 
@@ -38,6 +40,7 @@ export interface DelegationFailureInput {
   readonly submissionState: DelegationSubmissionState;
   readonly remainingPercent?: number | null;
   readonly resetAt?: string | null;
+  readonly humanAction?: DelegationHumanAction;
 }
 
 function observedRemainingPercent(detail: string): number | null {
@@ -95,6 +98,7 @@ export function classifyDelegationFailure(input: DelegationFailureInput): Delega
     remainingPercent,
     resetAt: resetAt === null ? null : new Date(resetAt).toISOString(),
     submissionState: input.submissionState,
+    ...(input.humanAction ? { humanAction: input.humanAction } : {}),
   });
 }
 
@@ -112,6 +116,10 @@ export function isDelegationFailureCode(value: unknown): value is DelegationFail
 
 export function isDelegationSubmissionState(value: unknown): value is DelegationSubmissionState {
   return value === "not_submitted" || value === "submitted" || value === "unconfirmed";
+}
+
+export function isDelegationHumanAction(value: unknown): value is DelegationHumanAction {
+  return value === "verification" || value === "sign_in";
 }
 
 export function isDelegationFallback(value: unknown): value is DelegationFallback {
@@ -133,5 +141,6 @@ export function isDelegationFailure(value: unknown): value is DelegationFailure 
       && Number.isFinite(item.remainingPercent) && item.remainingPercent >= 0 && item.remainingPercent <= 100))
     && (item.resetAt === null || (typeof item.resetAt === "string" && Number.isFinite(Date.parse(item.resetAt))))
     && isDelegationSubmissionState(item.submissionState)
+    && (item.humanAction === undefined || isDelegationHumanAction(item.humanAction))
     && (item.fallback === undefined || isDelegationFallback(item.fallback));
 }

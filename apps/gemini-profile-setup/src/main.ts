@@ -22,7 +22,7 @@ async function main(): Promise<void> {
   else ensureAiStudioUserDataDirectory(profile);
   const name = gemini ? "Gemini" : "AI Studio";
   const next = gemini
-    ? "Sign in to Google for Gemini chat delegation. Connect Tela Remote MCP in Gemini only if delegating file or command tools (Tela Local MCP is for standalone local hosts, not Gemini web). Then choose Finish setup from the app menu."
+    ? "Sign in to Google for Gemini text delegation. Connect Tela Remote MCP in Gemini only if delegating file or command tools (Tela Local MCP is for standalone local hosts, not Gemini web). Then choose Finish setup from the app menu."
     : "Sign in to Google in the AI Studio Playground for text delegation, then choose Finish setup from the app menu.";
   try { configureProductBrowserStorage(app, profile.userDataDir); }
   catch (error) {

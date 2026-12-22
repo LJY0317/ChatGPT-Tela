@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { observeDiagnosticEvents, type StructuralDiagnosticEvent } from "@tela/core";
 import { chatCapabilityCatalog, createChatToolRuntime, startChatService, TELA_CHAT_CAPABILITIES } from "@tela/chat-service";
 import { createPublicMcpServer, DynamicChatBackend } from "@tela/gateway";
 import { createOwnershipManifest, resolveProductPaths, writeOwnershipManifest, prepareOwnedDirectory } from "@tela/product-lifecycle";
@@ -471,6 +472,77 @@ test("real stdio Local MCP cancels only process_status wait observer and retriev
   } finally {
     await client.close().catch(() => {});
     await service.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("local-mcp emits state-transition diagnostics for startup, backend failures, and recovery", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tela-local-mcp-diag-"));
+  const workspaceRoot = join(home, "workspace");
+  mkdirSync(workspaceRoot);
+  const paths = resolveProductPaths({ home, environment: {} });
+  const events: StructuralDiagnosticEvent[] = [];
+  const stopObserving = observeDiagnosticEvents(event => {
+    if (event.event === "chatgpt_tela_service" && event.stage.startsWith("local_mcp_")) events.push(event);
+  });
+  let client: Client | undefined;
+  let server: ReturnType<typeof createDeviceLocalChatMcpServer> | undefined;
+  let service: Awaited<ReturnType<typeof startChatService>> | undefined;
+  try {
+    expect(() => createDeviceLocalChatMcpServer(paths)).toThrow("Tela is not installed");
+    expect(events).toMatchObject([
+      { stage: "local_mcp_backend_failed", transport: "local", mode: "full", reason_class: "not_installed" },
+    ]);
+
+    const owned = createOwnershipManifest("test", new Date(), "local-diag");
+    writeOwnershipManifest(paths.installManifest, owned);
+    server = createDeviceLocalChatMcpServer(paths, "files");
+    const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+    client = new Client({ name: "diag-client", version: "1" });
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    expect(events).toHaveLength(2);
+    expect(events[1]).toMatchObject({ stage: "local_mcp_started", transport: "local", mode: "files" });
+
+    // Missing Chat service descriptor: repeated failures emit only once.
+    expect((await client.callTool({ name: "open_workspace", arguments: { path: workspaceRoot } })).isError).toBe(true);
+    expect((await client.callTool({ name: "open_workspace", arguments: { path: workspaceRoot } })).isError).toBe(true);
+    expect(events.filter(e => e.stage === "local_mcp_backend_failed" && e.reason_class === "chat_service_missing")).toHaveLength(1);
+
+    // Stale descriptor (mismatched installId): emits once on transition.
+    writeServiceRuntimeDescriptor(join(paths.serviceRuntime("chat"), "descriptor.json"), {
+      version: 1, service: "chat", instanceId: "stale-instance", installId: "other-install",
+      pid: process.pid, endpoint: "http://127.0.0.1:1/", bearerToken: "t".repeat(48), startedAt: new Date().toISOString(),
+    });
+    expect((await client.callTool({ name: "open_workspace", arguments: { path: workspaceRoot } })).isError).toBe(true);
+    expect(events.filter(e => e.stage === "local_mcp_backend_failed" && e.reason_class === "stale_descriptor")).toHaveLength(1);
+
+    // Connection refused (matching installId, closed endpoint): emits once on transition.
+    const deadServer = Bun.serve({ port: 0, fetch: () => new Response("ok") });
+    const deadEndpoint = deadServer.url.href;
+    await deadServer.stop(true);
+    writeServiceRuntimeDescriptor(join(paths.serviceRuntime("chat"), "descriptor.json"), {
+      version: 1, service: "chat", instanceId: "dead-instance", installId: owned.installId,
+      pid: process.pid, endpoint: deadEndpoint, bearerToken: "t".repeat(48), startedAt: new Date().toISOString(),
+    });
+    expect((await client.callTool({ name: "open_workspace", arguments: { path: workspaceRoot } })).isError).toBe(true);
+    expect(events.filter(e => e.stage === "local_mcp_backend_failed" && e.reason_class === "connection_refused")).toHaveLength(1);
+
+    // Recovery once Chat service is up: emits recovered once, not on subsequent calls.
+    const tools = createChatToolRuntime({ allowedRoots: [workspaceRoot], stateRoot: join(home, "state") });
+    service = await startChatService({ bearerToken: "r".repeat(48), tools });
+    writeServiceRuntimeDescriptor(join(paths.serviceRuntime("chat"), "descriptor.json"), {
+      version: 1, service: "chat", instanceId: service.instanceId, installId: owned.installId,
+      pid: process.pid, endpoint: service.endpoint.href, bearerToken: service.bearerToken, startedAt: new Date().toISOString(),
+    });
+    expect((await client.callTool({ name: "open_workspace", arguments: { path: workspaceRoot } })).isError).not.toBe(true);
+    expect((await client.callTool({ name: "open_workspace", arguments: { path: workspaceRoot } })).isError).not.toBe(true);
+    expect(events.filter(e => e.stage === "local_mcp_backend_recovered")).toHaveLength(1);
+  } finally {
+    stopObserving?.();
+    await client?.close().catch(() => {});
+    await server?.close().catch(() => {});
+    await service?.close();
     rmSync(home, { recursive: true, force: true });
   }
 });

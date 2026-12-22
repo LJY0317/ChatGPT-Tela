@@ -9,4 +9,6 @@ setDefaultTimeout(60_000);
 const root=mkdtempSync(join(tmpdir(),"tela-test-diagnostics-"));
 process.env.TELA_DIAGNOSTIC_FILE=join(root,"test.diagnostics.jsonl");
 process.env.TELA_DIAGNOSTIC_ENVIRONMENT="test";
+// Tests must never read or remove the signed-in profiles and held requests of the installed product.
+process.env.TELA_PROFILE_ROOT=join(root,"profiles");
 process.on("exit",()=>{delete process.env.TELA_DIAGNOSTIC_FILE;rmSync(root,{recursive:true,force:true});});

@@ -11,7 +11,7 @@ export interface BrowserSurfaceController {
   navigate(url: string, signal?: AbortSignal): Promise<void>;
   reveal(): Promise<void>;
   hide(): Promise<void>;
-  close(): Promise<void>;
+  close(options?: { readonly immediate?: boolean }): Promise<void>;
   capability?<T>(capability: BrowserSurfaceCapability<T>): T | undefined;
 }
 
@@ -19,6 +19,7 @@ export type BrowserSurfaceControllerFactory = (input: {
   readonly taskId: string;
   readonly epochId: string;
   readonly leaseId: string;
+  readonly shutdownSignal?: AbortSignal;
 }) => Promise<BrowserSurfaceController>;
 
 interface OwnedSurface {
@@ -56,6 +57,7 @@ export class ControlledBrowserHost implements BrowserHost {
   readonly #surfaces = new Map<string, OwnedSurface>();
   readonly #leaseByKey = new Map<string, string>();
   readonly #creating = new Map<string, Promise<BrowserSurfaceController>>();
+  readonly #shutdown = new AbortController();
   #listeners = new Set<() => void>();
   #revision = 0;
   #closed = false;
@@ -103,7 +105,7 @@ export class ControlledBrowserHost implements BrowserHost {
 
     // Reserve the key before the platform factory starts. Shutdown owns pending creations too.
     const id = leaseId();
-    const creation = Promise.resolve().then(() => this.#factory({ ...input, leaseId: id }));
+    const creation = Promise.resolve().then(() => this.#factory({ ...input, leaseId: id, shutdownSignal: this.#shutdown.signal }));
     this.#creating.set(key, creation);
     let controller: BrowserSurfaceController;
     try {
@@ -128,11 +130,11 @@ export class ControlledBrowserHost implements BrowserHost {
     return lease;
   }
 
-  async release(id: string): Promise<void> {
+  async release(id: string, options?: { readonly immediate?: boolean }): Promise<void> {
     const owned = this.#surfaces.get(id);
     if (!owned) throw new Error("browser surface lease is unknown or already released");
     owned.closing ??= (async () => {
-      await owned.controller.close();
+      await owned.controller.close(options);
       this.#surfaces.delete(id);
       this.#leaseByKey.delete(owned.key);
       owned.detachLabel?.();
@@ -144,13 +146,14 @@ export class ControlledBrowserHost implements BrowserHost {
   close(): Promise<void> {
     if (this.#closing) return this.#closing;
     this.#closed = true;
+    this.#shutdown.abort(new Error("browser host is closing"));
     const surfaces = [...this.#surfaces.entries()];
     const creations = [...this.#creating.entries()];
     this.#closing = (async () => {
       const results = await Promise.allSettled([
-        ...surfaces.map(([id]) => this.release(id)),
+        ...surfaces.map(([id]) => this.release(id, { immediate: true })),
         ...creations.map(([key, creation]) => creation.then(async controller => {
-          await controller.close();
+          await controller.close({ immediate: true });
           this.#creating.delete(key);
         }, () => { this.#creating.delete(key); })),
       ]);

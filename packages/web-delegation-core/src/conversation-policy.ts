@@ -9,6 +9,90 @@ export const REMOTE_CLEANUP_INCOMPLETE_DAYS = 7;
 export const DEFAULT_CONVERSATION_IDLE_DAYS = REMOTE_CLEANUP_COMPLETED_DAYS;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+export const DELEGATION_TITLE_PREFIX = "[Tela Agent] ";
+export const DEFAULT_DELEGATION_TITLE = "[Tela Agent]";
+
+export function hasDelegationTitlePrefix(title: string): boolean {
+  return title.trimStart().startsWith(DELEGATION_TITLE_PREFIX) || title.trim() === DEFAULT_DELEGATION_TITLE;
+}
+
+function sliceUtf16CodeUnits(value: string, maxCodeUnits: number): string {
+  if (maxCodeUnits <= 0) return "";
+  if (value.length <= maxCodeUnits) return value;
+  if (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function") {
+    let end = 0;
+    const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+    for (const { index, segment } of segmenter.segment(value)) {
+      const next = index + segment.length;
+      if (next > maxCodeUnits) break;
+      end = next;
+    }
+    return value.slice(0, end);
+  }
+  const lastCode = value.charCodeAt(maxCodeUnits - 1);
+  const nextCode = value.charCodeAt(maxCodeUnits);
+  if (lastCode >= 0xD800 && lastCode <= 0xDBFF && nextCode >= 0xDC00 && nextCode <= 0xDFFF) {
+    return value.slice(0, maxCodeUnits - 1);
+  }
+  return value.slice(0, maxCodeUnits);
+}
+
+/** Shared delegated conversation title formatter for Gemini, Codex, and Claude. */
+export function formatDelegationConversationTitle(
+  text: string,
+  options?: {
+    readonly maxLength?: number | undefined;
+    readonly firstLineOnly?: boolean | undefined;
+    readonly ellipsis?: boolean | undefined;
+    readonly fallbackToPrefixOnly?: boolean | undefined;
+    readonly rejectIfOverMaxLength?: boolean | undefined;
+  },
+): string | undefined {
+  const singleLine = options?.firstLineOnly
+    ? text.split(/\r?\n/).map(line => line.replace(/\s+/g, " ").trim()).find(Boolean) ?? ""
+    : text.replace(/\r?\n+/g, " ");
+  const trimmed = singleLine.trim();
+  if (!trimmed) return options?.fallbackToPrefixOnly ? DEFAULT_DELEGATION_TITLE : undefined;
+  const stripped = singleLine.trimStart().startsWith(DELEGATION_TITLE_PREFIX)
+    ? singleLine.trimStart().slice(DELEGATION_TITLE_PREFIX.length)
+    : trimmed === DEFAULT_DELEGATION_TITLE
+      ? ""
+      : singleLine;
+  if (!stripped.trim()) return options?.fallbackToPrefixOnly ? DEFAULT_DELEGATION_TITLE : undefined;
+  const combined = DELEGATION_TITLE_PREFIX + stripped;
+  const maxLength = options?.maxLength;
+  if (maxLength === undefined || maxLength < 0 || combined.length <= maxLength) return combined;
+  if (options?.rejectIfOverMaxLength) return undefined;
+  const ellipsis = options?.ellipsis ? "…" : "";
+  const budget = Math.floor(maxLength) - DELEGATION_TITLE_PREFIX.length - ellipsis.length;
+  if (!Number.isFinite(budget) || budget <= 0) return options?.fallbackToPrefixOnly ? DEFAULT_DELEGATION_TITLE : undefined;
+  const body = sliceUtf16CodeUnits(stripped.trimStart(), budget).trimEnd();
+  if (!body) return options?.fallbackToPrefixOnly ? DEFAULT_DELEGATION_TITLE : undefined;
+  return DELEGATION_TITLE_PREFIX + body + ellipsis;
+}
+
+export type DelegationCleanupStatus = "archived" | "deleted" | "already_missing" | "user_continued" | "unproven";
+export type DelegationCleanupMode = "auto" | "manual";
+export type DelegationCleanupReason =
+  | "completed_2_days"
+  | "replaced_2_days"
+  | "waiting_approval_7_days"
+  | "failed_or_unknown_7_days"
+  | "archived_7_days";
+
+export interface DelegationCleanupTarget {
+  readonly id: string;
+  readonly conversationId?: string | undefined;
+  readonly lastActivityAt: string;
+  readonly completed: boolean;
+  readonly waitingApproval?: boolean | undefined;
+  readonly replacedCompletedAt?: number | undefined;
+  readonly blocked?: boolean | undefined;
+  readonly archivedAt?: string | undefined;
+  readonly deletedAt?: string | undefined;
+  readonly cleanup?: RemoteCleanupState | undefined;
+}
+
 export type WebConversationKind = "saved" | "temporary";
 export type WebConversationState = "active" | "reusable" | "expired" | "closed" | "unavailable";
 export type MeasuredRotationReason = "provider_context_limit" | "context_budget_reached" | "idle_expired" | "conversation_unavailable";
@@ -188,6 +272,10 @@ export const REMOTE_CLEANUP_LIMIT = 5;
 export const REMOTE_CLEANUP_UNPROVEN_DEFER_MS = 1 * DAY_MS;
 export const REMOTE_CLEANUP_MAX_UNPROVEN_ATTEMPTS = 3;
 
+export function isDelegationCleanupSupportedProvider(providerId: string): boolean {
+  return providerId === "gemini" || providerId === "codex" || providerId === "claude";
+}
+
 export function isRemoteCleanupSupportedProvider(providerId: ArchivedWebProviderId): boolean {
   return providerId === "gemini";
 }
@@ -227,6 +315,77 @@ function recoveredAnswerAt(record: Pick<ArchivedDelegationTranscript, "session" 
   return undefined;
 }
 
+/** Shared provider-agnostic cleanup timing policy used by both Web and CLI delegations. */
+export function delegationCleanupReason(
+  target: DelegationCleanupTarget,
+  now = Date.now(),
+): DelegationCleanupReason | undefined {
+  if (target.deletedAt || target.blocked || !target.conversationId?.trim()) return undefined;
+  if (target.archivedAt !== undefined) {
+    const archivedMs = Date.parse(target.archivedAt);
+    if (!Number.isFinite(archivedMs)) return undefined;
+    return now - archivedMs >= REMOTE_CLEANUP_INCOMPLETE_DAYS * DAY_MS ? "archived_7_days" : undefined;
+  }
+  const lastActivityMs = Date.parse(target.lastActivityAt);
+  if (!Number.isFinite(lastActivityMs)) return undefined;
+  if (target.completed) {
+    return now - lastActivityMs >= REMOTE_CLEANUP_COMPLETED_DAYS * DAY_MS ? "completed_2_days" : undefined;
+  }
+  if (target.replacedCompletedAt !== undefined
+    && now - Math.max(target.replacedCompletedAt, lastActivityMs) >= REMOTE_CLEANUP_COMPLETED_DAYS * DAY_MS) {
+    return "replaced_2_days";
+  }
+  if (now - lastActivityMs >= REMOTE_CLEANUP_INCOMPLETE_DAYS * DAY_MS) {
+    return target.waitingApproval ? "waiting_approval_7_days" : "failed_or_unknown_7_days";
+  }
+  return undefined;
+}
+
+export function nextDelegationCleanupDeferral(
+  previous: RemoteCleanupState | undefined,
+  activityAt: string,
+  now = Date.now(),
+): RemoteCleanupState {
+  const active = activeRemoteCleanup({ ...(previous ? { remoteCleanup: previous } : {}), lastActivityAt: activityAt, updatedAt: activityAt });
+  const unprovenCount = (active?.unprovenCount ?? 0) + 1;
+  const lastAttemptAt = new Date(now).toISOString();
+  const deferredUntil = new Date(now + REMOTE_CLEANUP_UNPROVEN_DEFER_MS).toISOString();
+  return { unprovenCount, lastAttemptAt, activityAt, deferredUntil };
+}
+
+export function partitionDelegationCleanupCandidates<T extends DelegationCleanupTarget>(
+  entries: readonly T[],
+  now = Date.now(),
+  mode: DelegationCleanupMode = "auto",
+) {
+  const active: Array<{ readonly item: T; readonly reason: DelegationCleanupReason; readonly lastActivityAt: string; readonly lastAttemptAt: string }> = [];
+  const deferred: Array<{ readonly item: T; readonly reason: DelegationCleanupReason; readonly lastActivityAt: string; readonly unprovenCount: number; readonly lastAttemptAt: string; readonly deferredUntil: string }> = [];
+  for (const item of entries) {
+    const reason = delegationCleanupReason(item, now);
+    if (!reason) continue;
+    const cleanup = activeRemoteCleanup({ ...(item.cleanup ? { remoteCleanup: item.cleanup } : {}), lastActivityAt: item.lastActivityAt, updatedAt: item.lastActivityAt });
+    const deferredUntilMs = cleanup?.deferredUntil !== undefined
+      ? Date.parse(cleanup.deferredUntil)
+      : cleanup?.manualReviewAt !== undefined
+        ? Date.parse(cleanup.lastAttemptAt) + REMOTE_CLEANUP_UNPROVEN_DEFER_MS
+        : undefined;
+    if (mode === "auto" && cleanup && deferredUntilMs !== undefined && Number.isFinite(deferredUntilMs) && now < deferredUntilMs) {
+      deferred.push({ item, reason, lastActivityAt: item.lastActivityAt, unprovenCount: cleanup.unprovenCount, lastAttemptAt: cleanup.lastAttemptAt, deferredUntil: cleanup.deferredUntil ?? new Date(deferredUntilMs).toISOString() });
+    } else {
+      active.push({ item, reason, lastActivityAt: item.lastActivityAt, lastAttemptAt: cleanup?.lastAttemptAt ?? "" });
+    }
+  }
+  active.sort((a, b) => a.lastAttemptAt.localeCompare(b.lastAttemptAt)
+    || a.lastActivityAt.localeCompare(b.lastActivityAt)
+    || a.item.id.localeCompare(b.item.id));
+  deferred.sort((a, b) => a.deferredUntil.localeCompare(b.deferredUntil)
+    || a.item.id.localeCompare(b.item.id));
+  return {
+    candidates: active.slice(0, REMOTE_CLEANUP_LIMIT).map(({ item, reason, lastActivityAt }) => ({ item, reason, lastActivityAt })),
+    deferred,
+  };
+}
+
 /** Independent of the per-invocation cap and the configurable idle threshold.
  * Even a custom longer idle window must not reopen a cleanup-due conversation. */
 export function remoteCleanupReason(
@@ -236,26 +395,29 @@ export function remoteCleanupReason(
 ) {
   if (!hasRemoteCleanupReceipt(record)) return;
   const { session, turns } = record;
-  const lastActivityMs = Date.parse(session.lastActivityAt ?? session.updatedAt);
+  const lastActivityAt = session.lastActivityAt ?? session.updatedAt;
+  const lastActivityMs = Date.parse(lastActivityAt);
   const waitingApproval = isAbandonedApprovalTurn(turns.at(-1));
   const completed = !waitingApproval && (turns.at(-1)?.status ?? session.lastSettledOutcome) === "completed";
-  if (completed) {
-    return now - lastActivityMs >= REMOTE_CLEANUP_COMPLETED_DAYS * DAY_MS ? "completed_2_days" as const : undefined;
-  }
-  if (records) {
+  let replacedCompletedAt: number | undefined;
+  if (!completed && records) {
     for (const other of records) {
       if (other.session.id === session.id || other.session.replacesSessionId !== session.id) continue;
       if (lastActivityMs > Date.parse(other.session.createdAt)) continue;
       const completedAt = recoveredAnswerAt(other);
-      if (completedAt !== undefined && now - Math.max(completedAt, lastActivityMs) >= REMOTE_CLEANUP_COMPLETED_DAYS * DAY_MS) {
-        return "replaced_2_days" as const;
+      if (completedAt !== undefined) {
+        replacedCompletedAt = replacedCompletedAt === undefined ? completedAt : Math.min(replacedCompletedAt, completedAt);
       }
     }
   }
-  if (now - lastActivityMs >= REMOTE_CLEANUP_INCOMPLETE_DAYS * DAY_MS) {
-    return waitingApproval ? "waiting_approval_7_days" as const : "failed_or_unknown_7_days" as const;
-  }
-  return undefined;
+  return delegationCleanupReason({
+    id: session.id,
+    conversationId: session.conversationId,
+    lastActivityAt,
+    completed,
+    waitingApproval,
+    replacedCompletedAt,
+  }, now);
 }
 
 /** Invalidate stale deferral/manual-review state when newer session activity has occurred. */
@@ -272,12 +434,17 @@ export function activeRemoteCleanup(
   return cleanup;
 }
 
+interface RemoteCleanupCandidateOptions {
+  readonly mode?: DelegationCleanupMode;
+  readonly isProtected?: (record: ArchivedDelegationTranscript) => boolean;
+}
+
 function eligibleRemoteCleanupRecords(
   records: readonly ArchivedDelegationTranscript[],
   providerId: ArchivedWebProviderId,
   slot: number,
   now = Date.now(),
-  options?: { readonly isProtected?: (record: ArchivedDelegationTranscript) => boolean },
+  options?: RemoteCleanupCandidateOptions,
 ) {
   if (!isRemoteCleanupSupportedProvider(providerId)) return [];
   return records.flatMap(record => {
@@ -302,33 +469,25 @@ export function partitionRemoteCleanupCandidates(
   providerId: ArchivedWebProviderId,
   slot: number,
   now = Date.now(),
-  options?: { readonly isProtected?: (record: ArchivedDelegationTranscript) => boolean },
+  options?: RemoteCleanupCandidateOptions,
 ) {
-  type Eligible = ReturnType<typeof eligibleRemoteCleanupRecords>[number];
-  const active: Array<Eligible & { readonly lastAttemptAt: string }> = [];
-  const deferred: Array<Eligible & { readonly unprovenCount: number; readonly lastAttemptAt: string; readonly deferredUntil: string }> = [];
-  const manualReview: Array<Eligible & { readonly unprovenCount: number; readonly lastAttemptAt: string; readonly manualReviewAt: string }> = [];
-  for (const entry of eligibleRemoteCleanupRecords(records, providerId, slot, now, options)) {
-    const cleanup = activeRemoteCleanup(entry.record.session);
-    if (cleanup?.manualReviewAt !== undefined) {
-      manualReview.push({ ...entry, unprovenCount: cleanup.unprovenCount, lastAttemptAt: cleanup.lastAttemptAt, manualReviewAt: cleanup.manualReviewAt });
-    } else if (cleanup?.deferredUntil !== undefined && now < Date.parse(cleanup.deferredUntil)) {
-      deferred.push({ ...entry, unprovenCount: cleanup.unprovenCount, lastAttemptAt: cleanup.lastAttemptAt, deferredUntil: cleanup.deferredUntil });
-    } else {
-      active.push({ ...entry, lastAttemptAt: cleanup?.lastAttemptAt ?? "" });
-    }
-  }
-  active.sort((a, b) => a.lastAttemptAt.localeCompare(b.lastAttemptAt)
-    || a.lastActivityAt.localeCompare(b.lastActivityAt)
-    || a.record.session.id.localeCompare(b.record.session.id));
-  deferred.sort((a, b) => a.deferredUntil.localeCompare(b.deferredUntil)
-    || a.record.session.id.localeCompare(b.record.session.id));
-  manualReview.sort((a, b) => a.lastActivityAt.localeCompare(b.lastActivityAt)
-    || a.record.session.id.localeCompare(b.record.session.id));
+  const eligible = eligibleRemoteCleanupRecords(records, providerId, slot, now, options);
+  const partitioned = partitionDelegationCleanupCandidates(eligible.map(entry => ({
+    id: entry.record.session.id,
+    conversationId: entry.record.session.conversationId,
+    lastActivityAt: entry.lastActivityAt,
+    completed: entry.reason === "completed_2_days",
+    waitingApproval: entry.reason === "waiting_approval_7_days",
+    replacedCompletedAt: entry.reason === "replaced_2_days" ? 0 : undefined,
+    cleanup: entry.record.session.remoteCleanup,
+    record: entry.record,
+    reasonOverride: entry.reason,
+  })), now, options?.mode);
   return {
-    candidates: active.slice(0, REMOTE_CLEANUP_LIMIT).map(({ record, reason, lastActivityAt }) => ({ record, reason, lastActivityAt })),
-    deferred,
-    manualReview,
+    candidates: partitioned.candidates.map(({ item, lastActivityAt }) => ({ record: item.record, reason: item.reasonOverride, lastActivityAt })),
+    deferred: partitioned.deferred.map(({ item, lastActivityAt, unprovenCount, lastAttemptAt, deferredUntil }) => ({
+      record: item.record, reason: item.reasonOverride, lastActivityAt, unprovenCount, lastAttemptAt, deferredUntil,
+    })),
   };
 }
 
@@ -337,7 +496,7 @@ export function remoteCleanupCandidates(
   providerId: ArchivedWebProviderId,
   slot: number,
   now = Date.now(),
-  options?: { readonly isProtected?: (record: ArchivedDelegationTranscript) => boolean },
+  options?: RemoteCleanupCandidateOptions,
 ) {
   return partitionRemoteCleanupCandidates(records, providerId, slot, now, options).candidates;
 }

@@ -249,7 +249,15 @@ window does not authorize a turn or its result.
 The renderer records failed XHR/fetch or WebSocket requests and HTTP responses >=400.
 An error event remains `renderer_request_failed` even when response headers already supplied
 an HTTP status such as 200; this distinguishes a stream aborted after headers from a
-completed provider request. Successful requests are not recorded.
+completed provider request. For a Gemini POST, or any request to the `geminiweb-*` channel host that carries Chat
+prompts and long-polled answers, on an owned renderer or service worker,
+`renderer_stream_candidate` records dispatch, first response byte, completion or
+failure, and release of the lease while the request is still open. `rpc_name` is the
+last path segment; `batchexecute` is recorded only after 5 seconds. The rows carry the
+same request and lease fingerprints, elapsed time, and available HTTP status.
+`web_turn_submitted` and `web_turn_first_answer_observed` share the Chat turn and
+lease fingerprints. The first-answer row records the elapsed time since confirmed
+submission, with no answer text.
 `renderer_surface_bound` links renderer identity to the observed surface and lease.
 `renderer_request_failed` carries the normalized Chromium failure class;
 `renderer_http_failed` carries status. Domain/route/resource/method classes and one-way
