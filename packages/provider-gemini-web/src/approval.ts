@@ -3,7 +3,7 @@ import { BrowserPointerTargetChangedError, type BrowserPageAutomation } from "@t
 import { decideChatGptApproval } from "@tela/chatgpt";
 import { geminiDiagnostic } from "./diagnostics";
 
-export type GeminiApprovalPolicy = "off" | "once" | "conversation" | "always";
+export type GeminiApprovalPolicy = "off" | "always";
 export type GeminiApprovalPhase = "absent" | "ambiguous" | "unreachable" | "unrecognized" | "pending" | "dispatch_sent" | "card_cleared" | "task_progress";
 
 interface ApprovalChoice {
@@ -96,7 +96,7 @@ export function inspectGeminiApprovalDom(reveal?: "allow" | "once" | "conversati
   const classify = (label: string) => {
     if (/^(deny|don't allow|do not allow|거부|허용 안 함|허용하지 않음|취소)$/.test(label)) return "deny";
     if (/^(allow once|allow one time|한 번 허용|한 번만 허용|한번만 허용|이번만 허용|1회 허용)$/.test(label)) return "once";
-    if (/^(allow for this conversation|allow for this chat|이 대화에서 허용|이 대화에 대해 허용|대화 전체 허용)$/.test(label)) {
+    if (/^(allow (?:for|in) this (?:conversation|chat)|이 대화에서 허용|이 대화에 대해 허용|대화 전체 허용)$/.test(label)) {
       return "conversation";
     }
     if (/^(allow|허용)$/.test(label)) return "allow";
@@ -316,23 +316,23 @@ export async function approveGeminiToolCall(
     || [initial.allowCount, initial.allowOnceCount, initial.allowConversationCount, initial.alwaysAllowCount].some(count => count > 1)) {
     return Object.freeze({ ...initial, phase: "ambiguous" });
   }
-  const once = policy === "once" || policy === "always";
   const observed = {
     cardCount: initial.cardCount,
     denyCount: initial.denyCount,
-    allowCount: once ? initial.allowCount : 0,
-    allowOnceCount: once ? initial.allowOnceCount : 0,
-    allowConversationCount: policy === "conversation" ? initial.allowConversationCount : 0,
+    allowCount: initial.allowCount,
+    allowOnceCount: initial.allowOnceCount,
+    allowConversationCount: initial.allowConversationCount,
     alwaysAllowCount: initial.alwaysAllowCount,
     unknownCount: initial.unknownCount,
   };
-  const always = policy === "always" && initial.alwaysAllowCount === 1;
   const decision = decideChatGptApproval("full_access", observed);
-  if (!always && decision.action === "none") {
+  const conversation = decision.action === "approve_conversation";
+  const always = !conversation && initial.alwaysAllowCount === 1;
+  if (!conversation && !always && decision.action === "none") {
     return decision.reason === "ambiguous" ? Object.freeze({ ...initial, phase: "ambiguous" }) : initial;
   }
-  const choice = always ? "always" as const
-    : decision.action === "approve_conversation" ? "conversation" as const
+  const choice = conversation ? "conversation" as const
+    : always ? "always" as const
     : decision.action === "approve_once" && decision.preferredChoice === "allow_once" ? "once" as const : "allow" as const;
   const unreachable = (reason: string) => {
     geminiDiagnostic("web_approval_unreachable", { choice, reason_class: reason });

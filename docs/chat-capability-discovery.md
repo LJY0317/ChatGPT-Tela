@@ -28,7 +28,13 @@ open and `tty=true` provides a terminal. Set `columns` and `rows` at launch or r
 Shell commands use the user's local execution permissions: workspace scope selects an approved cwd,
 not a filesystem or network sandbox. Commands and nonempty process input therefore advertise
 `arbitrary_execution`. A command exit is not proof the requested task succeeded; validate its effects.
-`write_stdin` may consume output even when input is empty. Prefer `process_status` for reconciliation.
+Longer commands yield after up to 12s while continuing in the background. `ioAvailable=false` means
+standard input is closed (normal for noninteractive commands), not that output cannot be read:
+`write_stdin` with `chars` omitted waits and collects incremental output (which may consume buffered
+output), while `process_status` provides non-consuming reconciliation with optional `wait_ms` (0–12,000,
+observer-only; aborting the call never stops execution) and `include_output=true` (optional
+`max_output_tokens`) to read the HMAC-verified retained merged stdout/stderr tail once finished.
+Default `process_status` omits output to stay lightweight.
 `show_changes` creates review state and may advance a baseline, so it also requires inspection before
 repetition.
 
@@ -68,9 +74,14 @@ this revision does not attest their contents. No server-side delivery history, c
 
 ## Tool selection and recovery
 
-Use the host's runtime discovery rather than assuming every named tool
-is available. The [installation guide](consumer-installation.md#local-clients)
-lists the public names and permission modes.
+Use the host's runtime discovery (including loading deferred MCP tools before falling back to an
+isolated host sandbox shell) rather than assuming every named tool is available. When both Local
+and Remote connections target the same machine, prefer Local; use Remote for another machine or
+cloud/web hosts. The [installation guide](consumer-installation.md#local-clients) lists the public
+names and permission modes. If one endpoint fails or is absent (for example `auto_start_not_enabled`
+on Local or a host `not-found` error on Remote), do not treat both as unavailable until you verify
+whether the other endpoint targets the same machine and approved workspace for read-only checks.
+Never replay an uncertain mutation across connectors.
 
 | Operation | Ownership / observation |
 | --- | --- |
@@ -79,8 +90,8 @@ lists the public names and permission modes.
 | read / read_many | Exact relative file/range; independent bounded reads |
 | apply_patch | Transactional workspace-relative file effects; inspect changes before repeat |
 | exec_command | OS-user command with reserved operation identity |
-| write_stdin | Exact live process input or incremental output, may consume output |
-| list_processes / process_status | Scoped operation inventory or exact status without replay |
+| write_stdin | Exact live process input or incremental output (omit `chars` even when `ioAvailable=false`); may consume output |
+| list_processes / process_status | Scoped operation inventory or exact status without replay (optional `wait_ms`, `include_output=true` verified final tail) |
 | show_changes | Private review checkpoint; no Git commit authority |
 
 If a tool fails technically before an effect, an available authorized
@@ -92,7 +103,11 @@ A public catalog is not a static permission grant. Changes to approved
 folders, service availability or Remote admission can affect subsequent
 calls. A ready server with an empty applied folder policy may legitimately
 offer no tools. Use the exact permission in doctor/probe and distinguish
-host registration from local health.
+host registration from local health. Full-mode Local and Remote expose
+the exact same tool names, input schemas, descriptions and annotations
+from the shared catalog; because `listChanged` is `false`, hosts cache
+`tools/list` independently per connector registration until refreshed or
+reconnected after an upgrade.
 
 See [local command recovery](diagnostics.md#local-command-recovery) for
 receipt lifetimes, capacity and output limits.

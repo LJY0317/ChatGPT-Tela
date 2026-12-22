@@ -1,14 +1,25 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { waitOutsideRendererBudget } from "@tela/browser-host";
 
-export const INPUT_DELAY_RANGE_MS = Object.freeze({ min: 800, max: 1200 });
+export const INPUT_DELAY_RANGE_MS = Object.freeze({ min: 400, max: 600 });
 
-export const CLICK_DELAY_RANGE_MS = Object.freeze({ min: 400, max: 600 });
+export const CLICK_DELAY_RANGE_MS = INPUT_DELAY_RANGE_MS;
+
+export const CHARACTER_DELAY_RANGE_MS = Object.freeze({ min: 20, max: 30 });
 
 export interface InputTiming {
   readonly random?: () => number;
   readonly wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly profileId?: string;
+}
+
+export function pauseForRange(
+  range: { readonly min: number; readonly max: number },
+  timing: InputTiming = {},
+  owner?: AbortSignal,
+): Promise<void> {
+  const ms = range.min + Math.floor((timing.random ?? Math.random)() * (range.max - range.min + 1));
+  return timing.wait ? timing.wait(ms, owner) : delay(ms, undefined, { signal: owner });
 }
 
 // A profile has one broker. Share its queue across all tabs, including
@@ -39,11 +50,7 @@ async function acquire(profile: string, signal?: AbortSignal) {
 export async function browserInput<T>(dispatch: () => Promise<T>, signal?: AbortSignal,
   timing: InputTiming = {}, kind: "input" | "click" = "input"): Promise<T> {
   const profile = timing.profileId ?? "";
-  const pause = (owner?: AbortSignal) => {
-    const { min, max } = kind === "click" ? CLICK_DELAY_RANGE_MS : INPUT_DELAY_RANGE_MS;
-    const ms = min + Math.floor((timing.random ?? Math.random)() * (max - min + 1));
-    return timing.wait ? timing.wait(ms, owner) : delay(ms, undefined, { signal: owner });
-  };
+  const pause = (owner?: AbortSignal) => pauseForRange(kind === "click" ? CLICK_DELAY_RANGE_MS : INPUT_DELAY_RANGE_MS, timing, owner);
   await waitOutsideRendererBudget(() => acquire(profile, signal));
   try {
     signal?.throwIfAborted();

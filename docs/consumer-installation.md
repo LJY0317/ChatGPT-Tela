@@ -95,6 +95,12 @@ $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 [Environment]::SetEnvironmentVariable('Path', "$userPath;$bin", 'User')
 ~~~
 
+On macOS (zsh/bash), either invoke `"$HOME/Applications/Tela.app/Contents/MacOS/tela"` directly or add its folder to your shell profile (for example `~/.zshrc`):
+
+~~~sh
+export PATH="$HOME/Applications/Tela.app/Contents/MacOS:$PATH"
+~~~
+
 Open a new terminal afterwards. Remove the entry yourself before uninstalling.
 
 Replace `./tela` in maintenance commands with `& $source` or `"$source_cli"` respectively.

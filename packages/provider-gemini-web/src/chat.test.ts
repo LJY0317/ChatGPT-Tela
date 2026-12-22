@@ -2927,3 +2927,51 @@ test("cancelTurn verifies owned conversation history before clicking and on conf
   expect(drifted.clicked).toEqual([point]);
   await drifted.provider.closeSession(driftedSession);
 });
+
+test("ownership mismatch diagnostics emit once while generating and once after settling with later non-approval count", async () => {
+  const events: StructuralDiagnosticEvent[] = [];
+  const stop = observeDiagnosticEvents(row => {
+    if (row.event === "chatgpt_tela_gemini" && row.stage === "web_turn_ownership_unmatched") events.push(row);
+  });
+  const url = "https://gemini.google.com/task/unmatched-after-consent";
+  try {
+    const generating = { ...pageSnapshot({
+      mode: "task", url, conversationId: "unmatched-after-consent",
+      users: ["Earlier", "Turn prompt", ""],
+      assistants: [{ text: "Earlier answer", complete: true, failed: false, busy: false }, { text: "", complete: false, failed: false, busy: false }, { text: "", complete: false, failed: false, busy: false }],
+      generating: true,
+    }), stopControlCount: 1, userMessageDetails: [
+      { content: "Earlier", collapsed: false },
+      { content: "Turn prompt", collapsed: false },
+      { content: "", collapsed: false, textLengths: [] },
+    ] };
+    const settled = { ...pageSnapshot({
+      mode: "task", url, conversationId: "unmatched-after-consent",
+      users: ["Earlier", "Turn prompt", "unrecognized choice"],
+      assistants: [{ text: "Earlier answer", complete: true, failed: false, busy: false }, { text: "", complete: true, failed: false, busy: false }, { text: "Final answer", complete: true, failed: false, busy: false }],
+      generating: false,
+    }), userMessageDetails: [
+      { content: "Earlier", collapsed: false },
+      { content: "Turn prompt", collapsed: false },
+      { content: "unrecognized choice", collapsed: false, textLengths: [19] },
+    ] };
+    let current = settled;
+    const harness = providerHarness([], 1, [], undefined, () => current);
+    const session = await harness.provider.openSession({ mode: "task", profileSlot: 1, conversationId: "unmatched-after-consent", conversationUrl: url });
+    harness.provider.restoreTurn(session, {
+      id: "00000000-0000-4000-8000-000000000099", prompt: "Turn prompt",
+      createdAt: new Date().toISOString(), baselineUserCount: 1, baselineAssistantCount: 1,
+    });
+    current = generating;
+    expect(await harness.provider.observeTurn(session, "00000000-0000-4000-8000-000000000099")).toMatchObject({ status: "running" });
+    expect(await harness.provider.observeTurn(session, "00000000-0000-4000-8000-000000000099")).toMatchObject({ status: "running" });
+    current = settled;
+    expect(await harness.provider.observeTurn(session, "00000000-0000-4000-8000-000000000099")).toMatchObject({ status: "running" });
+    expect(await harness.provider.observeTurn(session, "00000000-0000-4000-8000-000000000099")).toMatchObject({ status: "running" });
+    await harness.provider.closeSession(session);
+    expect(events).toEqual([
+      expect.objectContaining({ owns_turn: false, generating: true, approval_choice_count: 0, later_non_approval_count: 1 }),
+      expect.objectContaining({ owns_turn: false, generating: false, approval_choice_count: 0, later_non_approval_count: 1 }),
+    ]);
+  } finally { stop?.(); }
+});

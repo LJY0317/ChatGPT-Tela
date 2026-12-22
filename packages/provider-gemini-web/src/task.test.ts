@@ -414,7 +414,7 @@ test("observes approval waits and returns to running after approval dispatch", a
     turn.status = "waiting_approval";
     const waiting = await adapter.getTask(created.taskId);
     expect(waiting?.status).toBe("waiting_approval");
-    const approved = await adapter.approveTask(created.taskId, "once");
+    const approved = await adapter.approveTask(created.taskId, "always");
     expect(approved.approval.phase).toBe("dispatch_sent");
     expect(approved.task.status).toBe("running");
     await adapter.close();

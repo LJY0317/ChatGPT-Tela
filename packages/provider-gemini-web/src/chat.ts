@@ -158,7 +158,7 @@ interface GeminiTurnState {
   approvalBodyFingerprint?: string;
   /** Read from the existing approval observer, never a second DOM recognizer. */
   observedApprovalFingerprint?: string;
-  ownershipMismatchReported?: boolean;
+  ownershipMismatchState?: "generating" | "settled";
   responseMismatchReported?: boolean;
   taskCompletionEvidence?: string;
 }
@@ -1000,17 +1000,24 @@ function geminiOwnershipEvidence(snapshot: GeminiPageSnapshot, baselineUserCount
   const detail = snapshot.userMessageDetails?.[baselineUserCount];
   const expected = compactText(prompt);
   const observed = compactText(detail?.content ?? snapshot.userMessages[baselineUserCount] ?? "");
-  const matching = snapshot.userMessages.filter(body => compactText(body).includes(expected)).length;
+  const matching = snapshot.userMessages.flatMap((body, index) =>
+    expected && compactText(body).includes(expected) ? [index] : []);
   const start = observed.indexOf(expected.slice(0, 24));
   let shared = 0;
   while (start >= 0 && shared < expected.length && observed[start + shared] === expected[shared]) shared++;
+  const laterNonApproval = (snapshot.userMessageDetails ?? []).slice(baselineUserCount + 1)
+    .filter(message => !message.approvalChoice);
   return { user_count: snapshot.userMessages.length, baseline_user_count: baselineUserCount,
-    matching_user_count: matching, expected_length: expected.length, observed_length: observed.length,
+    matching_user_count: matching.length,
+    ...(matching[0] === undefined ? {} : { matching_user_first_offset: matching[0] - baselineUserCount }),
+    recovery_body_length: compactText(detail?.recoveryContent ?? "").length,
+    expected_length: expected.length, observed_length: observed.length,
     match_offset: start, shared_length: shared, collapsed: detail?.collapsed === true,
     hidden_body_count: detail?.hiddenContents?.length ?? 0,
     approval_choice_count: approvalChoicesAfter(snapshot, baselineUserCount),
-    later_text_lengths: (snapshot.userMessageDetails ?? []).slice(baselineUserCount + 1, baselineUserCount + 5)
-      .filter(message => !message.approvalChoice).map(message => (message.textLengths ?? []).join("+")).join(",") };
+    later_non_approval_count: laterNonApproval.length,
+    later_text_lengths: laterNonApproval.slice(0, 4)
+      .map(message => (message.textLengths ?? []).join("+")).join(",") };
 }
 
 function approvalChoicesAfter(snapshot: GeminiPageSnapshot, baselineUserCount: number): number {
@@ -1090,7 +1097,14 @@ function conversationPending(snapshot: GeminiPageSnapshot, entrypoint: string, t
     throw new WebAskRefusal("target_mismatch", "Current provider account does not match the conversation owner", "provider_open");
   }
   if (!validGeminiConversationUrl(snapshot.url, entrypoint)) {
-    conflict("origin_mismatch", "Gemini opened a different provider origin");
+    const url = URL.canParse(snapshot.url ?? "") ? new URL(snapshot.url!) : undefined;
+    if (url?.origin === "https://www.google.com" && !url.username && !url.password
+      && /^\/sorry(?:\/|$)/.test(url.pathname)) {
+      throw new WebAskRefusal("authentication_required",
+        "Google requires browser verification. Open the profile with tela web inspect --provider gemini before retrying.",
+        "provider_open");
+    }
+    conflict("origin_mismatch", "Gemini opened a different provider origin. Run tela web inspect --provider gemini before retrying.");
   }
   if (target.conversationId || target.conversationUrl) {
     // An app/task landing page can be visible while the saved conversation
@@ -1914,8 +1928,9 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     // An approval card can temporarily disappear while its text remains in the
     // apparent final response. Do not archive that text as a completed answer.
     if (!ownsPrompt || (responseFingerprint !== undefined && responseFingerprint === turnState.approvalBodyFingerprint)) {
-      if (!ownsPrompt && !turnState.ownershipMismatchReported) {
-        turnState.ownershipMismatchReported = true;
+      const mismatchState = snapshot.generating ? "generating" : "settled";
+      if (!ownsPrompt && turnState.ownershipMismatchState !== mismatchState) {
+        turnState.ownershipMismatchState = mismatchState;
         geminiDiagnostic("web_turn_ownership_unmatched", {
           owns_turn: false,
           ...geminiTurnBoundaryEvidence(snapshot, turnState),
@@ -1923,7 +1938,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       }
       return Object.freeze({ ...base, status: "running" });
     }
-    delete turnState.ownershipMismatchReported;
+    delete turnState.ownershipMismatchState;
     if (response?.failed) {
       delete state.renameFence;
       if (session.mode === "chat") turnState.nativeSteeringSettled = true;

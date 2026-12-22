@@ -834,9 +834,14 @@ export async function runWebCli(args: readonly string[], options: WebCommandOpti
     }
   }
   if (isAsk && result && typeof result === "object" && "error" in result) {
-    const failed = result as { readonly message?: string; readonly submissionState?: unknown; readonly nextAction?: WebAskResolvedNextAction };
-    if (typeof failed.message === "string" && isDelegationSubmissionState(failed.submissionState) && failed.nextAction !== undefined) {
-      result = { ...result, message: formatWebAskFailureMessage(failed.message, failed.submissionState, failed.nextAction) };
+    const failed = result as { readonly error: string; readonly message?: string; readonly submissionState?: unknown;
+      readonly nextAction?: WebAskResolvedNextAction; readonly providerId?: WebProviderId };
+    const cleanup = failed.error === "cleanup_active";
+    const nextAction = cleanup ? "wait" : failed.nextAction;
+    const command = failed.providerId ? `tela web capacity --provider ${failed.providerId} --wait-idle` : "tela web capacity --wait-idle";
+    const message = cleanup ? `Tela is finishing profile cleanup. Wait for it to finish with \`${command}\` before sending.` : failed.message;
+    if (typeof message === "string" && isDelegationSubmissionState(failed.submissionState) && nextAction !== undefined) {
+      result = { ...result, nextAction, message: formatWebAskFailureMessage(message, failed.submissionState, nextAction) };
     }
   }
   if (result !== undefined) console.log(typeof result === "string" ? result : JSON.stringify(result, null, 2));

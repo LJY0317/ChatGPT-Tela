@@ -100,6 +100,38 @@ providers, model selection, mid-response steering, follow-up, Task recovery, ins
 and conversation cleanup. Never resend an uncertain submission simply because
 the local observer lost its answer.
 
+## Local CLI delegation preview
+
+The combined installation can run Codex, Antigravity CLI and Claude Code on the same
+computer. Install and sign in to each vendor's CLI first. Each Tela CLI
+profile starts with delegation off.
+
+```sh
+tela agent auth --provider codex
+tela agent profile set --provider codex --profile default --enabled true
+tela agent ask --provider codex --cwd /absolute/project < prompt.txt
+tela agent models --provider antigravity
+tela agent usage --provider antigravity
+```
+
+Use `tela agent profiles` to see available profiles. A second Codex login needs
+its own Codex home directory, which you can select with `--codex-home`. The
+Antigravity and Claude Code adapters use their native CLI logins. Antigravity's usage command returns the
+provider's model groups and each group's quota windows. For per-request effort,
+`tela agent ask --effort <level>` passes Codex's `model_reasoning_effort`
+override and Claude Code's `--effort`; for Antigravity, choose an exact model
+ID from `tela agent models`. To open a saved vendor session manually in its
+official desktop app, use
+`tela agent open --provider <codex|claude> --session <id> [--cwd <dir>]`
+(`codex://threads/<id>` for Codex, `claude --desktop --resume <id>` for
+Claude Code in an interactive TTY). For Codex, OS URL handlers do not forward
+`CODEX_HOME`, so the link opens the desktop app's active account. `tela agent
+ask` never launches a desktop app automatically. Turn
+delegation off again with `--enabled false`. Tela runs each CLI with full local access and
+no approval prompts (Codex `--dangerously-bypass-approvals-and-sandbox`,
+Claude Code and Antigravity `--dangerously-skip-permissions`), so only enable
+profiles you would let act on this computer unattended.
+
 ## Documentation
 
 - [Installation and local MCP](docs/consumer-installation.md)

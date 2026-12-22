@@ -1,3 +1,4 @@
+import { AGENT_USAGE, runAgentCli } from "./agent-command";
 import { BUG_USAGE, runBugCli } from "./bug-command";
 import { runWebCli, WEB_USAGE } from "./web-command";
 import { DIAGNOSTIC_LIMITS, diagnosticLogPaths, diagnosticCenter, diagnosticSourcePaths, PRODUCT_BRAND, reportCliError } from "@tela/core";
@@ -467,6 +468,10 @@ async function main(): Promise<void> {
     await runWebCli(process.argv.slice(3), { paths: productPaths, repoRoot });
     return;
   }
+  if (command === "agent") {
+    await runAgentCli(process.argv.slice(3), { paths: productPaths });
+    return;
+  }
   if (command === "uninstall") {
     await runUninstallCli(process.argv.slice(2), { paths: productPaths });
     return;
@@ -563,6 +568,7 @@ async function main(): Promise<void> {
     + "  diagnostics desktop [--seconds <5-60>] (macOS)\n"
     + `  ${BUG_USAGE}\n`
     + WEB_USAGE.map(usage => "  " + usage + "\n").join("")
+    + AGENT_USAGE.map(usage => "  " + usage + "\n").join("")
     + "  uninstall (--dry-run | --apply) [--remove-data]\n"
     + "  chat roots\n"
     + "  chat allow-root --path <workspace-root>\n"

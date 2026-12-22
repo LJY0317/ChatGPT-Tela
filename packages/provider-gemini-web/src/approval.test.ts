@@ -39,32 +39,39 @@ function snapshot(cards: readonly unknown[], activityFingerprint = "activity-1",
   return { cards, activityFingerprint, generating, answerLength };
 }
 
-test("uses the shared approval policy for one-time and conversation-scoped consent", async () => {
-  const once = approvalPage([snapshot([card()]), snapshot([card()])]);
-  const onceResult = await approveGeminiToolCall(once.page, "once");
-  expect(onceResult).toMatchObject({ phase: "dispatch_sent" });
-  expect(once.clicks).toEqual([{ x: 50, y: 60 }]);
-
-  const conversation = approvalPage([snapshot([card()]), snapshot([card()])]);
-  const conversationResult = await approveGeminiToolCall(conversation.page, "conversation");
-  expect(conversationResult).toMatchObject({ phase: "dispatch_sent" });
+test("full access prefers conversation-scoped consent, then Always Allow, then one-shot choices, never duplicates", async () => {
+  const withAll = { ...card(), alwaysAllowCount: 1, alwaysAllow: { count: 1, point: { x: 90, y: 100 } } };
+  const conversation = approvalPage([snapshot([withAll]), snapshot([withAll])]);
+  expect(await approveGeminiToolCall(conversation.page, "always")).toMatchObject({ phase: "dispatch_sent" });
   expect(conversation.clicks).toEqual([{ x: 70, y: 80 }]);
-});
 
-test("full access prefers Always Allow, then one-shot consent, never duplicate choices", async () => {
-  const preferred = { ...card(), alwaysAllowCount: 1, alwaysAllow: { count: 1, point: { x: 90, y: 100 } } };
-  const always = approvalPage([snapshot([preferred]), snapshot([preferred])]);
+  const noConversation = { ...withAll, allowConversation: { count: 0 } };
+  const always = approvalPage([snapshot([noConversation]), snapshot([noConversation])]);
   expect(await approveGeminiToolCall(always.page, "always")).toMatchObject({ phase: "dispatch_sent" });
   expect(always.clicks).toEqual([{ x: 90, y: 100 }]);
-  const fallback = approvalPage([snapshot([card()]), snapshot([card()])]);
-  expect(await approveGeminiToolCall(fallback.page, "always")).toMatchObject({ phase: "dispatch_sent" });
-  expect(fallback.clicks).toEqual([{ x: 50, y: 60 }]);
-  const ambiguous = approvalPage([snapshot([{ ...preferred, alwaysAllowCount: 2 }])]);
-  expect(await approveGeminiToolCall(ambiguous.page, "always")).toMatchObject({ phase: "ambiguous" });
-  expect(ambiguous.clicks).toEqual([]);
-  const extra = approvalPage([snapshot([{ ...preferred, unknownCount: 1 }]), snapshot([{ ...preferred, unknownCount: 1 }])]);
+
+  const onceOnly = { ...card(), allowConversation: { count: 0 } };
+  const once = approvalPage([snapshot([onceOnly]), snapshot([onceOnly])]);
+  expect(await approveGeminiToolCall(once.page, "always")).toMatchObject({ phase: "dispatch_sent" });
+  expect(once.clicks).toEqual([{ x: 50, y: 60 }]);
+
+  const genericAllowOnly = { ...onceOnly, allowOnce: { count: 0 } };
+  const genericAllow = approvalPage([snapshot([genericAllowOnly]), snapshot([genericAllowOnly])]);
+  expect(await approveGeminiToolCall(genericAllow.page, "always")).toMatchObject({ phase: "dispatch_sent" });
+  expect(genericAllow.clicks).toEqual([{ x: 30, y: 40 }]);
+
+  const duplicateConversation = approvalPage([snapshot([{ ...withAll, allowConversation: { count: 2 } }])]);
+  expect(await approveGeminiToolCall(duplicateConversation.page, "always")).toMatchObject({ phase: "ambiguous" });
+  expect(duplicateConversation.clicks).toEqual([]);
+
+  const duplicateAlways = approvalPage([snapshot([{ ...noConversation, alwaysAllowCount: 2 }])]);
+  expect(await approveGeminiToolCall(duplicateAlways.page, "always")).toMatchObject({ phase: "ambiguous" });
+  expect(duplicateAlways.clicks).toEqual([]);
+
+  const extra = approvalPage([snapshot([{ ...noConversation, unknownCount: 1 }]), snapshot([{ ...noConversation, unknownCount: 1 }])]);
   expect(await approveGeminiToolCall(extra.page, "always")).toMatchObject({ phase: "dispatch_sent" });
   expect(extra.clicks).toEqual([{ x: 90, y: 100 }]);
+
   const unrecognized = { ...card(), allow: { count: 0 }, allowOnce: { count: 0 }, allowConversation: { count: 0 }, unknownCount: 2 };
   const onlyUnknown = approvalPage([snapshot([unrecognized])]);
   expect(await approveGeminiToolCall(onlyUnknown.page, "always")).toMatchObject({ phase: "pending" });
@@ -73,11 +80,11 @@ test("full access prefers Always Allow, then one-shot consent, never duplicate c
 
 test("does not click ambiguous cards, stale cards or when approval automation is off", async () => {
   const multipleCards = approvalPage([snapshot([card("first"), card("second")])]);
-  expect(await approveGeminiToolCall(multipleCards.page, "once")).toMatchObject({ phase: "ambiguous" });
+  expect(await approveGeminiToolCall(multipleCards.page, "always")).toMatchObject({ phase: "ambiguous" });
   expect(multipleCards.clicks).toEqual([]);
 
   const stale = approvalPage([snapshot([card("first")]), snapshot([card("changed")])]);
-  expect(await approveGeminiToolCall(stale.page, "once")).toMatchObject({ phase: "unreachable" });
+  expect(await approveGeminiToolCall(stale.page, "always")).toMatchObject({ phase: "unreachable" });
   expect(stale.clicks).toEqual([]);
 
   const disabled = approvalPage([snapshot([card()])]);
@@ -130,6 +137,27 @@ test("real DOM detects a nested Task approval instead of treating it as a comple
     expect(await page.evaluate<undefined, string>('() => document.body.dataset.clicked ?? ""', undefined)).toBe("");
     expect(await approveGeminiToolCall(page, "always")).toMatchObject({ phase: "dispatch_sent" });
     expect(await page.evaluate<undefined, string>('() => document.body.dataset.clicked', undefined)).toBe("always");
+  }, "https://gemini.google.com/task/fixture");
+});
+
+test("real DOM prefers Allow in this conversation over Always allow", async () => {
+  await withGeminiDom(`
+    <main>
+      <model-response data-state="completed" style="display:block">
+        <section data-approval-card data-connector-name="Example Connector" data-tool-name="read_file">
+          <div role="group">Allow this tool?</div>
+          <div role="group"><button>Deny</button><button>Allow once</button><button id="conversation">Allow in this conversation</button><button id="always">Always allow</button></div>
+        </section>
+      </model-response>
+    </main>
+    <script>
+      document.getElementById("conversation").addEventListener("click", () => {document.body.dataset.clicked = "conversation";});
+      document.getElementById("always").addEventListener("click", () => {document.body.dataset.clicked = "always";});
+    </script>
+  `, async page => {
+    expect(await approveGeminiToolCall(page, "off")).toMatchObject({ phase: "pending", allowConversationCount: 1, alwaysAllowCount: 1 });
+    expect(await approveGeminiToolCall(page, "always")).toMatchObject({ phase: "dispatch_sent" });
+    expect(await page.evaluate<undefined, string>('() => document.body.dataset.clicked', undefined)).toBe("conversation");
   }, "https://gemini.google.com/task/fixture");
 });
 

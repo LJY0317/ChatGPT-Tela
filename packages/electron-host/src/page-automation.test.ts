@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createContext, runInContext } from "node:vm";
 import { withInputQueueWaitObserver } from "@tela/browser-host";
-import { browserInput, CLICK_DELAY_RANGE_MS } from "./input-pacing";
+import { browserInput, CHARACTER_DELAY_RANGE_MS, CLICK_DELAY_RANGE_MS, INPUT_DELAY_RANGE_MS } from "./input-pacing";
 import { dispatchOwnedInput, ElectronWebContentsPageAutomation, type ElectronWebContentsLike } from "./page-automation";
 
 const instant = { wait: async () => {} };
@@ -279,6 +279,44 @@ describe("Electron WebContents page automation", () => {
     ]);
   });
 
+  test("character-by-character typing uses 20-30ms leading/trailing pacing per character with no raw internal delay", async () => {
+    expect(CHARACTER_DELAY_RANGE_MS).toEqual({ min: 20, max: 30 });
+    const events: string[] = [];
+    const randomValues = [0, 0, 0.999999, 0.999999, 0, 0.999999];
+    const automation = new ElectronWebContentsPageAutomation(
+      new FakeWebContents(),
+      event => { events.push(`${event.type}:${"keyCode" in event ? event.keyCode : ""}`); },
+      { random: () => randomValues.shift()!, wait: async ms => { events.push(`wait:${ms}`); } },
+    );
+    await automation.typeFocusedEditable("ab");
+    expect(events).toEqual([
+      "wait:400",
+      "wait:20", "keyDown:a", "char:a", "keyUp:a", "wait:30",
+      "wait:30", "keyDown:b", "char:b", "keyUp:b", "wait:20",
+      "wait:600",
+    ]);
+  });
+
+  test("abort during character typing stops before the next character while keeping trailing waits", async () => {
+    const controller = new AbortController();
+    const events: string[] = [];
+    let waits = 0;
+    const automation = new ElectronWebContentsPageAutomation(
+      new FakeWebContents(),
+      event => { events.push(`${event.type}:${"keyCode" in event ? event.keyCode : ""}`); },
+      {
+        random: () => 0,
+        wait: async (ms, signal) => {
+          waits += 1;
+          events.push(`wait:${ms}`);
+          if (waits === 4) { controller.abort(new DOMException("aborted", "AbortError")); signal?.throwIfAborted(); }
+        },
+      },
+    );
+    await expect(automation.typeFocusedEditable("ab", controller.signal)).rejects.toThrow("aborted");
+    expect(events).toEqual(["wait:400", "wait:20", "keyDown:a", "char:a", "keyUp:a", "wait:20", "wait:20", "wait:400"]);
+  });
+
   test("trusted key press emits one keyDown/keyUp pair", async () => {
     const webContents = new FakeWebContents();
     const automation = new ElectronWebContentsPageAutomation(webContents, undefined, instant);
@@ -364,7 +402,7 @@ describe("Electron WebContents page automation", () => {
       { type: "mouseDown", x: 22, y: 32, button: "left", clickCount: 1 },
       { type: "mouseUp", x: 22, y: 32, button: "left", clickCount: 1 },
     ]);
-    expect(delays).toEqual([400, 400, 800, 800]);
+    expect(delays).toEqual([400, 400, 400, 400]);
     expect(webContents.debuggerCalls.map(call => call.method)).toEqual([
       "Page.enable",
       "Page.setInterceptFileChooserDialog",
@@ -507,7 +545,31 @@ test("tabs within one profile serialize gestures through both delays while reads
     expect(await second.evaluate<null, string>("() => true", null)).toBe("evaluated");
     return true;
   }), second.pressKey("Enter")]);
-  expect(events).toEqual(["400", "mouseMove", "mouseDown", "mouseUp", "600", "1200", "keyDown", "keyUp", "800"]);
+  expect(events).toEqual(["400", "mouseMove", "mouseDown", "mouseUp", "600", "600", "keyDown", "keyUp", "400"]);
+});
+
+test("click and other automated input actions share the 400-600ms leading and trailing pacing range", async () => {
+  expect(INPUT_DELAY_RANGE_MS).toEqual({ min: 400, max: 600 });
+  expect(CLICK_DELAY_RANGE_MS).toEqual({ min: 400, max: 600 });
+  for (const kind of ["click", "input"] as const) {
+    const delays: number[] = [];
+    const values = [0, 0.999999];
+    await browserInput(async () => "ok", undefined, {
+      random: () => values.shift()!,
+      wait: async ms => { delays.push(ms); },
+    }, kind);
+    expect(delays).toEqual([400, 600]);
+  }
+  const typingDelays: number[] = [];
+  const wc = new FakeWebContents();
+  const page = new ElectronWebContentsPageAutomation(wc, undefined, {
+    random: () => 0.999999,
+    wait: async ms => { typingDelays.push(ms); },
+  });
+  await page.insertFocusedText("hello");
+  expect(typingDelays).toEqual([600, 600]);
+  expect(wc.calls).toHaveLength(1);
+  expect(wc.calls[0]).toContain("chatgpt-tela-focused-insert-text-v1");
 });
 
 test("a cancelled waiter cannot dispatch and a failed gesture retains its trailing interval", async () => {

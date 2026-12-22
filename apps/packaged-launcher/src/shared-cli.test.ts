@@ -28,6 +28,17 @@ test("only the full edition dispatches the optional Web handler", async () => {
   expect(calls).toEqual(commands);
 });
 
+test("only the full edition dispatches the optional agent handler", async () => {
+  const calls: (readonly string[])[] = [];
+  const agent = async (args: readonly string[]) => { calls.push(args); };
+  const commands = [["--help"], ["auth", "--provider", "codex"], ["usage", "--provider", "antigravity"]];
+  for (const args of commands) {
+    expect(await runSharedPackagedCommand(["agent", ...args], "full", { agent })).toBe(true);
+    await expect(runSharedPackagedCommand(["agent", ...args], "chat", { agent })).rejects.toThrow("not included");
+  }
+  expect(calls).toEqual(commands);
+});
+
 test("packaged Web controls forward parsed requests to the broker while help stays local", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-shared-cli-"));
   const previousDiagnosticFile = process.env.TELA_DIAGNOSTIC_FILE;

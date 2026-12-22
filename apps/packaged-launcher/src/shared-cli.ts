@@ -61,6 +61,7 @@ export async function runSharedPackagedCommand(args: readonly string[], edition:
   maintenance?: typeof runMaintenanceCommand;
   uninstall?: typeof runProductUninstall;
   web?: (args: readonly string[]) => Promise<void>;
+  agent?: (args: readonly string[]) => Promise<void>;
   bug?: (args: readonly string[], edition: "chat" | "full") => Promise<void>;
 } = {}): Promise<boolean> {
   const command = args[0];
@@ -74,6 +75,10 @@ export async function runSharedPackagedCommand(args: readonly string[], edition:
   }
   if (command === "web" && edition === "full" && handlers.web) {
     await handlers.web(args.slice(1));
+    return true;
+  }
+  if (command === "agent" && edition === "full" && handlers.agent) {
+    await handlers.agent(args.slice(1));
     return true;
   }
   if (command === "control-center" && edition === "chat") {

@@ -23,6 +23,7 @@ import { openMaintenanceWindow, cleanupMaintenanceWindow } from "./maintenance";
 import { runSharedPackagedCommand } from "./shared-cli";
 import { runPackagedWebCommand } from "./web";
 import { WEB_USAGE } from "../../cli/src/web-command";
+import { AGENT_USAGE, runAgentCli } from "../../cli/src/agent-command";
 import { BUG_USAGE } from "../../cli/src/bug-command";
 
 const USAGE = `${PRODUCT_BRAND.name} packaged runtime
@@ -44,6 +45,7 @@ Usage:
   tela local-mcp [package <destination>|register|status]
   tela mcp-names [device <auto|none|name>|local-suffix <true|false>]
 ${WEB_USAGE.map(usage => `  tela ${usage}`).join("\n")}
+${AGENT_USAGE.map(usage => `  tela ${usage}`).join("\n")}
   tela chat <allow-root|disallow-root> --path <folder>
   tela install (--dry-run | --apply) [--payload <package-directory>]
   tela repair  (--dry-run | --apply) [--payload <package-directory>]
@@ -186,7 +188,8 @@ async function main(): Promise<void> {
     return;
   }
   if (await runSharedPackagedCommand(args, "full", { maintenance: runWorkMaintenanceCommand,
-    web: webArgs => runPackagedWebCommand(webArgs, launcherRoot) })) return;
+    web: webArgs => runPackagedWebCommand(webArgs, launcherRoot),
+    agent: agentArgs => runAgentCli(agentArgs, { paths: resolveProductPaths() }) })) return;
   if (args[0] === "maintenance-open") {
     process.stdout.write(`${JSON.stringify(await openMaintenanceWindow(payloadRootForLauncherExecutable(), process.execPath, args.slice(1)))}\n`);
     return;
