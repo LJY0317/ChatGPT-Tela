@@ -29,7 +29,7 @@ describe("Tela Chat process operations", () => {
     try {
       for (const tty of [false, true]) {
         const result = await f.manager.exec({ workspaceId: f.workspace.id, tty,
-          command: 'powershell.exe -NoProfile -Command "Write-Output (123+333)"', yieldTimeMs: 20_000 });
+          command: 'powershell.exe -NoProfile -Command "Write-Output (123+333)"', yieldTimeMs: 12_000 });
         expect(result.output).toContain("456");
       }
     } finally {

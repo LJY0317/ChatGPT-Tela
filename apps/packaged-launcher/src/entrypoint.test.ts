@@ -473,18 +473,18 @@ test("compiled Tela Chat payload runs isolated local Chat and optional Gateway w
     };
     const config = run(["local-mcp", "config"]);
     expect(config.exitCode, config.stderr.toString()).toBe(0);
-    expect(JSON.parse(config.stdout.toString())).toEqual({ mcpServers: { "tela-local": { command: realpathSync(installed), args: ["local-mcp"] } } });
+    expect(JSON.parse(config.stdout.toString())).toEqual({ mcpServers: { "tela-local": { command: realpathSync.native(installed), args: ["local-mcp"] } } });
     const autoConfig = run(["local-mcp", "config", "--auto-start", "--permission", "files"]);
     expect(autoConfig.exitCode).toBe(0);
     expect(JSON.parse(autoConfig.stdout.toString())).toEqual({ mcpServers: { "tela-local": {
-      command: realpathSync(installed), args: ["local-mcp", "--auto-start", "--permission", "files"],
+      command: realpathSync.native(installed), args: ["local-mcp", "--auto-start", "--permission", "files"],
     } } });
     expect(run(["local-mcp", "doctor", "--auto-start"]).exitCode).not.toBe(0);
     for (const mode of ["files", "read-only"] as const) {
       const restrictedConfig = run(["local-mcp", "config", "--permission", mode]);
       expect(restrictedConfig.exitCode).toBe(0);
       expect(JSON.parse(restrictedConfig.stdout.toString())).toEqual({ mcpServers: { "tela-local": {
-        command: realpathSync(installed), args: ["local-mcp", "--permission", mode],
+        command: realpathSync.native(installed), args: ["local-mcp", "--permission", mode],
       } } });
     }
     const restrictedDoctor = run(["local-mcp", "doctor", "--permission", "files"]);

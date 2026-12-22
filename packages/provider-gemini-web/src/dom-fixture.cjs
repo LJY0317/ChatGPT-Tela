@@ -3,7 +3,9 @@ const { app, BrowserWindow, session } = require("electron");
 const { createInterface } = require("node:readline");
 const { connect } = require("node:net");
 
-app.setPath("userData", process.argv[2]);
+// Linux keeps the launch switches in argv, so read the two fixture arguments from the end.
+const [userData, port] = process.argv.slice(-2);
+app.setPath("userData", userData);
 app.commandLine.appendSwitch("disable-gpu");
 
 let html = "";
@@ -23,7 +25,7 @@ function isPipeClosedError(error) {
 // Requests and replies share the owner's loopback socket (Electron's main
 // process on Windows sees a piped stdin as closed at once). Its EOF ends an
 // idle or busy fixture, also when the owner is killed.
-const output = connect(Number(process.argv[3]), "127.0.0.1");
+const output = connect(Number(port), "127.0.0.1");
 const lines = createInterface({ input: output });
 
 function shutdown(code = 0) {

@@ -433,7 +433,7 @@ test("real stdio Local MCP cancels only process_status wait observer and retriev
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [join(process.cwd(), "apps", "local-mcp", "src", "main.ts")],
-    env: { ...process.env, HOME: home, USERPROFILE: home, LOCALAPPDATA: join(home, "AppData", "Local"), XDG_DATA_HOME: join(home, ".local", "share"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: join(home, ".local", "state") } as Record<string, string>,
+    env: { ...process.env, HOME: home, USERPROFILE: home, LOCALAPPDATA: join(home, "AppData", "Local"), XDG_DATA_HOME: join(home, ".local", "share"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: join(home, ".local", "state"), XDG_RUNTIME_DIR: "" } as Record<string, string>,
   });
   const client = new Client({ name: "local-stdio-wait", version: "1.0.0" }, { capabilities: {} });
   try {

@@ -108,7 +108,7 @@ export function verifyInstalledPackage(input: {
   }
   if (input.service && !manifest.services[input.service]) throw Error("service is not included in this package edition");
   const expectedLauncher = regularPayloadFile(payloadRoot, manifest.launcher.executable, "packaged launcher executable");
-  if (input.launcherExecutablePath && realpathSync(resolve(input.launcherExecutablePath)) !== expectedLauncher) {
+  if (input.launcherExecutablePath && realpathSync.native(resolve(input.launcherExecutablePath)) !== realpathSync.native(expectedLauncher)) {
     throw new Error("running launcher executable does not match the installed package manifest");
   }
   const paths = resolveProductPaths(input.pathOptions);
@@ -117,7 +117,8 @@ export function verifyInstalledPackage(input: {
   if (ownership.productVersion !== manifest.productVersion) throw new Error("installed product version does not match the packaged launcher payload");
   const resource = ownedPackagedBinaryResource(ownership);
   if (!resource) throw Error("installed ownership manifest has no product binary resource");
-  if (realpathSync(resource.path) !== payloadRoot) throw new Error("packaged launcher root does not match the owned binary resource");
+  // Only the native resolver expands Windows 8.3 names (RUNNER~1), so both sides must use it.
+  if (realpathSync.native(resource.path) !== realpathSync.native(payloadRoot)) throw new Error("packaged launcher root does not match the owned binary resource");
   const observed = observeInstalledPackagedPayload(resource, ownership);
   if (observed.state !== "owned" || observed.receipt.productVersion !== manifest.productVersion) {
     throw new Error("packaged launcher payload ownership/receipt could not be re-proven");
