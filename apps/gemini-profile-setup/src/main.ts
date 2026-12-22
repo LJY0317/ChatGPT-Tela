@@ -3,7 +3,7 @@ import { app, BrowserWindow, dialog, Menu } from "electron";
 import { configureProductBrowserStorage } from "@tela/electron-host";
 import { ProfileBrowserInUseError } from "@tela/core";
 import { resolveProductPaths } from "@tela/product-lifecycle";
-import { setWebProviderEnabled } from "@tela/web-delegation-core";
+import { activateWebProfileOnVerifiedSignIn } from "@tela/web-delegation-core";
 import { GeminiWebProfileManager } from "@tela/provider-gemini-web";
 import { ensureAiStudioUserDataDirectory, inspectAiStudioLogin, resolveAiStudioWebProfile } from "@tela/provider-ai-studio-web";
 import { ensureClaudeUserDataDirectory, inspectClaudeLogin, resolveClaudeWebProfile } from "@tela/provider-claude-web";
@@ -52,7 +52,7 @@ async function main(): Promise<void> {
         : "signed_out",
     saveSetup: async () => {
       if (gemini) profiles.saveSetup(gemini, { loginStatus: "signed_in" });
-      await setWebProviderEnabled(join(resolveProductPaths().configRoot, "web-delegation.json"), options.provider, true);
+      await activateWebProfileOnVerifiedSignIn(join(resolveProductPaths().configRoot, "web-delegation.json"), options.provider, profile.slot);
     },
     close: async () => { if (!window.isDestroyed()) window.destroy(); },
     exit: code => {

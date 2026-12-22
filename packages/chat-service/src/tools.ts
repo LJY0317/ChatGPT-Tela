@@ -30,6 +30,9 @@ export const TELA_CHAT_CAPABILITIES = Object.freeze([
 
 export type TelaChatCapability = typeof TELA_CHAT_CAPABILITIES[number];
 
+const PROCESS_OUTPUT_NEXT_ACTION =
+  "Call write_stdin with the same workspace_id and session_id, omitting chars, to read any available output without re-running the command. This works even if ioAvailable=false.";
+
 export interface ChatToolRuntime {
   readonly workspaces: ChatWorkspaceRegistry;
   readonly worktrees?: ChatManagedWorktreeManager;
@@ -139,7 +142,7 @@ export function createChatToolRuntime(input: {
       if (selected === "list_processes" || selected === "process_status") {
         const allowed = selected === "list_processes"
           ? ["workspace_id", "after_session_id", "limit", "include_completed"]
-          : ["workspace_id", "operation_id"];
+          : ["workspace_id", "operation_id", "include_output", "max_output_tokens", "wait_ms"];
         for (const key of Object.keys(args)) if (!allowed.includes(key)) throw Error("Unknown " + selected + " argument: " + key);
       }
       // A fixed-name, payload-free witness for mutations/executions that actually
@@ -153,7 +156,6 @@ export function createChatToolRuntime(input: {
             ? { scope_fingerprint: diagnosticFingerprint(workspaceId) } : {}),
         });
       }
-      void signal;
       switch (selected) {
         case "open_workspace": {
           const path = text(args.path, "workspace path");
@@ -215,8 +217,8 @@ export function createChatToolRuntime(input: {
         }
         case "apply_patch":
           return patch.apply({ workspaceId: text(args.workspace_id, "workspace_id"), patch: multilineText(args.patch, "patch", 2 * 1024 * 1024) });
-        case "exec_command":
-          return processes.exec({ workspaceId: text(args.workspace_id, "workspace_id"), command: multilineText(args.cmd, "cmd", 64 * 1024),
+        case "exec_command": {
+          const result = await processes.exec({ workspaceId: text(args.workspace_id, "workspace_id"), command: multilineText(args.cmd, "cmd", 64 * 1024),
             ...(optionalText(args.working_directory, "working_directory") === undefined ? {} : { workingDirectory: optionalText(args.working_directory, "working_directory")! }),
             ...(optionalText(args.operation_id, "operation_id") === undefined ? {} : { operationId: optionalText(args.operation_id, "operation_id")! }),
             ...(optionalInteger(args.yield_time_ms, "yield_time_ms") === undefined ? {} : { yieldTimeMs: optionalInteger(args.yield_time_ms, "yield_time_ms")! }),
@@ -225,6 +227,10 @@ export function createChatToolRuntime(input: {
             ...(optionalInteger(args.columns, "columns") === undefined ? {} : { columns: optionalInteger(args.columns, "columns")! }),
             ...(optionalInteger(args.rows, "rows") === undefined ? {} : { rows: optionalInteger(args.rows, "rows")! }),
             ...(optionalInteger(args.max_output_tokens, "max_output_tokens") === undefined ? {} : { maxOutputTokens: optionalInteger(args.max_output_tokens, "max_output_tokens")! }) });
+          return result.state === "starting" || result.state === "running"
+            ? { ...result, nextAction: PROCESS_OUTPUT_NEXT_ACTION }
+            : result;
+        }
         case "write_stdin":
           return processes.writeStdin({ workspaceId: text(args.workspace_id, "workspace_id"), sessionId: optionalInteger(args.session_id, "session_id")!,
             ...(args.chars === undefined ? {} : { chars: typeof args.chars === "string" ? args.chars : (() => { throw new Error("chars must be a string"); })() }),
@@ -239,8 +245,24 @@ export function createChatToolRuntime(input: {
             ...(optionalBoolean(args.include_completed, "include_completed") === undefined ? {} : { includeCompleted: optionalBoolean(args.include_completed, "include_completed")! }) });
         case "cancel_process":
           return processes.cancel(text(args.workspace_id, "workspace_id"), text(args.operation_id, "operation_id"));
-        case "process_status":
-          return processes.inspect(text(args.workspace_id, "workspace_id"), text(args.operation_id, "operation_id"));
+        case "process_status": {
+          const includeOutput = optionalBoolean(args.include_output, "include_output");
+          const maxOutputTokens = optionalInteger(args.max_output_tokens, "max_output_tokens");
+          const waitMs = optionalInteger(args.wait_ms, "wait_ms");
+          const result = await processes.inspect(
+            text(args.workspace_id, "workspace_id"),
+            text(args.operation_id, "operation_id"),
+            {
+              ...(includeOutput === undefined ? {} : { includeOutput }),
+              ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+              ...(waitMs === undefined ? {} : { waitMs }),
+            },
+            signal,
+          );
+          return includeOutput !== true && result.resultReceipt !== undefined
+            ? { ...result, nextAction: PROCESS_OUTPUT_NEXT_ACTION }
+            : result;
+        }
         case "show_changes": {
           const since = reviewSince(args.since);
           const markReviewed = optionalBoolean(args.mark_reviewed, "mark_reviewed");

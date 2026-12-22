@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, cpSync, rmSync, readFileSync, readdirSync, writeFileSync, existsSync, mkdirSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -405,4 +406,71 @@ test("generated refresh adds no hooks and preserves custom plugin and MCP settin
     expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(previous);
     expect(JSON.parse(readFileSync(mcpPath, "utf8"))).toEqual(mcp);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("real stdio Local MCP cancels only process_status wait observer and retrieves retained output", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tela-local-stdio-wait-"));
+  const workspaceRoot = join(home, "workspace");
+  mkdirSync(workspaceRoot, { recursive: true });
+  writeFileSync(join(workspaceRoot, "stdio-wait.ts"), `
+    console.log("stdio:out-1");
+    setTimeout(() => {
+      console.error("stdio:err-2");
+      console.log("stdio:out-3");
+    }, 320);
+  `);
+  const paths = resolveProductPaths({ home, environment: {} });
+  const owned = createOwnershipManifest("test", new Date(), "local-stdio-wait");
+  writeOwnershipManifest(paths.installManifest, owned);
+  const tools = createChatToolRuntime({ allowedRoots: [workspaceRoot], stateRoot: join(home, "state") });
+  const service = await startChatService({ bearerToken: "s".repeat(48), tools });
+  writeServiceRuntimeDescriptor(join(paths.serviceRuntime("chat"), "descriptor.json"), {
+    version: 1, service: "chat", instanceId: service.instanceId, installId: owned.installId,
+    pid: process.pid, endpoint: service.endpoint.href, bearerToken: service.bearerToken,
+    startedAt: new Date().toISOString(),
+  });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [join(process.cwd(), "apps", "local-mcp", "src", "main.ts")],
+    env: { ...process.env, HOME: home, USERPROFILE: home, LOCALAPPDATA: join(home, "AppData", "Local"), XDG_DATA_HOME: join(home, ".local", "share"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: join(home, ".local", "state") } as Record<string, string>,
+  });
+  const client = new Client({ name: "local-stdio-wait", version: "1.0.0" }, { capabilities: {} });
+  try {
+    await client.connect(transport);
+    const listed = (await client.listTools()).tools;
+    expect(listed).toHaveLength(11);
+    const opened = JSON.parse(((await client.callTool({ name: "open_workspace", arguments: { path: workspaceRoot } })).content as { text: string }[])[0]!.text) as { id: string };
+    const operationId = randomUUID();
+    const cmd = process.platform === "win32"
+      ? `"${process.execPath}" stdio-wait.ts`
+      : `'${process.execPath}' stdio-wait.ts`;
+    const started = JSON.parse(((await client.callTool({
+      name: "exec_command",
+      arguments: { workspace_id: opened.id, cmd, operation_id: operationId, yield_time_ms: 0 },
+    })).content as { text: string }[])[0]!.text) as { state: string; ioAvailable: boolean };
+    expect(["starting", "running"]).toContain(started.state);
+    expect(started.ioAvailable).toBe(false);
+
+    const controller = new AbortController();
+    const waiting = client.callTool(
+      { name: "process_status", arguments: { workspace_id: opened.id, operation_id: operationId, wait_ms: 5000 } },
+      undefined,
+      { signal: controller.signal },
+    );
+    setTimeout(() => controller.abort(), 40);
+    await expect(waiting).rejects.toThrow();
+
+    const settled = JSON.parse(((await client.callTool({
+      name: "process_status",
+      arguments: { workspace_id: opened.id, operation_id: operationId, wait_ms: 5000, include_output: true },
+    })).content as { text: string }[])[0]!.text) as { state: string; exitCode: number; outputStatus: string; output: string };
+    expect(settled).toMatchObject({ state: "exited", exitCode: 0, outputStatus: "retained" });
+    expect(settled.output).toContain("stdio:out-1");
+    expect(settled.output).toContain("stdio:err-2");
+    expect(settled.output).toContain("stdio:out-3");
+  } finally {
+    await client.close().catch(() => {});
+    await service.close();
+    rmSync(home, { recursive: true, force: true });
+  }
 });

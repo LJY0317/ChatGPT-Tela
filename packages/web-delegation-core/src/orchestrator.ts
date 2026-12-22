@@ -709,7 +709,7 @@ export class WebDelegationOrchestrator {
     const profileSlot = owner?.profileSlot ?? input.profileSlot ?? this.profileSlot;
     if (profileSlot !== this.profileSlot) throw new WebAskRefusal("target_mismatch", "Web delegation manager is bound to a different profile slot", "session_admission");
     return { ...resolveWebDelegationTarget(this.config, {
-      ...(providerId !== undefined ? { providerId } : {}), ...(mode !== undefined ? { mode } : {}),
+      ...(providerId !== undefined ? { providerId } : {}), ...(mode !== undefined ? { mode } : {}), profileSlot,
     }), profileSlot };
   }
 

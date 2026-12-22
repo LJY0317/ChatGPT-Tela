@@ -116,6 +116,19 @@ function validConnectorLengths(value: Record<string, unknown>): boolean {
     length === undefined || typeof length === "number" && Number.isSafeInteger(length) && length >= 0);
 }
 
+function validTurnModelObservation(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (value.source !== "pre_send_ui" && value.source !== "unobserved") return false;
+  for (const key of ["requested", "observed", "observedSelectionId"] as const) {
+    if (value[key] !== undefined && (typeof value[key] !== "string" || !value[key].trim() || value[key].length > 512)) {
+      return false;
+    }
+  }
+  if (value.observedAt !== undefined && !validDate(value.observedAt)) return false;
+  if (value.source === "unobserved" && (value.observed !== undefined || value.observedSelectionId !== undefined)) return false;
+  return true;
+}
+
 function validConversationReceipt(value: unknown, session: Record<string, unknown>): boolean {
   if (!isRecord(value) || value.version !== 1 || !isWebProviderId(session.providerId) || !isRemoteCleanupSupportedProvider(session.providerId) || session.ownership !== "created"
     || typeof value.conversationId !== "string" || value.conversationId !== session.conversationId
@@ -230,6 +243,7 @@ function validateTranscript(value: unknown): ArchivedDelegationTranscript {
       || (item.resetAt !== undefined && item.resetAt !== null && !validDate(item.resetAt))
       || (item.submissionState !== undefined && !isDelegationSubmissionState(item.submissionState))
       || (item.connectorBodyFingerprint !== undefined && !validFingerprint(item.connectorBodyFingerprint))
+      || (item.modelObservation !== undefined && !validTurnModelObservation(item.modelObservation))
       || (item.chatGptRecovery !== undefined && (session.providerId !== "chatgpt" || !validRecovery(item.chatGptRecovery)))
       || (item.failure !== undefined && !isDelegationFailure(item.failure))
       || (item.fallback !== undefined && !isDelegationFallback(item.fallback))

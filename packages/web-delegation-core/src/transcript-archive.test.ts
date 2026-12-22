@@ -534,3 +534,77 @@ test("remote cleanup deferral rotates fairly across restarts, separates repeated
     expect(deletedS1.session.remoteCleanup).toBeUndefined();
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("transcript archive persists and validates per-turn modelObservation without fabricating observed from requested", () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-model-obs-"));
+  try {
+    const archive = new FileTranscriptArchive({ directory: root });
+    const now = "2026-12-18T00:00:00.000Z";
+    const session: DelegationSession = {
+      id: "s-model",
+      providerId: "gemini",
+      mode: "task",
+      profileSlot: 1,
+      status: "ready",
+      createdAt: now,
+      updatedAt: now,
+    };
+    archive.save({
+      session,
+      turns: [
+        {
+          id: "t1",
+          sessionId: "s-model",
+          status: "completed",
+          prompt: "first",
+          answer: "ok",
+          modelObservation: {
+            requested: "requested-id",
+            observed: "Observed UI Label",
+            observedSelectionId: "picker-id-1",
+            observedAt: now,
+            source: "pre_send_ui",
+          },
+          createdAt: now,
+          updatedAt: now,
+          completedAt: now,
+        },
+        {
+          id: "t2",
+          sessionId: "s-model",
+          status: "completed",
+          prompt: "second",
+          answer: "ok",
+          modelObservation: { requested: "requested-id", source: "unobserved" },
+          createdAt: now,
+          updatedAt: now,
+          completedAt: now,
+        },
+      ],
+    });
+    const loaded = archive.read("s-model")!;
+    expect(loaded.turns[0]?.modelObservation).toEqual({
+      requested: "requested-id",
+      observed: "Observed UI Label",
+      observedSelectionId: "picker-id-1",
+      observedAt: now,
+      source: "pre_send_ui",
+    });
+    expect(loaded.turns[1]?.modelObservation).toEqual({
+      requested: "requested-id",
+      source: "unobserved",
+    });
+    expect(() => archive.save({
+      session,
+      turns: [{
+        id: "t3",
+        sessionId: "s-model",
+        status: "completed",
+        prompt: "bad",
+        modelObservation: { observed: "fake", source: "unobserved" },
+        createdAt: now,
+        updatedAt: now,
+      }],
+    })).toThrow(/turn is invalid/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

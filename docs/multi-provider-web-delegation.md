@@ -18,13 +18,23 @@ tela web connect --provider ai-studio
 tela web connect --provider claude
 ```
 
+Pass `--set-default ID` to `tela web models --provider P --slot N --mode MODE`
+to save an available model from the live list for that profile and mode.
+`--model ID` overrides the saved choice on an individual request.
+`--clear-default` removes the saved choice. For Gemini, inspect
+`turn.modelObservation` for the selected UI label and observation time.
+
+During an ask, stderr reports `submitted` with the session and turn IDs
+after the provider accepts the prompt. Gemini Task also supplies a task ID.
+`capacity_full` means the prompt has not been sent. Final JSON stays on stdout.
+
 Sign in in the isolated window. Finish setup through the window's native
 menu/control, or close it to run the provider's finish path. A failed login
 proof leaves setup available and does not enable the provider; cancellation is
-not verified sign-in. On verified sign-in, Tela enables only that provider in
-`web-delegation.json` without overwriting existing settings or concurrency
-limits. Provider login alone is enough for chat delegation; connecting MCP is
-optional when delegating file or command work. In Gemini web, connect **Tela
+not verified sign-in. On verified sign-in, Tela enables only that provider and
+signed-in profile slot in `web-delegation.json` without overwriting other
+profiles' disabled overrides, aliases, or concurrency limits. Provider login
+alone is enough for chat delegation; connecting MCP is optional when delegating file or command work. In Gemini web, connect **Tela
 Remote MCP** (which is separate from **Tela Local MCP** for standalone local
 hosts). Gemini setup verifies Google sign-in only without recording connector
 confirmation; each request that passes `--connector "Tela Remote"` verifies the
@@ -49,7 +59,13 @@ The configuration file is `web-delegation.json` in Tela's configuration director
 {
   "approvalAutomation": "full_access",
   "providers": {
-    "gemini": { "enabled": true, "mode": "task" },
+    "gemini": {
+      "enabled": true,
+      "mode": "task",
+      "profiles": {
+        "2": { "enabled": false, "alias": "Work" }
+      }
+    },
     "chatgpt": { "enabled": false, "mode": "chat" },
     "ai-studio": { "enabled": false, "mode": "playground" },
     "claude": { "enabled": false, "mode": "chat" }
@@ -58,9 +74,16 @@ The configuration file is `web-delegation.json` in Tela's configuration director
 }
 ```
 
-Fresh installs start with all four Web providers disabled and no global default provider. Completing verified sign-in enables only that provider; use `tela web disable --provider P` (or **Turn off…** in macOS Control Center → Work) to turn a provider off while keeping saved profiles, concurrency limits, and approval settings intact. An already-enabled provider is never automatically disabled when sign-in expires—Tela reports login required instead.
+Fresh installs start with all four Web providers disabled and no global default provider. Completing verified sign-in enables only that provider and profile slot. Use `tela web disable --provider P` to turn off an entire provider, or `tela web disable --provider P --slot N` (or `--profile ALIAS`) to turn off an individual profile independently while keeping other slots usable. Saved sign-ins, cookies, transcripts, active work, and concurrency limits (`1–5`, default `2`) stay intact. Re-enable an existing provider or profile with `tela web enable --provider P [--slot N|--profile ALIAS]` (which refuses unconnected fresh providers/slots and directs you to `tela web connect`) or in macOS Control Center → Work → **Show advanced options** → **Profiles and inspection**. An already-enabled provider is never automatically disabled when sign-in expires—Tela reports login required instead.
 
-For a new `web ask`, an explicit `--provider` wins. If `--provider` is omitted and exactly one provider is enabled, Tela uses it; if none are enabled, Tela guides you to connect a provider; if two or more are enabled, Tela asks you to pass `--provider`. The default slot is 1, and per-profile concurrency defaults to 2 (configurable 1–5 per active provider or slot, independent of account quota). When a provider's `mode` is omitted, Gemini defaults to `task`, ChatGPT to `chat`, AI Studio to `playground`, and Claude to `chat`. Explicit `providers.<provider>.mode` values and `--provider`/`--mode` overrides are honored within each provider's supported modes. For `--session`, the archived session's owning provider, mode and slot always take precedence and never silently switch to another provider; conflicting explicit selections are rejected.
+Turning a provider or profile off refuses only new asks and automated submissions targeting it (at both the CLI front door and live broker admission) and never falls back to another account. Already-accepted work (read-only observation/reconciliation of an accepted ChatGPT turn or Gemini Task, joining a live job), `web cancel`, `web inspect`, and local archived reads (`transcripts`, `sessions`, `tasks`, `close`, `capacity`, `config`, `profiles`) remain available.
+
+Optional per-profile aliases can be set and listed with `tela web profiles`:
+- `tela web profiles [--provider P]` lists present and configured profiles with their alias, presence, effective state (`enabled`, `disabled_by_profile`, or `disabled_by_provider`), and concurrency.
+- `tela web profiles --provider P --slot N --set-alias Work` sets a unique case-insensitive alias within that provider (`--clear-alias` removes it). Aliases are short printable labels (1–64 chars, cannot start with `-` or be purely numeric).
+- Pass `--profile ALIAS` (optionally with `--provider P` if two providers share an alias) instead of `--slot N` on `web ask`, `web disable`, `web enable`, `web connect`, `web inspect`, `web models`, `web sessions`, `web concurrency`, `web cleanup`, `web steer`, `web cancel`, or `web tasks`.
+
+For a new `web ask`, an explicit `--provider` wins. If `--provider` is omitted and exactly one provider is enabled, Tela uses it; if none are enabled, Tela guides you to connect a provider; if two or more are enabled, Tela asks you to pass `--provider`. When `--slot` and `--profile` are omitted on a new `web ask`, Tela automatically selects the sole eligible profile if only one is enabled, preserves default slot `1` when multiple profiles are enabled and slot `1` is eligible, and refuses clearly if multiple profiles are enabled while slot `1` is disabled or unavailable. Per-profile concurrency defaults to `2` (configurable `1–5` per active provider or slot, independent of account quota). When a provider's `mode` is omitted, Gemini defaults to `task`, ChatGPT to `chat`, AI Studio to `playground`, and Claude to `chat`. Explicit `providers.<provider>.mode` values and `--provider`/`--mode` overrides are honored within each provider's supported modes. For `--session`, the archived session's owning provider, mode and slot always take precedence (verified before loading or opening remote) and never silently switch to another provider or profile; conflicting explicit selections are rejected.
 
 An explicit `--connector` selects one connected app for the prompt. Each
 provider controls consent for individual actions. Selecting an app does not
@@ -87,8 +110,10 @@ Principal commands:
 ```sh
 tela web connect --provider chatgpt|gemini|ai-studio|claude [--slot N]
 tela web config
+tela web profiles [--provider chatgpt] [--slot 2 --set-alias Work]
 tela web approval [--set off|full_access]
-tela web disable --provider chatgpt
+tela web disable --provider chatgpt [--slot 2|--profile Work]
+tela web enable --provider chatgpt [--slot 2|--profile Work]
 tela web models --provider chatgpt --slot 1
 tela web sessions --brief --provider gemini --slot 1
 tela web ask --provider gemini --slot 1 --session ID --follow-up --prompt-file change.txt

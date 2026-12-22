@@ -53,6 +53,15 @@ commands or prompts to a structural report.
 | Missing owner or descriptor | A failed observation or absence at one boundary | Safe replay, process exit or permission to remove files |
 
 A scope fingerprint is a correlation signal, not proof of account identity.
+
+For a failed Web ask, run `tela diagnostics inspect --ref <diagnosticRef>`
+when the CLI provides a reference. Use the report's `request_fingerprint`
+with `tela diagnostics activity --at <incident-time> --minutes 30 --operation <fingerprint>`
+to find the matching broker and browser events. For a submitted ask, the
+same query also accepts the first 24 hex characters of the SHA-256 digest
+of its receipt's turn ID. If the observer stops before returning a result,
+check the saved turn before attempting another submission.
+
 RPC sequence numbers are not globally unique. A report about an external
 host rejection can precede all Tela callbacks; local instrumentation cannot
 invent that missing receipt. Use tool-review-blocked and actual report
@@ -84,6 +93,7 @@ probe does not exercise the external host's account/UI permissions.
 | Remote tools unavailable | Remote policy, Gateway status, listener, OAuth consent and route |
 | Remote access on but host unreachable | External route/DNS/TLS, metadata paths, host registration |
 | Remote disabled but route still visible | Local listener and exact route states; external route may remain |
+| Local and Remote show different tool parameters | Host-cached `tools/list` registration after an upgrade; verify live probe, then reload/reconnect the host |
 
 Read current observations before restarting anything. In Remote's case:
 
@@ -134,11 +144,16 @@ A practical sequence:
 
 1. Check the exact operation receipt; do not use a different workspace
    or repeat the shell command to reconstruct output.
-2. If live and the owner endpoint is available, collect incremental output
-   or observe status. Empty input can consume output, so use status for
-   non-consuming reconciliation.
-3. If terminal, inspect exit/signal and any output truncation. Verify the
-   affected files, Git state or other actual effects.
+2. While live (`running`), note that `ioAvailable=false` only means stdin
+   is closed (normal for noninteractive commands), not that output is
+   unreadable. Call `write_stdin` with `chars` omitted to wait and collect
+   incremental output (may consume buffered output), or call `process_status`
+   with optional `wait_ms` (0–12,000, observer-only) for non-consuming
+   reconciliation without temporary redirect files or sleep loops.
+3. If terminal (`exited`/`signaled`), inspect exit/signal and pass
+   `include_output=true` (with optional `max_output_tokens`) to `process_status`
+   to read the HMAC-verified retained merged stdout/stderr tail and check
+   `outputTruncated`. Verify the affected files, Git state or other actual effects.
 4. If acceptance or terminal evidence is unknown, preserve the reservation
    and report the ambiguity. A technical refusal before acceptance is
    different; a verified alternative route may continue the same goal.
@@ -153,7 +168,7 @@ The service retains bounded command state. In the current process manager:
 | Authenticated completed archive | 50,000 receipts |
 | Terminal receipt window | 24 hours |
 | Retained process output | 512 KiB |
-| Per-call yield | Up to 12 seconds |
+| Per-call yield / status wait | Up to 12 seconds |
 
 These are engineering storage/observation limits, not maximum task durations.
 Completion receipts can move out of the hot store. Protected unresolved

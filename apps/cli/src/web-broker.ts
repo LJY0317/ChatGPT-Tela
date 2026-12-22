@@ -1,4 +1,4 @@
-import { WebAskRefusal } from "@tela/web-delegation-core";
+import { WebAskRefusal, type DelegationSubmissionState, type WebAskFailureStage } from "@tela/web-delegation-core";
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, watch, writeFileSync, type FSWatcher } from "node:fs";
@@ -7,10 +7,13 @@ import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
-import { CliRefusalError, diagnosticFingerprint, emitDiagnosticEvent, isCliRefusalError, ProfileBrowserInUseError, withDiagnosticContext } from "@tela/core";
-import { isRemoteCleanupSupportedProvider, REMOTE_CLEANUP_LIMIT, resolveWebDelegationTarget, webConcurrency, type WebProviderId, type WebDelegationConfig } from "@tela/web-delegation-core";
+import { CliRefusalError, diagnosticFailureClass, diagnosticFingerprint, emitDiagnosticEvent, isCliRefusalError, ProfileBrowserInUseError, withDiagnosticContext } from "@tela/core";
+import {
+  isRemoteCleanupSupportedProvider, isWebProfileEnabled, REMOTE_CLEANUP_LIMIT, resolveWebDelegationTarget,
+  webConcurrency, type WebDelegationConfig, type WebProviderId,
+} from "@tela/web-delegation-core";
 import type { WebAskRequest, WebCleanupRequest, WebInspectRequest, WebModelsRequest } from "./web-command";
-import { findSavedWebTask, isWebExistingDraftResult, resolveWebProfile, runWebAsk, runWebCleanup, runWebModels, runWebTaskControl, type WebExecutionOptions, type WebTaskControlRequest } from "./web-runtime";
+import { findSavedWebTask, isWebExistingDraftResult, resolveWebProfile, runWebAsk, runWebCleanup, runWebModels, runWebTaskControl, type WebAskResult, type WebExecutionOptions, type WebExistingDraftResult, type WebTaskControlRequest } from "./web-runtime";
 import type { LiveControlOperation, LiveTurnSteerOperation } from "./web-runtime";
 import { withWebInspectionHint } from "./web-inspect";
 import { webInspectionUrl, type WebInspectionWindow } from "./web-inspection-window";
@@ -22,7 +25,7 @@ export type BrokerRequest = { kind: "ask"; request: WebAskRequest }
   | { kind: "control"; request: WebTaskControlRequest }
   | { kind: "inspect"; request: WebInspectRequest }
   | { kind: "cleanup"; request: WebCleanupRequest }
-  | { kind: "status"; owner?: string };
+  | { kind: "status"; owner?: string; includeSubmittedSessions?: true };
 type Installation = { installId: string; version: string };
 type Descriptor = ProfileScope & { installation?: Installation; version: 1; pid: number; port: number; token: string; generation: string };
 type Capacity = ProfileScope & {
@@ -60,14 +63,197 @@ function isLiveOnlyControl(message: BrokerRequest): boolean {
   return message.kind === "control"
     && !((message.request.providerId ?? "gemini") === "gemini" && (message.request.mode ?? "task") === "task");
 }
+
+export function isReadOnlyAskObservation(
+  request: Pick<WebAskRequest, "providerId" | "mode" | "sessionId" | "prompt" | "followUp" | "rotate" | "temporary">,
+): boolean {
+  if (request.sessionId === undefined || request.followUp || request.rotate || request.temporary) return false;
+  if (request.providerId === "gemini" && request.mode === "task") return true;
+  if (request.providerId === "chatgpt" && request.mode === "chat" && !request.prompt.trim()) return true;
+  return false;
+}
+
+export function presentWebProfileSlots(providerId: WebProviderId): number[] {
+  return Array.from({ length: 99 }, (_, i) => i + 1)
+    .filter(slot => existsSync(resolveWebProfile(providerId, slot).userDataDir));
+}
 type AskJob = {
   mode: WebAskRequest["mode"];
+  kind: string;
+  requestFingerprint: string;
   controller: AbortController;
   listeners: Set<(line: string) => void>;
-  receipt?: { sessionId: string; runtimeSessionId?: string; taskId?: string; turnId: string; status: string };
+  receipt?: { sessionId: string; runtimeSessionId?: string; taskId?: string; turnId: string; status: string; submittedAt: string };
   result?: Promise<unknown>;
   detachedTimer?: ReturnType<typeof setTimeout>;
 };
+
+const FINGERPRINT = /^[a-f0-9]{24}$/;
+const brokerRequestFingerprints = new WeakMap<object, string>();
+
+/** Attach a broker request fingerprint out-of-band without altering the serialized CLI JSON result. */
+export function attachBrokerRequestFingerprint(value: unknown, fingerprint: string | undefined): void {
+  if (value && typeof value === "object" && fingerprint && FINGERPRINT.test(fingerprint)) {
+    brokerRequestFingerprints.set(value, fingerprint);
+  }
+}
+
+/** Read an out-of-band broker request fingerprint associated with a returned broker result. */
+export function brokerRequestFingerprint(value: unknown): string | undefined {
+  return value && typeof value === "object" ? brokerRequestFingerprints.get(value) : undefined;
+}
+
+function askRequestKind(request: Pick<WebAskRequest, "sessionId" | "rotate" | "followUp" | "prompt">): string {
+  if (!request.sessionId) return "new";
+  if (request.rotate) return "rotate";
+  if (request.followUp) return "follow_up";
+  return request.prompt.trim() === "" ? "observe" : "continue";
+}
+
+function submittedReceiptLine(receipt: NonNullable<AskJob["receipt"]>): string {
+  return `submitted session_id=${receipt.sessionId} turn_id=${receipt.turnId}${receipt.taskId ? ` task_id=${receipt.taskId}` : ""} at=${receipt.submittedAt}`;
+}
+
+function emitBrokerAskOutcome(
+  scope: ProfileScope,
+  request: WebAskRequest,
+  ask: AskJob,
+  askResult: WebAskResult | WebExistingDraftResult,
+): void {
+  const base = {
+    provider_kind: scope.providerId,
+    profile_slot: scope.profileSlot,
+    mode: request.mode,
+    kind: ask.kind,
+    receipt_emitted: Boolean(ask.receipt),
+  };
+  if (isWebExistingDraftResult(askResult)) {
+    emitDiagnosticEvent("chatgpt_tela_work", "web_ask_outcome", {
+      ...base,
+      ...(askResult.sessionId ? { delegation_fingerprint: diagnosticFingerprint(askResult.sessionId) } : {}),
+      outcome: "pre_send_refusal",
+      status: "refused",
+      state: "not_submitted",
+      submitted: false,
+      reason_class: "existing_draft",
+      archive_error: false,
+      observation_error: false,
+      runtime_error: Boolean(askResult.runtimeError),
+    });
+    return;
+  }
+  const submissionState: DelegationSubmissionState =
+    askResult.turn.failure?.submissionState
+    ?? askResult.turn.submissionState
+    ?? (ask.receipt || askResult.turn.status === "completed" || askResult.turn.status === "cancelled" || askResult.turn.status === "waiting_approval"
+      ? "submitted" : "unconfirmed");
+  const submitted = submissionState === "submitted";
+  const archiveError = Boolean(askResult.archiveError);
+  const observationError = Boolean(askResult.observationError);
+  const runtimeError = Boolean(askResult.runtimeError);
+  const unconfirmedReconciliation = askResult.reconciliation?.state === "unconfirmed";
+  const reasonCode = askResult.turn.failure?.code ?? askResult.failure?.code ?? askResult.turn.code;
+  const outcome =
+    submissionState === "not_submitted" ? "pre_send_refusal"
+    : archiveError ? "archive_failed"
+    : submitted && (observationError || runtimeError || unconfirmedReconciliation) ? "submitted_observer_error"
+    : submissionState === "unconfirmed" ? "submission_unconfirmed"
+    : askResult.turn.status === "completed" ? "completed"
+    : askResult.turn.status === "waiting_approval" ? "waiting_approval"
+    : askResult.turn.status === "cancelled" ? "cancelled"
+    : askResult.turn.status === "failed" ? "provider_failed"
+    : "observation_stopped";
+  const failureStage: WebAskFailureStage | undefined =
+    submissionState === "not_submitted" ? (askResult.session.status === "failed" ? "provider_open" : "provider_submit")
+    : archiveError ? "archive"
+    : observationError || unconfirmedReconciliation ? "observation"
+    : runtimeError ? "runtime"
+    : submissionState === "unconfirmed" ? "provider_submit"
+    : undefined;
+  const reasonClass =
+    reasonCode
+    ?? (archiveError ? "transcript_unsaved"
+      : observationError || runtimeError || unconfirmedReconciliation ? "request_failed"
+      : submissionState === "unconfirmed" ? "submission_unconfirmed"
+      : askResult.turn.status === "failed" ? "provider_error"
+      : undefined);
+  const taskId = askResult.taskId ?? ask.receipt?.taskId;
+  emitDiagnosticEvent("chatgpt_tela_work", "web_ask_outcome", {
+    ...base,
+    delegation_fingerprint: diagnosticFingerprint(askResult.session.id),
+    turn_fingerprint: diagnosticFingerprint(askResult.turn.id),
+    ...(taskId ? { task_fingerprint: diagnosticFingerprint(taskId) } : {}),
+    outcome,
+    status: askResult.turn.status,
+    state: submissionState,
+    submitted,
+    archive_error: archiveError,
+    observation_error: observationError,
+    runtime_error: runtimeError,
+    ...(failureStage ? { failure_stage: failureStage } : {}),
+    ...(reasonClass ? { reason_class: reasonClass } : {}),
+  });
+}
+
+function emitBrokerAskThrownOutcome(
+  scope: ProfileScope,
+  request: WebAskRequest,
+  ask: AskJob,
+  owner: { sessionId?: string; taskId?: string } | undefined,
+  signalAborted: boolean,
+  error: unknown,
+): void {
+  const sessionId = ask.receipt?.sessionId ?? owner?.sessionId ?? request.sessionId;
+  const turnId = ask.receipt?.turnId;
+  const taskId = ask.receipt?.taskId ?? owner?.taskId;
+  const aborted = signalAborted || (error instanceof Error && error.name === "AbortError");
+  const refusal = error instanceof WebAskRefusal ? error : undefined;
+  const submissionState = ask.receipt ? "submitted" : refusal?.submissionState ?? "unconfirmed";
+  const submitted = submissionState === "submitted";
+  const outcome =
+    submissionState === "not_submitted" ? "pre_send_refusal"
+    : refusal?.stage === "archive" ? "archive_failed"
+    : submitted ? "submitted_observer_error"
+    : "submission_unconfirmed";
+  const failureStage: WebAskFailureStage = refusal
+    ? refusal.stage
+    : submitted ? "observation" : "runtime";
+  const reasonClass = refusal
+    ? refusal.code
+    : aborted ? "aborted" : diagnosticFailureClass(error);
+  emitDiagnosticEvent("chatgpt_tela_work", "web_ask_outcome", {
+    provider_kind: scope.providerId,
+    profile_slot: scope.profileSlot,
+    mode: request.mode,
+    kind: ask.kind,
+    receipt_emitted: Boolean(ask.receipt),
+    ...(sessionId ? { delegation_fingerprint: diagnosticFingerprint(sessionId) } : {}),
+    ...(turnId ? { turn_fingerprint: diagnosticFingerprint(turnId) } : {}),
+    ...(taskId ? { task_fingerprint: diagnosticFingerprint(taskId) } : {}),
+    outcome,
+    status: refusal ? "refused" : aborted ? "aborted" : "failed",
+    state: submissionState,
+    submitted,
+    archive_error: failureStage === "archive",
+    observation_error: failureStage === "observation",
+    runtime_error: !refusal && !aborted,
+    failure_stage: failureStage,
+    reason_class: reasonClass,
+  });
+}
+
+/** Observe existing brokers only. An unavailable broker never proves that a turn is live. */
+export async function runningWebSessions(scopes: readonly ProfileScope[]): Promise<ReadonlySet<string>> {
+  const unique = new Map(scopes.map(scope => [`${scope.providerId}:${scope.profileSlot}`, scope]));
+  const observations = await Promise.allSettled([...unique.values()].map(async scope => {
+    const descriptor = readDescriptor(scope);
+    const result = descriptor && (await send(descriptor, { kind: "status", includeSubmittedSessions: true }))?.result;
+    if (!result || typeof result !== "object" || !("submittedSessions" in result)
+      || !Array.isArray(result.submittedSessions)) return [];
+    return result.submittedSessions.filter((id): id is string => typeof id === "string");
+  }));
+  return new Set(observations.flatMap(item => item.status === "fulfilled" ? item.value : []));
+}
 
 const providers: readonly WebProviderId[] = ["chatgpt", "gemini", "claude", "ai-studio"];
 const descriptorName = "tela-web-broker-v1.json";
@@ -106,10 +292,10 @@ function send(d: Descriptor, message: BrokerRequest, progress?: (message: string
   const body = JSON.stringify(message);
   return new Promise((resolve, reject) => {
     let connected = false;
-    const uncertain = (detail?: string) => {
+    const uncertain = (detail?: string, requestFingerprint?: string) => {
       const description = "Web broker request outcome is unknown; no request was resent. Inspect saved sessions and Tasks.";
       const text = detail ? detail + ". " + description : description;
-      return message.kind === "ask" ? new WebAskRefusal("submission_unconfirmed", text, "broker_transport", "unconfirmed") : Error(text);
+      return message.kind === "ask" ? new WebAskRefusal("submission_unconfirmed", text, "broker_transport", "unconfirmed", requestFingerprint) : Error(text);
     };
     const req = httpRequest({ host: "127.0.0.1", port: d.port, method: "POST", path: "/web",
       agent: false, headers: { Authorization: "Bearer " + d.token, "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) } }, res => {
@@ -124,12 +310,18 @@ function send(d: Descriptor, message: BrokerRequest, progress?: (message: string
           const line = pending.slice(0, end); pending = pending.slice(end + 1);
           try {
             const value = JSON.parse(line);
+            const fp = typeof value.requestFingerprint === "string" && FINGERPRINT.test(value.requestFingerprint)
+              ? value.requestFingerprint : undefined;
             if (typeof value.progress === "string") progress?.(value.progress);
-            else if ("result" in value) { final = true; resolve({ result: value.result }); }
+            else if ("result" in value) {
+              final = true;
+              attachBrokerRequestFingerprint(value.result, fp);
+              resolve({ result: value.result });
+            }
             else if (typeof value.error === "string") {
               final = true;
-              reject(value.askRefusal ? new WebAskRefusal(value.askRefusal.code, value.error, value.askRefusal.stage, value.askRefusal.submissionState)
-                : message.kind === "ask" ? uncertain(value.error)
+              reject(value.askRefusal ? new WebAskRefusal(value.askRefusal.code, value.error, value.askRefusal.stage, value.askRefusal.submissionState, fp)
+                : message.kind === "ask" ? uncertain(value.error, fp)
                   : value.refusal === true ? new CliRefusalError(value.error) : Error(value.error));
             }
           } catch (error) { reject(uncertain(error instanceof Error ? error.message : String(error))); }
@@ -456,7 +648,7 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
       try {
         // Read the live setting at retirement, not the earlier ask's snapshot.
         const config = options.config();
-        if (config.conversationPolicy.cleanup === "auto" && config.providers[scope.providerId].enabled) {
+        if (config.conversationPolicy.cleanup === "auto" && isWebProfileEnabled(config, scope.providerId, scope.profileSlot)) {
           cleaning = true;
           const controller = new AbortController();
           const done = (async () => {
@@ -509,6 +701,7 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
       incoming.resume(); response.statusCode = 403; end({ error: "Web broker authentication failed" }); return;
     }
     let jobId: string | undefined;
+    let requestFingerprint: string | undefined;
     const controller = new AbortController();
     let disconnect = () => controller.abort();
     response.once("close", () => { if (!response.writableEnded) disconnect(); });
@@ -527,7 +720,10 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
         const requestedOwner = normalizeWebOwner(message.owner);
         end({ result: { ...scope, active: jobs.size,
           ...(requestedOwner !== undefined ? { ownerActive: countOwnerActive(requestedOwner) } : {}),
-          inspectActive: inspecting, ...(cleaning ? { cleanupActive: true } : {}), limit } });
+          inspectActive: inspecting, ...(cleaning ? { cleanupActive: true } : {}), limit,
+          ...(message.includeSubmittedSessions ? { submittedSessions: [...jobs.values()].flatMap(({ ask }) =>
+            !ask || ask.controller.signal.aborted || !ask.receipt
+              ? [] : [ask.receipt.turnId, ...(ask.receipt.taskId ? [ask.receipt.taskId] : [])]) } : {}) } });
         return;
       }
       if (closing) throw new WebAskRefusal("broker_unavailable", "Web broker is closing; request was not submitted", "broker_admission");
@@ -566,7 +762,11 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
           end({ result: { ...message.request, limit: REMOTE_CLEANUP_LIMIT, supported: false, results: [] } });
           return;
         }
-        resolveWebDelegationTarget(config, { providerId: scope.providerId, mode: "chat" });
+        try {
+          resolveWebDelegationTarget(config, { providerId: scope.providerId, mode: "chat", profileSlot: scope.profileSlot });
+        } catch (error) {
+          throw new CliRefusalError(error instanceof Error ? error.message : String(error));
+        }
         if (jobs.size) { end({ result: { error: "delegation_active", ...scope, active: jobs.size, submissionState: "not_submitted" } }); return; }
         // Reserve the whole profile synchronously until the last verification
         // and archive update. No ask or inspection can overlap maintenance.
@@ -634,13 +834,22 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
         }
         return;
       }
-      try {
-        resolveWebDelegationTarget(config, { providerId: scope.providerId, mode: message.kind === "control" ? controlMode! : message.request.mode });
-      } catch (error) {
-        if (message.kind === "ask") throw new WebAskRefusal("invalid_request", error instanceof Error ? error.message : String(error), "broker_admission");
-        throw error;
-      }
       const keys = aliases("sessionId" in request ? request.sessionId : undefined);
+      const isControlCancel = message.kind === "control" && message.request.command === "cancel";
+      const isReadOnlyObservation = message.kind === "ask" && isReadOnlyAskObservation(message.request);
+      if (!isControlCancel && !isReadOnlyObservation) {
+        try {
+          resolveWebDelegationTarget(config, {
+            providerId: scope.providerId,
+            mode: message.kind === "control" ? controlMode! : message.request.mode,
+            profileSlot: scope.profileSlot,
+          });
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          if (message.kind === "ask") throw new WebAskRefusal("invalid_request", detail, "broker_admission");
+          throw new CliRefusalError(detail);
+        }
+      }
       if (message.kind === "control") {
         if (scope.providerId === "gemini" && controlMode === "task") {
           const active = [...controls.values()].find(item => keys.has(item.identity.taskId) || keys.has(item.identity.sessionId));
@@ -679,7 +888,9 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
           && [ask.receipt.sessionId, ask.receipt.taskId, ask.receipt.runtimeSessionId].includes(sessionId));
         if (active?.result) {
           disconnect = subscribe(active, line => write({ progress: line }));
-          try { end({ result: await active.result }); }
+          if (active.receipt) write({ progress: submittedReceiptLine(active.receipt) });
+          requestFingerprint = active.requestFingerprint;
+          try { end({ result: await active.result, requestFingerprint: active.requestFingerprint }); }
           finally { disconnect(); }
           return;
         }
@@ -691,8 +902,10 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
       }
       if (jobs.size >= limit) {
         const active = jobs.size;
+        if (message.kind === "ask") write({ progress: `capacity_full provider=${scope.providerId} slot=${scope.profileSlot} active=${active}/${limit} not_submitted` });
         const ownerActive = askOwner !== undefined ? countOwnerActive(askOwner) : undefined;
-        const alternatives = (await webCapacity(config, scope.providerId, askOwner)).filter(row => row.profileSlot !== scope.profileSlot && (row.free ?? 0) > 0);
+        const alternatives = (await webCapacity(config, scope.providerId, askOwner))
+          .filter(row => row.profileSlot !== scope.profileSlot && isWebProfileEnabled(config, row.providerId, row.profileSlot) && (row.free ?? 0) > 0);
         end({ result: { error: "profile_capacity", ...scope, active,
           ...(askOwner !== undefined ? { owner: askOwner, ownerActive } : {}),
           limit, submissionState: "not_submitted", alternatives } });
@@ -704,8 +917,9 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
       // Reserve synchronously before any browser preparation.
       clearTimeout(idle);
       jobId = randomUUID();
+      requestFingerprint = diagnosticFingerprint(jobId);
       const ask: AskJob | undefined = message.kind === "ask"
-        ? { mode: message.request.mode, controller, listeners: new Set() } : undefined;
+        ? { mode: message.request.mode, kind: askRequestKind(message.request), requestFingerprint, controller, listeners: new Set() } : undefined;
       jobs.set(jobId, { keys, ...(askOwner !== undefined ? { owner: askOwner } : {}), ...(ask ? { ask } : {}) });
       if (ask) disconnect = subscribe(ask, line => write({ progress: line }));
       liveOwners.set(jobId, {});
@@ -722,10 +936,24 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
           else write({ progress: line });
         }),
         onSubmittedTurn(result) {
-          if (!ask) return;
-          ask.receipt = { sessionId: result.session.id, turnId: result.turn.id, status: result.turn.status,
+          if (!ask || ask.receipt?.turnId === result.turn.id) return;
+          ask.receipt = { sessionId: result.session.id, turnId: result.turn.id, status: result.turn.status, submittedAt: result.turn.updatedAt,
             ...(result.runtimeSessionId ? { runtimeSessionId: result.runtimeSessionId } : {}),
             ...(result.taskId ? { taskId: result.taskId } : {}) };
+          emitDiagnosticEvent("chatgpt_tela_work", "web_ask_submitted_receipt", {
+            provider_kind: scope.providerId,
+            profile_slot: scope.profileSlot,
+            mode: ask.mode,
+            kind: ask.kind,
+            delegation_fingerprint: diagnosticFingerprint(ask.receipt.sessionId),
+            turn_fingerprint: diagnosticFingerprint(ask.receipt.turnId),
+            ...(ask.receipt.taskId ? { task_fingerprint: diagnosticFingerprint(ask.receipt.taskId) } : {}),
+            status: ask.receipt.status,
+            state: "submitted",
+            submitted: true,
+            archive_error: Boolean(result.archiveError),
+          });
+          for (const listener of ask.listeners) listener(submittedReceiptLine(ask.receipt));
         },
         onSessionOwner(session) { liveOwners.get(jobId!)!.sessionId = session.id;
           claim([session.id, session.conversationId && "conversation:" + session.conversationId,
@@ -742,27 +970,37 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
           turnControls.set(key, { identity, control });
           return () => { turnControls.delete(key); };
         } };
-      const resultPromise = withDiagnosticContext({ request_fingerprint: diagnosticFingerprint(jobId),
+      const resultPromise = withDiagnosticContext({ request_fingerprint: requestFingerprint,
         scope_fingerprint: diagnosticFingerprint(scope.providerId + ":" + scope.profileSlot) }, async () => {
         if (message.kind === "ask") {
           if (isRemoteCleanupSupportedProvider(scope.providerId)) autoCleanupPending = true;
-          const askResult = await runWebAsk(message.request, execution);
-          if (isWebExistingDraftResult(askResult)) return askResult;
-          const { transcript, ...ask } = askResult;
-          return { ...withWebInspectionHint(ask), ...(transcript ? { transcript: {
-            sessionId: transcript.session.id, providerId: transcript.session.providerId, mode: transcript.session.mode,
-            profileSlot: transcript.session.profileSlot, conversationId: transcript.session.conversationId, conversationUrl: transcript.session.conversationUrl,
-            status: transcript.session.status, updatedAt: transcript.session.updatedAt, turnCount: transcript.turns.length,
-            model: transcript.model, reasoningEffort: transcript.reasoningEffort, ...(transcript.session.callerReason !== undefined ? { callerReason: transcript.session.callerReason } : {}),
-            archivedAt: transcript.archivedAt,
-          } } : {}) };
+          try {
+            const askResult = await runWebAsk(message.request, execution);
+            if (isWebExistingDraftResult(askResult)) {
+              emitBrokerAskOutcome(scope, message.request, ask!, askResult);
+              return askResult;
+            }
+            const { transcript, ...rest } = askResult;
+            const result = { ...withWebInspectionHint(rest), ...(transcript ? { transcript: {
+              sessionId: transcript.session.id, providerId: transcript.session.providerId, mode: transcript.session.mode,
+              profileSlot: transcript.session.profileSlot, conversationId: transcript.session.conversationId, conversationUrl: transcript.session.conversationUrl,
+              status: transcript.session.status, updatedAt: transcript.session.updatedAt, turnCount: transcript.turns.length,
+              model: transcript.model, reasoningEffort: transcript.reasoningEffort, ...(transcript.session.callerReason !== undefined ? { callerReason: transcript.session.callerReason } : {}),
+              archivedAt: transcript.archivedAt,
+            } } : {}) };
+            emitBrokerAskOutcome(scope, message.request, ask!, askResult);
+            return result;
+          } catch (error) {
+            emitBrokerAskThrownOutcome(scope, message.request, ask!, liveOwners.get(jobId!), controller.signal.aborted, error);
+            throw error;
+          }
         }
         if (message.kind === "models") return runWebModels(message.request, execution);
         return runWebTaskControl(message.request, execution.createRuntime, { config, archive });
       });
       if (ask) ask.result = resultPromise;
-      end({ result: await resultPromise });
-    } catch (error) { end({ error: error instanceof Error ? error.message : String(error), ...(isCliRefusalError(error) ? { refusal: true } : {}), ...(error instanceof WebAskRefusal ? { askRefusal: { code: error.code, stage: error.stage, submissionState: error.submissionState } } : {}) }); }
+      end({ result: await resultPromise, ...(requestFingerprint ? { requestFingerprint } : {}) });
+    } catch (error) { end({ error: error instanceof Error ? error.message : String(error), ...(isCliRefusalError(error) ? { refusal: true } : {}), ...(error instanceof WebAskRefusal ? { askRefusal: { code: error.code, stage: error.stage, submissionState: error.submissionState } } : {}), ...(requestFingerprint ? { requestFingerprint } : {}) }); }
     finally {
       if (jobId) {
         const ask = jobs.get(jobId)?.ask;

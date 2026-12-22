@@ -147,7 +147,11 @@ hosts). Closing the UI is not stopping accepted work.
 
 Both editions share one MCP tool contract. With an applied approved folder and a ready
 Chat service, full access lists exactly 11 named tools on both local stdio and Remote
-HTTPS. Connect once using the appropriate transport; no selector is needed.
+HTTPS with identical schemas and annotations. Connect once using the appropriate
+transport; no selector is needed. When a host on the same machine has both Tela Local
+and Tela Remote registered, prefer Tela Local and keep Tela Remote for another machine
+or cloud/web hosts. After upgrading Tela, reload or reconnect the host's MCP registration
+(for example `/mcp reload` in Gemini CLI) if a connector still shows older tool parameters.
 
 ### Local clients
 

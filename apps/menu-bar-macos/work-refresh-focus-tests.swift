@@ -364,6 +364,34 @@ extension TelaControlCenterController {
       check(buttons(content).contains { $0.action == #selector(openWebInspection(_:)) }
         && buttons(content).contains { $0.action == #selector(refreshPage) },
         "expanding Advanced reveals Inspect and Refresh controls")
+      webConfig = try! JSONDecoder().decode(TelaWebConfig.self, from: Data("""
+        {"approvalAutomation":"off","enabledProviders":["chatgpt"],"providers":{
+          "chatgpt":{"enabled":true,"mode":"chat","concurrency":2,"profiles":{"2":{"enabled":false,"alias":"Work"}}},
+          "gemini":{"enabled":false,"mode":"task","concurrency":2},
+          "ai-studio":{"enabled":false,"mode":"playground","concurrency":2},
+          "claude":{"enabled":false,"mode":"chat","concurrency":2}
+        }}
+        """.utf8))
+      webProfiles = try! JSONDecoder().decode(TelaWebProfiles.self, from: Data("""
+        {"profiles":[
+          {"providerId":"chatgpt","profileSlot":1,"present":true,"providerEnabled":true,"enabled":true,"effectiveState":"enabled","concurrency":2},
+          {"providerId":"chatgpt","profileSlot":2,"alias":"Work","present":true,"providerEnabled":true,"profileEnabled":false,"enabled":false,"effectiveState":"disabled_by_profile","concurrency":2},
+          {"providerId":"gemini","profileSlot":1,"present":true,"providerEnabled":false,"enabled":false,"effectiveState":"disabled_by_provider","concurrency":2}
+        ]}
+        """.utf8))
+      renderCurrentPage()
+      let profileButtons = buttons(content)
+      check(containsText(content, "ChatGPT · Profile 2 (Work)"), "profile row displays alias alongside slot")
+      check(containsText(content, telaText("Off (provider off)")), "provider-disabled profile shows effective state")
+      let cg1Toggle = profileButtons.first { $0.action == #selector(toggleWebProfileEnabled(_:)) && $0.identifier?.rawValue == "chatgpt" && $0.tag == 1 }
+      let cg2Toggle = profileButtons.first { $0.action == #selector(toggleWebProfileEnabled(_:)) && $0.identifier?.rawValue == "chatgpt" && $0.tag == 2 }
+      let cg2Alias = profileButtons.first { $0.action == #selector(editWebProfileAlias(_:)) && $0.identifier?.rawValue == "chatgpt" && $0.tag == 2 }
+      let geminiEnable = profileButtons.first { $0.action == #selector(enableWebProvider(_:)) && $0.identifier?.rawValue == "gemini" }
+      let claudeEnable = profileButtons.first { $0.action == #selector(enableWebProvider(_:)) && $0.identifier?.rawValue == "claude" }
+      check(cg1Toggle?.title == telaText("Turn off…"), "enabled present profile offers Turn off…")
+      check(cg2Toggle?.title == telaText("Turn on"), "disabled profile offers Turn on")
+      check(cg2Alias?.title == telaText("Label…"), "present profile offers Label… editing")
+      check(geminiEnable?.title == telaText("Turn on") && claudeEnable == nil, "only disabled provider with present profile offers Turn on")
       _ = toggle
     } else {
       check(false, "Work page exposes Advanced disclosure toggle")

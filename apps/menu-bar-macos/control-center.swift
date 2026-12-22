@@ -321,6 +321,7 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
   private var ingressStatus: ControlCenterIngressStatus?
   private var webCapacity: TelaWebCapacity?
   private var webConfig: TelaWebConfig?
+  private var webProfiles: TelaWebProfiles?
   private var changingWebConfig = false
   private var webProfileMessage: String?
   private var showWorkAdvanced = false
@@ -1255,6 +1256,12 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
         connectButton.identifier = NSUserInterfaceItemIdentifier(provider)
         connectButton.isEnabled = installedServiceControlsAvailable() && !operationInProgress
         actions.addArrangedSubview(connectButton)
+        if presentation.enabled == false, webProfiles?.profiles.contains(where: { $0.providerId == provider && $0.present }) == true {
+          let enableButton = actionButton("Turn on", action: #selector(enableWebProvider(_:)))
+          enableButton.identifier = NSUserInterfaceItemIdentifier(provider)
+          enableButton.isEnabled = installedServiceControlsAvailable() && !operationInProgress
+          actions.addArrangedSubview(enableButton)
+        }
         if presentation.canDisable {
           let disableButton = actionButton("Turn off…", action: #selector(disableWebProvider(_:)))
           disableButton.identifier = NSUserInterfaceItemIdentifier(provider)
@@ -1302,24 +1309,48 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
           addStatus(name, value: String(format: telaText("Up to %d"), limit), subtitle: activeSummary, to: concurrency)
         }
         let profilesSection = listSection("Profiles and inspection")
-        append(secondary("Sign in to a specific profile slot or inspect an open profile when no delegation is active."), to: profilesSection)
+        append(secondary("Manage individual profiles, labels, and inspection when no delegation is active."), to: profilesSection)
         for (provider, name) in TelaWorkFirstPromptPresentation.providerNames {
           let presentation = TelaWebProviderPresentation(enabled: webConfig?.isEnabled(provider))
+          let listed = webProfiles?.profiles.filter { $0.providerId == provider } ?? []
           let observed = webCapacity?.profiles.filter { $0.providerId == provider } ?? []
-          let slots = Set(observed.map(\.profileSlot)).union([1]).sorted()
+          let configuredSlots = webConfig?.providers[provider]?.profiles?.keys.compactMap(Int.init) ?? []
+          let slots = Set(observed.map(\.profileSlot)).union(listed.map(\.profileSlot)).union(configuredSlots).union([1]).sorted()
           for slot in slots {
+            let listedRow = listed.first(where: { $0.profileSlot == slot })
+            let observedRow = observed.first(where: { $0.profileSlot == slot })
+            let configEntry = webConfig?.profileConfig(provider, slot: slot)
+            let rowPresentation = TelaWebProfileRowPresentation(
+              providerName: name,
+              slot: slot,
+              alias: listedRow?.alias ?? configEntry?.alias,
+              present: listedRow?.present ?? (observedRow != nil),
+              providerEnabled: listedRow?.providerEnabled ?? webConfig?.isEnabled(provider),
+              profileEnabled: listedRow?.profileEnabled ?? configEntry?.enabled,
+              effectiveState: listedRow?.effectiveState ?? webConfig?.effectiveProfileState(provider, slot: slot),
+              activityStatus: observedRow?.status
+            )
             let actions = NSStackView()
             actions.orientation = .horizontal
             actions.spacing = 8
-            for (title, action) in [(presentation.primaryActionTitle, #selector(openLoginSetup(_:))), ("Inspect…", #selector(openWebInspection(_:)))] {
+            var rowActions: [(String, Selector)] = [
+              (presentation.primaryActionTitle, #selector(openLoginSetup(_:))),
+            ]
+            if let toggleTitle = rowPresentation.toggleActionTitle {
+              rowActions.append((toggleTitle, #selector(toggleWebProfileEnabled(_:))))
+            }
+            if rowPresentation.canEditAlias {
+              rowActions.append(("Label…", #selector(editWebProfileAlias(_:))))
+            }
+            rowActions.append(("Inspect…", #selector(openWebInspection(_:))))
+            for (title, action) in rowActions {
               let button = actionButton(title, action: action)
               button.tag = slot
               button.identifier = NSUserInterfaceItemIdentifier(provider)
               button.isEnabled = installedServiceControlsAvailable() && !operationInProgress
               actions.addArrangedSubview(button)
             }
-            let status = observed.first(where: { $0.profileSlot == slot })?.status ?? "Not checked"
-            row("\(name) · " + String(format: telaText("Profile %d"), slot), subtitle: status, control: actions, in: profilesSection)
+            row(rowPresentation.title, subtitle: rowPresentation.subtitle, control: actions, in: profilesSection)
           }
         }
         if installedServiceControlsAvailable() && bootstrapState != "configured" {
@@ -1887,6 +1918,12 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
     webConfig = Self.decodeWebConfig(result)
   }
 
+  private func loadWebProfiles() async {
+    guard let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
+    let result = await Task.detached { Self.runLauncher(launcher, arguments: ["web", "profiles"], capture: true) }.value
+    webProfiles = result.0 == 0 ? try? JSONDecoder().decode(TelaWebProfiles.self, from: result.1) : nil
+  }
+
   @objc private func toggleWebApprovalAutomation(_ sender: NSSwitch) {
     guard !operationInProgress, installedServiceControlsAvailable(), webConfig != nil,
           let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else {
@@ -1929,6 +1966,98 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
         webProfileMessage = "Couldn’t turn off the provider."
       }
       await loadWebConfig()
+      await loadWebProfiles()
+      renderCurrentPage()
+    }
+  }
+
+  @objc private func enableWebProvider(_ sender: NSButton) {
+    guard !operationInProgress, installedServiceControlsAvailable(),
+          let provider = sender.identifier?.rawValue,
+          let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
+    changingWebConfig = true
+    webProfileMessage = nil
+    renderCurrentPage()
+    Task {
+      let result = await Task.detached { Self.runLauncher(launcher, arguments: ["web", "enable", "--provider", provider], capture: true) }.value
+      changingWebConfig = false
+      if result.0 != 0 {
+        webProfileMessage = "Couldn’t turn on the provider."
+      }
+      await loadWebConfig()
+      await loadWebProfiles()
+      await loadWebCapacity()
+      renderCurrentPage()
+    }
+  }
+
+  @objc private func toggleWebProfileEnabled(_ sender: NSButton) {
+    guard !operationInProgress, installedServiceControlsAvailable(),
+          let provider = sender.identifier?.rawValue,
+          let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
+    let slot = sender.tag
+    let listedRow = webProfiles?.profiles.first(where: { $0.providerId == provider && $0.profileSlot == slot })
+    let currentlyOff = (listedRow?.profileEnabled ?? webConfig?.profileConfig(provider, slot: slot)?.enabled) == false
+    if !currentlyOff {
+      let displayNames = ["chatgpt": "ChatGPT", "gemini": "Gemini", "ai-studio": "AI Studio", "claude": "Claude"]
+      let name = displayNames[provider] ?? provider
+      let alert = NSAlert()
+      alert.messageText = String(format: telaText("Turn off %@ Profile %d?"), name, slot)
+      alert.informativeText = telaText("New delegations to this profile will be refused. Saved sign-in, cookies, transcripts, and active work are kept.")
+      alert.addButton(withTitle: telaText("Turn off"))
+      alert.addButton(withTitle: telaText("Cancel"))
+      guard alert.runModal() == .alertFirstButtonReturn else { return }
+    }
+    let arguments = ["web", currentlyOff ? "enable" : "disable", "--provider", provider, "--slot", String(slot)]
+    changingWebConfig = true
+    webProfileMessage = nil
+    renderCurrentPage()
+    Task {
+      let result = await Task.detached { Self.runLauncher(launcher, arguments: arguments, capture: true) }.value
+      changingWebConfig = false
+      if result.0 != 0 {
+        webProfileMessage = "Couldn’t update the profile state."
+      }
+      await loadWebConfig()
+      await loadWebProfiles()
+      await loadWebCapacity()
+      renderCurrentPage()
+    }
+  }
+
+  @objc private func editWebProfileAlias(_ sender: NSButton) {
+    guard !operationInProgress, installedServiceControlsAvailable(),
+          let provider = sender.identifier?.rawValue,
+          let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
+    let slot = sender.tag
+    let existing = webProfiles?.profiles.first(where: { $0.providerId == provider && $0.profileSlot == slot })?.alias
+      ?? webConfig?.profileAlias(provider, slot: slot) ?? ""
+    let alert = NSAlert()
+    alert.messageText = telaText("Profile label")
+    alert.informativeText = telaText("Optional short label for this profile (leave blank to clear).")
+    let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+    field.stringValue = existing
+    alert.accessoryView = field
+    alert.addButton(withTitle: telaText("Save"))
+    alert.addButton(withTitle: telaText("Cancel"))
+    guard alert.runModal() == .alertFirstButtonReturn else { return }
+    let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let arguments = trimmed.isEmpty
+      ? ["web", "profiles", "--provider", provider, "--slot", String(slot), "--clear-alias"]
+      : ["web", "profiles", "--provider", provider, "--slot", String(slot), "--set-alias", trimmed]
+    changingWebConfig = true
+    webProfileMessage = nil
+    renderCurrentPage()
+    Task {
+      let result = await Task.detached { Self.runLauncher(launcher, arguments: arguments, capture: true) }.value
+      changingWebConfig = false
+      if result.0 != 0 {
+        let detail = String(data: result.1, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        webProfileMessage = detail.isEmpty ? "Couldn’t update the profile label." : detail
+      }
+      await loadWebConfig()
+      await loadWebProfiles()
+      await loadWebCapacity()
       renderCurrentPage()
     }
   }
@@ -2115,6 +2244,7 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
     ingressStatus = await ingress
     if page == .work && !chatOnlyEdition && isRefreshPageSelected(page) {
       await loadWebConfig()
+      await loadWebProfiles()
       await loadWebCapacity()
     }
     if (try? TelaPreferencesStore.read(at: preferencesURL)) != nil {

@@ -1,6 +1,6 @@
 import { expect, test, spyOn } from "bun:test";
 import { observeDiagnosticEvents, structuralDiagnosticEvent, type StructuralDiagnosticEvent } from "@tela/core";
-import { APPROVAL_DISPATCH_OBSERVATION_TIMEOUT_MS, WEB_ACCEPTANCE_OBSERVATION_TIMEOUT_MS, ExistingDraftError, WebAskRefusal, summarizeExistingDraft, FileTranscriptArchive, conversationUsage, type DelegationTurn, type DelegationSession } from "@tela/web-delegation-core";
+import { APPROVAL_DISPATCH_OBSERVATION_TIMEOUT_MS, WEB_ACCEPTANCE_OBSERVATION_TIMEOUT_MS, DelegationProviderFailureError, ExistingDraftError, WebAskRefusal, formatWebAskFailureMessage, summarizeExistingDraft, FileTranscriptArchive, conversationUsage, webAskNextAction, type DelegationTurn, type DelegationSession } from "@tela/web-delegation-core";
 import { BROWSER_PAGE_AUTOMATION, BrowserPointerTargetChangedError, BrowserPageTransitionTimeoutError, ComposerDraftStore, observePageTransition, type BrowserHost, type BrowserPageAutomation, type BrowserSurfaceLease } from "@tela/browser-host";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { GeminiTaskAdapter, GeminiWebChatProvider, selectGeminiConnector, type GeminiApprovalPolicy } from "./index";
 import { geminiEffortComposerFixture, geminiPickerFixture, withGeminiDom } from "./dom-fixture";
 import { geminiAccountFingerprintFromEmail } from "./history-ui";
-import { observeTaskCompletion, shiftedTaskAuthorContent } from "./chat";
+import { classifyGeminiSurfaceOrigin, observeTaskCompletion, shiftedTaskAuthorContent } from "./chat";
 
 const emptyHistory = { userCount: 0, assistantCount: 0 };
 
@@ -2489,8 +2489,58 @@ test("observeTurn and steerTask record first content-free mismatch boundary with
   } finally { stop?.(); }
 });
 
+test("ownership mismatch diagnostics emit once while generating and once after settling with later non-approval count", async () => {
+  const events: StructuralDiagnosticEvent[] = [];
+  const stop = observeDiagnosticEvents(row => {
+    if (row.event === "chatgpt_tela_gemini" && row.stage === "web_turn_ownership_unmatched") events.push(row);
+  });
+  const url = "https://gemini.google.com/task/unmatched-after-consent";
+  try {
+    const generating = { ...pageSnapshot({
+      mode: "task", url, conversationId: "unmatched-after-consent",
+      users: ["Earlier", "Turn prompt", ""],
+      assistants: [{ text: "Earlier answer", complete: true, failed: false, busy: false }, { text: "", complete: false, failed: false, busy: false }, { text: "", complete: false, failed: false, busy: false }],
+      generating: true,
+    }), stopControlCount: 1, userMessageDetails: [
+      { content: "Earlier", collapsed: false },
+      { content: "Turn prompt", collapsed: false },
+      { content: "", collapsed: false, textLengths: [] },
+    ] };
+    const settled = { ...pageSnapshot({
+      mode: "task", url, conversationId: "unmatched-after-consent",
+      users: ["Earlier", "Turn prompt", "unrecognized choice"],
+      assistants: [{ text: "Earlier answer", complete: true, failed: false, busy: false }, { text: "", complete: true, failed: false, busy: false }, { text: "Final answer", complete: true, failed: false, busy: false }],
+      generating: false,
+    }), userMessageDetails: [
+      { content: "Earlier", collapsed: false },
+      { content: "Turn prompt", collapsed: false },
+      { content: "unrecognized choice", collapsed: false, textLengths: [19] },
+    ] };
+    let current = settled;
+    const harness = providerHarness([], 1, [], undefined, () => current);
+    const session = await harness.provider.openSession({ mode: "task", profileSlot: 1, conversationId: "unmatched-after-consent", conversationUrl: url });
+    harness.provider.restoreTurn(session, {
+      id: "00000000-0000-4000-8000-000000000099", prompt: "Turn prompt",
+      createdAt: new Date().toISOString(), baselineUserCount: 1, baselineAssistantCount: 1,
+    });
+    current = generating;
+    expect(await harness.provider.observeTurn(session, "00000000-0000-4000-8000-000000000099")).toMatchObject({ status: "running" });
+    expect(await harness.provider.observeTurn(session, "00000000-0000-4000-8000-000000000099")).toMatchObject({ status: "running" });
+    current = settled;
+    expect(await harness.provider.observeTurn(session, "00000000-0000-4000-8000-000000000099")).toMatchObject({ status: "running" });
+    expect(await harness.provider.observeTurn(session, "00000000-0000-4000-8000-000000000099")).toMatchObject({ status: "running" });
+    await harness.provider.closeSession(session);
+    expect(events).toEqual([
+      expect.objectContaining({ owns_turn: false, generating: true, approval_choice_count: 0, later_non_approval_count: 1 }),
+      expect.objectContaining({ owns_turn: false, generating: false, approval_choice_count: 0, later_non_approval_count: 1 }),
+    ]);
+  } finally { stop?.(); }
+});
+
 test.each(["verified", "steered", "old steer tail", "wrong old steer answer", "gap after old steer", "wrong steer", "missing steer", "later after steer", "prior controls missing", "prior busy", "prior failed", "missing receipt", "duplicate", "forged prompt", "forged prior answer", "unpaired", "foreign account", "missing account", "foreign route", "later user", "incomplete", "latest legacy action only", "latest busy", "approval body",
-  "decorated authors", "literal connector prefix", "wrong connector", "double prefix", "extra suffix", "missing heading proof", "decorated duplicate"] as const)(
+  "decorated authors", "literal connector prefix", "wrong connector", "double prefix", "extra suffix", "missing heading proof", "decorated duplicate",
+  "adjacent prior control", "wrong adjacent prior control answer",
+  "leading approval choice", "leading approval single turn", "leading approval forged prior", "expanded history"] as const)(
   "shifted Task completion is observation-only and requires unique archived lineage (%s)", async variant => {
     const directory = mkdtempSync(join(tmpdir(), "tela-shifted-task-"));
     const accountEmail = "fixture@example.com";
@@ -2509,7 +2559,9 @@ test.each(["verified", "steered", "old steer tail", "wrong old steer answer", "g
     const instruction = "Additional instruction";
     const checkpoint = { id: "final-turn", prompt, createdAt: now,
       ...(steered ? { steering: [{ prompt: instruction, baselineUserCount: 23, baselineAssistantCount: 23,
-        steeringId: "8fe9b0e2-60d6-4e89-81ee-4258fe298189" }] } : {}), baselineUserCount: 22, baselineAssistantCount: 22,
+        steeringId: "8fe9b0e2-60d6-4e89-81ee-4258fe298189" }] } : {}),
+      baselineUserCount: variant === "expanded history" ? 1 : 22,
+      baselineAssistantCount: variant === "expanded history" ? 0 : 22,
       ...(decorated ? { selectedConnector: connector } : {}) };
     const archived = (id: string, question: string, result?: string): DelegationTurn => ({
       id, sessionId: archiveSession.id, prompt: question, submissionState: "submitted",
@@ -2541,7 +2593,23 @@ test.each(["verified", "steered", "old steer tail", "wrong old steer answer", "g
       assistants.unshift(done("Earlier partial"), done(variant === "wrong old steer answer" ? "Foreign answer" : "Earlier answer"));
       if (variant === "gap after old steer") { users.splice(3, 0, "Foreign question"); assistants.splice(3, 0, done("Foreign answer")); }
     }
+    if (variant.includes("adjacent prior control")) {
+      users.splice(1, 0, "Earlier instruction");
+      assistants[0] = done("Earlier partial");
+      assistants.splice(1, 0, done(variant === "adjacent prior control" ? "Verified previous answer" : "Foreign answer"));
+    }
+    if (variant === "expanded history") {
+      users.unshift("Earlier distinct request");
+      assistants.unshift(done("Earlier answer"));
+    }
+    if (variant.startsWith("leading approval")) {
+      if (variant === "leading approval single turn") { users.shift(); assistants.shift(); }
+      if (variant === "leading approval forged prior") assistants[0] = done("Unverified answer");
+      users.unshift("Allow once");
+      assistants.unshift(done("Earlier approval answer"));
+    }
     const details = users.map((content, i) => {
+      if (variant.startsWith("leading approval") && i === 0) return { content, collapsed: false, approvalChoice: true };
       if (!decorated || (variant === "literal connector prefix" && i === 0)) return { content, collapsed: false };
       const prefix = variant === "wrong connector" && i === 0 ? "@Other Connector " : "@" + connector + " ";
       const body = prefix + (variant === "double prefix" && i === 0 ? prefix : "") + content
@@ -2561,7 +2629,8 @@ test.each(["verified", "steered", "old steer tail", "wrong old steer answer", "g
       const turns = [
         { ...archived("older-turn", variant === "duplicate" || variant === "decorated duplicate" ? prompt : "Earlier distinct request", "Earlier answer"),
           ...(variant.includes("old steer") ? { steeringInputBytes: 10 } : {}) },
-        archived("prior-turn", prior, "Verified previous answer"),
+        { ...archived("prior-turn", prior, "Verified previous answer"),
+          ...(variant.includes("adjacent prior control") ? { steeringInputBytes: 10 } : {}) },
         { ...archived(checkpoint.id, prompt), ...(steered ? { steeringInputBytes: Buffer.byteLength(instruction) } : {}) },
       ];
       const record = archive.save({ session: { ...archiveSession, usage: conversationUsage(turns) }, turns });
@@ -2572,7 +2641,7 @@ test.each(["verified", "steered", "old steer tail", "wrong old steer answer", "g
         harness.provider.restoreTurn(session, { ...checkpoint,
           ...(variant === "approval body" ? { approvalBodyFingerprint: new Bun.CryptoHasher("sha256").update(answer).digest("hex") } : {}) });
         const recovered = await harness.provider.observeTurn(session, checkpoint.id, true, variant === "missing receipt" ? undefined : record);
-        if (variant === "verified" || variant === "steered" || variant === "old steer tail" || variant === "prior controls missing" || variant === "decorated authors" || variant === "literal connector prefix") {
+        if (variant === "verified" || variant === "steered" || variant === "old steer tail" || variant === "adjacent prior control" || variant === "prior controls missing" || variant === "decorated authors" || variant === "literal connector prefix" || variant === "leading approval choice" || variant === "expanded history") {
           expect(recovered).toMatchObject({ status: "completed", answer });
           expect(harness.provider.getTurnCheckpoint(session, checkpoint.id)).toMatchObject(checkpoint);
           expect(await harness.provider.observeTurn(session, checkpoint.id, true)).toMatchObject({ status: "running" });
@@ -2928,50 +2997,123 @@ test("cancelTurn verifies owned conversation history before clicking and on conf
   await drifted.provider.closeSession(driftedSession);
 });
 
-test("ownership mismatch diagnostics emit once while generating and once after settling with later non-approval count", async () => {
-  const events: StructuralDiagnosticEvent[] = [];
-  const stop = observeDiagnosticEvents(row => {
-    if (row.event === "chatgpt_tela_gemini" && row.stage === "web_turn_ownership_unmatched") events.push(row);
+test("classifyGeminiSurfaceOrigin distinguishes transient unobserved URLs from genuinely foreign origins", () => {
+  expect(classifyGeminiSurfaceOrigin("https://gemini.google.com/app/abc")).toEqual({
+    kind: "valid", origin: "https://gemini.google.com", surface: "gemini",
   });
-  const url = "https://gemini.google.com/task/unmatched-after-consent";
+  expect(classifyGeminiSurfaceOrigin(undefined)).toEqual({
+    kind: "transient", reason: "url_missing", surface: "unknown",
+  });
+  expect(classifyGeminiSurfaceOrigin("")).toEqual({
+    kind: "transient", reason: "url_missing", surface: "unknown",
+  });
+  expect(classifyGeminiSurfaceOrigin("about:blank")).toEqual({
+    kind: "transient", reason: "url_blank", surface: "unknown",
+  });
+  expect(classifyGeminiSurfaceOrigin("not a url")).toEqual({
+    kind: "transient", reason: "url_invalid", surface: "unknown",
+  });
+  expect(classifyGeminiSurfaceOrigin("chrome://newtab")).toEqual({
+    kind: "transient", reason: "url_non_http", surface: "unknown",
+  });
+  expect(classifyGeminiSurfaceOrigin("https://accounts.google.com/signin?email=secret@example.com")).toEqual({
+    kind: "foreign", observedOrigin: "https://accounts.google.com", surface: "sign_in",
+  });
+  expect(classifyGeminiSurfaceOrigin("https://consent.google.com/ml?continue=secret")).toEqual({
+    kind: "foreign", observedOrigin: "https://consent.google.com", surface: "consent",
+  });
+  expect(classifyGeminiSurfaceOrigin("https://evil.example/app?token=123")).toEqual({
+    kind: "foreign", observedOrigin: "https://evil.example", surface: "foreign",
+  });
+  expect(classifyGeminiSurfaceOrigin("http://gemini.google.com/app")).toEqual({
+    kind: "foreign", observedOrigin: "http://gemini.google.com", surface: "foreign",
+  });
+  expect(classifyGeminiSurfaceOrigin("https://user:pass@gemini.google.com/app")).toEqual({
+    kind: "foreign", observedOrigin: "https://gemini.google.com", surface: "foreign",
+  });
+  expect(classifyGeminiSurfaceOrigin("https://www.google.com/sorry/index?continue=https://gemini.google.com/app&q=secret")).toEqual({
+    kind: "foreign", observedOrigin: "https://www.google.com", surface: "verification",
+  });
+  expect(classifyGeminiSurfaceOrigin("https://www.google.com/sorry")).toEqual({
+    kind: "foreign", observedOrigin: "https://www.google.com", surface: "verification",
+  });
+  expect(classifyGeminiSurfaceOrigin("https://www.google.com/")).toEqual({
+    kind: "foreign", observedOrigin: "https://www.google.com", surface: "foreign",
+  });
+  expect(classifyGeminiSurfaceOrigin("https://www.google.com/search?q=gemini")).toEqual({
+    kind: "foreign", observedOrigin: "https://www.google.com", surface: "foreign",
+  });
+  expect(classifyGeminiSurfaceOrigin("https://www.google.com/sorry-other")).toEqual({
+    kind: "foreign", observedOrigin: "https://www.google.com", surface: "foreign",
+  });
+  expect(classifyGeminiSurfaceOrigin("http://www.google.com/sorry/index")).toEqual({
+    kind: "foreign", observedOrigin: "http://www.google.com", surface: "foreign",
+  });
+  expect(classifyGeminiSurfaceOrigin("https://www.google.com:8443/sorry/index")).toEqual({
+    kind: "foreign", observedOrigin: "https://www.google.com:8443", surface: "foreign",
+  });
+  expect(classifyGeminiSurfaceOrigin("https://user:pass@www.google.com/sorry/index")).toEqual({
+    kind: "foreign", observedOrigin: "https://www.google.com", surface: "foreign",
+  });
+});
+
+test("openSession waits through transient blank URL before settling on Gemini and rejects foreign sign-in with sanitized origin", async () => {
+  const transient = providerHarness([
+    { ...pageSnapshot({ url: "about:blank", mode: "task" }), composerCount: 0, composerEditable: false },
+    pageSnapshot({ url: "https://gemini.google.com/", mode: "task" }),
+  ]);
+  const session = await transient.provider.openSession({ mode: "task", profileSlot: 1 });
+  expect(session.providerId).toBe("gemini");
+  await transient.provider.closeSession(session);
+
+  const foreign = providerHarness([
+    pageSnapshot({ url: "https://accounts.google.com/v3/signin/identifier?Email=secret@example.com", mode: "task" }),
+  ]);
+  await expect(foreign.provider.openSession({ mode: "task", profileSlot: 1 }))
+    .rejects.toThrow("Google login is required in the Gemini browser profile (https://accounts.google.com)");
+});
+
+test("openSession classifies verified Google /sorry challenge as not_submitted authentication_required with inspect guidance and payload-free diagnostics", async () => {
+  const events: StructuralDiagnosticEvent[] = [];
+  const stop = observeDiagnosticEvents(event => { events.push(event); });
   try {
-    const generating = { ...pageSnapshot({
-      mode: "task", url, conversationId: "unmatched-after-consent",
-      users: ["Earlier", "Turn prompt", ""],
-      assistants: [{ text: "Earlier answer", complete: true, failed: false, busy: false }, { text: "", complete: false, failed: false, busy: false }, { text: "", complete: false, failed: false, busy: false }],
-      generating: true,
-    }), stopControlCount: 1, userMessageDetails: [
-      { content: "Earlier", collapsed: false },
-      { content: "Turn prompt", collapsed: false },
-      { content: "", collapsed: false, textLengths: [] },
-    ] };
-    const settled = { ...pageSnapshot({
-      mode: "task", url, conversationId: "unmatched-after-consent",
-      users: ["Earlier", "Turn prompt", "unrecognized choice"],
-      assistants: [{ text: "Earlier answer", complete: true, failed: false, busy: false }, { text: "", complete: true, failed: false, busy: false }, { text: "Final answer", complete: true, failed: false, busy: false }],
-      generating: false,
-    }), userMessageDetails: [
-      { content: "Earlier", collapsed: false },
-      { content: "Turn prompt", collapsed: false },
-      { content: "unrecognized choice", collapsed: false, textLengths: [19] },
-    ] };
-    let current = settled;
-    const harness = providerHarness([], 1, [], undefined, () => current);
-    const session = await harness.provider.openSession({ mode: "task", profileSlot: 1, conversationId: "unmatched-after-consent", conversationUrl: url });
-    harness.provider.restoreTurn(session, {
-      id: "00000000-0000-4000-8000-000000000099", prompt: "Turn prompt",
-      createdAt: new Date().toISOString(), baselineUserCount: 1, baselineAssistantCount: 1,
-    });
-    current = generating;
-    expect(await harness.provider.observeTurn(session, "00000000-0000-4000-8000-000000000099")).toMatchObject({ status: "running" });
-    expect(await harness.provider.observeTurn(session, "00000000-0000-4000-8000-000000000099")).toMatchObject({ status: "running" });
-    current = settled;
-    expect(await harness.provider.observeTurn(session, "00000000-0000-4000-8000-000000000099")).toMatchObject({ status: "running" });
-    expect(await harness.provider.observeTurn(session, "00000000-0000-4000-8000-000000000099")).toMatchObject({ status: "running" });
-    await harness.provider.closeSession(session);
-    expect(events).toEqual([
-      expect.objectContaining({ owns_turn: false, generating: true, approval_choice_count: 0, later_non_approval_count: 1 }),
-      expect.objectContaining({ owns_turn: false, generating: false, approval_choice_count: 0, later_non_approval_count: 1 }),
+    const challenge = providerHarness([
+      pageSnapshot({ url: "https://www.google.com/sorry/index?continue=https://gemini.google.com/app&q=secret_token", mode: "task" }),
     ]);
-  } finally { stop?.(); }
+    let caught: unknown;
+    try {
+      await challenge.provider.openSession({ mode: "task", profileSlot: 1 });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(DelegationProviderFailureError);
+    const failureError = caught as DelegationProviderFailureError;
+    expect(failureError.failure).toMatchObject({ code: "authentication_required", submissionState: "not_submitted" });
+    const nextAction = webAskNextAction(failureError.failure.code, failureError.failure.submissionState);
+    expect(nextAction).toBe("correct_target");
+    expect(formatWebAskFailureMessage(failureError.message, failureError.failure.submissionState, nextAction))
+      .toContain("tela web inspect --provider gemini --slot 1");
+    expect(failureError.message).not.toContain("secret_token");
+    expect(failureError.message).not.toContain("/sorry");
+    const conflict = events.find(event => event.stage === "web_conversation_preparation_conflict");
+    expect(conflict).toBeDefined();
+    const projected = conflict ? structuralDiagnosticEvent(conflict) : undefined;
+    expect(projected?.stage).toBe("web_conversation_preparation_conflict");
+    expect(projected).toMatchObject({
+      mode: "task",
+      reason_class: "verification_origin",
+    });
+    expect(JSON.stringify(projected)).not.toContain("secret_token");
+    expect(JSON.stringify(projected)).not.toContain("/sorry");
+  } finally {
+    stop?.();
+  }
+});
+
+test("openSession includes inspect guidance when Gemini opens a foreign non-verification origin", async () => {
+  const foreign = providerHarness([
+    pageSnapshot({ url: "https://www.google.com/", mode: "task" }),
+  ]);
+  await expect(foreign.provider.openSession({ mode: "task", profileSlot: 1 }))
+    .rejects.toThrow("Gemini opened a different provider origin (https://www.google.com, surface: foreign). Run `tela web inspect --provider gemini --slot 1` to inspect the browser profile before retrying.");
 });

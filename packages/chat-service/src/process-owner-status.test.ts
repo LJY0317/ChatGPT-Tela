@@ -344,6 +344,41 @@ test("await_process routes to the exact owner and cancellation stops only the ob
   } finally { f.releaseWait(); await f.close(); }
 });
 
+test("process_status wait_ms on owned worker aborts only the observer and reports unavailable output on spawn_failed", async () => {
+  const f = await fixture({ holdWait: true });
+  try {
+    const observer = new AbortController();
+    const cancelled = f.runtime.call("process_status", {
+      workspace_id: f.workspace.id,
+      operation_id: f.operationId,
+      wait_ms: 5000,
+      include_output: true,
+    }, observer.signal);
+    await f.waitStarted;
+    observer.abort();
+    await expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
+    expect(f.cancelRequests()).toBe(0);
+
+    const resumed = f.runtime.call("process_status", {
+      workspace_id: f.workspace.id,
+      operation_id: f.operationId,
+      wait_ms: 5000,
+      include_output: true,
+    });
+    await f.waitStarted;
+    f.complete();
+    f.releaseWait();
+    const terminal = await resumed as Record<string, unknown>;
+    expect(terminal).toMatchObject({
+      state: "spawn_failed",
+      liveness: "not_running",
+      outputStatus: "unavailable",
+    });
+    expect(terminal).not.toHaveProperty("output");
+    expect(f.cancelRequests()).toBe(0);
+  } finally { f.releaseWait(); await f.close(); }
+});
+
 test("a signed response from a different launch owner cannot become live process status", async () => {
   const f = await fixture();
   try {

@@ -804,6 +804,7 @@ function projectTaskTurn(task: GeminiTaskSnapshot, sessionId: string): Delegatio
     ...(steeringProofs ? { steeringProofs, steeringCount: task.steeringCount } : {}),
     ...(task.failure === undefined && task.turn !== undefined ? { submissionState: "submitted" as const } : {}),
     ...(connectorBodyFingerprint ? { connectorBodyFingerprint } : {}),
+    ...(task.turn?.modelObservation ? { modelObservation: task.turn.modelObservation } : {}),
     ...(task.pendingApproval !== undefined ? { pendingApproval: task.pendingApproval } : {}),
     ...(task.status === "completed" && task.answer !== undefined ? { answer: task.answer } : {}), ...(error !== undefined ? { error } : {}),
     ...(task.failure ? { ...task.failure, failure: task.failure } : {}),

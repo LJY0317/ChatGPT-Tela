@@ -245,7 +245,7 @@ export async function startChatService(input: {
             capability: diagnosticCapability,
           });
           try {
-            const result = await input.tools.call(record.capability as TelaChatCapability, record.arguments ?? {}, undefined, permissionMode);
+            const result = await input.tools.call(record.capability as TelaChatCapability, record.arguments ?? {}, request.signal, permissionMode);
             // Construct the reply before reporting completion: an unserializable
             // result is a failed delivery boundary, not a successful tool return.
             const response = Response.json({ contractVersion: 1, service: "chat", capability: record.capability, result });

@@ -6,12 +6,27 @@ import type { WebExecutionMode, WebProviderId } from "./index";
 import { DEFAULT_CONVERSATION_IDLE_DAYS, type WebConversationKind } from "./conversation-policy";
 import type { DelegationFallbackMode } from "./failure";
 
+export interface WebProfileConfig {
+  readonly enabled?: boolean;
+  readonly alias?: string;
+  readonly defaultModels?: Readonly<Partial<Record<WebExecutionMode, { readonly selectionId: string; readonly displayName: string }>>>;
+}
+
+export type WebProfileEffectiveState = "enabled" | "disabled_by_profile" | "disabled_by_provider";
+
+export interface WebProfileAliasMatch {
+  readonly providerId: WebProviderId;
+  readonly profileSlot: number;
+  readonly alias: string;
+}
+
 export interface WebProviderConfig {
   readonly enabled: boolean;
   readonly mode: WebExecutionMode;
   readonly conversationKind?: WebConversationKind;
   readonly concurrency?: number;
   readonly profileConcurrency?: Readonly<Record<string, number>>;
+  readonly profiles?: Readonly<Record<string, WebProfileConfig>>;
   /** Optional calibrated soft limit for observed UTF-8 history bytes, not model tokens. */
   readonly contextBudgetBytes?: number;
 }
@@ -26,6 +41,8 @@ export interface WebDelegationConfig {
 }
 
 export const WEB_PROVIDER_IDS: readonly WebProviderId[] = Object.freeze(["chatgpt", "gemini", "ai-studio", "claude"]);
+const WEB_PROFILE_SLOT_KEYS: readonly string[] = Object.freeze(Array.from({ length: 99 }, (_, i) => String(i + 1)));
+const WEB_PROFILE_ALIAS_MAX_LENGTH = 64;
 
 // Each provider has its own default mode. Existing Codex delegation is separate.
 // Fresh installations keep every Web provider disabled until its login is verified.
@@ -47,6 +64,24 @@ export function isWebProviderId(value: unknown): value is WebProviderId {
 
 export function isWebExecutionMode(value: unknown): value is WebExecutionMode {
   return value === "chat" || value === "task" || value === "playground";
+}
+
+export function validateWebProfileSlot(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > 99) {
+    throw new Error("Profile slot must be an integer from 1 to 99");
+  }
+  return value;
+}
+
+export function validateWebProfileAlias(value: unknown): string {
+  if (typeof value !== "string") throw new Error("Profile alias must be a non-empty string");
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > WEB_PROFILE_ALIAS_MAX_LENGTH || /[\p{Cc}]/u.test(trimmed)) {
+    throw new Error(`Profile alias must be 1 to ${WEB_PROFILE_ALIAS_MAX_LENGTH} printable characters`);
+  }
+  if (trimmed.startsWith("-")) throw new Error("Profile alias cannot start with '-'");
+  if (/^\d+$/.test(trimmed)) throw new Error("Profile alias cannot be purely numeric; use --slot for slot numbers");
+  return trimmed;
 }
 
 function validateMode(provider: WebProviderId, mode: WebExecutionMode): void {
@@ -84,7 +119,7 @@ export function parseWebDelegationConfig(value: unknown): WebDelegationConfig {
   const providers = raw.providers === undefined ? {} : record(raw.providers, "providers", WEB_PROVIDER_IDS);
   function parseProvider(id: WebProviderId): WebProviderConfig {
     const defaults = DEFAULT_WEB_DELEGATION_CONFIG.providers[id];
-    const provider = providers[id] === undefined ? {} : record(providers[id], id, ["enabled", "mode", "concurrency", "profileConcurrency", "contextBudgetBytes", ...(id === "chatgpt" ? ["conversationKind"] : [])]);
+    const provider = providers[id] === undefined ? {} : record(providers[id], id, ["enabled", "mode", "concurrency", "profileConcurrency", "profiles", "contextBudgetBytes", ...(id === "chatgpt" ? ["conversationKind"] : [])]);
     const enabled = provider.enabled === undefined ? defaults.enabled : provider.enabled;
     const mode = provider.mode === undefined ? defaults.mode : provider.mode;
     if (typeof enabled !== "boolean") throw new Error(`${id}.enabled must be a boolean`);
@@ -98,11 +133,48 @@ export function parseWebDelegationConfig(value: unknown): WebDelegationConfig {
       throw new Error(`${id}.contextBudgetBytes must be a positive safe integer`);
     }
     const profileConcurrency = provider.profileConcurrency === undefined ? undefined : Object.fromEntries(
-      Object.entries(record(provider.profileConcurrency, "profileConcurrency", Array.from({ length: 99 }, (_, i) => String(i + 1))))
+      Object.entries(record(provider.profileConcurrency, "profileConcurrency", WEB_PROFILE_SLOT_KEYS))
         .map(([slot, limit]) => [slot, validateConcurrency(limit)]));
+    let profiles: Readonly<Record<string, WebProfileConfig>> | undefined;
+    if (provider.profiles !== undefined) {
+      const rawProfiles = record(provider.profiles, `${id}.profiles`, WEB_PROFILE_SLOT_KEYS);
+      const seenAliases = new Set<string>();
+      const parsedProfiles: Record<string, WebProfileConfig> = {};
+      for (const [slot, rawProfile] of Object.entries(rawProfiles)) {
+        const entry = record(rawProfile, `${id}.profiles.${slot}`, ["enabled", "alias", "defaultModels"]);
+        if (entry.enabled !== undefined && typeof entry.enabled !== "boolean") {
+          throw new Error(`${id}.profiles.${slot}.enabled must be a boolean`);
+        }
+        const alias = entry.alias === undefined ? undefined : validateWebProfileAlias(entry.alias);
+        if (alias !== undefined) {
+          const key = alias.toLowerCase();
+          if (seenAliases.has(key)) throw new Error(`Duplicate profile alias "${alias}" for ${id}`);
+          seenAliases.add(key);
+        }
+        let defaultModels: WebProfileConfig["defaultModels"];
+        if (entry.defaultModels !== undefined) {
+          defaultModels = Object.freeze(Object.fromEntries(Object.entries(
+            record(entry.defaultModels, "defaultModels", ["chat", "task", "playground"]),
+          ).map(([mode, value]) => {
+            if (!isWebExecutionMode(mode)) throw new Error("Invalid default model mode");
+            validateMode(id, mode);
+            const model = record(value, "default model", ["selectionId", "displayName"]);
+            if (typeof model.selectionId !== "string" || !model.selectionId.trim()
+              || typeof model.displayName !== "string" || !model.displayName.trim()) {
+              throw new Error("Default model requires a selection ID and display name");
+            }
+            return [mode, Object.freeze({ selectionId: model.selectionId, displayName: model.displayName })];
+          })));
+        }
+        parsedProfiles[slot] = Object.freeze({ ...(entry.enabled !== undefined ? { enabled: entry.enabled } : {}),
+          ...(alias !== undefined ? { alias } : {}), ...(defaultModels ? { defaultModels } : {}) });
+      }
+      profiles = Object.freeze(parsedProfiles);
+    }
     return Object.freeze({ enabled, mode, ...(concurrency === undefined ? {} : { concurrency }),
       ...(contextBudgetBytes === undefined ? {} : { contextBudgetBytes }),
-      ...(profileConcurrency === undefined ? {} : { profileConcurrency: Object.freeze(profileConcurrency) }), ...(conversationKind !== undefined ? { conversationKind } : {}) });
+      ...(profileConcurrency === undefined ? {} : { profileConcurrency: Object.freeze(profileConcurrency) }),
+      ...(profiles === undefined ? {} : { profiles }), ...(conversationKind !== undefined ? { conversationKind } : {}) });
   }
   const fallback = raw.fallback === undefined ? DEFAULT_WEB_DELEGATION_CONFIG.fallback
     : record(raw.fallback, "fallback", ["mode", "providers"]);
@@ -141,13 +213,73 @@ export function enabledWebProviders(config: WebDelegationConfig): readonly WebPr
   return Object.freeze(WEB_PROVIDER_IDS.filter(providerId => config.providers[providerId].enabled));
 }
 
+export function webProfileConfig(config: WebDelegationConfig, provider: WebProviderId, slot: number): WebProfileConfig | undefined {
+  return config.providers[provider].profiles?.[String(slot)];
+}
+
+export function webProfileAlias(config: WebDelegationConfig, provider: WebProviderId, slot: number): string | undefined {
+  return webProfileConfig(config, provider, slot)?.alias;
+}
+
+export function webProfileEffectiveState(config: WebDelegationConfig, provider: WebProviderId, slot: number): WebProfileEffectiveState {
+  if (!config.providers[provider].enabled) return "disabled_by_provider";
+  if (config.providers[provider].profiles?.[String(slot)]?.enabled === false) return "disabled_by_profile";
+  return "enabled";
+}
+
+export function isWebProfileEnabled(config: WebDelegationConfig, provider: WebProviderId, slot: number): boolean {
+  return webProfileEffectiveState(config, provider, slot) === "enabled";
+}
+
+export function configuredWebProfileSlots(config: WebDelegationConfig, provider: WebProviderId): readonly number[] {
+  const entry = config.providers[provider];
+  const slots = new Set<number>();
+  for (const key of Object.keys(entry.profiles ?? {})) slots.add(Number(key));
+  for (const key of Object.keys(entry.profileConcurrency ?? {})) slots.add(Number(key));
+  return Object.freeze([...slots].sort((a, b) => a - b));
+}
+
+export function resolveWebProfileAlias(
+  config: WebDelegationConfig,
+  alias: string,
+  providerId?: WebProviderId,
+): WebProfileAliasMatch {
+  const normalized = validateWebProfileAlias(alias);
+  const target = normalized.toLowerCase();
+  const scope = providerId ? [providerId] : WEB_PROVIDER_IDS;
+  const matches: WebProfileAliasMatch[] = [];
+  for (const id of scope) {
+    for (const [slot, entry] of Object.entries(config.providers[id].profiles ?? {})) {
+      if (entry.alias && entry.alias.toLowerCase() === target) {
+        matches.push({ providerId: id, profileSlot: Number(slot), alias: entry.alias });
+      }
+    }
+  }
+  if (matches.length === 0) {
+    throw new Error(providerId
+      ? `Unknown profile alias "${normalized}" for ${providerId}. Run tela web profiles --provider ${providerId} to list profiles.`
+      : `Unknown profile alias "${normalized}". Run tela web profiles to list profiles.`);
+  }
+  if (matches.length > 1) {
+    const list = matches.map(match => `${match.providerId} slot ${match.profileSlot}`).join(", ");
+    throw new Error(`Profile alias "${normalized}" matches multiple providers (${list}). Pass --provider to disambiguate.`);
+  }
+  return matches[0]!;
+}
+
 function connectProviderHint(providerId: WebProviderId): string {
   return `tela web connect --provider ${providerId}`;
+}
+
+function profileLabel(config: WebDelegationConfig, providerId: WebProviderId, slot: number): string {
+  const alias = webProfileAlias(config, providerId, slot);
+  return alias ? `slot ${slot} ("${alias}")` : `slot ${slot}`;
 }
 
 export function resolveWebDelegationTarget(config: WebDelegationConfig, input: {
   readonly providerId?: WebProviderId;
   readonly mode?: WebExecutionMode;
+  readonly profileSlot?: number;
 } = {}): { readonly providerId: WebProviderId; readonly mode: WebExecutionMode } {
   let providerId = input.providerId;
   if (providerId === undefined) {
@@ -164,9 +296,44 @@ export function resolveWebDelegationTarget(config: WebDelegationConfig, input: {
   if (!provider.enabled) {
     throw new Error(`Web delegation provider ${providerId} is disabled. Connect it with ${connectProviderHint(providerId)} (or in Tela Work), or pass another enabled --provider.`);
   }
+  if (input.profileSlot !== undefined) {
+    const slot = validateWebProfileSlot(input.profileSlot);
+    if (!isWebProfileEnabled(config, providerId, slot)) {
+      throw new Error(`Web delegation profile ${providerId} ${profileLabel(config, providerId, slot)} is disabled. Re-enable it with tela web enable --provider ${providerId} --slot ${slot} (or in Tela Work), or choose another enabled profile.`);
+    }
+  }
   const mode = input.mode ?? provider.mode;
   validateMode(providerId, mode);
   return { providerId, mode };
+}
+
+export function resolveWebDelegationProfileSlot(
+  config: WebDelegationConfig,
+  providerId: WebProviderId,
+  input: {
+    readonly explicitSlot?: number;
+    readonly presentSlots?: readonly number[];
+  } = {},
+): number {
+  if (input.explicitSlot !== undefined) {
+    const slot = validateWebProfileSlot(input.explicitSlot);
+    resolveWebDelegationTarget(config, { providerId, profileSlot: slot });
+    return slot;
+  }
+  resolveWebDelegationTarget(config, { providerId });
+  const present = [...new Set((input.presentSlots ?? []).map(validateWebProfileSlot))].sort((a, b) => a - b);
+  const candidates = present.length > 0
+    ? present
+    : [...new Set([1, ...configuredWebProfileSlots(config, providerId)])].sort((a, b) => a - b);
+  const eligible = candidates.filter(slot => isWebProfileEnabled(config, providerId, slot));
+  if (eligible.length === 0) {
+    const list = candidates.map(slot => profileLabel(config, providerId, slot)).join(", ");
+    throw new Error(`All available ${providerId} profiles are disabled (${list}). Re-enable one with tela web enable --provider ${providerId} --slot <N> (or in Tela Work).`);
+  }
+  if (eligible.length === 1) return eligible[0]!;
+  if (eligible.includes(1)) return 1;
+  const list = eligible.map(slot => profileLabel(config, providerId, slot)).join(", ");
+  throw new Error(`Multiple ${providerId} profiles are enabled (${list}) while slot 1 is unavailable. Choose one with --slot <N> or --profile <alias>.`);
 }
 
 export function validateConcurrency(value: unknown): number {
@@ -330,6 +497,98 @@ export async function setWebProviderEnabled(path: string, provider: WebProviderI
     const providers = config.providers ?? {};
     const entry = providers[provider] ?? {};
     return { ...config, providers: { ...providers, [provider]: { ...entry, enabled } } };
+  }, options);
+}
+
+export async function setWebProfileEnabled(
+  path: string,
+  provider: WebProviderId,
+  slot: number,
+  enabled: boolean,
+  options?: WebDelegationConfigWriteOptions,
+): Promise<WebDelegationConfig> {
+  const validatedSlot = validateWebProfileSlot(slot);
+  const slotKey = String(validatedSlot);
+  return updateWebDelegationConfig(path, config => {
+    const providers = config.providers ?? {};
+    const entry = providers[provider] ?? {};
+    const profiles = entry.profiles ?? {};
+    const slotEntry = profiles[slotKey] ?? {};
+    return {
+      ...config,
+      providers: {
+        ...providers,
+        [provider]: {
+          ...entry,
+          profiles: {
+            ...profiles,
+            [slotKey]: { ...slotEntry, enabled },
+          },
+        },
+      },
+    };
+  }, options);
+}
+
+export async function setWebProfileAlias(
+  path: string,
+  provider: WebProviderId,
+  slot: number,
+  alias: string | undefined,
+  options?: WebDelegationConfigWriteOptions,
+): Promise<WebDelegationConfig> {
+  const validatedSlot = validateWebProfileSlot(slot);
+  const slotKey = String(validatedSlot);
+  const normalizedAlias = alias === undefined ? undefined : validateWebProfileAlias(alias);
+  return updateWebDelegationConfig(path, config => {
+    const providers = config.providers ?? {};
+    const entry = providers[provider] ?? {};
+    const profiles = { ...(entry.profiles ?? {}) };
+    if (normalizedAlias === undefined) {
+      const { alias: _removed, ...restSlot } = profiles[slotKey] ?? {};
+      if (Object.keys(restSlot).length === 0) delete profiles[slotKey];
+      else profiles[slotKey] = restSlot;
+    } else {
+      profiles[slotKey] = { ...(profiles[slotKey] ?? {}), alias: normalizedAlias };
+    }
+    const { profiles: _existingProfiles, ...restEntry } = entry;
+    const nextEntry = Object.keys(profiles).length === 0 ? restEntry : { ...restEntry, profiles };
+    return { ...config, providers: { ...providers, [provider]: nextEntry } };
+  }, options);
+}
+
+export async function setWebProfileDefaultModel(path: string, provider: WebProviderId, slot: number,
+  mode: WebExecutionMode, model: NonNullable<WebProfileConfig["defaultModels"]>[WebExecutionMode]): Promise<WebDelegationConfig> {
+  const slotKey = String(validateWebProfileSlot(slot));
+  return updateWebDelegationConfig(path, config => {
+    const providers = config.providers ?? {};
+    const entry = providers[provider] ?? {};
+    const profile = entry.profiles?.[slotKey] ?? {};
+    const defaultModels = { ...profile.defaultModels };
+    if (model) defaultModels[mode] = model;
+    else delete defaultModels[mode];
+    return { ...config, providers: { ...providers, [provider]: {
+      ...entry, profiles: { ...entry.profiles, [slotKey]: { ...profile, defaultModels } },
+    } } };
+  });
+}
+
+export async function activateWebProfileOnVerifiedSignIn(
+  path: string,
+  provider: WebProviderId,
+  slot: number,
+  options?: WebDelegationConfigWriteOptions,
+): Promise<WebDelegationConfig> {
+  const validatedSlot = validateWebProfileSlot(slot);
+  const slotKey = String(validatedSlot);
+  return updateWebDelegationConfig(path, config => {
+    const providers = config.providers ?? {};
+    const entry = providers[provider] ?? {};
+    const existingSlot = entry.profiles?.[slotKey];
+    const nextProfiles = existingSlot?.enabled === false
+      ? { ...entry.profiles, [slotKey]: { ...existingSlot, enabled: true } }
+      : entry.profiles;
+    return { ...config, providers: { ...providers, [provider]: { ...entry, enabled: true, ...(nextProfiles ? { profiles: nextProfiles } : {}) } } };
   }, options);
 }
 

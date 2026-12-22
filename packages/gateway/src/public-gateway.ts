@@ -83,6 +83,7 @@ export async function startPublicGateway(input: {
   const chat: PublicChatBackend = {
     // Discovery has no workspace effects; it is needed before ingress admits calls.
     inventory: query => input.chat.inventory(query),
+    ...(input.chat.resolveCapability ? { resolveCapability: capability => input.chat.resolveCapability!(capability) } : {}),
     call: (capability, args, signal) => gate.run(() => input.chat.call(capability, args, signal)),
   };
   const publicMcp = await startCustomMcpHttpExposure({

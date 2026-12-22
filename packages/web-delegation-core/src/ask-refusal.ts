@@ -1,6 +1,7 @@
 import { CliRefusalError, diagnosticFingerprint, emitDiagnosticIncident } from "@tela/core";
 import { isWebCallerReason, isWebCallerReasonNote } from "./caller-reason";
-import type { DelegationSubmissionState, DelegationFailureCode } from "./failure";
+import { isDelegationFailureCode, type DelegationSubmissionState, type DelegationFailureCode } from "./failure";
+import type { WebExecutionMode, WebProviderId } from "./index";
 
 const actions = {
   invalid_request: "correct_target", unknown_session: "select_session",
@@ -21,9 +22,12 @@ export type WebAskNextAction = typeof actions[WebAskErrorCode];
 export type WebAskResolvedNextAction = WebAskNextAction | "wait" | "wait_until_reset" | "check_limits";
 export type WebAskFailureStage = "request_validation" | "session_lookup" | "session_admission" | "broker_start" | "broker_admission" | "broker_transport" | "provider_open" | "provider_submit" | "archive" | "observation" | "runtime";
 
+const FINGERPRINT = /^[a-f0-9]{24}$/;
+
 export class WebAskRefusal extends CliRefusalError {
   constructor(readonly code: WebAskErrorCode, message: string, readonly stage: WebAskFailureStage,
-    readonly submissionState: DelegationSubmissionState = "not_submitted") {
+    readonly submissionState: DelegationSubmissionState = "not_submitted",
+    readonly requestFingerprint?: string) {
     super(message);
     this.name = "WebAskRefusal";
   }
@@ -78,13 +82,56 @@ export function formatWebAskFailureMessage(
   return parts.join(" ");
 }
 
-export function recordWebAskFailure(request: { sessionId?: string; rotate?: boolean; followUp?: boolean; prompt?: string },
-  code: WebAskErrorCode | DelegationFailureCode, stage: WebAskFailureStage, state: DelegationSubmissionState): { diagnosticRef?: string } {
-  if (!request.sessionId) return {};
+export interface RecordWebAskFailureRequest {
+  readonly sessionId?: string;
+  readonly rotate?: boolean;
+  readonly followUp?: boolean;
+  readonly prompt?: string;
+  readonly providerId?: WebProviderId;
+  readonly profileSlot?: number;
+  readonly mode?: WebExecutionMode;
+}
+
+export interface RecordWebAskFailureOptions {
+  readonly requestFingerprint?: string;
+}
+
+export function recordWebAskFailure(
+  request: RecordWebAskFailureRequest,
+  code: WebAskErrorCode | DelegationFailureCode,
+  stage: WebAskFailureStage,
+  state: DelegationSubmissionState,
+  options?: RecordWebAskFailureOptions,
+): { diagnosticRef?: string } {
+  const requestFingerprint = options?.requestFingerprint && FINGERPRINT.test(options.requestFingerprint)
+    ? options.requestFingerprint : undefined;
+  const targetFields = {
+    ...(request.providerId ? { provider_kind: request.providerId } : {}),
+    ...(request.profileSlot !== undefined && Number.isSafeInteger(request.profileSlot) ? { profile_slot: request.profileSlot } : {}),
+    ...(request.mode ? { mode: request.mode } : {}),
+    ...(requestFingerprint ? { request_fingerprint: requestFingerprint } : {}),
+  };
+  if (request.sessionId) {
+    try {
+      const receipt = emitDiagnosticIncident("chatgpt_tela_work", "web_continuation_failed", {
+        scope_fingerprint: diagnosticFingerprint(request.sessionId),
+        ...targetFields,
+        kind: request.rotate ? "rotate" : request.followUp ? "follow_up" : request.prompt === "" ? "observe" : "continue",
+        failure_stage: stage, reason_class: code, status: state,
+      });
+      return receipt.state === "recorded" && receipt.ref ? { diagnosticRef: receipt.ref } : {};
+    } catch { return {}; }
+  }
+  if (state !== "not_submitted" || (stage !== "provider_open" && stage !== "provider_submit") || !isDelegationFailureCode(code)) {
+    return {};
+  }
   try {
-    const receipt = emitDiagnosticIncident("chatgpt_tela_work", "web_continuation_failed", {
-      scope_fingerprint: diagnosticFingerprint(request.sessionId),
-      kind: request.rotate ? "rotate" : request.followUp ? "follow_up" : request.prompt === "" ? "observe" : "continue",
+    const profileScope = request.providerId && request.profileSlot !== undefined && Number.isSafeInteger(request.profileSlot)
+      ? diagnosticFingerprint(`${request.providerId}:${request.profileSlot}`) : undefined;
+    const receipt = emitDiagnosticIncident("chatgpt_tela_work", "web_ask_presend_failed", {
+      ...(profileScope ? { scope_fingerprint: profileScope } : {}),
+      ...targetFields,
+      kind: "new",
       failure_stage: stage, reason_class: code, status: state,
     });
     return receipt.state === "recorded" && receipt.ref ? { diagnosticRef: receipt.ref } : {};

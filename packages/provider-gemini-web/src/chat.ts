@@ -18,6 +18,7 @@ import type {
   DelegationTurn,
   ProviderModel,
   SubmitDelegationTurnInput,
+  TurnModelObservation,
   WebDelegationProvider,
   WebExecutionMode,
   WebProviderCapabilities,
@@ -108,6 +109,8 @@ interface GeminiPageSnapshot {
   readonly pageError?: string;
   readonly accountEmail?: string;
   readonly accountEvidence?: { readonly account_control_count: number; readonly visible_account_control_count: number; readonly account_candidate_count: number };
+  /** Read-only label from the visible model picker trigger; never clicks or opens the menu. */
+  readonly selectedModelLabel?: string;
 }
 
 interface GeminiModeTarget {
@@ -145,6 +148,7 @@ interface GeminiTurnState {
   readonly baselineUserCount: number;
   readonly baselineAssistantCount: number;
   readonly selectedConnector?: string;
+  readonly modelObservation?: TurnModelObservation;
   steering?: readonly GeminiSteeringCheckpoint[];
   nativeSteering?: { readonly id: string; readonly instruction: string;
     readonly result: Promise<GeminiNativeSteeringResult> };
@@ -170,6 +174,7 @@ export interface GeminiTurnCheckpoint {
   readonly baselineUserCount: number;
   readonly baselineAssistantCount: number;
   readonly selectedConnector?: string;
+  readonly modelObservation?: TurnModelObservation;
   /** Only Send-confirmed instructions, at their observed author/response offsets. */
   readonly steering?: readonly GeminiSteeringCheckpoint[];
   readonly approvalAttemptedFingerprints?: readonly string[];
@@ -293,9 +298,44 @@ export function shiftedTaskAuthorContent(copy: Element): string | undefined {
   return copy.textContent || "";
 }
 
+/** Read-only label of the unique visible model picker button, matching
+ * model-discovery's trigger selector without clicking or opening any menu. */
+function readGeminiSelectedModelLabel(composer: Element | undefined): string | undefined {
+  const visible = (element: Element): element is HTMLElement => {
+    if (!(element instanceof HTMLElement)) return false;
+    const style = getComputedStyle(element);
+    return style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0"
+      && Array.from(element.getClientRects()).some(rect => rect.width > 0 && rect.height > 0);
+  };
+  const normalize = (value: string | null | undefined) => String(value ?? "")
+    .normalize("NFKC").replace(/\s+/g, " ").trim();
+  const buttons = Array.from(document.querySelectorAll(
+    'button[aria-haspopup="menu"], button[aria-haspopup="listbox"], button[aria-haspopup="true"], [role="button"][aria-haspopup], [data-test-id="bard-mode-menu-button"]',
+  )).filter(visible);
+  const explicit = buttons.filter(button => button.getAttribute("data-test-id") === "bard-mode-menu-button");
+  const labelled = explicit.length > 0 ? explicit : buttons.filter(button => /model|모델|mode|모드/i.test(
+    normalize(button.getAttribute("aria-label") || button.getAttribute("title") || button.textContent),
+  ));
+  const composerRect = composer?.getBoundingClientRect();
+  const nearby = composerRect ? buttons.filter(button => {
+    const rect = button.getBoundingClientRect();
+    return Math.abs(rect.top - composerRect.top) <= Math.max(160, window.innerHeight * 0.35)
+      && rect.bottom >= composerRect.top - 100;
+  }) : [];
+  const candidates = labelled.length === 1 ? labelled : labelled.length > 1 ? [] : nearby;
+  const target = candidates.length === 1 ? candidates[0] : undefined;
+  if (!target) return undefined;
+  const clone = target.cloneNode(true) as Element;
+  clone.querySelectorAll("mat-icon, [aria-hidden='true'], [role='menu'], [role='listbox']").forEach(node => node.remove());
+  const label = normalize(clone.textContent) || normalize(target.getAttribute("aria-label")) || normalize(target.getAttribute("title"));
+  return label ? label.slice(0, 512) : undefined;
+}
+
 function observeGeminiPage(expectedMode: WebExecutionMode | undefined, inspectApproval: typeof inspectGeminiApprovalDom,
   readAccountEmail: typeof readGeminiAccountEmail, taskCompletion: typeof observeTaskCompletion,
-  recoveryAuthorContent: typeof shiftedTaskAuthorContent, collectTaskCompletion = false): GeminiPageSnapshot {
+  recoveryAuthorContent: typeof shiftedTaskAuthorContent,
+  readSelectedModelLabel: typeof readGeminiSelectedModelLabel,
+  collectTaskCompletion = false): GeminiPageSnapshot {
   const visible = (element: Element): element is HTMLElement => {
     if (!(element instanceof HTMLElement)) return false;
     const style = getComputedStyle(element);
@@ -608,6 +648,7 @@ function observeGeminiPage(expectedMode: WebExecutionMode | undefined, inspectAp
     /error|failed|try again|something went wrong|quota|rate limit|permission|forbidden|429|403|오류|실패|문제가 발생|할당량|한도|권한/i.test(pageAlertText)
     ? pageAlertText.replace(/\s+/g, " ").trim().slice(0, 512) : undefined;
   let accountEvidence: GeminiPageSnapshot["accountEvidence"];
+  const selectedModelLabel = readSelectedModelLabel(composer);
   const accountEmail = readAccountEmail(evidence => { accountEvidence = evidence; });
   return {
     url: url.href,
@@ -642,10 +683,11 @@ function observeGeminiPage(expectedMode: WebExecutionMode | undefined, inspectAp
     ...(pageError ? { pageError } : {}),
     ...(accountEmail ? { accountEmail } : {}),
     ...(accountEvidence ? { accountEvidence } : {}),
+    ...(selectedModelLabel ? { selectedModelLabel } : {}),
   };
 }
 
-export const observeGeminiPageSource = `(expectedMode, collectTaskCompletion) => (${observeGeminiPage.toString()})(expectedMode, ${inspectGeminiApprovalDom.toString()}, ${readGeminiAccountEmail.toString()}, ${observeTaskCompletion.toString()}, ${shiftedTaskAuthorContent.toString()}, collectTaskCompletion)`;
+export const observeGeminiPageSource = `(expectedMode, collectTaskCompletion) => (${observeGeminiPage.toString()})(expectedMode, ${inspectGeminiApprovalDom.toString()}, ${readGeminiAccountEmail.toString()}, ${observeTaskCompletion.toString()}, ${shiftedTaskAuthorContent.toString()}, ${readGeminiSelectedModelLabel.toString()}, collectTaskCompletion)`;
 const observeGeminiTurnPageSource = `function observeGeminiTurnPage(collectTaskCompletion) { return (${observeGeminiPageSource})(undefined, collectTaskCompletion); }`;
 
 function focusGeminiComposer(): GeminiComposerFocus {
@@ -780,13 +822,15 @@ type TaskCompletionReason = "record_missing" | "receipt_invalid" | "session_mism
 /** Report only changes in bounded, content-free completion evidence. In
  * particular, streaming text/length changes must not generate a log stream. */
 function reportTaskCompletion(turn: GeminiTurnState, snapshot: GeminiPageSnapshot, phase: "strict" | "shifted",
-  reason: TaskCompletionReason, response?: GeminiMessage, record?: ArchivedDelegationTranscript): boolean {
+  reason: TaskCompletionReason, response?: GeminiMessage, record?: ArchivedDelegationTranscript,
+  shapeEvidence?: Readonly<Record<string, string | number | boolean>>): boolean {
   const fields = {
     phase, reason_class: reason, recovery_record_known: !!record, history_paired: snapshot.historyPaired === true,
     generating: snapshot.generating, response_present: !!response, response_has_text: !!response?.text.trim(),
     response_complete: taskResponseComplete(response), response_busy: response?.busy === true,
     response_failed: response?.failed === true, completion_marker: response?.taskCompletion?.marker === true,
     completion_action: response?.taskCompletion?.action === true, completion_scoped_action: response?.taskCompletion?.scopedAction === true,
+    ...(shapeEvidence ?? {}),
   };
   const signature = JSON.stringify(fields);
   if (turn.taskCompletionEvidence === signature) return false;
@@ -847,8 +891,11 @@ function matchesVerifiedGeminiAuthor(
  * independently recorded completed answer, paired in the live DOM. Never
  * change the checkpoint offsets or use this result for provider input. */
 function recoverShiftedTaskAnswer(state: GeminiSessionState, snapshot: GeminiPageSnapshot,
-  turn: GeminiTurnState, record?: ArchivedDelegationTranscript): { reason: TaskCompletionReason; response?: GeminiMessage } {
-  const block = (reason: TaskCompletionReason) => ({ reason });
+  turn: GeminiTurnState, record?: ArchivedDelegationTranscript): {
+    reason: TaskCompletionReason; response?: GeminiMessage; shapeEvidence?: Readonly<Record<string, string | number | boolean>>;
+  } {
+  const block = (reason: TaskCompletionReason, shapeEvidence?: Readonly<Record<string, string | number | boolean>>) =>
+    ({ reason, ...(shapeEvidence ? { shapeEvidence } : {}) });
   const session = record?.session;
   const receipt = session?.ownershipReceipt;
   const account = geminiAccountFingerprintFromEmail(snapshot.accountEmail);
@@ -869,11 +916,24 @@ function recoverShiftedTaskAnswer(state: GeminiSessionState, snapshot: GeminiPag
   const steering = turn.steering ?? [];
   const details = snapshot.userMessageDetails;
   if (!details || details.length !== snapshot.userMessages.length
-    || details.length !== snapshot.assistantMessages.length) return block("history_shape");
+    || details.length !== snapshot.assistantMessages.length) {
+    return block("history_shape", {
+      shape_detail: !details ? "details_missing" : details.length !== snapshot.userMessages.length
+        ? "detail_user_count_mismatch" : "detail_assistant_count_mismatch",
+      user_count: snapshot.userMessages.length,
+      assistant_count: snapshot.assistantMessages.length,
+      detail_count: details?.length ?? -1,
+      receipt_author_count: receipt.authors.length,
+      baseline_user_count: turn.baselineUserCount,
+      baseline_assistant_count: turn.baselineAssistantCount,
+      steering_count: steering.length,
+    });
+  }
   const requests = details.flatMap((detail, index) => detail.approvalChoice ? [] : [index]);
   // The receipt has one author per Task. Confirmed steering entries belong
   // to its final author, even when approval choices occur between them.
   const instructions = requests.splice(Math.max(0, requests.length - steering.length));
+  let priorBoundaryVerified = false;
   // Older Task receipts contain one question and the final answer, but
   // their intermediate steering messages occupy additional DOM rows.
   // Trim such a prefix only at the recorded final answer of that Task.
@@ -881,7 +941,16 @@ function recoverShiftedTaskAnswer(state: GeminiSessionState, snapshot: GeminiPag
   if (priorSteered) {
     const boundary = receipt.authors.findIndex(author => author.turnId === priorSteered.id);
     const suffixSize = receipt.authors.length - boundary - 1;
-    if (suffixSize < 2) return block("history_shape");
+    if (suffixSize < 1 || (suffixSize === 1 && requests.length <= suffixSize)) {
+      return block("history_shape", {
+        shape_detail: "prior_steered_suffix",
+        prior_steered_suffix: suffixSize,
+        receipt_author_count: receipt.authors.length,
+        request_count: requests.length,
+        user_count: snapshot.userMessages.length,
+        assistant_count: snapshot.assistantMessages.length,
+      });
+    }
     if (boundary >= 0 && requests.length > suffixSize) {
       const first = requests[requests.length - suffixSize]!;
       const previous = snapshot.assistantMessages[first - 1];
@@ -889,14 +958,28 @@ function recoverShiftedTaskAnswer(state: GeminiSessionState, snapshot: GeminiPag
         || conversationBodyFingerprint(previous.text) !== receipt.authors[boundary]!.answerFingerprint) {
         return block("prior_answer_mismatch");
       }
+      priorBoundaryVerified = true;
       requests.splice(0, requests.length - suffixSize);
     }
   }
   const last = requests.at(-1);
   const authors = receipt.authors.slice(-requests.length);
   const latest = authors.at(-1);
-  if (details[0]?.approvalChoice || last === undefined || requests.length < 2 || authors.length !== requests.length
-    || last >= turn.baselineUserCount || turn.baselineUserCount !== turn.baselineAssistantCount) return block("history_shape");
+  if (last === undefined || (requests.length < 2 && !priorBoundaryVerified) || authors.length !== requests.length) {
+    const shapeDetail = last === undefined || (requests.length < 2 && !priorBoundaryVerified)
+      ? "requests_too_short"
+      : "authors_length_mismatch";
+    return block("history_shape", {
+      shape_detail: shapeDetail,
+      request_count: requests.length,
+      receipt_author_count: receipt.authors.length,
+      user_count: snapshot.userMessages.length,
+      assistant_count: snapshot.assistantMessages.length,
+      baseline_user_count: turn.baselineUserCount,
+      baseline_assistant_count: turn.baselineAssistantCount,
+      steering_count: steering.length,
+    });
+  }
   for (const [i, entry] of steering.entries()) {
     const detail = details[instructions[i]!]!;
     if (!entry.steeringId || !matchesVerifiedGeminiAuthor([detail.content, detail.recoveryContent ?? "", ...(detail.hiddenContents ?? [])], {
@@ -1043,6 +1126,34 @@ export function validGeminiConversationUrl(value: unknown, entrypoint = GEMINI_W
   } catch { return false; }
 }
 
+export type GeminiOriginClassification =
+  | { readonly kind: "valid"; readonly origin: string; readonly surface: "gemini" }
+  | { readonly kind: "transient"; readonly reason: "url_missing" | "url_blank" | "url_invalid" | "url_non_http"; readonly surface: "unknown" }
+  | { readonly kind: "foreign"; readonly observedOrigin: string; readonly surface: "sign_in" | "consent" | "verification" | "foreign" };
+
+/** Classify a surface URL into valid Gemini origin, transient unobserved URL,
+ * or genuinely foreign origin without leaking paths, queries, or credentials. */
+export function classifyGeminiSurfaceOrigin(value: unknown, entrypoint = GEMINI_WEB_ENTRYPOINT): GeminiOriginClassification {
+  if (typeof value !== "string") return { kind: "transient", reason: "url_missing", surface: "unknown" };
+  const trimmed = value.trim();
+  if (!trimmed) return { kind: "transient", reason: "url_missing", surface: "unknown" };
+  if (trimmed === "about:blank") return { kind: "transient", reason: "url_blank", surface: "unknown" };
+  let url: URL;
+  try { url = new URL(trimmed); } catch { return { kind: "transient", reason: "url_invalid", surface: "unknown" }; }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    return { kind: "transient", reason: "url_non_http", surface: "unknown" };
+  }
+  const expectedOrigin = new URL(entrypoint).origin;
+  if (url.protocol === "https:" && url.origin === expectedOrigin && !url.username && !url.password) {
+    return { kind: "valid", origin: url.origin, surface: "gemini" };
+  }
+  const surface = url.hostname === "accounts.google.com" ? "sign_in"
+    : url.hostname === "consent.google.com" ? "consent"
+    : url.origin === "https://www.google.com" && !url.username && !url.password && /^\/sorry(?:\/|$)/.test(url.pathname) ? "verification"
+    : "foreign";
+  return { kind: "foreign", observedOrigin: url.origin, surface };
+}
+
 function observedConversationUrl(snapshot: GeminiPageSnapshot, entrypoint: string): string | undefined {
   if (!validGeminiConversationUrl(snapshot.url, entrypoint)) return undefined;
   const url = new URL(snapshot.url);
@@ -1054,7 +1165,19 @@ function observedConversationUrl(snapshot: GeminiPageSnapshot, entrypoint: strin
 }
 
 /** Closed route classes and counts only, never an address or an account value. */
-function preparationEvidence(snapshot: GeminiPageSnapshot) {
+function preparationEvidence(snapshot: GeminiPageSnapshot, entrypoint = GEMINI_WEB_ENTRYPOINT) {
+  const origin = classifyGeminiSurfaceOrigin(snapshot.url, entrypoint);
+  if (origin.kind !== "valid") {
+    return {
+      route_class: origin.kind === "transient" ? "origin_unobserved" : "foreign_origin",
+      origin_state: origin.kind === "transient" ? origin.reason : "foreign",
+      observed_surface: origin.surface,
+      ...(origin.kind === "foreign" ? { observed_origin: origin.observedOrigin } : {}),
+      conversation_id_known: Boolean(snapshot.conversationId),
+      account_known: Boolean(snapshot.accountEmail),
+      ...snapshot.accountEvidence,
+    };
+  }
   const url = new URL(snapshot.url);
   const landing = url.pathname.replace(/\/$/, "");
   return {
@@ -1062,6 +1185,8 @@ function preparationEvidence(snapshot: GeminiPageSnapshot) {
       : landing === "" ? "root" : landing === "/app" ? "app_landing"
       : landing === "/task" ? "task_landing" : landing === "/tasks" ? "tasks_landing"
       : "other",
+    origin_state: "valid",
+    observed_surface: "gemini",
     conversation_id_known: Boolean(snapshot.conversationId),
     account_known: Boolean(snapshot.accountEmail),
     ...snapshot.accountEvidence,
@@ -1075,20 +1200,22 @@ function modeForConversation(snapshot: GeminiPageSnapshot, recordedMode?: WebExe
   return snapshot.explicitMode ?? recordedMode ?? snapshot.mode;
 }
 
-type GeminiConversationPending = "conversation_unobserved" | "mode_unobserved" | "mode_ambiguous"
+type GeminiConversationPending = "origin_unobserved" | "conversation_unobserved" | "mode_unobserved" | "mode_ambiguous"
   | "mode_conflict_before_history" | "account_unobserved";
 
 function conversationPending(snapshot: GeminiPageSnapshot, entrypoint: string, target: {
   readonly mode: WebExecutionMode;
+  readonly profileSlot?: number | undefined;
   readonly conversationId?: string | undefined;
   readonly conversationUrl?: string | undefined;
   readonly expectedAccountFingerprint?: string | undefined;
   readonly minimumHistory?: DelegationHistoryMinimum | undefined;
 }): GeminiConversationPending | undefined {
-  const conflict = (reason: string, message: string): never => {
+  const conflict = (reason: string, message: string, extra?: Readonly<Record<string, string | number | boolean>>): never => {
     geminiDiagnostic("web_conversation_preparation_conflict", { mode: target.mode, reason_class: reason,
       explicit_mode_known: snapshot.explicitMode !== undefined, observed_mode_known: snapshot.mode !== undefined,
-      conversation_id_known: snapshot.conversationId !== undefined, account_known: Boolean(snapshot.accountEmail) });
+      conversation_id_known: snapshot.conversationId !== undefined, account_known: Boolean(snapshot.accountEmail),
+      ...(extra ?? {}) });
     throw new Error(message);
   };
   const account = geminiAccountFingerprintFromEmail(snapshot.accountEmail);
@@ -1096,15 +1223,38 @@ function conversationPending(snapshot: GeminiPageSnapshot, entrypoint: string, t
     geminiDiagnostic("web_conversation_preparation_conflict", { mode: target.mode, reason_class: "account_mismatch" });
     throw new WebAskRefusal("target_mismatch", "Current provider account does not match the conversation owner", "provider_open");
   }
-  if (!validGeminiConversationUrl(snapshot.url, entrypoint)) {
-    const url = URL.canParse(snapshot.url ?? "") ? new URL(snapshot.url!) : undefined;
-    if (url?.origin === "https://www.google.com" && !url.username && !url.password
-      && /^\/sorry(?:\/|$)/.test(url.pathname)) {
-      throw new WebAskRefusal("authentication_required",
-        "Google requires browser verification. Open the profile with tela web inspect --provider gemini before retrying.",
-        "provider_open");
+  const origin = classifyGeminiSurfaceOrigin(snapshot.url, entrypoint);
+  if (origin.kind === "transient") {
+    return "origin_unobserved";
+  }
+  if (origin.kind === "foreign") {
+    if (origin.surface === "verification") {
+      const inspectCommand = target.profileSlot !== undefined
+        ? `tela web inspect --provider gemini --slot ${target.profileSlot}`
+        : "tela web inspect --provider gemini";
+      const message = `Google human verification is required in the Gemini browser profile (${origin.observedOrigin}). Run \`${inspectCommand}\`, complete the check manually, close that window, and try again manually.`;
+      geminiDiagnostic("web_conversation_preparation_conflict", {
+        mode: target.mode, reason_class: "verification_origin",
+        explicit_mode_known: snapshot.explicitMode !== undefined, observed_mode_known: snapshot.mode !== undefined,
+        conversation_id_known: snapshot.conversationId !== undefined, account_known: Boolean(snapshot.accountEmail),
+        origin_state: "foreign", observed_origin: origin.observedOrigin, observed_surface: origin.surface,
+      });
+      throw new DelegationProviderFailureError(message,
+        classifyDelegationFailure({ code: "authentication_required", detail: message, submissionState: "not_submitted" }));
     }
-    conflict("origin_mismatch", "Gemini opened a different provider origin. Run tela web inspect --provider gemini before retrying.");
+    const reason = origin.surface === "sign_in" ? "sign_in_origin"
+      : origin.surface === "consent" ? "consent_origin" : "origin_mismatch";
+    const inspectCommand = target.profileSlot !== undefined
+      ? `tela web inspect --provider gemini --slot ${target.profileSlot}`
+      : "tela web inspect --provider gemini";
+    const message = origin.surface === "sign_in"
+      ? `Google login is required in the Gemini browser profile (${origin.observedOrigin})`
+      : `Gemini opened a different provider origin (${origin.observedOrigin}, surface: ${origin.surface}). Run \`${inspectCommand}\` to inspect the browser profile before retrying.`;
+    conflict(reason, message, {
+      origin_state: "foreign",
+      observed_origin: origin.observedOrigin,
+      observed_surface: origin.surface,
+    });
   }
   if (target.conversationId || target.conversationUrl) {
     // An app/task landing page can be visible while the saved conversation
@@ -1267,7 +1417,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
         reason_class: geminiFailureReason(error, boundary), duration_ms: Date.now() - started });
       controller.abort(error);
       await this.options.browserHost.release(surface.leaseId);
-      if (isExistingDraftError(error) || error instanceof WebAskRefusal) throw error;
+      if (isExistingDraftError(error) || error instanceof WebAskRefusal || error instanceof DelegationProviderFailureError) throw error;
       const detail = error instanceof Error ? error.message : String(error);
       throw new DelegationProviderFailureError(detail, classifyDelegationFailure({ detail, submissionState: "not_submitted" }));
     }
@@ -1367,10 +1517,11 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     }
     assertHistory();
     const model = nativeChat ? undefined : input.model ?? this.options.model;
+    let selectedModel: ProviderModel | undefined;
     if (model !== undefined) {
       boundary = "model";
       geminiDiagnostic("web_model_selection_started", { mode: session.mode });
-      await selectGeminiModel(state.page, model, session.mode, state.controller.signal);
+      selectedModel = await selectGeminiModel(state.page, model, session.mode, state.controller.signal);
       snapshot = await this.observe(state);
       this.assertPreparationConversation(state, snapshot);
       assertHistory();
@@ -1488,6 +1639,24 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       }
     }
     const selectedConnector = snapshot.selectedConnectors.length === 1 ? snapshot.selectedConnectors[0] : undefined;
+    // Capture the actual selected model from the last verified pre-send UI
+    // snapshot. Request model is distinct from observed; absence means unknown.
+    const observedModelLabel = snapshot.selectedModelLabel?.trim() || undefined;
+    const modelObservedAt = observedModelLabel ? new Date().toISOString() : undefined;
+    const requestedModel = model?.trim() || undefined;
+    const modelObservation: TurnModelObservation = observedModelLabel
+      ? Object.freeze({
+          ...(requestedModel ? { requested: requestedModel } : {}),
+          observed: observedModelLabel,
+          ...(selectedModel?.selectionId && selectedModel.displayName.trim() === observedModelLabel
+            ? { observedSelectionId: selectedModel.selectionId } : {}),
+          observedAt: modelObservedAt!,
+          source: "pre_send_ui" as const,
+        })
+      : Object.freeze({
+          ...(requestedModel ? { requested: requestedModel } : {}),
+          source: "unobserved" as const,
+        });
     const checkpoint: GeminiPromptCheckpoint = { prompt: input.prompt, baselineUserCount,
       baselineAssistantCount: steering ? snapshot.assistantMessages.length : baselineAssistantCount,
       ...(selectedConnector ? { selectedConnector } : {}) };
@@ -1551,6 +1720,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       prompt: steering?.turn.prompt ?? input.prompt,
       submissionState: "submitted",
       ...(connectorBodyFingerprint ? { connectorBodyFingerprint } : {}),
+      modelObservation: steering?.turn.modelObservation ?? modelObservation,
       createdAt: steering?.turn.createdAt ?? now,
       updatedAt: now,
     });
@@ -1568,6 +1738,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       baselineAssistantCount,
       ...(acceptedAuthor ? { acceptedAuthor } : {}),
       ...(selectedConnector ? { selectedConnector } : {}),
+      modelObservation,
     });
     geminiDiagnostic("web_turn_submitted", { mode: session.mode,
       submission_confirmed: true, duration_ms: Date.now() - started });
@@ -1809,7 +1980,9 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     const approval = geminiApprovalObservation(snapshot.approval);
     if (approval.cardFingerprint) turnState.observedApprovalFingerprint = approval.cardFingerprint;
     const base = { id: turnId, sessionId: session.id, prompt: turnState.prompt,
-      submissionState: "submitted" as const, ...connector, createdAt: turnState.createdAt, updatedAt: now };
+      submissionState: "submitted" as const, ...connector,
+      ...(turnState.modelObservation ? { modelObservation: turnState.modelObservation } : {}),
+      createdAt: turnState.createdAt, updatedAt: now };
     if (turnState.approvalDispatch?.inFlight) return Object.freeze({ ...base, status: "running" });
     if (approval.cardCount > 0) {
       if (responseFingerprint) turnState.approvalBodyFingerprint = responseFingerprint;
@@ -1913,7 +2086,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
         const recovered = recoverShiftedTaskAnswer(state, snapshot, turnState, recoveryRecord);
         const reason = recovered.response && createHash("sha256").update(recovered.response.text).digest("hex") === turnState.approvalBodyFingerprint
           ? "approval_body" : recovered.reason;
-        const changed = reportTaskCompletion(turnState, snapshot, "shifted", reason, snapshot.assistantMessages.at(-1), recoveryRecord);
+        const changed = reportTaskCompletion(turnState, snapshot, "shifted", reason, snapshot.assistantMessages.at(-1), recoveryRecord, recovered.shapeEvidence);
         if (recovered.response && reason === "reconciled") {
           if (changed) geminiDiagnostic("web_turn_history_reconciled", { user_count: snapshot.userMessages.length,
             assistant_count: snapshot.assistantMessages.length, baseline_user_count: turnState.baselineUserCount });
@@ -2003,6 +2176,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       baselineUserCount: turn.baselineUserCount,
       baselineAssistantCount: turn.baselineAssistantCount,
       ...(turn.selectedConnector ? { selectedConnector: turn.selectedConnector } : {}),
+      ...(turn.modelObservation ? { modelObservation: turn.modelObservation } : {}),
       ...(turn.steering ? { steering: turn.steering.map(entry => ({ ...entry })) } : {}),
       ...(turn.approvalAttemptedFingerprints ? { approvalAttemptedFingerprints: [...turn.approvalAttemptedFingerprints] } : {}),
       ...(turn.approvalBodyFingerprint ? { approvalBodyFingerprint: turn.approvalBodyFingerprint } : {}),
@@ -2638,7 +2812,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
           composer_count: snapshot.composerCount, ...history, document_hidden: snapshot.documentHidden ?? false,
           document_focused: snapshot.documentFocused ?? false, duration_ms: Date.now() - started });
       } else {
-        const evidence = preparationEvidence(snapshot);
+        const evidence = preparationEvidence(snapshot, this.entrypoint);
         const readiness = [snapshot.composerCount, snapshot.composerEditable, snapshot.mode, lastPending,
           snapshot.documentHidden, snapshot.documentFocused, history.user_count, history.assistant_count, history.history_ready,
           ...Object.values(evidence)].join(":");
@@ -2690,7 +2864,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
         ...(minimumHistory ? { minimum_user_count: minimumHistory.userCount, minimum_assistant_count: minimumHistory.assistantCount } : {}),
         observed_mode_known: Boolean(lastSnapshot?.mode), mode_matches: lastSnapshot?.mode === mode,
         ...(lastPending ? { reason_class: lastPending } : {}),
-        ...(lastSnapshot ? preparationEvidence(lastSnapshot) : {}),
+        ...(lastSnapshot ? preparationEvidence(lastSnapshot, this.entrypoint) : {}),
         duration_ms: Date.now() - started, ...lastSnapshot?.modeTransitionEvidence });
       if (lastPending) throw new Error("Gemini saved conversation target did not become ready before input (" + lastPending + ")", { cause: error });
       if (lastSnapshot && !historyReady(lastSnapshot, minimumHistory)) {
@@ -2794,6 +2968,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     if (snapshot.loginRequired) throw new Error("Google login is required in the Gemini browser profile");
     if (snapshot.pageError) throw new Error(snapshot.pageError);
     return conversationPending(snapshot, this.entrypoint, { mode: state.session.mode,
+      profileSlot: state.session.profileSlot,
       conversationId: state.conversationId, conversationUrl: state.conversationUrl,
       expectedAccountFingerprint: state.session.accountFingerprint, minimumHistory: state.minimumHistory });
   }

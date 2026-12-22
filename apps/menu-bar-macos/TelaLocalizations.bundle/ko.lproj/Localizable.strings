@@ -395,3 +395,15 @@
 "Profile %d: %@" = "프로필 %d: %@";
 "Profiles and inspection" = "프로필 및 점검";
 "Sign in to a specific profile slot or inspect an open profile when no delegation is active." = "진행 중인 작업이 없을 때 특정 프로필 슬롯에 로그인하거나 열린 프로필을 살펴볼 수 있습니다.";
+"Manage individual profiles, labels, and inspection when no delegation is active." = "개별 프로필의 켜기·끄기, 라벨을 관리하거나 진행 중인 위임이 없을 때 프로필을 살펴보세요.";
+"Enabled" = "켜짐";
+"Off (provider off)" = "꺼짐 (제공자 꺼짐)";
+"Label…" = "라벨…";
+"Profile label" = "프로필 라벨";
+"Optional short label for this profile (leave blank to clear)." = "이 프로필의 짧은 라벨을 입력하세요(비우면 삭제).";
+"Save" = "저장";
+"Turn off %@ Profile %d?" = "%@ 프로필 %d 연결을 끌까요?";
+"New delegations to this profile will be refused. Saved sign-in, cookies, transcripts, and active work are kept." = "이 프로필로의 새 위임이 차단됩니다. 저장된 로그인, 쿠키, 대화 기록과 진행 중인 작업은 유지됩니다.";
+"Couldn’t update the profile state." = "프로필 상태를 변경하지 못했습니다.";
+"Couldn’t update the profile label." = "프로필 라벨을 변경하지 못했습니다.";
+"Couldn’t turn on the provider." = "제공자 연결을 켜지 못했습니다.";

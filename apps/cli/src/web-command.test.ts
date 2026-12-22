@@ -1,5 +1,5 @@
 import { ApplicationUpdateAdmissionError } from "@tela/product-lifecycle";
-import { CliRefusalError, ProfileBrowserInUseError, diagnosticFingerprint, readDiagnosticIncident } from "@tela/core";
+import { CliRefusalError, ProfileBrowserInUseError, diagnosticFingerprint, emitDiagnosticEvent, readDiagnosticIncident, readDiagnosticTail } from "@tela/core";
 import { expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -16,6 +16,7 @@ import {
 import { GeminiTaskAdapter, GeminiWebChatProvider, GEMINI_TASK_RECOVERY_WARNING, type GeminiTask, type GeminiTaskProvider } from "@tela/provider-gemini-web";
 import type { ElectronWebContentsLike } from "@tela/electron-host";
 import { looksLikePowerShellAsciiLoss, ownRemoteConnectorName, readStandardInput, runWebCli, runWebCommand, type WebAskCommandResult, type WebAskRequest, type WebConnectRequest, type WebExistingDraftResult, type WebModelsRequest } from "./web-command";
+import { invokeProfileBroker, serveProfileBroker, type BrokerRequest, type ProfileScope } from "./web-broker";
 import { approvalContinuation, createElectronWebRuntime, createProfileWebHost, ProfileInputGate, withChatGptSurfaceDriver, type WebRuntimeFactory, type WebRuntimeRequest } from "./web-runtime";
 import { ignoreBrokenPipe, writeStreamIgnoringBrokenPipe } from "./web-runtime-output";
 import { EventEmitter } from "node:events";
@@ -2285,6 +2286,305 @@ test("an already-enabled provider is not automatically disabled when login is re
     });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("per-profile disable/enable, aliases, single-eligible slot selection, and off-profile read-only recovery work end-to-end", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-web-profile-controls-cli-"));
+  try {
+    const paths = { configRoot: root };
+    const configPath = join(root, "web-delegation.json");
+    writeFileSync(configPath, JSON.stringify({
+      approvalAutomation: "off",
+      providers: {
+        chatgpt: { enabled: true, profileConcurrency: { "2": 4 } },
+        gemini: { enabled: true },
+      },
+    }));
+    const presentByProvider: Record<WebProviderId, number[]> = {
+      chatgpt: [1, 2],
+      gemini: [1, 2],
+      "ai-studio": [],
+      claude: [],
+    };
+    const listPresentProfiles = (provider: WebProviderId) => presentByProvider[provider];
+
+    // Fresh unconnected provider/slot cannot be enabled without connect.
+    await expect(runWebCommand(["enable", "--provider", "claude"], { paths, listPresentProfiles }))
+      .rejects.toThrow("tela web connect --provider claude");
+    await expect(runWebCommand(["enable", "--provider", "chatgpt", "--slot", "5"], { paths, listPresentProfiles }))
+      .rejects.toThrow("tela web connect --provider chatgpt --slot 5");
+
+    // Set alias and disable ChatGPT slot 2 independently while slot 1 stays usable.
+    const labeled = await runWebCommand(["profiles", "--provider", "chatgpt", "--slot", "2", "--set-alias", "Work"], { paths, listPresentProfiles });
+    expect(labeled).toMatchObject({ providerId: "chatgpt", profileSlot: 2, alias: "Work", present: true, enabled: true, effectiveState: "enabled", concurrency: 4 });
+    const disabled2 = await runWebCommand(["disable", "--profile", "work"], { paths, listPresentProfiles });
+    expect(disabled2).toEqual({
+      providerId: "chatgpt", profileSlot: 2, alias: "Work",
+      providerEnabled: true, profileEnabled: false, enabled: false, effectiveState: "disabled_by_profile",
+    });
+
+    // Listing profiles and web config reflect isolated per-profile state without mutating concurrency.
+    const listed = await runWebCommand(["profiles", "--provider", "chatgpt"], { paths, listPresentProfiles }) as { profiles: unknown[] };
+    expect(listed.profiles).toEqual([
+      { providerId: "chatgpt", profileSlot: 1, present: true, providerEnabled: true, enabled: true, effectiveState: "enabled", concurrency: 2 },
+      { providerId: "chatgpt", profileSlot: 2, alias: "Work", present: true, providerEnabled: true, profileEnabled: false, enabled: false, effectiveState: "disabled_by_profile", concurrency: 4 },
+    ]);
+    const cfg = await runWebCommand(["config"], { paths }) as { providers: Record<string, { profiles?: unknown }> };
+    expect(cfg.providers.chatgpt?.profiles).toEqual({ "2": { alias: "Work", enabled: false } });
+
+    // New ask targeting disabled slot 2 (by --slot or --profile) is refused without invoking runtime.
+    let askCalls: WebAskRequest[] = [];
+    const handlers = { ask: (req: WebAskRequest) => { askCalls.push(req); return { ok: true }; } };
+    await expect(runWebCommand(["ask", "--provider", "chatgpt", "--slot", "2"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" }))
+      .rejects.toThrow('chatgpt slot 2 ("Work") is disabled');
+    await expect(runWebCommand(["ask", "--profile", "Work"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" }))
+      .rejects.toThrow('chatgpt slot 2 ("Work") is disabled');
+    await expect(runWebCommand(["ask", "--provider", "chatgpt", "--slot", "1", "--profile", "Work"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" }))
+      .rejects.toThrow("cannot be combined");
+    expect(askCalls).toHaveLength(0);
+
+    // Slot 1 remains usable, and omitted slot selects sole eligible slot 1 automatically.
+    await runWebCommand(["ask", "--provider", "chatgpt"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" });
+    expect(askCalls.at(-1)?.profileSlot).toBe(1);
+
+    // If slot 1 is turned off and slot 2 is turned on, omitted slot naturally selects sole eligible slot 2.
+    await runWebCommand(["enable", "--provider", "chatgpt", "--slot", "2"], { paths, listPresentProfiles });
+    await runWebCommand(["disable", "--provider", "chatgpt", "--slot", "1"], { paths, listPresentProfiles });
+    await runWebCommand(["ask", "--provider", "chatgpt"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" });
+    expect(askCalls.at(-1)?.profileSlot).toBe(2);
+
+    // If multiple slots are enabled while slot 1 is off, omitted slot refuses clearly.
+    presentByProvider.chatgpt = [1, 2, 3];
+    await expect(runWebCommand(["ask", "--provider", "chatgpt"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" }))
+      .rejects.toThrow("Multiple chatgpt profiles are enabled");
+    await runWebCommand(["ask", "--profile", "Work"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" });
+    expect(askCalls.at(-1)?.profileSlot).toBe(2);
+
+    // Disabling provider master then safely re-enabling preserves per-profile off override on slot 1.
+    await runWebCommand(["disable", "--provider", "chatgpt"], { paths, listPresentProfiles });
+    const reEnabledProvider = await runWebCommand(["enable", "--provider", "chatgpt"], { paths, listPresentProfiles });
+    expect(reEnabledProvider).toEqual({ providerId: "chatgpt", enabled: true, enabledProviders: ["chatgpt", "gemini"] });
+    await expect(runWebCommand(["ask", "--provider", "chatgpt", "--slot", "1"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" }))
+      .rejects.toThrow("chatgpt slot 1 is disabled");
+
+    // Off profile keeps existing accepted work (read-only ChatGPT reconciliation, Gemini Task observation/cancel)
+    // and local reads obtainable, while refusing new turns/follow-ups and verifying session ownership first.
+    const archive = new FileTranscriptArchive({ directory: join(root, "archive") });
+    const now = new Date().toISOString();
+    const convId = "00000000-1111-2222-3333-444444444444";
+    const cgTurn = {
+      id: "cg-turn", sessionId: "cg-slot1-session", prompt: "orig",
+      status: "failed" as const, submissionState: "unconfirmed" as const,
+      chatGptRecovery: { questionFingerprint: "a".repeat(43), baselineUserKeys: [], baselineLineageAnchors: [], baselineComplete: true, conversationId: convId },
+      createdAt: now, updatedAt: now,
+    };
+    archive.save({
+      session: { id: "cg-slot1-session", providerId: "chatgpt", mode: "chat", profileSlot: 1, kind: "saved", status: "ready", accountFingerprint: "a".repeat(64), conversationId: convId, createdAt: now, updatedAt: now },
+      turns: [cgTurn],
+    });
+    let runtimeCalls = 0;
+    const recoveryRuntime: WebRuntimeFactory = async () => {
+      runtimeCalls++;
+      return {
+        provider: {
+          id: "chatgpt",
+          getCapabilities: async () => { throw new Error("unexpected"); },
+          openSession: async () => { throw new Error("unexpected"); },
+          submitTurn: async () => { throw new Error("unexpected"); },
+          observeTurn: async () => undefined,
+          closeSession: async () => {},
+          recoverArchivedTurn: async (_record, onUpdate) => {
+            const done = { ...cgTurn, status: "completed" as const, submissionState: "submitted" as const, answer: "ok", completedAt: now };
+            await onUpdate(done);
+            return { turn: done };
+          },
+        },
+        close: async () => {},
+      };
+    };
+    // Wrong slot on existing session fails target_mismatch BEFORE opening remote.
+    await expect(runWebCommand(["ask", "--session", "cg-slot1-session", "--slot", "2"], {
+      paths, archive, listPresentProfiles, createRuntime: recoveryRuntime, readPrompt: async () => "",
+    })).rejects.toThrow("does not match the session owner");
+    expect(runtimeCalls).toBe(0);
+    // Non-empty new turn on disabled slot 1 is refused BEFORE opening remote.
+    await expect(runWebCommand(["ask", "--session", "cg-slot1-session"], {
+      paths, archive, listPresentProfiles, createRuntime: recoveryRuntime, readPrompt: async () => "new turn",
+    })).rejects.toThrow("chatgpt slot 1 is disabled");
+    expect(runtimeCalls).toBe(0);
+    // Empty-stdin read-only reconciliation on disabled slot 1 SUCCEEDS.
+    const reconciled = await runWebCommand(["ask", "--session", "cg-slot1-session"], {
+      paths, archive, listPresentProfiles, createRuntime: recoveryRuntime, readPrompt: async () => "",
+    });
+    expect(reconciled).toMatchObject({ turn: { status: "completed", answer: "ok" }, reconciliation: { state: "adopted" } });
+    expect(runtimeCalls).toBe(1);
+
+    // Disabled Gemini profile still permits web cancel and archived reads.
+    await runWebCommand(["disable", "--provider", "gemini", "--slot", "2"], { paths, listPresentProfiles });
+    const brokerCalls: unknown[] = [];
+    const cancelled = await runWebCommand(["cancel", "--provider", "gemini"].slice(0, 1).concat(["--session", "gem-task", "--slot", "2"]), {
+      paths, archive, listPresentProfiles, broker: async (scope, req) => { brokerCalls.push({ scope, req }); return { cancelled: true }; },
+    });
+    expect(cancelled).toEqual({ cancelled: true });
+    expect(brokerCalls).toEqual([{ scope: { providerId: "gemini", profileSlot: 2 }, req: { kind: "control", request: { command: "cancel", sessionId: "gem-task", profileSlot: 2 } } }]);
+    expect(await runWebCommand(["transcripts", "--provider", "chatgpt"], { paths, archive })).toMatchObject({ transcripts: [{ sessionId: "cg-slot1-session" }] });
+    expect(await runWebCommand(["sessions", "--provider", "chatgpt", "--slot", "1"], { paths, archive })).toMatchObject({ sessions: [{ sessionId: "cg-slot1-session" }] });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("fresh pre-send provider-open and provider-submit failures record correlated diagnosticRef while preserving CLI contracts", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-presend-incident-test-"));
+  const priorRoot = process.env.TELA_PROFILE_ROOT;
+  const priorFile = process.env.TELA_DIAGNOSTIC_FILE;
+  const priorExit = process.exitCode;
+  const diagPath = join(root, "web.diagnostics.jsonl");
+  process.env.TELA_PROFILE_ROOT = root;
+  process.env.TELA_DIAGNOSTIC_FILE = diagPath;
+  const archive = new FileTranscriptArchive({ directory: join(root, "archive") });
+  const taskDir = join(root, "gemini-tasks", "Profile1");
+  const scope: ProfileScope = { providerId: "gemini", profileSlot: 1 };
+  const printed: string[] = [];
+  const progressLines: string[] = [];
+  let taskOpenAttempt = 0;
+  const log = spyOn(console, "log").mockImplementation(value => { printed.push(String(value)); });
+  const broker = await serveProfileBroker({
+    scope,
+    archive,
+    config: () => enabledConfig(["gemini"]),
+    idleMilliseconds: 1000,
+    runtime: () => async (selection) => {
+      const now = new Date().toISOString();
+      let sessionId = randomUUID();
+      const provider: GeminiTaskProvider & WebDelegationProvider = {
+        id: "gemini",
+        async getCapabilities() { return { modes: ["task", "chat"], connectors: true, approvals: true, models: [] }; },
+        async openSession(input) {
+          emitDiagnosticEvent("chatgpt_tela_work", "web_composer_waiting", { provider_kind: "gemini", status: "waiting" });
+          if (selection.mode === "task") {
+            taskOpenAttempt += 1;
+            if (taskOpenAttempt === 2) {
+              const message = "Google human verification is required in the Gemini browser profile (https://www.google.com). Run `tela web inspect --provider gemini --slot 1`, complete the check manually, close that window, and try again manually.";
+              throw new DelegationProviderFailureError(message, classifyDelegationFailure({ code: "authentication_required", detail: message, submissionState: "not_submitted" }));
+            }
+            throw new DelegationProviderFailureError("composer origin transient", classifyDelegationFailure({ code: "provider_error", submissionState: "not_submitted" }));
+          }
+          return { ...input, id: sessionId, providerId: "gemini", status: "ready", createdAt: now, updatedAt: now };
+        },
+        async submitTurn() {
+          throw new DelegationProviderFailureError("sign in required before submit", classifyDelegationFailure({ code: "authentication_required", submissionState: "not_submitted" }));
+        },
+        async observeTurn() { return undefined; },
+        async closeSession() {},
+        getConversationId() { return undefined; },
+        getTurnCheckpoint() { return undefined; },
+        restoreTurn() {},
+        async steerTask() {},
+        async cancelTurn() { return false; },
+        async approvePendingToolCall() { throw new Error("unused"); },
+        async observeApprovalProgress() { throw new Error("unused"); },
+      };
+      const adapter = new GeminiTaskAdapter({ provider, profileSlot: 1, storageDirectory: taskDir });
+      return { provider, geminiTasks: adapter, close: () => adapter.close() };
+    },
+    close: async () => {},
+  });
+  const callBroker = (target: ProfileScope, request: BrokerRequest) =>
+    invokeProfileBroker(target, request, async () => { throw new Error("unexpected broker start"); }, line => progressLines.push(line));
+  const baseOptions = {
+    archive,
+    config: enabledConfig(["gemini"]),
+    readPrompt: async () => "private-presend-prompt",
+    broker: callBroker,
+  };
+  try {
+    // 1) Fresh Gemini Task openSession failure (returned failed Task result) -> correlated web_ask_presend_failed at provider_open.
+    await runWebCli(["ask", "--provider", "gemini"], baseOptions);
+    const taskOut = JSON.parse(printed.at(-1)!);
+    expect(Number(process.exitCode)).toBe(1);
+    expect(taskOut).toMatchObject({ error: "provider_error", submissionState: "not_submitted", nextAction: "retry_once" });
+    expect(typeof taskOut.diagnosticRef).toBe("string");
+    expect(taskOut).not.toHaveProperty("requestFingerprint");
+    expect(progressLines).toHaveLength(0);
+    const taskIncident = readDiagnosticIncident(join(root, "diagnostics"), taskOut.diagnosticRef);
+    expect(taskIncident).toMatchObject({
+      failure: {
+        stage: "web_ask_presend_failed",
+        scope_fingerprint: diagnosticFingerprint("gemini:1"),
+        provider_kind: "gemini", profile_slot: 1, mode: "task", kind: "new",
+        failure_stage: "provider_open", reason_class: "provider_error", status: "not_submitted",
+      },
+    });
+    const taskReqFp = (taskIncident as { failure?: { request_fingerprint?: string } } | undefined)?.failure?.request_fingerprint;
+    expect(taskReqFp).toMatch(/^[a-f0-9]{24}$/);
+    const persisted = readDiagnosticTail(diagPath).events;
+    expect(persisted.filter(e => e.request_fingerprint === taskReqFp && e.stage === "web_ask_outcome")).toEqual([
+      expect.objectContaining({ outcome: "pre_send_refusal", failure_stage: "provider_open", reason_class: "provider_error", state: "not_submitted", submitted: false }),
+    ]);
+    expect(persisted.filter(e => e.request_fingerprint === taskReqFp && e.stage === "web_composer_waiting")).toHaveLength(1);
+    expect(persisted.filter(e => e.request_fingerprint === taskReqFp && e.stage === "web_ask_submitted_receipt")).toHaveLength(0);
+    expect(JSON.stringify(taskIncident)).not.toContain("private-presend-prompt");
+
+    // 2) Fresh Gemini Chat submitTurn failure -> correlated web_ask_presend_failed at provider_submit.
+    await runWebCli(["ask", "--provider", "gemini", "--mode", "chat"], baseOptions);
+    const chatOut = JSON.parse(printed.at(-1)!);
+    expect(chatOut).toMatchObject({ error: "authentication_required", submissionState: "not_submitted", nextAction: "correct_target" });
+    expect(typeof chatOut.diagnosticRef).toBe("string");
+    const chatIncident = readDiagnosticIncident(join(root, "diagnostics"), chatOut.diagnosticRef);
+    expect(chatIncident).toMatchObject({
+      failure: {
+        stage: "web_ask_presend_failed",
+        scope_fingerprint: diagnosticFingerprint("gemini:1"),
+        provider_kind: "gemini", profile_slot: 1, mode: "chat", kind: "new",
+        failure_stage: "provider_submit", reason_class: "authentication_required", status: "not_submitted",
+      },
+    });
+    const chatReqFp = (chatIncident as { failure?: { request_fingerprint?: string } } | undefined)?.failure?.request_fingerprint;
+    expect(chatReqFp).toMatch(/^[a-f0-9]{24}$/);
+    expect(chatReqFp).not.toBe(taskReqFp);
+    expect(readDiagnosticTail(diagPath).events.filter(e => e.request_fingerprint === chatReqFp && e.stage === "web_ask_outcome")).toEqual([
+      expect.objectContaining({ outcome: "pre_send_refusal", failure_stage: "provider_submit", reason_class: "authentication_required", state: "not_submitted", submitted: false }),
+    ]);
+
+    // 2b) Fresh Gemini Task human verification refusal preserves inspect guidance and avoids retry_once.
+    await runWebCli(["ask", "--provider", "gemini"], baseOptions);
+    const verifyOut = JSON.parse(printed.at(-1)!);
+    expect(verifyOut).toMatchObject({
+      error: "authentication_required",
+      submissionState: "not_submitted",
+      nextAction: "correct_target",
+    });
+    expect(verifyOut.message).toContain("tela web inspect --provider gemini --slot 1");
+    expect(verifyOut.message).toContain("Nothing was sent.");
+    expect(verifyOut.message).not.toContain("Send the same request again once.");
+
+    // 3) Fresh non-provider refusals must NOT create web_ask_presend_failed incidents.
+    for (const err of [
+      new ApplicationUpdateAdmissionError(),
+      new ProfileBrowserInUseError("Profile browser busy"),
+    ]) {
+      await runWebCli(["ask", "--provider", "gemini"], { ...baseOptions, broker: async () => { throw err; } });
+      expect(JSON.parse(printed.at(-1)!)).not.toHaveProperty("diagnosticRef");
+    }
+    await runWebCli(["ask", "--provider", "gemini"], {
+      ...baseOptions,
+      broker: async () => ({ error: "existing_draft", providerId: "gemini", mode: "task", profileSlot: 1, submissionState: "not_submitted", draft: { excerpt: "draft", length: 5 }, replaceDraftOption: "--replace-draft" }),
+    });
+    expect(JSON.parse(printed.at(-1)!)).not.toHaveProperty("diagnosticRef");
+    await runWebCli(["ask", "--provider", "gemini"], {
+      ...baseOptions,
+      broker: async () => ({ error: "profile_capacity", providerId: "gemini", profileSlot: 1, active: 2, limit: 2, submissionState: "not_submitted", alternatives: [] }),
+    });
+    expect(JSON.parse(printed.at(-1)!)).not.toHaveProperty("diagnosticRef");
+  } finally {
+    log.mockRestore();
+    process.exitCode = priorExit ?? 0;
+    if (priorRoot === undefined) delete process.env.TELA_PROFILE_ROOT; else process.env.TELA_PROFILE_ROOT = priorRoot;
+    if (priorFile === undefined) delete process.env.TELA_DIAGNOSTIC_FILE; else process.env.TELA_DIAGNOSTIC_FILE = priorFile;
+    await broker.close();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("web ask and steer support --prompt and --prompt-file without reading stdin, strip BOM/CRLF, and guard win32 ?? stdin", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-web-prompt-flags-"));
   try {
@@ -2430,6 +2730,32 @@ test("runWebCli preserves observed observationError/archiveError and appends sen
       nextAction: "recover_turn",
       message: "Gemini tab closed during answer stream. The prompt was already sent; do not resend. Inspect web sessions or transcripts before sending again.",
     });
+  } finally {
+    log.mockRestore();
+    process.exitCode = priorExit ?? 0;
+  }
+});
+
+test("runWebCli includes official --wait-idle command in cleanup_active guidance", async () => {
+  const printed: string[] = [];
+  const log = spyOn(console, "log").mockImplementation(value => { printed.push(String(value)); });
+  const priorExit = process.exitCode;
+  try {
+    await runWebCli(["ask", "--provider", "gemini", "--prompt", "hello"], {
+      config: enabledConfig(["gemini"]),
+      broker: async () => ({
+        error: "cleanup_active",
+        providerId: "gemini",
+        submissionState: "not_submitted",
+      }),
+    });
+    const parsed = JSON.parse(printed.at(-1)!);
+    expect(parsed).toMatchObject({
+      error: "cleanup_active",
+      submissionState: "not_submitted",
+      nextAction: "wait",
+    });
+    expect(parsed.message).toContain("tela web capacity --provider gemini --wait-idle");
   } finally {
     log.mockRestore();
     process.exitCode = priorExit ?? 0;

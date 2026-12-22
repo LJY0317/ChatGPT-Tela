@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyDelegationFailure } from "./failure";
-import { formatWebAskFailureMessage } from "./ask-refusal";
+import { formatWebAskFailureMessage, webAskNextAction } from "./ask-refusal";
 
 test("classifies explicit zero-percent quota separately from transient HTTP 429", () => {
   expect(classifyDelegationFailure({ detail: "Usage limit reached: 0% remaining", submissionState: "not_submitted" }))
@@ -71,4 +71,11 @@ test("formatWebAskFailureMessage appends sent-state and next-action without dupl
     .toBe("Quota exhausted. Nothing was sent. Wait until quota resets, then send the same request again.");
   expect(formatWebAskFailureMessage("Quota exhausted", "not_submitted", "check_limits"))
     .toBe("Quota exhausted. Nothing was sent. Check provider quota limits or switch providers before trying again.");
+  const verificationMsg = "Google human verification is required in the Gemini browser profile (https://www.google.com). Run `tela web inspect --provider gemini --slot 1`, complete the check manually, close that window, and try again manually.";
+  const verificationFailure = classifyDelegationFailure({ code: "authentication_required", detail: verificationMsg, submissionState: "not_submitted" });
+  expect(verificationFailure).toMatchObject({ code: "authentication_required", submissionState: "not_submitted" });
+  const verificationAction = webAskNextAction(verificationFailure.code, verificationFailure.submissionState);
+  expect(verificationAction).toBe("correct_target");
+  expect(formatWebAskFailureMessage(verificationMsg, verificationFailure.submissionState, verificationAction))
+    .toBe(`${verificationMsg} Nothing was sent.`);
 });

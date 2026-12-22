@@ -759,4 +759,152 @@ describe("Tela Chat process operations", () => {
       removeFixture(f.base);
     }
   });
+
+  test("process_status include_output reads verified merged stdout/stderr tail without replay, preserving lightweight default and bounds", async () => {
+    const f = fixture();
+    const otherRoot = join(f.base, "other-project");
+    mkdirSync(otherRoot);
+    const otherRegistry = new ChatWorkspaceRegistry({ allowedRoots: [f.root, otherRoot], storePath: join(f.base, "workspaces-2.json") });
+    const otherWorkspace = otherRegistry.open(otherRoot);
+    writeFileSync(join(f.root, "merged-fixture.ts"), `
+      console.log("stdout-head");
+      setTimeout(() => {
+        console.error("stderr-mid");
+        console.log("stdout-tail");
+      }, 150);
+    `);
+    const command = process.platform === "win32"
+      ? `"${process.execPath}" merged-fixture.ts`
+      : `'${process.execPath}' merged-fixture.ts`;
+    try {
+      const operationId = randomUUID();
+      const started = await f.manager.exec({
+        workspaceId: f.workspace.id,
+        command,
+        operationId,
+        yieldTimeMs: 0,
+      });
+      expect(["starting", "running"]).toContain(started.state);
+      expect(started.ioAvailable).toBe(false);
+
+      // Default process_status remains lightweight without output fields.
+      const lightweight = await f.manager.inspect(f.workspace.id, operationId);
+      expect(lightweight).not.toHaveProperty("output");
+      expect(lightweight).not.toHaveProperty("outputStatus");
+      expect(lightweight.ioAvailable).toBe(false);
+
+      // While running, include_output reports not_final cleanly without replaying.
+      const runningWithOutput = await f.manager.inspect(f.workspace.id, operationId, { includeOutput: true });
+      expect(["starting", "running"]).toContain(runningWithOutput.state);
+      expect(runningWithOutput.outputStatus).toBe("not_final");
+      expect(runningWithOutput).not.toHaveProperty("output");
+
+      // max_output_tokens is rejected unless include_output=true.
+      await expect(f.manager.inspect(f.workspace.id, operationId, { maxOutputTokens: 10 })).rejects.toThrow("include_output=true");
+
+      // Wait for completion and read full verified merged stdout+stderr tail.
+      const finished = await f.manager.inspect(f.workspace.id, operationId, { waitMs: 5000, includeOutput: true });
+      expect(finished).toMatchObject({
+        operationId,
+        state: "exited",
+        exitCode: 0,
+        ioAvailable: false,
+        outputStatus: "retained",
+        outputTruncated: false,
+        outputRecovered: true,
+      });
+      expect(finished.output).toContain("stdout-head");
+      expect(finished.output).toContain("stderr-mid");
+      expect(finished.output).toContain("stdout-tail");
+
+      // Repeated reads are non-consuming and return identical output.
+      const repeated = await f.manager.inspect(f.workspace.id, operationId, { includeOutput: true });
+      expect(repeated.output).toBe(finished.output);
+
+      // max_output_tokens trims to the tail and marks outputTruncated=true.
+      const bounded = await f.manager.inspect(f.workspace.id, operationId, { includeOutput: true, maxOutputTokens: 3 });
+      expect(bounded.outputStatus).toBe("retained");
+      expect(bounded.outputTruncated).toBe(true);
+      expect(bounded.output).toContain("stdout-tail");
+      expect(bounded.output).not.toContain("stdout-head");
+
+      // Default status after completion still omits output while keeping resultReceipt.
+      const defaultAfter = await f.manager.inspect(f.workspace.id, operationId);
+      expect(defaultAfter.resultReceipt).toBeDefined();
+      expect(defaultAfter).not.toHaveProperty("output");
+      expect(defaultAfter).not.toHaveProperty("outputStatus");
+
+      // Cross-workspace access is rejected.
+      const sharedManager = new ChatProcessManager({ workspaces: otherRegistry, storePath: f.storePath });
+      try {
+        await expect(sharedManager.inspect(otherWorkspace.id, operationId, { includeOutput: true })).rejects.toThrow("unknown process operation");
+      } finally { await sharedManager.close(); }
+
+      // Restart recovery still serves verified tail for a completed operation.
+      const reopened = new ChatProcessManager({ workspaces: f.registry, storePath: f.storePath });
+      try {
+        const postRestart = await reopened.inspect(f.workspace.id, operationId, { includeOutput: true });
+        expect(postRestart).toMatchObject({ state: "exited", outputStatus: "retained", outputRecovered: true });
+        expect(postRestart.output).toBe(finished.output);
+      } finally { await reopened.close(); }
+
+      // Retained output corruption rejects include_output while keeping lightweight metadata readable.
+      writeFileSync(join(`${f.storePath}.results`, `${operationId}.bin`), "tampered-output");
+      await expect(f.manager.inspect(f.workspace.id, operationId, { includeOutput: true })).rejects.toThrow("does not match its reservation");
+      expect(await f.manager.inspect(f.workspace.id, operationId)).toMatchObject({ state: "exited", exitCode: 0 });
+    } finally {
+      await f.manager.close();
+      removeFixture(f.base);
+    }
+  });
+
+  test("process_status wait_ms returns live status on timeout and aborting the observer leaves execution running", async () => {
+    const f = fixture();
+    writeFileSync(join(f.root, "wait-fixture.ts"), `
+      import { writeFileSync } from "node:fs";
+      setTimeout(() => {
+        writeFileSync("wait-marker.txt", "finished");
+        console.log("WAIT_OK");
+      }, 260);
+    `);
+    const command = process.platform === "win32"
+      ? `"${process.execPath}" wait-fixture.ts`
+      : `'${process.execPath}' wait-fixture.ts`;
+    try {
+      const operationId = randomUUID();
+      const started = await f.manager.exec({
+        workspaceId: f.workspace.id,
+        command,
+        operationId,
+        yieldTimeMs: 0,
+      });
+      expect(["starting", "running"]).toContain(started.state);
+
+      // Short wait_ms times out cleanly and returns live status without error.
+      const timedOut = await f.manager.inspect(f.workspace.id, operationId, { waitMs: 30, includeOutput: true });
+      expect(["starting", "running"]).toContain(timedOut.state);
+      expect(timedOut.liveness).toBe("alive");
+      expect(timedOut.outputStatus).toBe("not_final");
+
+      // Aborting the observer stops only the status wait, never the underlying process.
+      const observer = new AbortController();
+      const abortedWait = f.manager.inspect(f.workspace.id, operationId, { waitMs: 5000, includeOutput: true }, observer.signal);
+      setTimeout(() => observer.abort(), 30);
+      await expect(abortedWait).rejects.toMatchObject({ name: "AbortError" });
+
+      // The underlying process finishes normally and its retained output is intact.
+      const settled = await f.manager.inspect(f.workspace.id, operationId, { waitMs: 5000, includeOutput: true });
+      expect(settled).toMatchObject({
+        state: "exited",
+        exitCode: 0,
+        outputStatus: "retained",
+        outputRecovered: true,
+      });
+      expect(settled.output?.trim()).toBe("WAIT_OK");
+      expect(readFileSync(join(f.root, "wait-marker.txt"), "utf8")).toBe("finished");
+    } finally {
+      await f.manager.close();
+      removeFixture(f.base);
+    }
+  });
 });

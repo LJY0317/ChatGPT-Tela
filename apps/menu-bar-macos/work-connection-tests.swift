@@ -28,6 +28,35 @@ let offWebConfig = try! JSONDecoder().decode(TelaWebConfig.self, from: Data("""
   """.utf8))
 precondition(offWebConfig.valid && !offWebConfig.autoApproveToolRequests && !offWebConfig.isEnabled("chatgpt") && offWebConfig.isEnabled("gemini"))
 precondition(TelaWebProviderPresentation(enabled: false) == TelaWebProviderPresentation(enabled: false))
+let profileWebConfig = try! JSONDecoder().decode(TelaWebConfig.self, from: Data("""
+  {"approvalAutomation":"full_access","enabledProviders":["chatgpt"],"providers":{"chatgpt":{"enabled":true,"mode":"chat","concurrency":2,"profiles":{"2":{"enabled":false,"alias":"Work"}}},"gemini":{"enabled":false,"mode":"task","concurrency":2}}}
+  """.utf8))
+precondition(profileWebConfig.effectiveProfileState("chatgpt", slot: 1) == "enabled")
+precondition(profileWebConfig.effectiveProfileState("chatgpt", slot: 2) == "disabled_by_profile")
+precondition(profileWebConfig.effectiveProfileState("gemini", slot: 1) == "disabled_by_provider")
+precondition(profileWebConfig.profileAlias("chatgpt", slot: 2) == "Work")
+let decodedProfiles = try! JSONDecoder().decode(TelaWebProfiles.self, from: Data("""
+  {"profiles":[
+    {"providerId":"chatgpt","profileSlot":1,"present":true,"providerEnabled":true,"enabled":true,"effectiveState":"enabled","concurrency":2},
+    {"providerId":"chatgpt","profileSlot":2,"alias":"Work","present":true,"providerEnabled":true,"profileEnabled":false,"enabled":false,"effectiveState":"disabled_by_profile","concurrency":4}
+  ]}
+  """.utf8))
+precondition(decodedProfiles.profiles.count == 2 && decodedProfiles.profiles[1].alias == "Work")
+let enabledRow = TelaWebProfileRowPresentation(
+  providerName: "ChatGPT", slot: 1, alias: nil, present: true, providerEnabled: true,
+  profileEnabled: nil, effectiveState: "enabled", activityStatus: "In use"
+)
+precondition(enabledRow.title == "ChatGPT · Profile 1" && enabledRow.subtitle == "Enabled · In use" && enabledRow.toggleAction == .disable && enabledRow.toggleActionTitle == "Turn off…" && enabledRow.canEditAlias)
+let disabledRow = TelaWebProfileRowPresentation(
+  providerName: "ChatGPT", slot: 2, alias: "Work", present: true, providerEnabled: true,
+  profileEnabled: false, effectiveState: "disabled_by_profile", activityStatus: nil
+)
+precondition(disabledRow.title == "ChatGPT · Profile 2 (Work)" && disabledRow.subtitle == "Off" && disabledRow.toggleAction == .enable && disabledRow.toggleActionTitle == "Turn on" && disabledRow.canEditAlias)
+let providerOffRow = TelaWebProfileRowPresentation(
+  providerName: "Gemini", slot: 1, alias: nil, present: true, providerEnabled: false,
+  profileEnabled: nil, effectiveState: "disabled_by_provider", activityStatus: nil
+)
+precondition(providerOffRow.subtitle == "Off (provider off)" && providerOffRow.toggleAction == .none && providerOffRow.canEditAlias)
 precondition(TelaWebProviderPresentation(enabled: false).statusLabel == "Not connected" && TelaWebProviderPresentation(enabled: false).primaryActionTitle == "Connect…" && !TelaWebProviderPresentation(enabled: false).canDisable)
 precondition(TelaWebProviderPresentation(enabled: true).statusLabel == "Connected" && TelaWebProviderPresentation(enabled: true).primaryActionTitle == "Sign in again…" && TelaWebProviderPresentation(enabled: true).canDisable)
 precondition(TelaWebProviderPresentation(enabled: nil).statusLabel == "Status unavailable" && !TelaWebProviderPresentation(enabled: nil).canDisable)

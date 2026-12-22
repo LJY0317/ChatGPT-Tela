@@ -34,7 +34,7 @@ const operationId = Object.freeze({ type: "string", format: "uuid" });
 export const TELA_CHAT_CAPABILITY_CONTRACTS: readonly ChatCapabilityContract[] = Object.freeze([
   {
     capability: "open_workspace",
-    description: "Open or reuse an approved checkout (default), or create an isolated managed Git worktree in full permission mode. Worktree mode requires installed ownership and an exact approved repository root; base_ref defaults to HEAD. Uncommitted source changes are not copied. Accepts an absolute or home-relative ~/ path. Reuse workspace_id for continued work. Follow returned user-level and project-root instructions; before working under a subtree listed in availableInstructionFiles, read its applicable instruction file. If instructionScanComplete is false, do not assume undiscovered subtrees have no instructions. A Git workspace establishes or reuses a private last-shown review baseline when safe.",
+    description: "Open or reuse an approved local folder on the host computer (absolute or ~/, such as local folders on macOS) for host file and CLI access, or create an isolated managed Git worktree in full permission mode. Worktree mode requires installed ownership and an exact approved repository root; base_ref defaults to HEAD. Uncommitted source changes are not copied. Reuse workspace_id for continued work. Follow returned user-level and project-root instructions; before working under a subtree listed in availableInstructionFiles, read its applicable instruction file. If instructionScanComplete is false, do not assume undiscovered subtrees have no instructions. A Git workspace establishes or reuses a private last-shown review baseline when safe.",
     inputSchema: object({ path,
       mode: Object.freeze({ type: "string", enum: Object.freeze(["checkout", "worktree"]) }),
       base_ref: { ...string(512), description: "Git ref for worktree mode only; defaults to HEAD." },
@@ -85,7 +85,7 @@ export const TELA_CHAT_CAPABILITY_CONTRACTS: readonly ChatCapabilityContract[] =
   },
   {
     capability: "exec_command",
-    description: "Run workspace-relative commands. interactive opens stdin; tty uses Bun PTY/ConPTY (80x24). operation_id prevents replay.",
+    description: "Run host OS-user system CLI (like Xcode/xcrun on macOS, OS/TCC) in approved cwd. interactive=stdin, tty=PTY. Reuse operation_id.",
     inputSchema: object({
       workspace_id: workspaceId,
       cmd: string(64 * 1024),
@@ -101,7 +101,7 @@ export const TELA_CHAT_CAPABILITY_CONTRACTS: readonly ChatCapabilityContract[] =
   },
   {
     capability: "write_stdin",
-    description: "Write to, resize or collect incremental output from one live Tela Chat process session. Omit chars to poll output; columns and rows resize a live PTY. In a PTY send \\u0003 to interrupt. max_output_tokens limits returned output approximately.",
+    description: "Write to, resize, or omit chars to wait and collect incremental output from a process (even when ioAvailable=false). In a PTY send \\u0003 to interrupt. max_output_tokens bounds returned tail.",
     inputSchema: object({
       workspace_id: workspaceId,
       session_id: integer(1),
@@ -126,8 +126,13 @@ export const TELA_CHAT_CAPABILITY_CONTRACTS: readonly ChatCapabilityContract[] =
   },
   {
     capability: "process_status",
-    description: "Inspect one durable Tela Chat process operation without re-running it.",
-    inputSchema: object({ workspace_id: workspaceId, operation_id: operationId,
+    description: "Inspect one durable Tela Chat process operation without re-running it. Optional wait_ms waits up to 12s for completion without cancelling on abort; include_output=true reads the verified retained stdout/stderr tail once finished (independent of ioAvailable=false), bounded by max_output_tokens.",
+    inputSchema: object({
+      workspace_id: workspaceId,
+      operation_id: operationId,
+      include_output: boolean,
+      max_output_tokens: integer(1, 100_000),
+      wait_ms: integer(0, 12_000),
     }, ["workspace_id", "operation_id"]),
   },
   {

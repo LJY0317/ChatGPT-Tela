@@ -136,6 +136,16 @@ export interface ChatGptTurnRecovery {
   readonly preSubmitApprovalRevisions?: readonly string[];
 }
 
+/** Pre-send UI model observation recorded per turn. Request model is distinct
+ * from observed; absence means unknown and never proves backend execution. */
+export interface TurnModelObservation {
+  readonly requested?: string;
+  readonly observed?: string;
+  readonly observedSelectionId?: string;
+  readonly observedAt?: string;
+  readonly source: "pre_send_ui" | "unobserved";
+}
+
 export interface DelegationTurn {
   readonly id: string;
   readonly sessionId: string;
@@ -158,6 +168,7 @@ export interface DelegationTurn {
   readonly resetAt?: string | null;
   readonly submissionState?: import("./failure").DelegationSubmissionState;
   readonly connectorBodyFingerprint?: string;
+  readonly modelObservation?: TurnModelObservation;
   readonly chatGptRecovery?: ChatGptTurnRecovery;
   readonly failure?: import("./failure").DelegationFailure;
   readonly fallback?: import("./failure").DelegationFallback;

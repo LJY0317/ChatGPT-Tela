@@ -6,7 +6,7 @@ import {
 import { app, BrowserWindow, dialog, Menu } from "electron";
 import { PRODUCT_BRAND } from "@tela/core";
 import { resolveProductPaths } from "@tela/product-lifecycle";
-import { setWebProviderEnabled } from "@tela/web-delegation-core";
+import { activateWebProfileOnVerifiedSignIn } from "@tela/web-delegation-core";
 import { createSetupCompletion } from "./completion";
 
 async function main(): Promise<void> {
@@ -21,7 +21,7 @@ async function main(): Promise<void> {
       bindChatGptTelaAccount(profile, observed.account.accountFingerprint);
     };
     const activateProvider = async () => {
-      await setWebProviderEnabled(join(resolveProductPaths().configRoot, "web-delegation.json"), "chatgpt", true);
+      await activateWebProfileOnVerifiedSignIn(join(resolveProductPaths().configRoot, "web-delegation.json"), "chatgpt", config.slot);
     };
     if (!config.revealWhenReady) {
       await verify();

@@ -5,8 +5,10 @@ import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  DEFAULT_WEB_DELEGATION_CONFIG, enabledWebProviders, parseWebDelegationConfig, readWebDelegationConfig,
-  resolveWebDelegationTarget, setWebApprovalAutomation, setWebConcurrency, setWebProviderEnabled, webConcurrency,
+  DEFAULT_WEB_DELEGATION_CONFIG, activateWebProfileOnVerifiedSignIn, configuredWebProfileSlots, enabledWebProviders,
+  isWebProfileEnabled, parseWebDelegationConfig, readWebDelegationConfig, resolveWebDelegationProfileSlot,
+  resolveWebDelegationTarget, resolveWebProfileAlias, setWebApprovalAutomation, setWebConcurrency,
+  setWebProfileAlias, setWebProfileEnabled, setWebProviderEnabled, webConcurrency, webProfileAlias, webProfileEffectiveState,
 } from "./index";
 
 test("fresh install starts with all providers disabled and resolves 0, 1, or multiple enabled providers unambiguously", () => {
@@ -382,5 +384,121 @@ test("OS-backed config lock never steals a slow live holder, recovers immediatel
         expect(readFileSync(roPath, "utf8")).toBe(original);
       } finally { chmodSync(roDir, 0o700); }
     }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("per-profile map validates slots, aliases, effective state, and slot selection across providers", () => {
+  const config = parseWebDelegationConfig({
+    providers: {
+      chatgpt: {
+        enabled: true,
+        profiles: {
+          "1": { alias: "Personal" },
+          "2": { enabled: false, alias: "Work" },
+          "3": { enabled: true },
+        },
+      },
+      gemini: {
+        enabled: false,
+        profiles: {
+          "1": { alias: "Work" },
+        },
+      },
+      claude: {
+        enabled: true,
+        profiles: {
+          "2": { alias: "Research" },
+        },
+      },
+    },
+  });
+
+  expect(webProfileEffectiveState(config, "chatgpt", 1)).toBe("enabled");
+  expect(webProfileEffectiveState(config, "chatgpt", 2)).toBe("disabled_by_profile");
+  expect(webProfileEffectiveState(config, "chatgpt", 3)).toBe("enabled");
+  expect(webProfileEffectiveState(config, "gemini", 1)).toBe("disabled_by_provider");
+  expect(isWebProfileEnabled(config, "chatgpt", 1)).toBe(true);
+  expect(isWebProfileEnabled(config, "chatgpt", 2)).toBe(false);
+  expect(isWebProfileEnabled(config, "gemini", 1)).toBe(false);
+  expect(webProfileAlias(config, "chatgpt", 2)).toBe("Work");
+  expect(configuredWebProfileSlots(config, "chatgpt")).toEqual([1, 2, 3]);
+
+  // Alias lookup is case-insensitive, unambiguous across providers when unique, and rejects ambiguity.
+  expect(resolveWebProfileAlias(config, "research")).toEqual({ providerId: "claude", profileSlot: 2, alias: "Research" });
+  expect(resolveWebProfileAlias(config, "personal")).toEqual({ providerId: "chatgpt", profileSlot: 1, alias: "Personal" });
+  expect(() => resolveWebProfileAlias(config, "work")).toThrow("matches multiple providers");
+  expect(resolveWebProfileAlias(config, "work", "chatgpt")).toEqual({ providerId: "chatgpt", profileSlot: 2, alias: "Work" });
+  expect(resolveWebProfileAlias(config, "work", "gemini")).toEqual({ providerId: "gemini", profileSlot: 1, alias: "Work" });
+  expect(() => resolveWebProfileAlias(config, "missing", "chatgpt")).toThrow("Unknown profile alias");
+
+  // Target check enforces per-profile enabled without falling back to another slot.
+  expect(resolveWebDelegationTarget(config, { providerId: "chatgpt", profileSlot: 1 })).toEqual({ providerId: "chatgpt", mode: "chat" });
+  expect(() => resolveWebDelegationTarget(config, { providerId: "chatgpt", profileSlot: 2 })).toThrow('chatgpt slot 2 ("Work") is disabled');
+
+  // Omitted slot selection: single eligible default selects it; multiple eligible preserves slot 1;
+  // multiple eligible without slot 1 refuses clearly; zero eligible refuses clearly.
+  expect(resolveWebDelegationProfileSlot(config, "chatgpt", { presentSlots: [1, 2] })).toBe(1);
+  expect(resolveWebDelegationProfileSlot(config, "chatgpt", { presentSlots: [1, 2, 3] })).toBe(1);
+  expect(resolveWebDelegationProfileSlot(config, "chatgpt", { presentSlots: [2, 3] })).toBe(3);
+  expect(() => resolveWebDelegationProfileSlot(config, "chatgpt", { presentSlots: [2] })).toThrow("All available chatgpt profiles are disabled");
+  expect(() => resolveWebDelegationProfileSlot(config, "chatgpt", { explicitSlot: 2 })).toThrow("is disabled");
+
+  const slot1Off = parseWebDelegationConfig({
+    providers: { chatgpt: { enabled: true, profiles: { "1": { enabled: false } } } },
+  });
+  expect(resolveWebDelegationProfileSlot(slot1Off, "chatgpt", { presentSlots: [1, 2] })).toBe(2);
+  expect(() => resolveWebDelegationProfileSlot(slot1Off, "chatgpt", { presentSlots: [1, 2, 3] })).toThrow("Multiple chatgpt profiles are enabled");
+
+  // Validation rejects invalid profile slots, duplicate aliases within a provider, and invalid alias strings.
+  for (const invalid of [
+    { providers: { chatgpt: { profiles: { "0": { enabled: false } } } } },
+    { providers: { chatgpt: { profiles: { "100": { enabled: false } } } } },
+    { providers: { chatgpt: { profiles: { "1": { enabled: "no" } } } } },
+    { providers: { chatgpt: { profiles: { "1": { alias: "" } } } } },
+    { providers: { chatgpt: { profiles: { "1": { alias: "2" } } } } },
+    { providers: { chatgpt: { profiles: { "1": { alias: "-bad" } } } } },
+    { providers: { chatgpt: { profiles: { "1": { alias: "a\nb" } } } } },
+    { providers: { chatgpt: { profiles: { "1": { alias: "a".repeat(65) } } } } },
+    { providers: { chatgpt: { profiles: { "1": { alias: "Work" }, "2": { alias: "work" } } } } },
+  ]) {
+    expect(() => parseWebDelegationConfig(invalid)).toThrow();
+  }
+});
+
+test("per-profile enable, alias, and verified sign-in mutations preserve sibling profiles, concurrency, and approval settings", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-web-profile-mutations-"));
+  try {
+    const path = join(root, "web-delegation.json");
+    await setWebApprovalAutomation(path, "off");
+    await setWebConcurrency(path, "chatgpt", 4, 2);
+    await setWebProviderEnabled(path, "chatgpt", true);
+    await setWebProfileEnabled(path, "chatgpt", 2, false);
+    await setWebProfileAlias(path, "chatgpt", 2, "Work");
+
+    const afterDisable = readWebDelegationConfig(path);
+    expect(afterDisable.approvalAutomation).toBe("off");
+    expect(afterDisable.providers.chatgpt.enabled).toBe(true);
+    expect(webConcurrency(afterDisable, "chatgpt", 2)).toBe(4);
+    expect(isWebProfileEnabled(afterDisable, "chatgpt", 1)).toBe(true);
+    expect(isWebProfileEnabled(afterDisable, "chatgpt", 2)).toBe(false);
+    expect(webProfileAlias(afterDisable, "chatgpt", 2)).toBe("Work");
+
+    // Verified sign-in on slot 1 keeps slot 2 disabled and preserves its alias.
+    const afterSlot1SignIn = await activateWebProfileOnVerifiedSignIn(path, "chatgpt", 1);
+    expect(isWebProfileEnabled(afterSlot1SignIn, "chatgpt", 1)).toBe(true);
+    expect(isWebProfileEnabled(afterSlot1SignIn, "chatgpt", 2)).toBe(false);
+    expect(webProfileAlias(afterSlot1SignIn, "chatgpt", 2)).toBe("Work");
+
+    // Verified sign-in on slot 2 re-enables slot 2 while preserving its alias and concurrency.
+    const afterSlot2SignIn = await activateWebProfileOnVerifiedSignIn(path, "chatgpt", 2);
+    expect(isWebProfileEnabled(afterSlot2SignIn, "chatgpt", 2)).toBe(true);
+    expect(webProfileAlias(afterSlot2SignIn, "chatgpt", 2)).toBe("Work");
+    expect(webConcurrency(afterSlot2SignIn, "chatgpt", 2)).toBe(4);
+
+    // Duplicate alias is rejected without modifying the file; clearing removes the alias cleanly.
+    await expect(setWebProfileAlias(path, "chatgpt", 1, "work")).rejects.toThrow("Duplicate profile alias");
+    const cleared = await setWebProfileAlias(path, "chatgpt", 2, undefined);
+    expect(webProfileAlias(cleared, "chatgpt", 2)).toBeUndefined();
+    expect(isWebProfileEnabled(cleared, "chatgpt", 2)).toBe(true);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

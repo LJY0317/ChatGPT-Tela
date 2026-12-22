@@ -55,10 +55,15 @@ enum TelaRequestBudget {
 }
 
 struct TelaWebConfig: Decodable, Equatable {
+  struct ProfileConfig: Decodable, Equatable {
+    let enabled: Bool?
+    let alias: String?
+  }
   struct Provider: Decodable, Equatable {
     let enabled: Bool
     let mode: String
     let concurrency: Int
+    let profiles: [String: ProfileConfig]?
   }
   let approvalAutomation: String
   let enabledProviders: [String]
@@ -69,6 +74,31 @@ struct TelaWebConfig: Decodable, Equatable {
   }
   var autoApproveToolRequests: Bool { approvalAutomation == "full_access" }
   func isEnabled(_ provider: String) -> Bool { providers[provider]?.enabled == true }
+  func profileConfig(_ provider: String, slot: Int) -> ProfileConfig? {
+    providers[provider]?.profiles?[String(slot)]
+  }
+  func profileAlias(_ provider: String, slot: Int) -> String? {
+    profileConfig(provider, slot: slot)?.alias
+  }
+  func effectiveProfileState(_ provider: String, slot: Int) -> String {
+    guard isEnabled(provider) else { return "disabled_by_provider" }
+    return profileConfig(provider, slot: slot)?.enabled == false ? "disabled_by_profile" : "enabled"
+  }
+}
+
+struct TelaWebProfiles: Decodable, Equatable {
+  struct Profile: Decodable, Equatable {
+    let providerId: String
+    let profileSlot: Int
+    let alias: String?
+    let present: Bool
+    let providerEnabled: Bool
+    let profileEnabled: Bool?
+    let enabled: Bool
+    let effectiveState: String
+    let concurrency: Int
+  }
+  let profiles: [Profile]
 }
 
 struct TelaWebProviderPresentation: Equatable {
@@ -82,6 +112,57 @@ struct TelaWebProviderPresentation: Equatable {
   }
   var primaryActionTitle: String { enabled == true ? "Sign in again…" : "Connect…" }
   var canDisable: Bool { enabled == true }
+}
+
+struct TelaWebProfileRowPresentation: Equatable {
+  enum ToggleAction: Equatable { case none, disable, enable }
+  let providerName: String
+  let slot: Int
+  let alias: String?
+  let present: Bool
+  let providerEnabled: Bool?
+  let profileEnabled: Bool?
+  let effectiveState: String?
+  let activityStatus: String?
+
+  var title: String {
+    let base = "\(providerName) · " + String(format: telaText("Profile %d"), slot)
+    if let alias, !alias.isEmpty { return "\(base) (\(alias))" }
+    return base
+  }
+
+  var stateLabel: String {
+    switch effectiveState {
+    case "disabled_by_provider": return "Off (provider off)"
+    case "disabled_by_profile": return "Off"
+    case "enabled": return present ? "Enabled" : "Not connected"
+    default: return "Status unavailable"
+    }
+  }
+
+  var subtitle: String {
+    let stateText = telaText(stateLabel)
+    if let activityStatus, !activityStatus.isEmpty, activityStatus != "Not checked" {
+      return "\(stateText) · \(telaText(activityStatus))"
+    }
+    return stateText
+  }
+
+  var toggleAction: ToggleAction {
+    if profileEnabled == false { return .enable }
+    if effectiveState == "enabled" && present { return .disable }
+    return .none
+  }
+
+  var toggleActionTitle: String? {
+    switch toggleAction {
+    case .disable: return "Turn off…"
+    case .enable: return "Turn on"
+    case .none: return nil
+    }
+  }
+
+  var canEditAlias: Bool { present || alias != nil || profileEnabled != nil }
 }
 
 struct TelaWorkFirstPromptPresentation: Equatable {

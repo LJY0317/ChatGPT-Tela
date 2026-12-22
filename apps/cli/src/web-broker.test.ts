@@ -2,17 +2,17 @@ import { expect, test } from "bun:test";
 import { EventEmitter, once } from "node:events";
 import { createServer, request as httpRequest } from "node:http";
 import { randomUUID } from "node:crypto";
-import { diagnosticContext, isCliRefusalError, observeDiagnosticEvents, type StructuralDiagnosticEvent } from "@tela/core";
+import { diagnosticContext, diagnosticFingerprint, emitDiagnosticEvent, isCliRefusalError, observeDiagnosticEvents, readDiagnosticTail, type StructuralDiagnosticEvent } from "@tela/core";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ComposerDraftStore, ControlledBrowserHost, BROWSER_PAGE_AUTOMATION, createComposerDraftOwner,
   type BrowserPageAutomation, type BrowserSurfaceLease } from "@tela/browser-host";
-import { WebAskRefusal, conversationBodyFingerprint, FileTranscriptArchive, parseWebDelegationConfig, readWebDelegationConfig, type DelegationSession,
+import { WebAskRefusal, classifyDelegationFailure, conversationBodyFingerprint, DelegationProviderFailureError, FileTranscriptArchive, parseWebDelegationConfig, readWebDelegationConfig, type DelegationSession,
   type DelegationTurn, type WebDelegationProvider } from "@tela/web-delegation-core";
 import { historyConversationFingerprint } from "@tela/chatgpt";
 import { GeminiTaskAdapter, type GeminiTask, type GeminiTaskProvider } from "@tela/provider-gemini-web";
-import { invokeProfileBroker, serveProfileBroker, webCapacity, type BrokerRequest, type ProfileScope } from "./web-broker";
+import { brokerRequestFingerprint, invokeProfileBroker, serveProfileBroker, webCapacity, type BrokerRequest, type ProfileScope } from "./web-broker";
 import { jobHost, ProfileInputGate, serializeWebPreparation, resolveWebProfile, type WebRuntimeRequest } from "./web-runtime";
 import { runWebCommand, type WebAskCommandResult } from "./web-command";
 import { withWebInspectionHint } from "./web-inspect";
@@ -1447,4 +1447,406 @@ test("broker admission rejects a disabled provider cleanly as not_submitted with
     expect(error).toMatchObject({ code: "invalid_request", stage: "broker_admission", submissionState: "not_submitted" });
     expect(runtimeCalls).toBe(0);
   } finally { await broker.close(); f.cleanup(); }
+});
+
+test("live broker enforces per-profile disable for new asks, cleanup, and alternatives while preserving live-job join and cancel", async () => {
+  const f = profileFixture();
+  const slot1 = { providerId: "chatgpt", profileSlot: 1 } as const;
+  const slot2 = { providerId: "chatgpt", profileSlot: 2 } as const;
+  const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
+  mkdirSync(resolveWebProfile("chatgpt", 2).userDataDir, { recursive: true });
+  seedCleanupChat(archive, 1, 2);
+  let slot2Enabled = true;
+  const liveConfig = () => parseWebDelegationConfig({
+    providers: {
+      chatgpt: {
+        enabled: true,
+        concurrency: 1,
+        profiles: { "2": { enabled: slot2Enabled, alias: "Work" } },
+      },
+      gemini: { enabled: false },
+    },
+  });
+  const started = deferred(), finish = deferred();
+  let cleanupCalls = 0;
+  let runtimeCalls = 0;
+  let broker2Revision = 0;
+  let broker2Done = false;
+  const broker2 = await serveProfileBroker({
+    scope: slot2,
+    archive,
+    config: liveConfig,
+    idleMilliseconds: 80,
+    runtime: () => async () => {
+      runtimeCalls++;
+      const sessionId = "live-slot2-session";
+      return {
+        provider: {
+          id: "chatgpt",
+          async getCapabilities() { return { modes: ["chat"], connectors: true, approvals: true, models: [] }; },
+          async openSession(input) {
+            return { ...input, id: sessionId, providerId: "chatgpt", status: "ready", conversationId: randomUUID(), createdAt: now(), updatedAt: now() };
+          },
+          async submitTurn(session, input) {
+            started.resolve();
+            return { id: "live-turn", sessionId: session.id, prompt: input.prompt, status: "running", submissionState: "submitted", createdAt: now(), updatedAt: now() };
+          },
+          async turnRevision() { return broker2Revision; },
+          async waitForTurnChange(_session, _id, seen) {
+            if (seen === broker2Revision) await finish.promise;
+          },
+          async observeTurn(session, id) {
+            return broker2Done
+              ? { id, sessionId: session.id, prompt: "in-flight", answer: "completed-in-flight", status: "completed", submissionState: "submitted", createdAt: now(), updatedAt: now(), completedAt: now() }
+              : { id, sessionId: session.id, prompt: "in-flight", status: "running", submissionState: "submitted", createdAt: now(), updatedAt: now() };
+          },
+          async closeSession() {},
+          async cleanupConversation() { cleanupCalls++; return "deleted"; },
+        },
+        async close() {},
+      };
+    },
+    close: async () => {},
+  });
+  const broker1 = await serveProfileBroker({
+    scope: slot1,
+    archive,
+    config: liveConfig,
+    idleMilliseconds: 1000,
+    runtime: () => async () => ({
+      provider: {
+        id: "chatgpt",
+        async getCapabilities() { return { modes: ["chat"], connectors: true, approvals: true, models: [] }; },
+        async openSession(input) { return { ...input, id: randomUUID(), providerId: "chatgpt", status: "ready", conversationId: randomUUID(), createdAt: now(), updatedAt: now() }; },
+        async submitTurn(session, input) {
+          await finish.promise;
+          return { id: randomUUID(), sessionId: session.id, prompt: input.prompt, answer: "slot1-ok", status: "completed", submissionState: "submitted", createdAt: now(), updatedAt: now(), completedAt: now() };
+        },
+        async observeTurn() { return undefined; },
+        async closeSession() {},
+      },
+      async close() {},
+    }),
+    close: async () => {},
+  });
+  const invoke = (scope: ProfileScope, message: BrokerRequest, progress?: (line: string) => void) =>
+    invokeProfileBroker(scope, message, async () => { throw Error("unexpected broker start"); }, progress);
+  try {
+    // Start an accepted job on slot 2, then toggle slot 2 off live while it is running.
+    const accepted = deferred();
+    let receipt = "";
+    const inFlight = invoke(slot2, { kind: "ask", request: { ...slot2, mode: "chat", prompt: "in-flight" } }, line => {
+      if (line.startsWith("submitted ")) { receipt = line; accepted.resolve(); }
+    });
+    await started.promise;
+    await accepted.promise;
+    expect(receipt).toContain("session_id=live-slot2-session turn_id=live-turn");
+    const options = { archive, config: liveConfig() };
+    expect(await runWebCommand(["sessions", "--provider", "chatgpt", "--slot", "2", "--brief", "--limit", "1"], options))
+      .toMatchObject({ sessions: [{ sessionId: "live-slot2-session", state: "running", nextAction: "wait" }] });
+    expect(await runWebCommand(["transcripts", "--session", "live-slot2-session"], options))
+      .toMatchObject({ transcripts: [{ session: { status: "running" }, nextAction: "wait" }] });
+    slot2Enabled = false;
+
+    // A new ask on disabled slot 2 is rejected at broker admission without starting another runtime.
+    const rejected = await invoke(slot2, { kind: "ask", request: { ...slot2, mode: "chat", prompt: "blocked-new" } }).catch(e => e);
+    expect(rejected).toBeInstanceOf(WebAskRefusal);
+    expect(rejected).toMatchObject({ code: "invalid_request", stage: "broker_admission", submissionState: "not_submitted" });
+    expect((rejected as Error).message).toContain('chatgpt slot 2 ("Work") is disabled');
+    expect(runtimeCalls).toBe(1);
+
+    // Empty-stdin observation on the accepted in-flight session still joins the live job even while slot 2 is disabled!
+    const joined = invoke(slot2, { kind: "ask", request: { ...slot2, mode: "chat", sessionId: "live-slot2-session", prompt: "" } });
+
+    // Meanwhile slot 1 hits capacity=1 and MUST NOT list disabled slot 2 in alternatives.
+    const slot1Busy = invoke(slot1, { kind: "ask", request: { ...slot1, mode: "chat", prompt: "slot1-job" } });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const cap = await invoke(slot1, { kind: "ask", request: { ...slot1, mode: "chat", prompt: "slot1-second" } });
+    expect(cap).toMatchObject({ error: "profile_capacity", profileSlot: 1, alternatives: [] });
+
+    broker2Done = true; broker2Revision++; finish.resolve();
+    expect(await inFlight).toMatchObject({ turn: { status: "completed", answer: "completed-in-flight" } });
+    expect(await joined).toMatchObject({ turn: { status: "completed", answer: "completed-in-flight" } });
+    expect(await slot1Busy).toMatchObject({ turn: { status: "completed", answer: "slot1-ok" } });
+
+    // Wait for broker2 idle retirement: automatic cleanup MUST NOT run on disabled slot 2.
+    await broker2.closed;
+    expect(cleanupCalls).toBe(0);
+  } finally { broker2Done = true; broker2Revision++; finish.resolve(); await broker1.close(); await broker2.close(); f.cleanup(); }
+});
+
+test("live broker allows cancel while refusing steer on a disabled Gemini profile", async () => {
+  const f = profileFixture();
+  const scope = { providerId: "gemini", profileSlot: 2 } as const;
+  const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
+  const taskDir = join(f.root, "gemini-tasks", "Profile2");
+  const started = deferred();
+  const events = new EventEmitter();
+  let slot2Enabled = true;
+  let cancelCalls = 0;
+  let revision = 0;
+  let turnStatus: "running" | "cancelled" = "running";
+  const broker = await serveProfileBroker({
+    scope,
+    archive,
+    config: () => parseWebDelegationConfig({
+      providers: { gemini: { enabled: true, profiles: { "2": { enabled: slot2Enabled, alias: "Secondary" } } } },
+    }),
+    idleMilliseconds: 1000,
+    runtime: () => async () => {
+      let session: DelegationSession;
+      let turnId: string = randomUUID();
+      let createdAt = now();
+      const steering: { prompt: string; steeringId: string; baselineUserCount: number; baselineAssistantCount: number }[] = [];
+      const provider: GeminiTaskProvider & WebDelegationProvider = {
+        id: "gemini",
+        async getCapabilities() { return { modes: ["task"], connectors: true, approvals: true, models: [] }; },
+        async openSession(input) {
+          session = { ...input, id: randomUUID(), providerId: "gemini", status: "ready", createdAt: now(), updatedAt: now() };
+          return session;
+        },
+        async submitTurn(_session, input) {
+          turnId = randomUUID(); createdAt = now();
+          return { id: turnId, sessionId: session.id, prompt: input.prompt, status: "running", submissionState: "submitted", createdAt, updatedAt: createdAt };
+        },
+        async turnRevision() { return revision; },
+        async waitForTurnChange(_session, _id, seen, signal) {
+          if (seen === revision) await once(events, "change", { ...(signal ? { signal } : {}) });
+        },
+        async observeTurn() {
+          started.resolve();
+          return { id: turnId, sessionId: session.id, prompt: "run task", status: turnStatus, submissionState: "submitted", createdAt, updatedAt: now(), ...(turnStatus === "cancelled" ? { completedAt: now() } : {}) };
+        },
+        getConversationId() { return "conversation-slot2"; },
+        getTurnCheckpoint() { return { id: turnId, prompt: "run task", createdAt, baselineUserCount: 0, baselineAssistantCount: 0, steering }; },
+        restoreTurn(_session, checkpoint) { ({ id: turnId, createdAt } = checkpoint); },
+        async steerTask() { throw Error("steerTask must not run on disabled profile"); },
+        async cancelTurn() {
+          cancelCalls++;
+          turnStatus = "cancelled";
+          revision++;
+          events.emit("change");
+          return true;
+        },
+        async approvePendingToolCall() { throw Error("unexpected approval"); },
+        async observeApprovalProgress() { throw Error("unexpected approval"); },
+        async closeSession() {},
+      };
+      const adapter = new GeminiTaskAdapter({ provider, profileSlot: 2, storageDirectory: taskDir });
+      return { provider, geminiTasks: adapter, close: () => adapter.close() };
+    },
+    close: async () => {},
+  });
+  const invoke = (message: BrokerRequest) => invokeProfileBroker(scope, message, async () => { throw Error("unexpected broker start"); });
+  try {
+    const askPromise = invoke({ kind: "ask", request: { ...scope, mode: "task", prompt: "run task" } });
+    await started.promise;
+    const sessionId = archive.list()[0]!.session.id;
+    slot2Enabled = false;
+
+    const steerErr = await invoke({
+      kind: "control",
+      request: { command: "steer", providerId: "gemini", mode: "task", profileSlot: 2, sessionId, instruction: "do more" },
+    }).catch(e => e);
+    expect(isCliRefusalError(steerErr)).toBe(true);
+    expect((steerErr as Error).message).toContain('gemini slot 2 ("Secondary") is disabled');
+
+    const cancelResult = await invoke({
+      kind: "control",
+      request: { command: "cancel", providerId: "gemini", mode: "task", profileSlot: 2, sessionId },
+    });
+    expect(cancelResult).toMatchObject({ status: "cancelled", confirmed: true, profileSlot: 2 });
+    expect(cancelCalls).toBe(1);
+    expect(await askPromise).toMatchObject({ turn: { status: "cancelled" } });
+  } finally { turnStatus = "cancelled"; revision++; events.emit("change"); await broker.close(); f.cleanup(); }
+});
+
+test("broker correlates submitted receipt and final outcome once per ask across observations, joins, and failure classes", async () => {
+  const f = profileFixture();
+  const scope = { providerId: "gemini", profileSlot: 1 } as const;
+  const priorDiag = process.env.TELA_DIAGNOSTIC_FILE;
+  const diagPath = join(f.root, "web.diagnostics.jsonl");
+  process.env.TELA_DIAGNOSTIC_FILE = diagPath;
+  const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
+  const taskDir = join(f.root, "gemini-tasks", "Profile1");
+  const seen: StructuralDiagnosticEvent[] = [];
+  const stopObserving = observeDiagnosticEvents(event => { seen.push(event); });
+  const firstObserved = deferred();
+  const secondObserved = deferred();
+  const finishCompleted = deferred();
+  const events = new EventEmitter();
+  let revision = 0;
+  let observeCalls = 0;
+  let taskCompleted = false;
+  let failArchiveSave = false;
+  const originalSave = archive.save.bind(archive);
+  archive.save = ((record) => {
+    if (failArchiveSave) throw new Error("disk full on transcript save");
+    return originalSave(record);
+  }) as typeof archive.save;
+
+  const broker = await serveProfileBroker({
+    scope,
+    archive,
+    config: () => parseWebDelegationConfig({ providers: { gemini: { enabled: true } } }),
+    idleMilliseconds: 1000,
+    runtime: () => async (selection) => {
+      let session: DelegationSession;
+      let turnId: string = randomUUID();
+      let createdAt = now();
+      let prompt = "";
+      const provider: GeminiTaskProvider & WebDelegationProvider = {
+        id: "gemini",
+        async getCapabilities() { return { modes: ["task", "chat"], connectors: true, approvals: true, models: [] }; },
+        async openSession(input) {
+          emitDiagnosticEvent("chatgpt_tela_work", "web_composer_waiting", {
+            provider_kind: "gemini", status: "waiting",
+          });
+          if (selection.model === "fail-open") {
+            throw new DelegationProviderFailureError("composer unavailable", classifyDelegationFailure({ code: "provider_error", submissionState: "not_submitted" }));
+          }
+          session = { ...input, id: randomUUID(), providerId: "gemini", status: "ready", createdAt: now(), updatedAt: now() };
+          return session;
+        },
+        async submitTurn(_session, input) {
+          prompt = input.prompt;
+          turnId = randomUUID();
+          createdAt = now();
+          return { id: turnId, sessionId: session.id, prompt, status: "running", submissionState: "submitted", createdAt, updatedAt: createdAt };
+        },
+        async turnRevision() { return revision; },
+        async waitForTurnChange(_session, _id, rev, signal) {
+          if (rev === revision) await once(events, "change", { ...(signal ? { signal } : {}) });
+        },
+        async observeTurn() {
+          if (prompt === "secret-observer-fail") throw new Error("observer disconnected");
+          if (prompt === "secret-archive-fail") {
+            failArchiveSave = true;
+            return { id: turnId, sessionId: session.id, prompt, status: "completed", submissionState: "submitted", answer: "secret-archive-answer", createdAt, updatedAt: now(), completedAt: now() };
+          }
+          observeCalls++;
+          if (observeCalls === 1) firstObserved.resolve();
+          if (observeCalls === 2) secondObserved.resolve();
+          return {
+            id: turnId, sessionId: session.id, prompt,
+            status: taskCompleted ? "completed" : "running",
+            submissionState: "submitted",
+            ...(taskCompleted ? { answer: "secret-completed-answer", completedAt: now() } : {}),
+            createdAt, updatedAt: now(),
+          };
+        },
+        getConversationId() { return "conv-secret-id"; },
+        getTurnCheckpoint() { return { id: turnId, prompt, createdAt, baselineUserCount: 0, baselineAssistantCount: 0, steering: [] }; },
+        restoreTurn(_session, checkpoint) { ({ id: turnId, createdAt } = checkpoint); },
+        async steerTask() {},
+        async cancelTurn() { return false; },
+        async approvePendingToolCall() { throw new Error("unused"); },
+        async observeApprovalProgress() { throw new Error("unused"); },
+        async closeSession() {},
+      };
+      const adapter = new GeminiTaskAdapter({ provider, profileSlot: 1, storageDirectory: taskDir });
+      return { provider, geminiTasks: adapter, close: () => adapter.close() };
+    },
+    close: async () => {},
+  });
+  const invoke = (message: BrokerRequest, progress?: (line: string) => void) =>
+    invokeProfileBroker(scope, message, async () => { throw new Error("unexpected broker start"); }, progress);
+  const scopeFp = diagnosticFingerprint("gemini:1");
+  try {
+    // 1) Completed Gemini Task with multiple observations + live joiner -> 1 receipt, 1 outcome, shared request_fingerprint.
+    const ownerProgress: string[] = [];
+    const joinProgress: string[] = [];
+    const joinReceipt = deferred();
+    const completedPromise = invoke({ kind: "ask", request: { ...scope, mode: "task", prompt: "secret-completed-prompt" } }, line => ownerProgress.push(line)) as Promise<WebAskCommandResult>;
+    await firstObserved.promise;
+    const sessionId = archive.list()[0]!.session.id;
+    const joinedPromise = invoke({ kind: "ask", request: { ...scope, mode: "task", sessionId, prompt: "" } }, line => {
+      joinProgress.push(line);
+      if (line.startsWith("submitted ")) joinReceipt.resolve();
+    }) as Promise<WebAskCommandResult>;
+    await joinReceipt.promise;
+    revision++; events.emit("change");
+    await secondObserved.promise;
+    taskCompleted = true; revision++; events.emit("change");
+    const completed = await completedPromise;
+    const joined = await joinedPromise;
+    expect(ownerProgress.filter(line => line.startsWith("submitted "))).toHaveLength(1);
+    expect(joinProgress.filter(line => line.startsWith("submitted "))).toHaveLength(1);
+    const completedFp = brokerRequestFingerprint(completed);
+    expect(completedFp).toMatch(/^[a-f0-9]{24}$/);
+    expect(brokerRequestFingerprint(joined)).toBe(completedFp);
+    expect(JSON.stringify(completed)).not.toContain("requestFingerprint");
+
+    // 2) Pre-send refusal on provider_open (Chat mode throws WebAskRefusal) -> 0 receipts, 1 outcome.
+    const refused = await invoke({ kind: "ask", request: { ...scope, mode: "chat", model: "fail-open", prompt: "secret-refused-prompt" } }).catch(e => e);
+    expect(refused).toBeInstanceOf(WebAskRefusal);
+    const refusedFp = (refused as WebAskRefusal).requestFingerprint;
+    expect(refusedFp).toMatch(/^[a-f0-9]{24}$/);
+
+    // 3) Confirmed submission with observer error -> 1 receipt, 1 submitted_observer_error outcome.
+    const observerFailed = await invoke({ kind: "ask", request: { ...scope, mode: "chat", prompt: "secret-observer-fail" } }) as WebAskCommandResult;
+    const observerFp = brokerRequestFingerprint(observerFailed);
+    expect(observerFp).toMatch(/^[a-f0-9]{24}$/);
+
+    // 4) Confirmed submission with archive failure -> 1 receipt, 1 archive_failed outcome.
+    const archiveFailed = await invoke({ kind: "ask", request: { ...scope, mode: "chat", prompt: "secret-archive-fail" } }) as WebAskCommandResult;
+    const archiveFp = brokerRequestFingerprint(archiveFailed);
+    expect(archiveFp).toMatch(/^[a-f0-9]{24}$/);
+
+    const persisted = readDiagnosticTail(diagPath).events;
+    const byReq = (fp: string) => persisted.filter(event => event.request_fingerprint === fp);
+
+    expect(byReq(completedFp!).filter(e => e.stage === "web_composer_waiting")).toHaveLength(1);
+    expect(byReq(completedFp!).filter(e => e.stage === "web_ask_submitted_receipt")).toEqual([expect.objectContaining({
+      event: "chatgpt_tela_work", stage: "web_ask_submitted_receipt", scope_fingerprint: scopeFp,
+      provider_kind: "gemini", profile_slot: 1, mode: "task", kind: "new",
+      delegation_fingerprint: diagnosticFingerprint(completed.session.id),
+      turn_fingerprint: diagnosticFingerprint(completed.turn.id),
+      task_fingerprint: diagnosticFingerprint(completed.taskId!),
+      status: "running", state: "submitted", submitted: true, archive_error: false,
+    })]);
+    expect(byReq(completedFp!).filter(e => e.stage === "web_ask_outcome")).toEqual([expect.objectContaining({
+      event: "chatgpt_tela_work", stage: "web_ask_outcome", scope_fingerprint: scopeFp,
+      provider_kind: "gemini", profile_slot: 1, mode: "task", kind: "new",
+      delegation_fingerprint: diagnosticFingerprint(completed.session.id),
+      turn_fingerprint: diagnosticFingerprint(completed.turn.id),
+      task_fingerprint: diagnosticFingerprint(completed.taskId!),
+      outcome: "completed", status: "completed", state: "submitted", submitted: true,
+      receipt_emitted: true, archive_error: false, observation_error: false, runtime_error: false,
+    })]);
+
+    expect(byReq(refusedFp!).filter(e => e.stage === "web_ask_submitted_receipt")).toHaveLength(0);
+    expect(byReq(refusedFp!).filter(e => e.stage === "web_ask_outcome")).toEqual([expect.objectContaining({
+      stage: "web_ask_outcome", scope_fingerprint: scopeFp, provider_kind: "gemini", profile_slot: 1, mode: "chat", kind: "new",
+      outcome: "pre_send_refusal", status: "refused", state: "not_submitted", submitted: false,
+      receipt_emitted: false, failure_stage: "provider_open", reason_class: "provider_error",
+    })]);
+
+    expect(byReq(observerFp!).filter(e => e.stage === "web_ask_submitted_receipt")).toHaveLength(1);
+    expect(byReq(observerFp!).filter(e => e.stage === "web_ask_outcome")).toEqual([expect.objectContaining({
+      stage: "web_ask_outcome", scope_fingerprint: scopeFp, outcome: "submitted_observer_error",
+      state: "submitted", submitted: true, receipt_emitted: true, observation_error: true, archive_error: false,
+      failure_stage: "observation",
+    })]);
+
+    expect(byReq(archiveFp!).filter(e => e.stage === "web_ask_submitted_receipt")).toHaveLength(1);
+    expect(byReq(archiveFp!).filter(e => e.stage === "web_ask_outcome")).toEqual([expect.objectContaining({
+      stage: "web_ask_outcome", scope_fingerprint: scopeFp, outcome: "archive_failed",
+      state: "submitted", submitted: true, receipt_emitted: true, archive_error: true,
+      failure_stage: "archive", reason_class: "transcript_unsaved",
+    })]);
+
+    const rawLog = readFileSync(diagPath, "utf8");
+    for (const secret of ["secret-completed-prompt", "secret-completed-answer", "secret-refused-prompt", "secret-observer-fail", "secret-archive-fail", "secret-archive-answer", "conv-secret-id", completed.session.id, completed.turn.id, completed.taskId!]) {
+      expect(rawLog).not.toContain(secret);
+    }
+    expect(seen.length).toBeGreaterThan(0);
+  } finally {
+    failArchiveSave = false;
+    taskCompleted = true; revision++; events.emit("change"); finishCompleted.resolve();
+    stopObserving?.();
+    if (priorDiag === undefined) delete process.env.TELA_DIAGNOSTIC_FILE; else process.env.TELA_DIAGNOSTIC_FILE = priorDiag;
+    await broker.close();
+    f.cleanup();
+  }
 });

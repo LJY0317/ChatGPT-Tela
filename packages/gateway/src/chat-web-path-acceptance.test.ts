@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { readDiagnosticTail } from "@tela/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { createChatToolRuntime, startChatService } from "@tela/chat-service";
@@ -13,6 +14,7 @@ import {
   startCustomMcpHttpServer,
 } from "@tela/mcp";
 import { DynamicChatBackend } from "./dynamic-chat-backend";
+import { startPublicGateway } from "./public-gateway";
 import { createPublicMcpServer } from "./public-server";
 
 function jsonContent(result: Awaited<ReturnType<Client["callTool"]>>): unknown {
@@ -180,6 +182,157 @@ describe("Web Chat independent tool path acceptance", () => {
       await chat.close();
       if (previousDiagnostics === undefined) delete process.env.TELA_DIAGNOSTIC_FILE;
       else process.env.TELA_DIAGNOSTIC_FILE = previousDiagnostics;
+      removeFixture(base);
+    }
+  });
+
+  test("Local and Remote transports expose identical 11-tool contracts and support noninteractive output retrieval and observer-only wait cancellation", async () => {
+    const base = mkdtempSync(join(tmpdir(), "tela-local-remote-parity-"));
+    const root = join(base, "project");
+    mkdirSync(root);
+    writeFileSync(join(root, "async-fixture.ts"), `
+      import { writeFileSync } from "node:fs";
+      const tag = process.argv[2] ?? "run";
+      console.log(tag + ":stdout-1");
+      setTimeout(() => {
+        console.error(tag + ":stderr-2");
+        console.log(tag + ":stdout-3");
+        writeFileSync(tag + ".done", "ok");
+      }, 320);
+    `);
+    const tools = createChatToolRuntime({ allowedRoots: [root], stateRoot: join(base, "chat-state") });
+    const token = "p".repeat(48);
+    const chat = await startChatService({ bearerToken: token, tools });
+    const backend = new DynamicChatBackend(() => ({
+      version: 1, service: "chat", instanceId: chat.instanceId,
+      installId: "parity-test", pid: process.pid, endpoint: chat.endpoint.href,
+      bearerToken: token, startedAt: new Date(0).toISOString(),
+    }));
+    const localServer = createPublicMcpServer({ transport: "local", chat: backend });
+    const [localServerTransport, localClientTransport] = InMemoryTransport.createLinkedPair();
+    const localClient = new Client({ name: "local-parity", version: "1.0.0" }, { capabilities: {} });
+    const remoteGateway = await startPublicGateway({
+      chat: backend,
+      config: {
+        publicUrl: "https://example.invalid/tela",
+        localPort: 0,
+        allowUnauthenticatedPublicEndpoint: true,
+      },
+      exposure: () => ({
+        kind: "existing-https",
+        async prepare() { return { kind: "https" as const, url: new URL("https://example.invalid/tela"), authentication: { kind: "none" as const } }; },
+        async verify() { return { ready: true }; },
+        async stop() {},
+      }),
+    });
+    const remoteTransport = new StreamableHTTPClientTransport(remoteGateway.publicMcp.local.endpointUrl);
+    const remoteClient = new Client({ name: "remote-parity", version: "1.0.0" }, { capabilities: {} });
+    try {
+      await localServer.connect(localServerTransport);
+      await localClient.connect(localClientTransport);
+      await remoteClient.connect(remoteTransport as unknown as Transport);
+
+      // Exact schema, description, and annotation parity across Local and Remote.
+      const localTools = (await localClient.listTools()).tools;
+      const remoteTools = (await remoteClient.listTools()).tools;
+      expect(localTools).toHaveLength(11);
+      expect(remoteTools).toEqual(localTools);
+      const byName = new Map(remoteTools.map(tool => [tool.name, tool]));
+      expect(Object.keys((byName.get("open_workspace")!.inputSchema as { properties: Record<string, unknown> }).properties))
+        .toEqual(expect.arrayContaining(["path", "mode", "base_ref", "known_instruction_revision"]));
+      expect(Object.keys((byName.get("exec_command")!.inputSchema as { properties: Record<string, unknown> }).properties))
+        .toEqual(expect.arrayContaining(["tty", "columns", "rows", "max_output_tokens"]));
+      expect(Object.keys((byName.get("write_stdin")!.inputSchema as { properties: Record<string, unknown> }).properties))
+        .toEqual(expect.arrayContaining(["columns", "rows", "max_output_tokens"]));
+      expect(Object.keys((byName.get("process_status")!.inputSchema as { properties: Record<string, unknown> }).properties))
+        .toEqual(expect.arrayContaining(["workspace_id", "operation_id", "include_output", "max_output_tokens", "wait_ms"]));
+      expect(localClient.getInstructions()).toBe(remoteClient.getInstructions());
+      expect(localClient.getInstructions()).toContain("prefer Tela Local");
+      expect(localClient.getInstructions()).toContain("ioAvailable=false");
+      expect(byName.get("open_workspace")!.description!.split(". ")[0]).toContain("local folder on the host");
+      expect(byName.get("exec_command")!.description!.split(". ")[0]).toContain("Xcode/xcrun");
+
+      for (const [label, client] of [["local", localClient], ["remote", remoteClient]] as const) {
+        const workspace = jsonContent(await client.callTool({ name: "open_workspace", arguments: { path: root } })) as { id: string };
+        const operationId = randomUUID();
+        const cmd = process.platform === "win32"
+          ? `"${process.execPath}" async-fixture.ts ${label}`
+          : `'${process.execPath}' async-fixture.ts ${label}`;
+        const started = jsonContent(await client.callTool({
+          name: "exec_command",
+          arguments: { workspace_id: workspace.id, cmd, operation_id: operationId, yield_time_ms: 0 },
+        })) as { state: string; ioAvailable: boolean; nextAction: string };
+        expect(["starting", "running"]).toContain(started.state);
+        expect(started.ioAvailable).toBe(false);
+        expect(started.nextAction).toContain("write_stdin");
+
+        // Cancelling a bounded process_status wait aborts only the observer on this transport.
+        const controller = new AbortController();
+        const waiting = client.callTool(
+          { name: "process_status", arguments: { workspace_id: workspace.id, operation_id: operationId, wait_ms: 5000 } },
+          undefined,
+          { signal: controller.signal },
+        );
+        setTimeout(() => controller.abort(), 40);
+        await expect(waiting).rejects.toThrow();
+
+        // Underlying execution continues and finishes; include_output=true retrieves merged stdout+stderr tail.
+        const settled = jsonContent(await client.callTool({
+          name: "process_status",
+          arguments: { workspace_id: workspace.id, operation_id: operationId, wait_ms: 5000, include_output: true },
+        })) as { state: string; exitCode: number; ioAvailable: boolean; outputStatus: string; output: string; outputRecovered: boolean };
+        expect(settled).toMatchObject({
+          state: "exited",
+          exitCode: 0,
+          ioAvailable: false,
+          outputStatus: "retained",
+          outputRecovered: true,
+        });
+        expect(settled.output).toContain(`${label}:stdout-1`);
+        expect(settled.output).toContain(`${label}:stderr-2`);
+        expect(settled.output).toContain(`${label}:stdout-3`);
+        expect(readFileSync(join(root, `${label}.done`), "utf8")).toBe("ok");
+
+        // Recover through the parameters available in an older Local MCP catalog.
+        const status = jsonContent(await client.callTool({
+          name: "process_status",
+          arguments: { workspace_id: workspace.id, operation_id: operationId },
+        })) as { state: string; sessionId: number; nextAction: string };
+        expect(status.state).toBe("exited");
+        expect(status).not.toHaveProperty("output");
+        expect(status.nextAction).toContain("omitting chars");
+        const recovered = jsonContent(await client.callTool({
+          name: "write_stdin",
+          arguments: { workspace_id: workspace.id, session_id: status.sessionId },
+        })) as { state: string; output: string };
+        expect(recovered.state).toBe("exited");
+        expect(recovered.output).toContain(`${label}:stdout-3`);
+      }
+
+      // write_stdin with omitted chars also collects output when ioAvailable=false.
+      const workspace = jsonContent(await localClient.callTool({ name: "open_workspace", arguments: { path: root } })) as { id: string };
+      const pollCmd = process.platform === "win32"
+        ? `"${process.execPath}" async-fixture.ts poll`
+        : `'${process.execPath}' async-fixture.ts poll`;
+      const running = jsonContent(await localClient.callTool({
+        name: "exec_command",
+        arguments: { workspace_id: workspace.id, cmd: pollCmd, yield_time_ms: 0 },
+      })) as { sessionId: number; ioAvailable: boolean };
+      expect(running.ioAvailable).toBe(false);
+      const collected = jsonContent(await localClient.callTool({
+        name: "write_stdin",
+        arguments: { workspace_id: workspace.id, session_id: running.sessionId, yield_time_ms: 5000 },
+      })) as { state: string; output: string; ioAvailable: boolean };
+      expect(collected.state).toBe("exited");
+      expect(collected.ioAvailable).toBe(false);
+      expect(collected.output).toContain("poll:stderr-2");
+      expect(collected.output).toContain("poll:stdout-3");
+    } finally {
+      await localClient.close().catch(() => {});
+      await remoteClient.close().catch(() => {});
+      await localServer.close().catch(() => {});
+      await remoteGateway.close().catch(() => {});
+      await chat.close().catch(() => {});
       removeFixture(base);
     }
   });

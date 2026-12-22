@@ -204,6 +204,17 @@ export interface ChatProcessStatus {
   readonly signal?: string;
   /** Opaque retained result receipt, not a claim that output is still available. */
   readonly resultReceipt?: { readonly fingerprint: string; readonly truncated: boolean };
+  /** Populated only when includeOutput=true is requested on process_status. */
+  readonly outputStatus?: "retained" | "not_final" | "unavailable";
+  readonly output?: string;
+  readonly outputTruncated?: boolean;
+  readonly outputRecovered?: boolean;
+}
+
+export interface InspectProcessOptions {
+  readonly includeOutput?: boolean;
+  readonly maxOutputTokens?: number;
+  readonly waitMs?: number;
 }
 
 function parseStore(value: unknown): OperationStore {
@@ -641,7 +652,7 @@ export class ChatProcessManager {
     return committed;
   }
 
-  async #observeOwned(operation: DurableOperation, request: ProcessOwnerRequest): Promise<ChatProcessSnapshot> {
+  async #observeOwned(operation: DurableOperation, request: ProcessOwnerRequest, signal?: AbortSignal): Promise<ChatProcessSnapshot> {
     const completed = this.#reconcileOwnedCompletion(operation);
     if (["exited", "signaled", "spawn_failed"].includes(completed.state)) {
       if (request.action === "stdin" || request.action === "terminal-input") throw new Error("process input is no longer available");
@@ -651,8 +662,9 @@ export class ChatProcessManager {
     const descriptor = journal.readLive(claim);
     let result: ChatProcessSnapshot;
     try {
-      result = await callProcessOwner(descriptor, request) as ChatProcessSnapshot;
+      result = await callProcessOwner(descriptor, request, signal) as ChatProcessSnapshot;
     } catch (error) {
+      signal?.throwIfAborted();
       // A fast owner can publish its terminal receipt and close its transport
       // after our initial read but before this observation is delivered.
       // Recover only independently verified completion, never replay a write
@@ -1127,6 +1139,32 @@ export class ChatProcessManager {
     return Object.freeze(this.#unsettledOperations().map(operation => this.#statusSnapshot(operation)));
   }
 
+  /** Wait for an exact unsettled execution to settle; signal stops only this observer. */
+  async #awaitSettlement(operation: DurableOperation, signal?: AbortSignal): Promise<DurableOperation> {
+    let current = this.#reconcileOwnedCompletion(operation);
+    if (!["exited", "signaled", "spawn_failed"].includes(current.state)) {
+      if (current.executionMode === "owned-worker-v1") {
+        if (this.#noLiveOwner.has(current.operationId)) {
+          throw new Error("the exact process owner is unavailable");
+        }
+        const { journal, claim } = this.#ownedEvidence(current);
+        try {
+          await callProcessOwner(journal.readLive(claim), { action: "await-completion" }, signal);
+        } catch (error) {
+          signal?.throwIfAborted();
+          current = this.#reconcileOwnedCompletion(current);
+          if (!["exited", "signaled", "spawn_failed"].includes(current.state)) throw error;
+        }
+      } else {
+        const session = this.#sessions.get(current.sessionId);
+        if (!session) throw new Error("the exact process session is no longer available for completion waiting");
+        await waitForProcessClose(session, signal);
+      }
+    }
+    signal?.throwIfAborted();
+    return this.#reconcileOwnedCompletion(current);
+  }
+
   /** Wait for the exact existing executions to settle; the signal stops only this observer. */
   async awaitProcess(input: { workspaceId: string; sessionId: number; signal?: AbortSignal }): Promise<ChatProcessSnapshot> {
     const workspace = this.#workspaces.get(input.workspaceId);
@@ -1146,28 +1184,7 @@ export class ChatProcessManager {
     };
     emitDiagnosticEvent("chatgpt_tela_chat", "process_wait_started", diagnostic);
     try {
-      let current = await this.#reconcileOwnedCompletion(operation);
-      if (!["exited", "signaled", "spawn_failed"].includes(current.state)) {
-        if (current.executionMode === "owned-worker-v1") {
-          if (this.#noLiveOwner.has(current.operationId)) {
-            throw new Error("the exact process owner is unavailable");
-          }
-          const { journal, claim } = this.#ownedEvidence(current);
-          try {
-            await callProcessOwner(journal.readLive(claim), { action: "await-completion" }, input.signal);
-          } catch (error) {
-            input.signal?.throwIfAborted();
-            current = await this.#reconcileOwnedCompletion(current);
-            if (!["exited", "signaled", "spawn_failed"].includes(current.state)) throw error;
-          }
-        } else {
-          const session = this.#sessions.get(input.sessionId);
-          if (!session) throw new Error("the exact process session is no longer available for completion waiting");
-          await waitForProcessClose(session, input.signal);
-        }
-      }
-      input.signal?.throwIfAborted();
-      current = await this.#reconcileOwnedCompletion(current);
+      const current = await this.#awaitSettlement(operation, input.signal);
       if (!["exited", "signaled", "spawn_failed"].includes(current.state)) {
         throw new Error("the process owner returned without a terminal result");
       }
@@ -1247,11 +1264,73 @@ export class ChatProcessManager {
   }
 
   /** Public on-demand observation and explicit cancellation share one authenticated owner exchange. */
-  async inspect(workspaceId: string, operationId: string): Promise<ChatProcessStatus> {
-    return this.#observeProcess(workspaceId, operationId, "status");
+  async inspect(
+    workspaceId: string,
+    operationId: string,
+    options: InspectProcessOptions = {},
+    signal?: AbortSignal,
+  ): Promise<ChatProcessStatus> {
+    if (options.includeOutput !== undefined && typeof options.includeOutput !== "boolean") {
+      throw new Error("include_output must be a boolean");
+    }
+    validateOutputBudget(options.maxOutputTokens);
+    if (options.maxOutputTokens !== undefined && options.includeOutput !== true) {
+      throw new Error("max_output_tokens requires include_output=true");
+    }
+    const waitMs = options.waitMs === undefined ? 0 : yieldMs(options.waitMs);
+    signal?.throwIfAborted();
+    if (waitMs > 0) {
+      const known = this.status(workspaceId, operationId);
+      const operation = this.#operations.get(known.operationId);
+      const canAwait = operation !== undefined && this.#needsSettlement(operation)
+        && (operation.executionMode === "owned-worker-v1" || this.#sessions.has(operation.sessionId));
+      if (canAwait) {
+        const observer = new AbortController();
+        let timedOut = false;
+        const onCallerAbort = () => observer.abort(signal?.reason ?? new DOMException("operation aborted", "AbortError"));
+        const timer = setTimeout(() => {
+          timedOut = true;
+          observer.abort(new DOMException("process status wait timed out", "TimeoutError"));
+        }, waitMs);
+        signal?.addEventListener("abort", onCallerAbort, { once: true });
+        try {
+          await this.#awaitSettlement(operation, observer.signal);
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          if (!timedOut) throw error;
+        } finally {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onCallerAbort);
+        }
+        signal?.throwIfAborted();
+      }
+    }
+    const observed = await this.#observeProcess(workspaceId, operationId, "status", signal);
+    if (options.includeOutput !== true) return observed;
+    const current = this.#operations.get(observed.operationId) ?? this.#archive.get(observed.operationId);
+    if (current && current.workspaceId === workspaceId && current.resultFingerprint !== undefined) {
+      const recovered = this.#recoverOutput(current);
+      const bounded = limitProcessOutput(
+        { output: recovered.output, outputTruncated: recovered.truncated },
+        options.maxOutputTokens,
+      );
+      return Object.freeze({
+        ...observed,
+        outputStatus: "retained" as const,
+        output: bounded.output,
+        outputTruncated: bounded.outputTruncated,
+        outputRecovered: true,
+      });
+    }
+    return Object.freeze({
+      ...observed,
+      outputStatus: ["exited", "signaled", "spawn_failed"].includes(observed.state)
+        ? "unavailable" as const
+        : "not_final" as const,
+    });
   }
 
-  async #observeProcess(workspaceId: string, operationId: string, action: "status" | "cancel"): Promise<ChatProcessStatus> {
+  async #observeProcess(workspaceId: string, operationId: string, action: "status" | "cancel", signal?: AbortSignal): Promise<ChatProcessStatus> {
     const known = this.status(workspaceId, operationId);
     const operation = this.#operations.get(known.operationId);
     if (!operation || !this.#needsSettlement(operation)) return known;
@@ -1259,7 +1338,7 @@ export class ChatProcessManager {
       if (action === "cancel") throw new Error("execution has no verified owner cancellation authority; inspect its original lifecycle");
       return known;
     }
-    const observed = await this.#observeOwned(operation, { action });
+    const observed = await this.#observeOwned(operation, { action }, signal);
     const settled = this.status(workspaceId, operationId);
     // A signed terminal journal wins if the owner completed while replying.
     if (["exited", "signaled", "spawn_failed"].includes(settled.state)) return settled;

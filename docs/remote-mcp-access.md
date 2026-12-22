@@ -5,7 +5,10 @@ it is not proof of the caller's physical device, and it does not authorize
 access to another device. Local stdio authority is separate. Web delegates
 using Remote share its admission, so disabling it can affect their tool calls;
 in particular, Gemini web connects to **Tela Remote MCP** for file and command
-tools, whereas **Tela Local MCP** is only for standalone local hosts.
+tools, whereas **Tela Local MCP** is only for standalone local hosts (prefer
+Local when client and server share the same machine). Remote serves the same
+11-tool contract as full-mode Local; after upgrading Tela, refresh or reconnect
+the Remote connector in the host if it still caches older tool schemas.
 
 ## Configure and connect
 
