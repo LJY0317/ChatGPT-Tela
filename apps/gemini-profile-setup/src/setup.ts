@@ -1,7 +1,8 @@
 import type { GeminiLoginStatus } from "@tela/provider-gemini-web";
+import type { WebProviderId } from "@tela/web-delegation-core";
 
 export interface GeminiProfileSetupArguments {
-  readonly provider: "gemini" | "ai-studio" | "claude";
+  readonly provider: WebProviderId;
   readonly slot: number;
 }
 
@@ -19,7 +20,7 @@ export function parseGeminiProfileSetupArguments(args: readonly string[]): Gemin
       throw new Error(`unknown Gemini profile setup argument: ${argument}`);
     }
   }
-  if (provider !== "gemini" && provider !== "ai-studio" && provider !== "claude") throw new Error("Web profile setup only supports --provider gemini, ai-studio or claude");
+  if (provider !== "gemini" && provider !== "ai-studio") throw new Error("Web profile setup only supports --provider gemini or ai-studio");
   if (!Number.isSafeInteger(slot) || slot < 1 || slot > 99) throw new Error("--slot must be an integer from 1 to 99");
   return Object.freeze({ provider, slot });
 }

@@ -1,5 +1,4 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { waitOutsideRendererBudget } from "@tela/browser-host";
 
 export const INPUT_DELAY_RANGE_MS = Object.freeze({ min: 400, max: 600 });
 
@@ -51,16 +50,16 @@ export async function browserInput<T>(dispatch: () => Promise<T>, signal?: Abort
   timing: InputTiming = {}, kind: "input" | "click" = "input"): Promise<T> {
   const profile = timing.profileId ?? "";
   const pause = (owner?: AbortSignal) => pauseForRange(kind === "click" ? CLICK_DELAY_RANGE_MS : INPUT_DELAY_RANGE_MS, timing, owner);
-  await waitOutsideRendererBudget(() => acquire(profile, signal));
+  await acquire(profile, signal);
   try {
     signal?.throwIfAborted();
-    await waitOutsideRendererBudget(() => pause(signal));
+    await pause(signal);
     signal?.throwIfAborted();
     try {
       return await dispatch();
     } finally {
       // A partial dispatch still needs its full trailing interval on abort.
-      await waitOutsideRendererBudget(() => pause());
+      await pause();
     }
   } finally {
     const pending = queues.get(profile)!;

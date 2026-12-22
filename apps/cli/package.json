@@ -5,10 +5,8 @@
   "type": "module",
   "dependencies": {
     "@tela/browser-host": "workspace:*",
-    "@tela/chatgpt": "workspace:*",
     "@tela/core": "workspace:*",
     "@tela/chat-service": "workspace:*",
-    "@tela/chatgpt-profile": "workspace:*",
     "@tela/electron-host": "workspace:*",
     "@tela/default-desktop-target": "workspace:*",
     "@tela/gateway": "workspace:*",
@@ -17,7 +15,6 @@
     "@tela/product-uninstall": "workspace:*",
     "@tela/provider-gemini-web": "workspace:*",
     "@tela/provider-ai-studio-web": "workspace:*",
-    "@tela/provider-claude-web": "workspace:*",
     "@tela/service-protocol": "workspace:*",
     "@tela/service-supervisor": "workspace:*",
     "@tela/tailscale-ingress": "workspace:*",

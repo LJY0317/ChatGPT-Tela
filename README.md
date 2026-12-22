@@ -46,10 +46,11 @@ permissions, not in a workspace sandbox. For public HTTPS, follow
 
 ## Independent Web work
 
-The combined Tela distribution includes the Web CLI for ChatGPT, Gemini, Claude
-and AI Studio. Fresh installs start with all four Web providers disabled.
-Connect any provider with one command (`chatgpt`, `gemini`, `ai-studio`, or
-`claude`; slot 1 by default, add `--slot N` only when using another profile).
+The combined Tela distribution includes the Web CLI for Gemini and AI Studio.
+For Codex and Claude, use [local CLI delegation](#local-cli-delegation-preview)
+(`tela agent ask`). Fresh installs start with both Web providers disabled.
+Connect a provider with one command (`gemini` or `ai-studio`; slot 1 by
+default, add `--slot N` only when using another profile).
 Verified sign-in enables only that provider. Login alone is enough for chat
 delegation; connecting MCP is optional when you also want to delegate file or
 command tasks. In Gemini web, connect **Tela Remote MCP** — **Tela Local MCP**
@@ -57,11 +58,13 @@ is for standalone local hosts and is not the same as Gemini web's connection.
 
 ```sh
 tela web connect --provider gemini
-tela web ask --prompt 'Reply with only TELA_OK'
+tela web ask --answer --prompt 'Reply with only TELA_OK'
 # Long or multi-line prompts:
 tela web ask --prompt-file prompt.txt
 ```
 
+A completed ask prints compact metadata without the prompt or answer; `--answer`
+includes the answer in that call, otherwise run the printed `retrieve` command.
 When only one provider is connected, `tela web ask` uses it automatically.
 Pass `--provider <name>` when more than one provider is connected. Manage
 settings with `tela web config`, `tela web approval --set off|full_access`, or
@@ -76,17 +79,15 @@ sending anything. This example creates a provider conversation.
 
 ~~~powershell
 & $tela web connect --provider gemini
-& $tela web ask --prompt 'Reply with only TELA_OK'
+& $tela web ask --answer --prompt 'Reply with only TELA_OK'
 ~~~
 
-ChatGPT Web asks default to **Latest + High**. Tela checks the selection before
-sending. If Latest is missing, it stops without substituting Default, Pro or
-a numbered model. Use `tela web capacity --wait-idle` before an update to wait
+Use `tela web capacity --wait-idle` before an update to wait
 for Web jobs, inspection windows and automatic cleanup to finish.
 
 For later work, reuse a conversation when its background or decisions help.
 Use `tela web sessions --brief` to see recent request excerpts locally.
-Send only the change with `--session ID` for ChatGPT or `--session ID --follow-up`
+Send only the change with `--session ID` for a chat or `--session ID --follow-up`
 for a completed Gemini Task. A Gemini Task follow-up reuses the connector
 confirmed on the immediately preceding task. Pass `--no-connector` to skip it
 or `--connector NAME` to select another app. Without a session ID, ask starts
@@ -95,8 +96,10 @@ a new conversation.
 Check the returned answer. If delivery is uncertain, inspect
 `web sessions` and `web transcripts` before taking further action.
 
-Use [Web delegation](docs/multi-provider-web-delegation.md) for setup for other
-providers, model selection, mid-response steering, follow-up, Task recovery, inspection, concurrency
+Conversations saved by the removed ChatGPT and Claude web delegation stay
+readable with `web sessions` and `web transcripts`.
+
+Use [Web delegation](docs/multi-provider-web-delegation.md) for setup, model selection, mid-response steering, follow-up, Task recovery, inspection, concurrency
 and conversation cleanup. Never resend an uncertain submission simply because
 the local observer lost its answer.
 

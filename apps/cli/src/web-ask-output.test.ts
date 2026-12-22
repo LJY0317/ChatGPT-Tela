@@ -1,0 +1,70 @@
+import { expect, spyOn, test } from "bun:test";
+import { runWebCli, runWebCommand } from "./web-command";
+
+const answer = "Finding: ".concat("the retry path reuses the saved receipt. ".repeat(30));
+const prompt = "Review the retry path and report only defects. ".repeat(12);
+const stamp = "2026-12-22T00:00:00.000Z";
+const session = { id: "s-1", providerId: "gemini", mode: "task", profileSlot: 1, conversationId: "c-1",
+  conversationUrl: "https://gemini.google.com/app/c-1", status: "ready", createdAt: stamp, updatedAt: stamp, owner: "agent-a" };
+const completed = { session, runtimeSessionId: "rt-1",
+  turn: { id: "t-1", sessionId: "s-1", status: "completed", prompt, answer, submissionState: "submitted",
+    modelObservation: { selectionId: "m", label: "Model" }, createdAt: stamp, updatedAt: stamp, completedAt: stamp },
+  webContext: { reused: false, rotated: false, requiresAttention: false, rotationReason: null, sessionId: "s-1" },
+  taskId: "task-1",
+  transcript: { sessionId: "s-1", providerId: "gemini", mode: "task", profileSlot: 1, conversationId: "c-1",
+    conversationUrl: "https://gemini.google.com/app/c-1", status: "ready", updatedAt: stamp, turnCount: 1,
+    model: { selectionId: "m" }, reasoningEffort: "high", archivedAt: stamp } };
+
+async function print(result: unknown, args: readonly string[] = []) {
+  const printed: string[] = [];
+  const log = spyOn(console, "log").mockImplementation(value => { printed.push(String(value)); });
+  const exit = process.exitCode;
+  try { await runWebCli(["ask", "--provider", "gemini", ...args], { handlers: { ask: () => result } as never, readPrompt: async () => "p" }); }
+  finally { log.mockRestore(); process.exitCode = exit ?? 0; }
+  return printed.join("\n");
+}
+
+test("compact completed output is much smaller than the previous 3287-byte fixture output", async () => {
+  expect(Buffer.byteLength(await print(completed))).toBeLessThan(1000);
+});
+
+test("completed ask is compact; answer only when requested", async () => {
+  const compact = JSON.parse(await print(completed));
+  expect(compact.turn.answer).toBeUndefined();
+  expect(compact.turn.prompt).toBeUndefined();
+  expect(compact.turn).toMatchObject({ id: "t-1", status: "completed", submissionState: "submitted", answerBytes: Buffer.byteLength(answer) });
+  expect(compact.session).toMatchObject({ id: "s-1", owner: "agent-a", conversationId: "c-1" });
+  expect(compact.retrieve).toBe("tela web transcripts --session s-1 --turn t-1");
+  const full = JSON.parse(await print(completed, ["--answer"]));
+  expect(full.turn.answer).toBe(answer);
+  expect(full.turn.prompt).toBeUndefined();
+  expect(full.retrieve).toBeUndefined();
+});
+
+test("an answer without a saved transcript is never dropped", async () => {
+  const { transcript, ...unsaved } = completed;
+  for (const result of [unsaved, { ...completed, transcript: { ...transcript, turnCount: 0 } }]) {
+    const shown = JSON.parse(await print(result));
+    expect(shown.turn.answer).toBe(answer);
+    expect(shown.retrieve).toBeUndefined();
+  }
+});
+
+test("retrieval returns only the requested turn, not the conversation history", async () => {
+  const record = { session, turns: [{ ...completed.turn, id: "t-0", answer: "older" }, completed.turn] };
+  const options = { archive: { read: () => record } as never };
+  expect(await runWebCommand(["transcripts", "--session", "s-1", "--turn", "t-1"], options))
+    .toMatchObject({ sessionId: "s-1", turn: { id: "t-1", answer } });
+  expect(JSON.stringify(await runWebCommand(["transcripts", "--session", "s-1", "--turn", "t-1"], options))).not.toContain("older");
+  await expect(runWebCommand(["transcripts", "--session", "s-1", "--turn", "missing"], options)).rejects.toThrow("No saved turn");
+  await expect(runWebCommand(["transcripts", "--turn", "t-1"], options)).rejects.toThrow("--turn requires --session");
+});
+
+test("attention and failure results stay fully visible", async () => {
+  for (const extra of [{ webContext: { ...completed.webContext, requiresAttention: true } }, { archiveError: "disk" }, { observationError: "x" },
+    { turn: { ...completed.turn, status: "waiting_approval" } }, { turn: { ...completed.turn, submissionState: "unconfirmed" } }]) {
+    const shown = JSON.parse(await print({ ...completed, ...extra }));
+    expect(shown.turn.answer).toBeDefined();
+    expect(shown.turn.prompt).toBeDefined();
+  }
+});

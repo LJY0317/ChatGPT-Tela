@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import { createContext, runInContext } from "node:vm";
-import { withInputQueueWaitObserver } from "@tela/browser-host";
 import { browserInput, CHARACTER_DELAY_RANGE_MS, CLICK_DELAY_RANGE_MS, INPUT_DELAY_RANGE_MS } from "./input-pacing";
 import { dispatchOwnedInput, ElectronWebContentsPageAutomation, type ElectronWebContentsLike } from "./page-automation";
 
@@ -600,47 +599,12 @@ test("a blocked profile does not delay other slots or providers", async () => {
   const events: string[] = [];
   const run = (profileId: string, action: () => Promise<void>) =>
     browserInput(action, undefined, { ...instant, profileId });
-  const first = run("chatgpt-1", async () => {
-    await Promise.all(["chatgpt-2", "gemini-1"].map(id => run(id, async () => { events.push(id); })));
+  const first = run("gemini-2", async () => {
+    await Promise.all(["ai-studio-1", "gemini-1"].map(id => run(id, async () => { events.push(id); })));
     events.push("first done");
   });
-  const second = run("chatgpt-1", async () => { events.push("second"); });
+  const second = run("gemini-2", async () => { events.push("second"); });
   await Promise.all([first, second]);
-  expect(events).toEqual(["chatgpt-2", "gemini-1", "first done", "second"]);
+  expect(events).toEqual(["ai-studio-1", "gemini-1", "first done", "second"]);
 });
 
-test("browserInput suspends renderer budget observer during same-profile queue wait and pacing, but resumes during dispatch", async () => {
-  const profileId = "chatgpt-shared-budget";
-  let releaseFirst!: () => void;
-  const firstReady = new Promise<void>(resolve => { releaseFirst = resolve; });
-  const first = browserInput(async () => { await firstReady; }, undefined, { ...instant, profileId });
-
-  let suspended = 0;
-  const states: string[] = [];
-  const observer = {
-    suspend() {
-      suspended += 1;
-      states.push(`suspend:${suspended}`);
-      return () => {
-        suspended -= 1;
-        states.push(`resume:${suspended}`);
-      };
-    },
-  };
-
-  const second = withInputQueueWaitObserver(observer, () => browserInput(async () => {
-    states.push(`dispatch:suspended=${suspended}`);
-    return "ok";
-  }, undefined, {
-    profileId,
-    wait: async () => { states.push(`pause:suspended=${suspended}`); },
-  }));
-
-  await Promise.resolve();
-  releaseFirst();
-  await first;
-  expect(await second).toBe("ok");
-  expect(states).toContain("dispatch:suspended=0");
-  expect(states.filter(s => s === "pause:suspended=1")).toHaveLength(2);
-  expect(suspended).toBe(0);
-});

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { decideChatGptApproval } from "./approval-policy";
+import { decideApproval } from "./approval-policy";
 
-describe("ChatGPT approval automation policy", () => {
+describe("approval choice policy", () => {
   const observed = {
     cardCount: 1,
     denyCount: 1,
@@ -11,12 +11,8 @@ describe("ChatGPT approval automation policy", () => {
     unknownCount: 0,
   } as const;
 
-  test("defaults to no automatic action", () => {
-    expect(decideChatGptApproval("off", observed)).toEqual({ action: "none", reason: "disabled" });
-  });
-
-  test("full_access chooses one-shot when conversation access is unavailable", () => {
-    expect(decideChatGptApproval("full_access", observed)).toEqual({
+  test("chooses one-shot when conversation access is unavailable", () => {
+    expect(decideApproval(observed)).toEqual({
       action: "approve_once",
       preferredChoice: "allow_once",
     });
@@ -29,7 +25,7 @@ describe("ChatGPT approval automation policy", () => {
       allowOnceCount: 1,
       allowCount: 1,
     };
-    expect(decideChatGptApproval("full_access", withConversation)).toEqual({
+    expect(decideApproval(withConversation)).toEqual({
       action: "approve_conversation",
       preferredChoice: "allow_conversation",
     });
@@ -41,43 +37,43 @@ describe("ChatGPT approval automation policy", () => {
       allowCount: 1,
       allowOnceCount: 0,
     };
-    expect(decideChatGptApproval("full_access", genericAllow)).toEqual({
+    expect(decideApproval(genericAllow)).toEqual({
       action: "approve_once",
       preferredChoice: "allow",
     });
   });
 
   test("card text and auxiliary controls do not affect the selected choice", () => {
-    expect(decideChatGptApproval("full_access", { ...observed, unknownCount: 4 })).toEqual({
+    expect(decideApproval({ ...observed, unknownCount: 4 })).toEqual({
       action: "approve_once",
       preferredChoice: "allow_once",
     });
   });
 
   test("card count does not block an individually resolved approval", () => {
-    expect(decideChatGptApproval("full_access", { ...observed, cardCount: 2 })).toEqual({
+    expect(decideApproval({ ...observed, cardCount: 2 })).toEqual({
       action: "approve_once", preferredChoice: "allow_once",
     });
-    expect(decideChatGptApproval("full_access", { ...observed, cardCount: 0 })).toEqual({
+    expect(decideApproval({ ...observed, cardCount: 0 })).toEqual({
       action: "none",
       reason: "absent",
     });
     // Multiple Deny buttons fail closed
-    expect(decideChatGptApproval("full_access", { ...observed, denyCount: 2 })).toEqual({
+    expect(decideApproval({ ...observed, denyCount: 2 })).toEqual({
       action: "none",
       reason: "ambiguous",
     });
     // Multiple Allow buttons of same type fail closed
-    expect(decideChatGptApproval("full_access", { ...observed, allowOnceCount: 2 })).toEqual({
+    expect(decideApproval({ ...observed, allowOnceCount: 2 })).toEqual({
       action: "none",
       reason: "ambiguous",
     });
-    expect(decideChatGptApproval("full_access", { ...observed, allowCount: 2, allowOnceCount: 0 })).toEqual({
+    expect(decideApproval({ ...observed, allowCount: 2, allowOnceCount: 0 })).toEqual({
       action: "none",
       reason: "ambiguous",
     });
     // No Allow buttons fail closed
-    expect(decideChatGptApproval("full_access", { ...observed, allowOnceCount: 0, allowCount: 0 })).toEqual({
+    expect(decideApproval({ ...observed, allowOnceCount: 0, allowCount: 0 })).toEqual({
       action: "none",
       reason: "unrecognized",
     });

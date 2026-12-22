@@ -1,8 +1,6 @@
 import { browserInput, type InputTiming } from "./input-pacing";
 import { PRODUCT_BRAND, diagnosticContext, diagnosticFingerprint, emitDiagnosticEvent, withDiagnosticContext } from "@tela/core";
-import { EventEmitter, once } from "node:events";
 import {
-  BROWSER_READ_ONLY_PREVIEW,
   BROWSER_INSPECTION_INPUT,
   BROWSER_INPUT_OWNERSHIP,
   BROWSER_INPUT_PREPARATION,
@@ -10,13 +8,9 @@ import {
   BROWSER_PAGE_AUTOMATION,
   BROWSER_DOCUMENT_LIFETIME,
   BROWSER_MAIN_FRAME_HTTP_STATUS,
-  BROWSER_NETWORK_POSTS,
   ControlledBrowserHost,
   type BrowserHost,
-  type BrowserPreviewRegion,
   type BrowserSurfaceCapability,
-  type BrowserNetworkPostEvent,
-  type BrowserNetworkPostWindow,
 } from "@tela/browser-host";
 import type { BrowserWindowConstructorOptions, Rectangle, WebRequest } from "electron";
 import { lstatSync } from "node:fs";
@@ -38,8 +32,6 @@ export interface ElectronBrowserWindowLike {
   isDestroyed(): boolean;
   destroy(): void;
   getTitle?(): string;
-  once?(event: "ready-to-show", listener: () => void): void;
-  off?(event: "ready-to-show", listener: () => void): void;
   on?(event: "close", listener: (event: { preventDefault(): void }) => void): void;
   removeListener?(event: "close", listener: (event: { preventDefault(): void }) => void): void;
 }
@@ -48,66 +40,12 @@ export type ElectronWindowFactory = (
   options: BrowserWindowConstructorOptions,
 ) => ElectronBrowserWindowLike | Promise<ElectronBrowserWindowLike>;
 
-interface ElectronAuthCookieLike {
-  readonly domain?: string;
-  readonly name?: string;
-  readonly expirationDate?: number;
-  readonly session?: boolean;
-  readonly secure?: boolean;
-  readonly httpOnly?: boolean;
-}
-
 interface ElectronProfileSessionLike {
-  readonly webRequest?: Pick<WebRequest, "onCompleted" | "onErrorOccurred" | "onSendHeaders" | "onResponseStarted">;
+  readonly webRequest?: Pick<WebRequest, "onCompleted" | "onErrorOccurred">;
   readonly storagePath?: string | null;
-  readonly cookies?: {
-    on?(event: "changed", listener: (event: unknown, cookie: ElectronAuthCookieLike, cause: string, removed: boolean) => void): void;
-    removeListener?(event: "changed", listener: (event: unknown, cookie: ElectronAuthCookieLike, cause: string, removed: boolean) => void): void;
-  };
 }
 
-interface SessionAuthObserver {
-  refs: number;
-  storageSignature?: string;
-  readonly listener: (event: unknown, cookie: ElectronAuthCookieLike, cause: string, removed: boolean) => void;
-  readonly session: ElectronProfileSessionLike;
-  readonly origin: ReturnType<typeof diagnosticContext>;
-}
-
-interface SessionAuthDiagnosticsLease {
-  refreshStorage(): void;
-  release(): void;
-}
-
-const sessionAuthObservers = new WeakMap<object, SessionAuthObserver>();
-
-function authDomainClass(value: string | undefined): string | undefined {
-  const domain = value?.toLowerCase().replace(/^\./, "");
-  if (!domain) return undefined;
-  if (domain === "chatgpt.com" || domain.endsWith(".chatgpt.com")) return "chatgpt";
-  if (domain === "openai.com" || domain.endsWith(".openai.com")) return "openai";
-  return undefined;
-}
-
-function authEntryClass(name: string | undefined): string | undefined {
-  const value = name?.toLowerCase();
-  if (!value) return undefined;
-  if (value.includes("session")) return "session";
-  if (value.includes("csrf")) return "csrf";
-  if (value.includes("auth")) return "auth";
-  if (value.includes("token")) return "token";
-  return undefined;
-}
-
-const AUTH_CHANGE_CAUSES = new Set([
-  "inserted", "inserted-no-change-overwrite", "inserted-no-value-change-overwrite",
-  "explicit", "overwrite", "expired", "evicted", "expired-overwrite",
-]);
-
-function authRemovalCause(value: string): string {
-  return AUTH_CHANGE_CAUSES.has(value)
-    ? value.replaceAll("-", "_") : "unknown";
-}
+const observedStorage = new WeakMap<object, string>();
 
 function storageObservation(session: ElectronProfileSessionLike): {
   readonly state: "present" | "missing" | "unavailable";
@@ -127,96 +65,16 @@ function storageObservation(session: ElectronProfileSessionLike): {
   }
 }
 
-function retainSessionAuthDiagnostics(session: ElectronProfileSessionLike | undefined, origin: ReturnType<typeof diagnosticContext>): SessionAuthDiagnosticsLease {
-  if (!session || typeof session !== "object" || !session.cookies?.on || !session.cookies.removeListener) {
-    withDiagnosticContext(origin, () => emitDiagnosticEvent("chatgpt_tela_web_auth", "session_observer_unavailable", {}));
-    return { refreshStorage() {}, release() {} };
-  }
-  let observer = sessionAuthObservers.get(session as object);
-  if (!observer) {
-    observer = {
-      refs: 0,
-      session,
-      origin,
-      listener: (_event, cookie, cause, removed) => {
-        const domainClass = authDomainClass(cookie.domain);
-        const entryClass = authEntryClass(cookie.name);
-        if (!domainClass || !entryClass) return;
-        const nowSeconds = Date.now() / 1000;
-        const expiryClass = cookie.session === true || cookie.expirationDate === undefined ? "session"
-          : cookie.expirationDate <= nowSeconds ? "expired" : cookie.expirationDate <= nowSeconds + 86400 ? "near" : "future";
-        const fields = {
-          domain_class: domainClass,
-          entry_class: entryClass,
-          removal_cause: authRemovalCause(cause),
-          expiry_class: expiryClass,
-          removed,
-          secure: cookie.secure === true,
-          http_only: cookie.httpOnly === true,
-        };
-        withDiagnosticContext(origin, () => emitDiagnosticEvent("chatgpt_tela_web_auth",
-          removed ? "auth_entry_removed" : "auth_entry_changed", fields));
-      },
-    };
-    sessionAuthObservers.set(session as object, observer);
-  }
-  observer.refs++;
-  const current = observer;
-  const observeStorage = () => {
-    const snapshot = storageObservation(current.session);
-    const signature = `${snapshot.state}:${snapshot.fingerprint ?? ""}`;
-    if (signature === current.storageSignature) return;
-    current.storageSignature = signature;
-    withDiagnosticContext(current.origin, () => emitDiagnosticEvent("chatgpt_tela_web_auth", "session_storage_observed", {
-      storage_state: snapshot.state,
-      ...(snapshot.fingerprint ? { storage_generation_fingerprint: snapshot.fingerprint } : {}),
-    }));
-  };
-  if (observer.refs === 1) {
-    try { session.cookies.on("changed", observer.listener); }
-    catch {
-      observer.refs--;
-      sessionAuthObservers.delete(session as object);
-      return { refreshStorage() {}, release() {} };
-    }
-    observeStorage();
-  }
-  let released = false;
-  return {
-    refreshStorage: observeStorage,
-    release() {
-      if (released) return;
-      released = true;
-      current.refs--;
-      if (current.refs === 0) {
-        try { current.session.cookies?.removeListener?.("changed", current.listener); }
-        catch { /* Diagnostic teardown never blocks surface retirement. */ }
-        sessionAuthObservers.delete(session as object);
-      }
-    },
-  };
-}
-
-function navigationRouteClass(value: unknown): string {
-  if (typeof value !== "string") return "unknown";
-  try {
-    const url = new URL(value);
-    const host = url.hostname.toLowerCase();
-    if (host === "auth.openai.com" || host.endsWith(".auth.openai.com")) return "auth_host";
-    if (host === "chatgpt.com" || host.endsWith(".chatgpt.com")) {
-      return /\/(?:auth|login|log-in|sign-in|logout)(?:\/|$)/i.test(url.pathname) ? "auth_route" : "chatgpt";
-    }
-    if (host === "openai.com" || host.endsWith(".openai.com")) return "openai";
-    return "other";
-  } catch { return "unknown"; }
-}
-
-function observeMainFrameRoute(origin: ReturnType<typeof diagnosticContext>, route: unknown, status?: unknown): void {
-  const routeClass = navigationRouteClass(route);
-  if (routeClass === "other" || routeClass === "unknown") return;
-  withDiagnosticContext(origin, () => emitDiagnosticEvent("chatgpt_tela_web_auth", "main_frame_route_observed", {
-    route_class: routeClass,
-    ...(typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 ? { http_status: status } : {}),
+/** Record when a profile's storage directory is first seen, replaced or lost. */
+function observeSessionStorage(session: ElectronProfileSessionLike | undefined, origin: ReturnType<typeof diagnosticContext>): void {
+  if (!session || typeof session !== "object") return;
+  const snapshot = storageObservation(session);
+  const signature = `${snapshot.state}:${snapshot.fingerprint ?? ""}`;
+  if (observedStorage.get(session) === signature) return;
+  observedStorage.set(session, signature);
+  withDiagnosticContext(origin, () => emitDiagnosticEvent("chatgpt_tela_browser", "session_storage_observed", {
+    storage_state: snapshot.state,
+    ...(snapshot.fingerprint ? { storage_generation_fingerprint: snapshot.fingerprint } : {}),
   }));
 }
 
@@ -329,42 +187,10 @@ export function createElectronBrowserHost(input: {
       scope_fingerprint: diagnosticFingerprint(taskId), epoch_fingerprint: diagnosticFingerprint(epochId),
     }));
     const browserSession = (window.webContents as unknown as { readonly session?: ElectronProfileSessionLike }).session;
-    const sessionAuthDiagnostics = retainSessionAuthDiagnostics(browserSession, origin);
-    let activePostWindow: { readonly record: (event: BrowserNetworkPostEvent) => void;
-      readonly close: () => void } | undefined;
+    observeSessionStorage(browserSession, origin);
     const releaseNetworkDiagnostics = retainRendererNetworkDiagnostics(browserSession, {
       webContentsId, origin,
-      onPost: event => activePostWindow?.record(event),
     });
-    const networkPosts = browserSession?.webRequest
-      && typeof webContentsId === "number"
-      ? { begin(): BrowserNetworkPostWindow {
-        if (activePostWindow) throw new Error("A network send witness is already active on this surface");
-        const emitter = new EventEmitter();
-        const events: BrowserNetworkPostEvent[] = [];
-        let revision = 0, overflowed = false, closed = false;
-        const close = () => {
-          if (closed) return;
-          closed = true;
-          activePostWindow = undefined;
-          emitter.emit("change");
-        };
-        activePostWindow = { close, record(event) {
-          if (closed) return;
-          if (events.length === 64) overflowed = true;
-          else events.push(event);
-          revision++;
-          emitter.emit("change");
-        } };
-        return {
-          snapshot: () => ({ revision, events: [...events], overflowed }),
-          async waitForChange(previous, signal) {
-            if (closed || revision !== previous) return;
-            await once(emitter, "change", { ...(signal ? { signal } : {}) });
-          },
-          close,
-        };
-      } } : undefined;
     const emitter = window.webContents as typeof window.webContents & {
       on?: (event: string, listener: (...args: unknown[]) => void) => void;
       removeListener?: (event: string, listener: (...args: unknown[]) => void) => void;
@@ -477,16 +303,9 @@ export function createElectronBrowserHost(input: {
         if ((args[0] as { isMainFrame?: boolean } | undefined)?.isMainFrame === false) return;
         mainFrameHttpStatus = typeof args[1] === "string" && typeof args[2] === "number"
           && Number.isInteger(args[2]) && args[2] >= 100 && args[2] <= 599 ? { url: args[1], status: args[2] } : undefined;
-        observeMainFrameRoute(origin, args[1], args[2]);
-      };
-      const redirectListener = (...args: unknown[]) => {
-        const details = args[1] as { url?: unknown; isMainFrame?: boolean } | undefined;
-        if (details?.isMainFrame === false) return;
-        observeMainFrameRoute(origin, details?.url);
       };
       emitter.on("did-navigate", navigationListener); listeners.push(["did-navigate", navigationListener]);
       emitter.on("did-start-navigation", resetHttpStatus); listeners.push(["did-start-navigation", resetHttpStatus]);
-      emitter.on("did-redirect-navigation", redirectListener); listeners.push(["did-redirect-navigation", redirectListener]);
     }
     const detachDiagnostics = () => { for (const [event, listener] of listeners) emitter.removeListener?.(event, listener); };
     const inspection = withDiagnosticContext(origin, () => new InspectionInput(emitter));
@@ -506,82 +325,12 @@ export function createElectronBrowserHost(input: {
       if (hidden()) throw new Error("Hidden browser input was not prepared for its renderer");
       inspection.send(event);
     }, timing, documentLifetime ? pageNavigation : undefined);
-    // Navigation completion does not establish that a newly hidden window has a
-    // compositor frame. Observe Electron's initial paint before cropped capture.
-    let initialPaintPending = Boolean(window.once && window.off && window.isVisible);
-    const initialPaintReady = () => { initialPaintPending = false; };
-    if (initialPaintPending) window.once!("ready-to-show", initialPaintReady);
-    const preview = window.webContents.capturePage
-      ? Object.freeze({
-          async captureJpeg(lowerViewport = false, signal?: AbortSignal,
-            readRegion?: (signal?: AbortSignal) => Promise<BrowserPreviewRegion | undefined>): Promise<Uint8Array> {
-            if (closed || window.isDestroyed() || window.webContents.isDestroyed()) {
-              throw new Error("Electron browser surface is closed");
-            }
-            const cropped = lowerViewport || readRegion !== undefined;
-            const captureSignal = cropped
-              ? AbortSignal.any([documentController.signal, ...(signal ? [signal] : [])]) : signal;
-            captureSignal?.throwIfAborted();
-            if (cropped && initialPaintPending && window.isVisible?.() === false) {
-              await new Promise<void>((resolve, reject) => {
-                const cleanup = () => {
-                  window.off!("ready-to-show", ready);
-                  captureSignal!.removeEventListener("abort", abort);
-                };
-                const ready = () => { cleanup(); resolve(); };
-                const abort = () => { cleanup(); reject(captureSignal!.reason); };
-                window.once!("ready-to-show", ready);
-                captureSignal!.addEventListener("abort", abort, { once: true });
-                if (captureSignal!.aborted) abort();
-              });
-              captureSignal?.throwIfAborted();
-              if (closed || window.isDestroyed() || window.webContents.isDestroyed()) {
-                throw new Error("Electron browser surface is closed");
-              }
-            }
-            const region = readRegion ? await readRegion(captureSignal) : undefined;
-            if (readRegion && !region) throw new Error("Latest exchange viewport is unavailable");
-            captureSignal?.throwIfAborted();
-            const image = cropped
-              ? await window.webContents.capturePage!(undefined, { stayHidden: true })
-              : await window.webContents.capturePage!();
-            captureSignal?.throwIfAborted();
-            const size = cropped ? image.getSize?.() : undefined;
-            if (cropped && (!size?.width || size.height < 2 || !image.crop)) {
-              throw new Error("Electron browser preview cannot crop the viewport");
-            }
-            const height = size ? Math.min(600, Math.ceil(size.height / 2)) : 0;
-            let rectangle = size ? { x: 0, y: size.height - height, width: size.width, height } : undefined;
-            if (region) {
-              const current = await readRegion!(captureSignal);
-              captureSignal?.throwIfAborted();
-              if (!size || JSON.stringify(region) !== JSON.stringify(current)
-                || Math.abs(size.width * region.viewportHeight - size.height * region.viewportWidth)
-                  > Math.max(region.viewportWidth, region.viewportHeight)) {
-                throw new Error("Latest exchange viewport could not be confirmed");
-              }
-              const scaleX = size.width / region.viewportWidth, scaleY = size.height / region.viewportHeight;
-              const x = Math.ceil(region.x * scaleX), y = Math.ceil(region.y * scaleY);
-              rectangle = { x, y, width: Math.floor((region.x + region.width) * scaleX) - x,
-                height: Math.floor((region.y + region.height) * scaleY) - y };
-              if (rectangle.width <= 0 || rectangle.height <= 0) throw new Error("Latest exchange viewport is empty");
-            }
-            const bytes = (rectangle ? image.crop!(rectangle) : image).toJPEG(70);
-            if (bytes.byteLength > 4 * 1024 * 1024) {
-              throw new Error("Electron browser preview exceeded the bounded response size");
-            }
-            return new Uint8Array(bytes);
-          },
-        })
-      : undefined;
     try {
       if (initialUrl) await browserInput(() => window.loadURL(initialUrl), undefined, timing);
-      sessionAuthDiagnostics.refreshStorage();
+      observeSessionStorage(browserSession, origin);
     } catch (error) {
-      window.off?.("ready-to-show", initialPaintReady);
       inspection.dispose();
       detachDiagnostics();
-      sessionAuthDiagnostics.release();
       releaseNetworkDiagnostics();
       destroyOwnedWindow();
       throw error;
@@ -691,8 +440,7 @@ export function createElectronBrowserHost(input: {
           return;
         }
         closed = true;
-        window.off?.("ready-to-show", initialPaintReady);
-        emitter.removeListener?.("page-title-updated", titleChanged);
+          emitter.removeListener?.("page-title-updated", titleChanged);
         labelListeners.clear();
         window.removeListener?.("close", hideOnClose);
         hideListeners.clear();
@@ -701,8 +449,6 @@ export function createElectronBrowserHost(input: {
         recordInspection("release");
         inspection.dispose();
         detachDiagnostics();
-        sessionAuthDiagnostics.release();
-        activePostWindow?.close();
         releaseNetworkDiagnostics();
         destroyOwnedWindow();
       },
@@ -719,8 +465,6 @@ export function createElectronBrowserHost(input: {
         if (capability === BROWSER_PAGE_AUTOMATION) return automation as T;
         if (capability === BROWSER_DOCUMENT_LIFETIME && documentLifetime) return documentLifetime as T;
         if (capability === BROWSER_MAIN_FRAME_HTTP_STATUS && documentLifetime) return { current: () => mainFrameHttpStatus } as T;
-        if (capability === BROWSER_NETWORK_POSTS && networkPosts) return networkPosts as T;
-        if (capability === BROWSER_READ_ONLY_PREVIEW && preview) return preview as T;
         return undefined;
       },
       taskId,

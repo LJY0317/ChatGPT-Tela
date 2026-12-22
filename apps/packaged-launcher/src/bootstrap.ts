@@ -7,13 +7,12 @@ import {
   prepareOwnedDirectory, prepareProductServiceDirectories, withPackagedTransitionOwner,
   type OwnershipManifest, type ProductPaths, type ProductPathOptions,
 } from "@tela/product-lifecycle";
-import { verifyInstalledPackage, type ResolvedPackagedMenuBarLaunch } from "./runtime";
+import { verifyInstalledPackage } from "./runtime";
 
 export interface PackagedBootstrapOptions {
   readonly payloadRoot: string;
   readonly launcherExecutablePath?: string;
   readonly pathOptions?: ProductPathOptions;
-  readonly launchSetup?: (launch: ResolvedPackagedMenuBarLaunch) => Promise<number>;
   readonly configurationInput?: string;
 }
 

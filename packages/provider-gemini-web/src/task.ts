@@ -72,6 +72,8 @@ export interface GeminiTask {
 
 export interface GeminiTaskSnapshot extends GeminiTask {
   readonly answer?: string;
+  /** Ephemeral observation-only reason when a settled Task cannot prove ownership. */
+  readonly observationUnconfirmedReason?: string;
 }
 
 export interface GeminiTaskProvider {
@@ -93,6 +95,7 @@ export interface GeminiTaskProvider {
   getConversationId(session: DelegationSession): string | undefined;
   getConversationUrl?(session: DelegationSession): string | undefined;
   getTurnCheckpoint(session: DelegationSession, turnId: string): GeminiTurnCheckpoint | undefined;
+  getObservationUnconfirmedReason?(session: DelegationSession, turnId: string): string | undefined;
   restoreTurn(session: DelegationSession, checkpoint: GeminiTurnCheckpoint): void;
   steerTask(session: DelegationSession, turnId: string, instruction: string, steeringId?: string): Promise<void>;
   cancelTurn(session: DelegationSession, turnId: string): Promise<boolean>;
@@ -876,7 +879,14 @@ export class GeminiTaskAdapter {
       geminiDiagnostic("web_task_observed", { status: updated.status, previous_status_known: true,
         approval_count: updated.pendingApproval?.cardCount ?? 0, has_conversation: hasGeminiTaskConversation(updated) });
     }
-    return Object.freeze({ ...updated, ...(status === "completed" && turn.answer !== undefined ? { answer: turn.answer } : {}) });
+    const unconfirmedReason = status === "running" && updated.lastSteeringStatus !== "pending"
+      ? this.options.provider.getObservationUnconfirmedReason?.(session, activeTask.turn!.id)
+      : undefined;
+    return Object.freeze({
+      ...updated,
+      ...(status === "completed" && turn.answer !== undefined ? { answer: turn.answer } : {}),
+      ...(unconfirmedReason ? { observationUnconfirmedReason: unconfirmedReason } : {}),
+    });
   }
 
   private async requireSession(task: GeminiTask): Promise<DelegationSession | undefined> {

@@ -52,13 +52,10 @@ Full builds bundle the runtime needed by the independent Web CLI.
 | `packages/tailscale-ingress` | Exact managed Funnel routes and public reachability diagnostics |
 | `packages/core` | Shared identity, errors, diagnostics and bounded evidence |
 | `packages/web-delegation-core` | Provider contract, session/turn orchestration, policy, archive and configuration |
-| `packages/chatgpt` | ChatGPT semantic Web adapter, model/composer/approval/answer behavior |
-| `packages/chatgpt-profile` | Isolated ChatGPT browser partition, account and setup proof |
 | `packages/provider-gemini-web` | Gemini Chat and durable Task adapter |
 | `packages/provider-ai-studio-web` | AI Studio Playground adapter |
-| `packages/provider-claude-web` | Claude Chat adapter |
 | `packages/browser-host`, `packages/electron-host` | Browser leases, capabilities, input/observation and Electron implementation |
-| `apps/profile-setup`, `apps/gemini-profile-setup` | Interactive provider sign-in |
+| `apps/gemini-profile-setup` | Interactive provider sign-in |
 | `apps/menu-bar-macos` | AppKit Control Center/menu and maintenance UI |
 | `apps/package-build`, `apps/package-smoke` | Payload composition and isolated acceptance |
 
@@ -208,9 +205,8 @@ Provider UI and network evidence answer distinct questions:
    a provider action or earlier device-local tool effects.
 
 Keep not-submitted, submitted and unconfirmed distinct. A provider error after
-submission must not automatically start another turn. Reconcile a known
-unresolved ChatGPT turn read-only; recover a Gemini Task through its own
-checkpoint. User inspection does not adopt an answer. See
+submission must not automatically start another turn. Recover a Gemini Task
+through its own checkpoint. User inspection does not adopt an answer. See
 [Web diagnostics](diagnostics.md#web-observation-and-recovery).
 
 ### Provider interaction

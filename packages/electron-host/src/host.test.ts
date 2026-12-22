@@ -1,10 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { EventEmitter } from "node:events";
 import { resolve, join } from "node:path";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { observeDiagnosticEvents, type StructuralDiagnosticEvent } from "@tela/core";
-import { BROWSER_DOCUMENT_LIFETIME, BROWSER_INPUT_OWNERSHIP, BROWSER_INSPECTION_INPUT, BROWSER_MAIN_FRAME_HTTP_STATUS, BROWSER_PAGE_AUTOMATION, BROWSER_READ_ONLY_PREVIEW } from "@tela/browser-host";
+import { BROWSER_DOCUMENT_LIFETIME, BROWSER_INPUT_OWNERSHIP, BROWSER_INSPECTION_INPUT, BROWSER_MAIN_FRAME_HTTP_STATUS, BROWSER_PAGE_AUTOMATION } from "@tela/browser-host";
 import type { BrowserWindowConstructorOptions } from "electron";
 import { createElectronBrowserHost, type ElectronBrowserWindowLike } from "./host";
 import { createElectronMainProcessBrowserHost } from "./host";
@@ -19,9 +18,6 @@ class FakeWebContents implements ElectronWebContentsLike {
   executeJavaScript(): Promise<unknown> { return Promise.resolve(0); }
   sendInputEvent(): void {}
   stop(): void {}
-  async capturePage(_rect?: undefined, _options?: { stayHidden?: boolean }) {
-    return { toJPEG: () => new Uint8Array([1, 2, 3, 4]) };
-  }
   isDestroyed(): boolean { return this.destroyed; }
 }
 
@@ -86,129 +82,6 @@ describe("Electron browser host", () => {
     } finally { await host.close(); }
   });
 
-  test("latest exchange crop requires stable visible geometry and the original document", async () => {
-    const window = new FakeWindow();
-    let captures = 0, crops = 0;
-    let replaceDocument = false;
-    window.webContents.capturePage = async (_rect, options) => {
-      captures++;
-      expect(options).toEqual({ stayHidden: true });
-      if (replaceDocument) window.webContents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
-      return { getSize: () => ({ width: 800, height: 600 }), crop: (rectangle: unknown) => {
-        crops++;
-        expect(rectangle).toEqual({ x: 100, y: 80, width: 400, height: 320 });
-        return { toJPEG: () => Uint8Array.of(7, 8) };
-      }, toJPEG: () => { throw Error("unexpected full JPEG"); } };
-    };
-    const host = createElectronBrowserHost({ profileId: "exchange-preview-fixture", createWindow: () => window });
-    try {
-      const surface = await host.acquire({ taskId: "task", epochId: "epoch" });
-      const preview = surface.capability(BROWSER_READ_ONLY_PREVIEW)!;
-      const region = { x: 100, y: 80, width: 400, height: 320, viewportWidth: 800, viewportHeight: 600, identity: "original" };
-      await expect(preview.captureJpeg(true, undefined, async () => undefined)).rejects.toThrow("unavailable");
-      expect(captures).toBe(0);
-      expect(await preview.captureJpeg(true, undefined, async () => region)).toEqual(Uint8Array.of(7, 8));
-      let reads = 0;
-      await expect(preview.captureJpeg(true, undefined, async () => ({ ...region, identity: String(++reads) }))).rejects.toThrow("could not be confirmed");
-      replaceDocument = true;
-      await expect(preview.captureJpeg(true, undefined, async () => region)).rejects.toThrow("owned browser document was replaced or lost");
-      expect(captures).toBe(3);
-      expect(crops).toBe(1);
-      expect(window.events).not.toContain("show");
-    } finally { await host.close(); }
-  });
-  test("cropped preview reads only the lower viewport and keeps the window hidden", async () => {
-    const window = new FakeWindow();
-    let cropped: unknown;
-    window.webContents.capturePage = async (_rect, options) => ({
-      getSize: () => ({ width: 900, height: 1400 }),
-      crop: (rectangle: unknown) => {
-        expect(options).toEqual({ stayHidden: true });
-        cropped = rectangle;
-        return { toJPEG: () => new Uint8Array([5, 6]) };
-      },
-      toJPEG: () => { throw Error("unexpected full JPEG"); },
-    });
-    const host = createElectronBrowserHost({ profileId: "preview-fixture", createWindow: () => window });
-    try {
-      const surface = await host.acquire({ taskId: "task", epochId: "epoch" });
-      expect(await surface.capability(BROWSER_READ_ONLY_PREVIEW)?.captureJpeg(true)).toEqual(new Uint8Array([5, 6]));
-      expect(cropped).toEqual({ x: 0, y: 800, width: 900, height: 600 });
-      expect(window.events).not.toContain("show");
-    } finally {
-      await host.close();
-    }
-  });
-
-  test("the first hidden cropped capture waits for initial paint and drops cancelled or replaced requests", async () => {
-    const events = new EventEmitter();
-    const window = Object.assign(new FakeWindow(), {
-      isVisible: () => false,
-      once: (event: "ready-to-show", listener: () => void) => { events.once(event, listener); },
-      off: (event: "ready-to-show", listener: () => void) => { events.off(event, listener); },
-    });
-    let captures = 0;
-    window.webContents.capturePage = async (_rect, options) => {
-      captures++;
-      expect(options).toEqual({ stayHidden: true });
-      return { getSize: () => ({ width: 800, height: 600 }),
-        crop: () => ({ toJPEG: () => Uint8Array.of(5, 6) }),
-        toJPEG: () => { throw Error("unexpected full JPEG"); } };
-    };
-    const host = createElectronBrowserHost({ profileId: "first-paint-fixture", createWindow: () => window });
-    try {
-      const surface = await host.acquire({ taskId: "task", epochId: "epoch" });
-      const preview = surface.capability(BROWSER_READ_ONLY_PREVIEW)!;
-      const controller = new AbortController();
-      const cancelled = preview.captureJpeg(true, controller.signal);
-      expect(captures).toBe(0);
-      controller.abort(new Error("request cancelled"));
-      await expect(cancelled).rejects.toThrow("request cancelled");
-      expect(events.listenerCount("ready-to-show")).toBe(1);
-      const replaced = preview.captureJpeg(true);
-      window.webContents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
-      await expect(replaced).rejects.toThrow("owned browser document was replaced or lost");
-      expect(events.listenerCount("ready-to-show")).toBe(1);
-      const pending = preview.captureJpeg(true);
-      expect(captures).toBe(0);
-      events.emit("ready-to-show");
-      expect(await pending).toEqual(Uint8Array.of(5, 6));
-      expect(captures).toBe(1);
-      expect(await preview.captureJpeg(true)).toEqual(Uint8Array.of(5, 6));
-      expect(captures).toBe(2);
-      expect(events.listenerCount("ready-to-show")).toBe(0);
-      expect(window.events).not.toContain("show");
-    } finally { await host.close(); }
-  });
-
-  test("shared auth observation never reads credential values and releases its single listener", async () => {
-    const listeners = new Set<(...args: any[]) => void>();
-    const session = { storagePath: null, cookies: {
-      on(_event: string, listener: (...args: any[]) => void) { listeners.add(listener); },
-      removeListener(_event: string, listener: (...args: any[]) => void) { listeners.delete(listener); },
-    } };
-    const rows: StructuralDiagnosticEvent[] = [];
-    const stop = observeDiagnosticEvents(row => rows.push(row));
-    const host = createElectronBrowserHost({ profileId: "auth-fixture", createWindow() {
-      const window = new FakeWindow(); Object.assign(window.webContents, { session }); return window;
-    } });
-    try {
-      const first = await host.acquire({ taskId: "first", epochId: "one" });
-      await host.acquire({ taskId: "second", epochId: "one" });
-      expect(listeners.size).toBe(1);
-      const entry = { domain: ".chatgpt.com", name: "private-session-name", secure: true, httpOnly: true,
-        expirationDate: Date.now() / 1000 + 100000,
-        get value(): string { throw new Error("credential value must never be read"); } };
-      for (const listener of listeners) listener({}, entry, "inserted-no-value-change-overwrite", false);
-      expect(rows.at(-1)).toMatchObject({ stage: "auth_entry_changed", removal_cause: "inserted_no_value_change_overwrite", entry_class: "session" });
-      expect(JSON.stringify(rows)).not.toContain("private-session-name");
-      expect(JSON.stringify(rows)).not.toContain("chatgpt.com");
-      await host.release(first.leaseId);
-      expect(listeners.size).toBe(1);
-      await host.close();
-      expect(listeners.size).toBe(0);
-    } finally { await host.close(); stop?.(); }
-  });
   test("document lifetime follows main-frame replacement and crash without treating SPA/subframes as replacement", async () => {
     const window = new FakeWindow();
     const host = createElectronBrowserHost({ profileId: "document-fixture", createWindow: () => window });
@@ -286,9 +159,6 @@ describe("Electron browser host", () => {
     expect(windows[0]?.events).toEqual(["load:https://chatgpt.com/"]);
 
     expect(first.capability(BROWSER_PAGE_AUTOMATION)).toBeDefined();
-    const observed = host.singleActiveCapability(BROWSER_READ_ONLY_PREVIEW);
-    expect(observed.activeSurfaceCount).toBe(2);
-    expect(observed.capability).toBeUndefined();
     await first.reveal();
     await first.hide();
     await first.navigate("https://chatgpt.com/c/example");
@@ -303,27 +173,6 @@ describe("Electron browser host", () => {
     ]);
 
     await host.release(second.leaseId);
-    await host.close();
-  });
-
-  test("captures one active hidden surface without revealing or focusing it", async () => {
-    const windows: FakeWindow[] = [];
-    const host = createElectronBrowserHost({
-      profileId: "preview-profile",
-      initialUrl: "https://chatgpt.com/",
-      createWindow() {
-        const window = new FakeWindow();
-        windows.push(window);
-        return window;
-      },
-    });
-    const lease = await host.acquire({ taskId: "task", epochId: "epoch" });
-    const before = [...windows[0]!.events];
-    const observed = host.singleActiveCapability(BROWSER_READ_ONLY_PREVIEW);
-    expect(observed.activeSurfaceCount).toBe(1);
-    expect(await observed.capability?.captureJpeg()).toEqual(new Uint8Array([1, 2, 3, 4]));
-    expect(windows[0]!.events).toEqual(before);
-    await host.release(lease.leaseId);
     await host.close();
   });
 

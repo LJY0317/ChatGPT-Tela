@@ -167,8 +167,9 @@ struct TelaWebProfileRowPresentation: Equatable {
 
 struct TelaWorkFirstPromptPresentation: Equatable {
   static let providerNames: [(id: String, name: String)] = [
-    ("chatgpt", "ChatGPT"), ("gemini", "Gemini"), ("ai-studio", "AI Studio"), ("claude", "Claude"),
+    ("gemini", "Gemini"), ("ai-studio", "AI Studio"),
   ]
+  static func name(of id: String) -> String { providerNames.first { $0.id == id }?.name ?? id }
   let providerId: String
   let providerName: String
   var prompt: String {

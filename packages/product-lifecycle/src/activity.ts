@@ -12,16 +12,14 @@ import {
 import { dirname, join } from "node:path";
 import { CliRefusalError } from "@tela/core";
 
-export type ProductActivityKind = "profile-setup" | "web-broker";
+export type ProductActivityKind = "web-broker";
 
 export class ProductActivityActiveError extends CliRefusalError {
   readonly kind: ProductActivityKind;
   readonly scope: string;
 
   constructor(kind: ProductActivityKind, scope: string) {
-    super(kind === "profile-setup"
-      ? `Login setup for profile ${scope} is already active; finish or close the existing setup window before trying again.`
-      : `Web profile ${scope} is already active; try again when its running delegation finishes.`);
+    super(`Web profile ${scope} is already active; try again when its running delegation finishes.`);
     this.name = "ProductActivityActiveError";
     this.kind = kind;
     this.scope = scope;
@@ -45,7 +43,7 @@ function singleLine(value: unknown, field: string): string {
 function parseRecord(value: unknown): ProductActivityRecord {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("product activity record is invalid");
   const item = value as Record<string, unknown>;
-  if (item.version !== 1 || (item.kind !== "profile-setup" && item.kind !== "web-broker")) throw new Error("product activity record is unsupported");
+  if (item.version !== 1 || item.kind !== "web-broker") throw new Error("product activity record is unsupported");
   if (!Number.isSafeInteger(item.pid) || (item.pid as number) < 1) throw new Error("product activity pid is invalid");
   return Object.freeze({
     version: 1,
@@ -141,6 +139,7 @@ export function releaseProductActivity(input: {
 export function webBrokerActivityBlockers(paths: { runtimeRoot: string }, installId: string): readonly string[] {
   const directory = join(paths.runtimeRoot, "activities");
   if (!existsSync(directory)) return [];
+  // Brokers of retired providers can still be running when an older version is updated.
   return readdirSync(directory).filter(name => /^web-broker-(chatgpt|gemini|claude|ai-studio)-[0-9]+\.json$/.test(name))
     .flatMap(name => {
       const scope = name.slice("web-broker-".length, -5);

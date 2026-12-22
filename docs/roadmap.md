@@ -120,10 +120,8 @@ description of supported commands and modes.
 
 | Provider | Unmet acceptance to check |
 | --- | --- |
-| ChatGPT | Login, model/effort, exact composer/send, connector approvals, completion and saved-turn reconciliation |
 | Gemini | Chat and Task mode, live model/thinking controls, Task follow-up, steer/cancel and recovery |
 | AI Studio | Playground input, model selection, exact Run/result, permission/quota refusal |
-| Claude | Chat selection, connector controls, manual approval, answer delivery |
 
 For supported modes test multiple same-session follow-ups, explicit rotation,
 provider route changes and incompatible ownership. Verify both completed
@@ -131,7 +129,7 @@ answer delivery and the actual MCP effects requested in the assignment.
 A provider UI change or an error response must not cause hidden
 resubmission.
 
-For an unconfirmed turn, verify read-only reconciliation or safe refusal.
+For an unconfirmed turn, verify read-only recovery or safe refusal.
 For Gemini, verify Task ownership across browser restarts, suspended
 approval and lost control delivery. A completion from a different turn,
 session, slot or account is never a successful recovery.

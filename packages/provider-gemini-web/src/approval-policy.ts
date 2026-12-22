@@ -1,6 +1,4 @@
-export type ChatGptApprovalAutomationMode = "off" | "full_access";
-
-export interface ChatGptApprovalCardObservation {
+export interface ApprovalCardObservation {
   readonly cardCount: number;
   readonly denyCount: number;
   readonly allowCount: number;
@@ -10,8 +8,8 @@ export interface ChatGptApprovalCardObservation {
   readonly unknownCount: number;
 }
 
-export type ChatGptApprovalDecision =
-  | { readonly action: "none"; readonly reason: "disabled" | "absent" | "ambiguous" | "unrecognized" }
+export type ApprovalDecision =
+  | { readonly action: "none"; readonly reason: "absent" | "ambiguous" | "unrecognized" }
   | { readonly action: "approve_once"; readonly preferredChoice: "allow_once" | "allow" }
   | { readonly action: "approve_conversation"; readonly preferredChoice: "allow_conversation" };
 
@@ -19,11 +17,9 @@ export type ChatGptApprovalDecision =
  * Resolve one currently observed card to one visible choice. Card text and
  * connector names do not participate in this decision.
  */
-export function decideChatGptApproval(
-  mode: ChatGptApprovalAutomationMode,
-  observed: ChatGptApprovalCardObservation,
-): ChatGptApprovalDecision {
-  if (mode === "off") return Object.freeze({ action: "none", reason: "disabled" });
+export function decideApproval(
+  observed: ApprovalCardObservation,
+): ApprovalDecision {
   if (observed.cardCount === 0) return Object.freeze({ action: "none", reason: "absent" });
   if ((observed.denyCount ?? 0) > 1) return Object.freeze({ action: "none", reason: "ambiguous" });
   if ((observed.denyCount ?? 0) !== 1) return Object.freeze({ action: "none", reason: "unrecognized" });

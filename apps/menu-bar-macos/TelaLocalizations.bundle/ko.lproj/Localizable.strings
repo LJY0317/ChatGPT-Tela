@@ -366,7 +366,7 @@
 "Use tela web ask to delegate work. Sign in or inspect a profile when no delegation is active." = "tela web ask로 작업을 위임하세요. 진행 중인 위임이 없을 때 로그인하거나 프로필을 살펴보세요.";
 "Tool approvals" = "도구 승인";
 "Auto-approve tool requests" = "도구 요청 자동 승인";
-"Automatically approves recognized tool requests in ChatGPT and Gemini Web." = "ChatGPT와 Gemini Web에서 인식된 도구 요청을 자동으로 승인합니다.";
+"Automatically approves recognized tool requests in Gemini Web." = "Gemini Web에서 인식된 도구 요청을 자동으로 승인합니다.";
 "Access" = "연결 상태";
 "Connected" = "연결됨";
 "Not connected" = "연결 안 됨";

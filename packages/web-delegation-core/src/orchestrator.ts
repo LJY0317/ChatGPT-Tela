@@ -3,11 +3,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { CliRefusalError } from "@tela/core";
 import { DEFAULT_WEB_DELEGATION_CONFIG, resolveWebDelegationTarget, type WebDelegationConfig } from "./config";
 import { FileTranscriptArchive, type ArchivedDelegationTranscript } from "./transcript-archive";
-import type { WebCallerReason, DelegationSession, DelegationSteeringOutcome, DelegationSteeringResult, DelegationTurn, ProviderModel, WebDelegationManager, WebExecutionMode, WebProviderId } from "./index";
-import { conversationBodyFingerprint, steeringProof, conversationPolicy, cumulativeConversationUsage, measuredRotationReason, unresolvedDelegationTurn,
-  type MeasuredRotationReason, type WebConversationKind, type WebConversationPolicyResult } from "./conversation-policy";
+import type { WebCallerReason, DelegationSession, DelegationSteeringOutcome, DelegationSteeringResult, DelegationTurn, ProviderModel, WebDelegationManager, WebExecutionMode } from "./index";
+import type { ArchivedWebProviderId, WebProviderId } from "./provider";
+import { steeringProof, conversationPolicy, cumulativeConversationUsage, measuredRotationReason, unresolvedDelegationTurn,
+  type MeasuredRotationReason, type WebConversationPolicyResult } from "./conversation-policy";
 import { classifyDelegationFailure, DelegationProviderFailureError, type DelegationFailure, type DelegationFallback } from "./failure";
-import { WebAskRefusal, recordWebAskFailure, validateCallerReason } from "./ask-refusal";
+import { WebAskRefusal, recordWebAskFailure, requireActiveWebRecord, validateCallerReason } from "./ask-refusal";
 import { isExistingDraftError } from "./existing-draft";
 
 export interface WebDelegationScope {
@@ -22,7 +23,6 @@ export interface WebDelegationAskInput extends WebDelegationScope {
   readonly sessionId?: string;
   readonly conversationId?: string;
   readonly rotate?: boolean;
-  readonly kind?: WebConversationKind;
   readonly replacesSessionId?: string;
   readonly callerReason?: WebCallerReason;
   readonly callerReasonNote?: string;
@@ -46,7 +46,7 @@ export interface WebDelegationAskResult {
   readonly previousSessionId?: string;
   readonly webContext?: WebDelegationContextSummary;
   readonly conversationPolicy?: WebConversationPolicyResult;
-  readonly transcript?: ArchivedDelegationTranscript;
+  readonly transcript?: ArchivedDelegationTranscript<WebProviderId>;
   /** Preserve the actual provider result even when local persistence fails. */
   readonly archiveError?: string;
   /** The last proven turn remains available if observation fails or is interrupted. */
@@ -114,7 +114,7 @@ interface SessionProgress {
   readonly turns: Map<string, DelegationTurn>;
   readonly runtimeSessionId: string;
   readonly logicalSession: DelegationSession;
-  readonly previous: ArchivedDelegationTranscript | undefined;
+  readonly previous: ArchivedDelegationTranscript<WebProviderId> | undefined;
   reused: boolean;
   dirty: boolean;
 }
@@ -244,13 +244,13 @@ export class WebDelegationOrchestrator {
     return this.manager.discoverModels(this.scope(input));
   }
 
-  listTranscripts(input: { readonly providerId?: WebProviderId; readonly limit?: number } = {}): readonly ArchivedDelegationTranscript[] {
+  listTranscripts(input: { readonly providerId?: ArchivedWebProviderId; readonly limit?: number } = {}): readonly ArchivedDelegationTranscript[] {
     const limit = input.limit ?? 20;
     if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("Transcript limit must be a positive integer");
     return this.archive.list().filter(record => input.providerId === undefined || record.session.providerId === input.providerId).slice(0, limit);
   }
 
-  readTranscript(sessionId: string, providerId?: WebProviderId): ArchivedDelegationTranscript | undefined {
+  readTranscript(sessionId: string, providerId?: ArchivedWebProviderId): ArchivedDelegationTranscript | undefined {
     const record = this.archive.read(sessionId);
     return record && (providerId === undefined || record.session.providerId === providerId) ? record : undefined;
   }
@@ -273,18 +273,18 @@ export class WebDelegationOrchestrator {
     if (input.rotate && input.sessionId === undefined) throw new Error("--rotate requires --session");
     if (input.replacesSessionId !== undefined) {
       if (!input.replacesSessionId.trim()) throw new Error("replacesSessionId must be non-empty");
-      if (input.sessionId !== undefined || input.rotate || input.conversationId !== undefined || input.kind === "temporary") {
+      if (input.sessionId !== undefined || input.rotate || input.conversationId !== undefined) {
         throw new Error("--replaces can only be used when starting a new saved conversation");
       }
       const replaced = this.archive.read(input.replacesSessionId);
       if (!replaced) throw new Error("Unknown delegation session: " + input.replacesSessionId);
       if (replaced.session.ownership !== "created" || replaced.session.remoteDeletedAt) throw new Error("--replaces requires a non-deleted Tela-created session");
     }
-    if (input.kind === "temporary" && input.sessionId !== undefined && !input.rotate) throw new Error("Temporary Chat requires a new session");
     const known = input.sessionId === undefined ? undefined
       : this.manager.getSession(this.runtimeSessions.get(input.sessionId) ?? input.sessionId);
     let session = known?.status === "ready" ? this.manager.getSessionSnapshot(known.id) : undefined;
-    let archived = input.sessionId !== undefined ? this.archive.read(input.sessionId) : undefined;
+    const saved = input.sessionId !== undefined ? this.archive.read(input.sessionId) : undefined;
+    let archived = saved && requireActiveWebRecord(saved);
     if (input.sessionId !== undefined && !session && !archived && !autoRotatePredecessor) {
       throw new WebAskRefusal("unknown_session", "Unknown delegation session: " + input.sessionId, "session_lookup");
     }
@@ -301,7 +301,6 @@ export class WebDelegationOrchestrator {
       throw new WebAskRefusal("unresolved_turn", "Conversation has an unresolved or active request; cannot rotate", "session_admission");
     }
     if (!input.rotate && owner?.status === "closed" && !owner.remoteDeletedAt) throw new WebAskRefusal("session_closed", "Delegation conversation is closed", "session_admission");
-    if (!input.rotate && owner?.kind === "temporary") throw new WebAskRefusal("conversation_unavailable", "Temporary Chat cannot be reopened", "session_admission");
     const predecessor = input.rotate ? owner : undefined;
     const rotationReason = autoRotationReason ?? (predecessor
       ? measuredRotationReason(this.policy(predecessor, archived?.turns ?? [], false, input.prompt)) : undefined);
@@ -310,7 +309,7 @@ export class WebDelegationOrchestrator {
     const conversationUrl = input.rotate ? undefined : owner?.conversationUrl;
     if (archived && !conversationId && !conversationUrl) throw new WebAskRefusal("conversation_unavailable", "Archived session has no proven conversation to reopen", "session_admission");
 
-    const sameScope = (candidate: DelegationSession) => candidate.providerId === scope.providerId
+    const sameScope = (candidate: DelegationSession<ArchivedWebProviderId>) => candidate.providerId === scope.providerId
       && candidate.mode === scope.mode && candidate.profileSlot === scope.profileSlot;
     if (!session && conversationId !== undefined) {
       const candidates = this.manager.listSessions().filter(candidate => candidate.status === "ready" && sameScope(candidate))
@@ -318,7 +317,7 @@ export class WebDelegationOrchestrator {
       if (candidates.length > 1) throw new WebAskRefusal("unknown_session", "Multiple owned sessions refer to this conversation; choose a session id", "session_lookup");
       session = candidates[0];
       if (session && this.busySessions.has(session.id)) throw new WebAskRefusal("session_busy", "Delegation session already has an active request", "session_admission");
-      const records = this.archive.list().filter(record => sameScope(record.session) && record.session.conversationId === conversationId);
+      const records = this.archive.list().filter((record): record is ArchivedDelegationTranscript<WebProviderId> => sameScope(record.session) && record.session.conversationId === conversationId);
       if (records.some(record => record.turns.some(unresolvedDelegationTurn))) {
         throw new WebAskRefusal("unresolved_turn", "Conversation has an unresolved archived turn; recover that turn before submitting again", "session_admission");
       }
@@ -336,14 +335,6 @@ export class WebDelegationOrchestrator {
         const { conversationId: _dropConversationId, ...restInput } = input;
         return this.askInternal({ ...restInput, sessionId: archived.session.id, rotate: true }, reason, archived.session);
       }
-    }
-    const kind = archived?.session.kind ?? (input.rotate || !owner ? input.kind : owner.kind)
-      ?? (scope.providerId === "chatgpt" && !owner ? this.config.providers.chatgpt.conversationKind : undefined) ?? "saved";
-    if (kind === "temporary" && (scope.providerId !== "chatgpt" || scope.mode !== "chat" || conversationId || conversationUrl)) {
-      throw new Error("Temporary Chat is supported only for a new ChatGPT Chat");
-    }
-    if (input.replacesSessionId !== undefined && kind === "temporary") {
-      throw new Error("--replaces cannot be used with a temporary conversation");
     }
 
     const openingKey = !session && (conversationId !== undefined || conversationUrl !== undefined)
@@ -378,7 +369,6 @@ export class WebDelegationOrchestrator {
             ...(input.replaceDraft === true ? { replaceDraft: true } : {}),
             ...(conversationId !== undefined ? { conversationId } : {}),
             ...(conversationUrl !== undefined ? { conversationUrl } : {}),
-            ...(kind === "temporary" ? { kind } : {}),
             ...(owner?.accountFingerprint ? { expectedAccountFingerprint: owner.accountFingerprint } : {}) });
           createdSessionId = session.id;
         } catch (error) {
@@ -411,7 +401,7 @@ export class WebDelegationOrchestrator {
       }
       this.lockSession(activeSession.id);
       lockedSessionId = activeSession.id;
-      const progress = this.sessionProgress(activeSession, archived, { kind,
+      const progress = this.sessionProgress(activeSession, archived, { kind: "saved",
         ownership: archived?.session.ownership ?? (archived ? "unknown" : conversationId || conversationUrl ? "adopted" : "created"),
         ...(predecessor ? { predecessorSessionId: predecessor.id,
           rotationReason: rotationReason ?? "caller_requested" } : {}),
@@ -452,16 +442,10 @@ export class WebDelegationOrchestrator {
         throw new WebAskRefusal("transcript_unsaved", "Submission intent could not be saved; no prompt was sent: " + intentResult.archiveError, "archive");
       }
       let turn: DelegationTurn;
-      let checkpoint = intent.chatGptRecovery;
       try {
         submissionStarted = true;
         turn = await this.manager.submitTurn(activeSession.id, { prompt: input.prompt,
           ...(input.replaceDraft === true ? { replaceDraft: true } : {}),
-          onRecoveryCheckpoint: async witness => {
-            checkpoint = witness;
-            const saved = this.record(activeSession, progress, { ...progress.turns.get(intent.id)!, chatGptRecovery: witness });
-            if (saved.archiveError) throw new Error("ChatGPT recovery checkpoint could not be saved: " + saved.archiveError);
-          },
         });
         if (turn.prompt !== input.prompt || progress.turns.has(turn.id)) {
           throw new Error("Provider did not return a new turn with the exact submitted prompt");
@@ -479,7 +463,6 @@ export class WebDelegationOrchestrator {
           ...failure, failure, createdAt: now, updatedAt: now,
           ...(failure.submissionState === "not_submitted" ? { completedAt: now } : {}) };
       }
-      if (checkpoint) turn = { ...turn, chatGptRecovery: turn.chatGptRecovery ?? checkpoint };
       progress.turns.delete(intent.id);
       const result = this.record(activeSession, progress, turn);
       const settled = turn.status === "running" ? await this.waitForBoundary(result, progress, input.signal) : result;
@@ -681,11 +664,9 @@ export class WebDelegationOrchestrator {
       const steeringCount = (current.steeringCount ?? 0) + (applied ? 1 : 0);
       const steeringInputBytes = (current.steeringInputBytes ?? 0) + (applied ? Buffer.byteLength(input.instruction, "utf8") : 0);
       const finishedAt = new Date().toISOString();
-      const proof = runtimeSession.providerId === "chatgpt"
-        ? { questionFingerprint: conversationBodyFingerprint(input.instruction) } : steeringProof(input.instruction);
       const updatedTurn: DelegationTurn = {
         ...pendingTurn,
-        ...(applied ? { steeringProofs: [...(current.steeringProofs ?? []), proof] } : {}),
+        ...(applied ? { steeringProofs: [...(current.steeringProofs ?? []), steeringProof(input.instruction)] } : {}),
         ...(steeringCount > 0 ? { steeringCount } : {}),
         ...(steeringInputBytes > 0 ? { steeringInputBytes } : {}),
         lastSteeringStatus: outcome.status,
@@ -724,11 +705,12 @@ export class WebDelegationOrchestrator {
     this.busySessions.add(sessionId);
   }
 
-  private sessionProgress(session: DelegationSession, previous?: ArchivedDelegationTranscript,
+  private sessionProgress(session: DelegationSession, previous?: ArchivedDelegationTranscript<WebProviderId>,
     options: Pick<DelegationSession, "kind" | "ownership" | "predecessorSessionId" | "rotationReason" | "replacesSessionId" | "callerReason" | "callerReasonNote"> = {}): SessionProgress {
     let progress = this.progress.get(session.id);
     if (!progress) {
-      const archived = previous ?? this.archive.read(session.id);
+      const saved = previous ?? this.archive.read(session.id);
+      const archived = saved && requireActiveWebRecord(saved);
       if (archived && (archived.session.providerId !== session.providerId || archived.session.mode !== session.mode
         || archived.session.profileSlot !== session.profileSlot
         || archived.session.conversationId !== undefined && archived.session.conversationId !== session.conversationId
@@ -751,7 +733,7 @@ export class WebDelegationOrchestrator {
 
   private recordPreOpenFailure(
     owner: DelegationSession,
-    previous: ArchivedDelegationTranscript | undefined,
+    previous: ArchivedDelegationTranscript<WebProviderId> | undefined,
     prompt: string,
     error: DelegationProviderFailureError,
   ): WebDelegationAskResult {

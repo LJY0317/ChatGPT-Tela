@@ -26,8 +26,6 @@ import { readConfigurationInput, runPackagedBootstrapCommand } from "./bootstrap
 import { runSharedPackagedCommand } from "./shared-cli";
 import { runPackagedWebCommand } from "./web";
 import { readProductConfigIfPresent, writeProductConfig } from "@tela/product-config";
-import { resolveChatGptTelaBrowserProfile } from "@tela/chatgpt-profile/browser-profile";
-import { prepareInstalledProfileOwnership } from "../../cli/src/profile-ownership";
 import { registerTemporaryFixtureCleanup } from "../../../tests/support/temporary-fixtures";
 
 const removeFixture = registerTemporaryFixtureCleanup();
@@ -159,7 +157,7 @@ test("install -> update -> keep-data removal -> reinstall -> complete removal pr
         services: Object.fromEntries(["gateway", "chat"].map(service => [service,
           { executableSourcePath: join(input, "launcher") }])) as Record<"gateway" | "chat", { executableSourcePath: string }>,
         profileRuntime: { electronBundleSourcePath: join(input, "electron"),
-          electronExecutableRelativePath: "electron", setupEntrypointSourcePath: join(input, "runtime.cjs") },
+          electronExecutableRelativePath: "electron", geminiSetupEntrypointSourcePath: join(input, "runtime.cjs") },
       });
       return outputPath;
     };
@@ -343,38 +341,16 @@ test("install -> update -> keep-data removal -> reinstall -> complete removal pr
     writeFileSync(selectedConfig, selectedOriginal);
     writeFileSync(join(paths.logsRoot, "fixture.log"), "synthetic diagnostic\n");
     writeFileSync(join(paths.serviceState("chat"), "fixture-state.txt"), "synthetic chat state\n");
-    const setupProfile = resolveChatGptTelaBrowserProfile({ slot: 1, platform: "linux", homeDirectory: home, environment: {} });
-    await runPackagedWebCommand(["connect", "--provider", "chatgpt"], bootstrap.payloadRoot, { ...bootstrap, launchSetup: async launch => {
-      expect(launch.arguments[0]).toBe(realpathSync(join(paths.binaryRoot, "runtime/profile-setup.cjs")));
-      expect(launch.environment.TELA_PROFILE_SETUP_REVEAL).toBe("1");
-      const removal = await runProductUninstall({ ...options, mode: "dry-run", removeData: true, serviceRegistrationRunner: runner });
-      expect(removal.activityBlockers).toEqual(["profile 1 setup is active"]);
-      writeFileSync(join(setupProfile.userDataDir, "login-fixture.txt"), "synthetic login state\n");
-      return 0;
-    } });
-    // The ordinary Codex connect path now prepares ownership before Electron starts.
-    const direct = await prepareInstalledProfileOwnership({
-      slot: 2, productPaths: paths, installId: manifest.installId,
-      environment: { TELA_PROFILE_ROOT: profileRoot },
-    });
-    expect(direct.browserProfile.state).toBe("created-owned");
-    expect(existsSync(join(direct.profile.userDataDir, OWNERSHIP_MARKER))).toBe(true);
-    writeFileSync(join(direct.profile.userDataDir, "connected-fixture.txt"), "synthetic runtime state");
-    const moved = await prepareInstalledProfileOwnership({
-      slot: 2, productPaths: paths, installId: manifest.installId,
-      environment: { TELA_PROFILE_ROOT: join(root, "relocated-profiles") },
-    });
-    expect(moved.browserProfile.state).toBe("created-owned");
-    writeFileSync(join(moved.profile.userDataDir, "connected-fixture.txt"), "relocated runtime state");
-    const legacy = await prepareInstalledProfileOwnership({
-      slot: 3, productPaths: paths, installId: manifest.installId,
-      environment: { TELA_PROFILE_ROOT: profileRoot },
-    });
-    expect(legacy.browserProfile.state).toBe("external-existing");
-    expect(readOwnershipManifest(paths.installManifest)?.resources.some(row => row.id === "browser-profile:3")).toBe(false);
-    await expect(runPackagedWebCommand(["connect", "--provider", "chatgpt", "--slot", "1"], bootstrap.payloadRoot, { ...bootstrap, launchSetup: async () => { throw new Error("fixture setup failed"); } })).rejects.toThrow("fixture setup failed");
-    const afterFailure = await runProductUninstall({ ...options, mode: "dry-run", removeData: true, serviceRegistrationRunner: runner });
-    expect(afterFailure.activityBlockers).toEqual([]);
+    // Profile directories an earlier Tela registered for its removed ChatGPT web
+    // provider stay owned: preserved on update, cleaned up by full removal.
+    const retired = [join(profileRoot, "Canary-Profile1"), join(profileRoot, "Canary-Profile2"), join(root, "relocated-profiles", "Canary-Profile2"),
+      join(profileRoot, "account-bindings")];
+    for (const [index, id] of ["browser-profile:1", "browser-profile:2", "browser-profile:2:relocated", "account-bindings"].entries()) {
+      const prepared = await prepareOwnedDirectory({ manifestPath: paths.installManifest, installId: manifest.installId, productVersion: manifest.productVersion,
+        resource: { kind: "directory", id, owner: "product", path: retired[index]!, dataClass: "browser-profile" } });
+      expect(prepared.state).toBe("created-owned");
+      writeFileSync(join(retired[index]!, "login-fixture.txt"), "synthetic login state\n");
+    }
     const browser = join(paths.stateRoot, "services", "codex", "browser-fixture");
     for (const resource of [
       { kind: "directory" as const, id: "product-config", owner: "product" as const, path: paths.configRoot, dataClass: "config" as const },
@@ -400,9 +376,7 @@ test("install -> update -> keep-data removal -> reinstall -> complete removal pr
 
       expect(readFileSync(join(paths.configRoot, "product-v1.json"), "utf8")).toBe(productConfig);
       expect(readFileSync(remotePolicyPath, "utf8")).toBe(savedRemotePolicy);
-      expect(readFileSync(join(setupProfile.userDataDir, "login-fixture.txt"), "utf8")).toBe("synthetic login state\n");
-      expect(readFileSync(join(direct.profile.userDataDir, "connected-fixture.txt"), "utf8")).toBe("synthetic runtime state");
-      expect(readFileSync(join(moved.profile.userDataDir, "connected-fixture.txt"), "utf8")).toBe("relocated runtime state");
+      for (const path of retired) expect(readFileSync(join(path, "login-fixture.txt"), "utf8")).toBe("synthetic login state\n");
       expect(readFileSync(join(legacyProfile, "legacy-fixture.txt"), "utf8")).toBe("external profile fixture");
       expect(readFileSync(preferences, "utf8")).toBe(prefs);
       expect(readFileSync(binding, "utf8")).toBe("synthetic login binding\n");
@@ -481,14 +455,14 @@ test("install -> update -> keep-data removal -> reinstall -> complete removal pr
     await uninstall("dry-run", true);
     const reviewFullRemoval = await runMaintenanceCommand(["maintenance", "review", "uninstall", "--remove-data"], options);
     expect(reviewFullRemoval.resources).toContainEqual({ name: legacyProfile, action: "preserve-ownership-unverified" });
-    expect(reviewFullRemoval.resources).not.toContainEqual({ name: direct.profile.userDataDir, action: "preserve-ownership-unverified" });
+    for (const path of retired) expect(reviewFullRemoval.resources).not.toContainEqual({ name: path, action: "preserve-ownership-unverified" });
     assertSaved();
     const removed = await uninstall("apply", true);
     expect(removed).toMatchObject({ failedCount: 0, preservedCount: 0, manifestRemoved: true });
     expect(readFileSync(codexConfig, "utf8")).toBe(codexOriginal);
     expect(readFileSync(selectedConfig, "utf8")).toBe(selectedOriginal);
     for (const path of [paths.binaryRoot, paths.configRoot, paths.cacheRoot, paths.logsRoot,
-      paths.serviceState("chat"), browser, setupProfile.userDataDir, direct.profile.userDataDir, moved.profile.userDataDir,
+      paths.serviceState("chat"), browser, ...retired,
       paths.installManifest]) expect(existsSync(path)).toBe(false);
     expect(readFileSync(join(legacyProfile, "legacy-fixture.txt"), "utf8")).toBe("external profile fixture");
     expect(runner.loaded.size).toBe(0);
@@ -532,7 +506,7 @@ test("Tela Chat reuses owned lifecycle and never installs or starts Work compone
           lifecycle: CURRENT_PACKAGED_LIFECYCLE,
           services: { chat: service, gateway: { executableSourcePath: launcher } },
           profileRuntime: { electronBundleSourcePath: join(input, "electron"),
-            electronExecutableRelativePath: "electron", setupEntrypointSourcePath: join(input, "runtime.cjs") } });
+            electronExecutableRelativePath: "electron", geminiSetupEntrypointSourcePath: join(input, "runtime.cjs") } });
       }
       return outputPath;
     };
@@ -556,7 +530,7 @@ test("Tela Chat reuses owned lifecycle and never installs or starts Work compone
     expect(await runPackagedBootstrapCommand(["bootstrap-status"], controls)).toEqual({ configuration: "missing", edition: "chat" });
     expect(await runPackagedRemoteMcpCommand(["remote-mcp", "status"], controls)).toMatchObject({ policy: "disabled", endpointConfigured: false, observedAdmission: "unknown", desiredAdmission: "blocked" });
     await expect(runPackagedRemoteMcpCommand(["remote-mcp", "enable", "--allow-unauthenticated-development"], controls)).rejects.toThrow("Configure");
-    await expect(runSharedPackagedCommand(["web", "connect", "--provider", "chatgpt"], "chat")).rejects.toThrow("not included");
+    await expect(runSharedPackagedCommand(["web", "connect", "--provider", "gemini"], "chat")).rejects.toThrow("not included");
     expect(existsSync(join(paths.configRoot, "product-v1.json"))).toBe(false);
     expect(await runPackagedServicesCommand(["services", "start"], controls)).toMatchObject({ success: true, services: [{ service: "chat", state: "running" }] });
     expect(runner.running.has(gatewayUnit)).toBe(false);
@@ -676,12 +650,16 @@ test("Chat-first start without configure reserves service directories so uninsta
   } finally { removeFixture(root); }
 });
 
-test("Web connect before any configuration claims the config root so Remote can be configured later", async () => {
+test.skipIf(process.platform === "win32")("Web connect before any configuration claims the config root so Remote can be configured later", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tela-web-first-config-")));
   try {
     const home = join(root, "home"), input = join(root, "input");
     mkdirSync(home); mkdirSync(join(input, "electron"), { recursive: true });
-    writeFileSync(join(input, "electron", "electron"), "fixture", { mode: 0o755 });
+    const options = { platform: "linux" as const, home, environment: {}, runner: new LifecycleServices(home),
+      shutdownService: async (service: "gateway" | "chat") => { options.runner.running.delete(`tela-${service}.service`); } };
+    const paths = resolveProductPaths(options);
+    // Provider setup writes Web settings into the config root.
+    writeFileSync(join(input, "electron", "electron"), `#!/bin/sh\nprintf '{}\\n' > '${join(paths.configRoot, "web-delegation.json")}'\n`, { mode: 0o755 });
     writeFileSync(join(input, "runtime.cjs"), "module.exports = {};\n");
     writeFileSync(join(input, "launcher"), "launcher 1.0.0", { mode: 0o755 });
     const payload = join(root, "1.0.0");
@@ -689,21 +667,18 @@ test("Web connect before any configuration claims the config root so Remote can 
       launcherSourcePath: join(input, "launcher"),
       services: { gateway: { executableSourcePath: join(input, "launcher") }, chat: { executableSourcePath: join(input, "launcher") } },
       profileRuntime: { electronBundleSourcePath: join(input, "electron"),
-        electronExecutableRelativePath: "electron", setupEntrypointSourcePath: join(input, "runtime.cjs") },
+        electronExecutableRelativePath: "electron", geminiSetupEntrypointSourcePath: join(input, "runtime.cjs") },
     });
-    const runner = new LifecycleServices(home);
-    const options = { platform: "linux" as const, home, environment: {}, runner,
-      shutdownService: async (service: "gateway" | "chat") => { runner.running.delete(`tela-${service}.service`); } };
-    const paths = resolveProductPaths(options);
     expect(await runPackagedLifecycleCommand(["install", "--apply"], { ...options, defaultPayloadRoot: payload }))
       .toMatchObject({ verify: { ready: true } });
     const bootstrap = { payloadRoot: paths.binaryRoot, pathOptions: options };
     expect(existsSync(paths.configRoot)).toBe(false);
-    await runPackagedWebCommand(["connect", "--provider", "chatgpt"], bootstrap.payloadRoot, { ...bootstrap, launchSetup: async () => {
-      // Provider setup writes Web settings into the config root.
-      writeFileSync(join(paths.configRoot, "web-delegation.json"), "{}\n");
-      return 0;
-    } });
+    const priorExit = process.exitCode;
+    try {
+      await runPackagedWebCommand(["connect", "--provider", "gemini"], bootstrap.payloadRoot, bootstrap);
+      expect(Number(process.exitCode)).toBe(0);
+    } finally { process.exitCode = priorExit ?? 0; }
+    expect(readFileSync(join(paths.configRoot, "web-delegation.json"), "utf8")).toBe("{}\n");
     expect(existsSync(join(paths.configRoot, OWNERSHIP_MARKER))).toBe(true);
     await runPackagedBootstrapCommand(["configure", "--stdin"], { ...bootstrap, configurationInput: JSON.stringify({ version: 1, exposure: {
       kind: "existing-https", publicUrl: "https://example.test/tela", localPort: 18743,

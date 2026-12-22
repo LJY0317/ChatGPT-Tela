@@ -203,7 +203,7 @@ inspect the current provider session, not an unrelated official Desktop chat.
 
 ~~~sh
 tela web capacity
-tela web sessions --provider chatgpt --slot 1
+tela web sessions --provider gemini --slot 1
 tela web transcripts --session SESSION_ID
 tela web tasks --slot 1
 ~~~
@@ -214,8 +214,7 @@ Close inspection windows when finished. A historical running transcript alone
 does not indicate an occupied slot. The updater still checks for active jobs.
 
 A task may have a durable Task ID even if transcript persistence failed. Check the owning slot.
-For an unresolved ChatGPT turn use the documented empty-stdin reconciliation;
-for a Gemini Task use its original Task ID and observe without follow-up.
+For an unresolved Gemini Task use its original Task ID and observe without follow-up.
 
 | Boundary | Next action |
 | --- | --- |
@@ -227,19 +226,14 @@ for a Gemini Task use its original Task ID and observe without follow-up.
 | Browser observer unavailable | Check saved session/Task and existing local tool effects |
 | Provider terminal failure | Inspect prior effects; do not infer provider cause from elapsed time |
 | Answer locally saved but response lost | Read the exact transcript or recover the Task |
-| Manual inspection completed | Close window, then use read-only reconciliation where supported |
+| Manual inspection completed | Close window, then resume the original Gemini Task where applicable |
 
 ### Profile authentication
 
-Web auth probes record only outcome, bounded reason class, HTTP status and duration. The Electron profile host
-records expected user/account field-presence booleans when the response schema is unusable. It also
-records main-frame ChatGPT/auth route classes, auth-cookie change/removal cause classes and a fingerprint of the
-profile storage generation. Cookie names, values, account identifiers, request headers, URLs and page content are
-excluded. Explicit sign-out observations and auth-entry removals retain a coalesced incident timeline. An HTTP
-failure stays `unavailable`; only an explicit 401 or unauthenticated session shape is classified signed out.
-Ordinary overwrite/insert renewal stays in structural events and does not create a removal incident.
-Provider-side revocation reasons and storage changes made outside the observed Electron session remain unknowable.
-
+The Electron profile host records a fingerprint of the profile storage generation
+when it is first seen, replaced or lost (`session_storage_observed`). Cookies, account
+identifiers, request headers, URLs and page content are never recorded. Provider-side
+revocation reasons remain unknowable.
 
 An explicit sign-out is not the same as an HTTP failure. A profile's local
 setup record is not a live connector authorization receipt. Use the existing
@@ -255,40 +249,16 @@ window does not authorize a turn or its result.
 The renderer records failed XHR/fetch or WebSocket requests and HTTP responses >=400.
 An error event remains `renderer_request_failed` even when response headers already supplied
 an HTTP status such as 200; this distinguishes a stream aborted after headers from a
-completed provider request. Only successful provider-API POST completion is recorded as
-`renderer_api_request_completed`; HTTP completion does not prove JavaScript consumption or
-semantic stream completion.
-Owned provider requests also record passive `renderer_request_sent` and
-`renderer_response_started` boundaries with their shared request fingerprint and timestamp.
-Only response Content-Type is reduced to `browser_response` (event_stream/json/other/unknown);
-other header values are not read. `renderer_surface_bound` links renderer identity to the
-observed surface and lease.
+completed provider request. Successful requests are not recorded.
+`renderer_surface_bound` links renderer identity to the observed surface and lease.
 `renderer_request_failed` carries the normalized Chromium failure class;
 `renderer_http_failed` carries status. Domain/route/resource/method classes and one-way
 origin/request fingerprints correlate them without URLs, headers, cookies or payloads.
 A shared session listener is released with the last surface; no probes or retries are added.
 A persistent page may issue unrelated later requests. JavaScript-only/provider failures may have no corresponding network event.
 
-`web_provider_failure_observed` records the keyed turn, error marker class and body/progress
-presence without error prose. Failure detection is independent of answer rendering; authored
-content, progress and approval-owned alerts are excluded. Candidate counts distinguish all,
-eligible and approval-owned alerts, alongside composer Stop visibility. A visible generic alert outside those regions
-is terminal only when generation has stopped, even if an earlier answer or progress shell remains mounted. This proves a
-provider UI failure, not its network cause or the outcome of an earlier tool operation.
-An owned `Error in message stream` alert follows the same terminal failure path.
-Earlier tool effects may already exist. The failure tells the user to inspect the
-existing browser, and the same request stays protected against replay.
-Progress probes retain only the last structural signature, so unchanged reads are omitted
-without suppressing failures after an arbitrary number of earlier transitions.
-
-The ChatGPT provider emits web_public_progress_extraction with structural
-phase, completion controls, body availability and length. Controls alone do
-not prove completion. web_dom_observation_failed identifies an observation
-failure; it does not prove remote cancellation.
-
 For the actual renderer evidence, correlate request fingerprint, time,
-surface binding and provider observation. A completed provider API POST is
-not proof of JavaScript stream consumption or a paired final. An error
+surface binding and provider observation. An error
 after headers can still be a network failure. A generic provider error
 after generation stops is a provider UI outcome, not evidence of its
 internal upstream cause. Inspect prior effects separately.
@@ -326,7 +296,7 @@ Local archive compaction is not provider conversation deletion.
 
 ### Conversation title prefixing
 
-New ChatGPT and Gemini conversations record structural prefix diagnostics correlated by request and one-way conversation fingerprints without logging titles, prompts, URLs, conversation IDs, or accounts:
+New Gemini conversations record structural prefix diagnostics correlated by request and one-way conversation fingerprints without logging titles, prompts, URLs, conversation IDs, or accounts:
 
 - `web_history_rename_skipped` records why prefixing was not attempted or stopped (such as temporary chat, reused conversation, missing receipt/lease/fence, or already prefixed).
 - `web_history_title_observed` records one summary after title observation/settlement (`settle_outcome`, `provisional_kind`, `prefix_state`, title lengths, wait count, duration) without per-poll entries.

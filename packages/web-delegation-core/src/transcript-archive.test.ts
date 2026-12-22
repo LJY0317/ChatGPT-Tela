@@ -72,11 +72,9 @@ test("verified remote deletion preserves local plaintext and original retention 
   const at = new Date(start).toISOString();
   const archive = new FileTranscriptArchive({ directory: root, now: () => now });
   try {
-    const session: DelegationSession = { ...makeSession("owned", at), providerId: "chatgpt", mode: "chat", kind: "saved", ownership: "created",
+    const session: DelegationSession = { ...makeSession("owned", at), providerId: "gemini", mode: "chat", kind: "saved", ownership: "created",
       accountFingerprint: "a".repeat(64), conversationId: "00000000-1111-2222-3333-444444444444", lastActivityAt: at };
-    const turn: DelegationTurn = { ...makeTurn(session.id, "first", "question", "answer", at), submissionState: "submitted",
-      chatGptRecovery: { conversationId: session.conversationId!, questionFingerprint: conversationBodyFingerprint("question"),
-        baselineComplete: true, baselineUserKeys: [], baselineLineageAnchors: [] } };
+    const turn: DelegationTurn = { ...makeTurn(session.id, "first", "question", "answer", at), submissionState: "submitted" };
     const record = archive.save({ session, turns: [turn] });
     expect(remoteCleanupReason(record, start + 2 * day - 1)).toBeUndefined();
     expect(remoteCleanupReason(record, start + 2 * day)).toBe("completed_2_days");
@@ -108,7 +106,7 @@ test("verified remote deletion preserves local plaintext and original retention 
     expect(deleted.session).toMatchObject({ remoteDeletedAt: new Date(now).toISOString(), lastActivityAt: at, updatedAt: at, status: "closed" });
     expect(deleted.archivedAt).toBe(record.archivedAt);
     expect(deleted.turns).toEqual([turn]);
-    expect(remoteCleanupCandidates(archive.list({ readOnly: true }), "chatgpt", 2, now)).toEqual([]);
+    expect(remoteCleanupCandidates(archive.list({ readOnly: true }), "gemini", 2, now)).toEqual([]);
     expect(() => archive.save(record)).toThrow("remotely deleted");
     expect(() => archive.markRemoteDeleted(record)).toThrow("changed");
     const geminiSession: DelegationSession = {
@@ -330,15 +328,12 @@ test("creation receipts survive body compaction; release is compare-and-swap and
     let now = Date.parse("2026-12-08T00:00:00.000Z");
     const at = new Date(now).toISOString();
     const archive = new FileTranscriptArchive({ directory: root, now: () => now, maxTurnsPerSession: 1 });
-    const session: DelegationSession = { ...makeSession("created", at), providerId: "chatgpt", mode: "chat", kind: "saved", ownership: "created",
+    const session: DelegationSession = { ...makeSession("created", at), providerId: "gemini", mode: "chat", kind: "saved", ownership: "created",
       accountFingerprint: "a".repeat(64), conversationId: "00000000-1111-2222-3333-444444444444" };
-    const first: DelegationTurn = { ...makeTurn(session.id, "first", "private question", "private answer", at), submissionState: "submitted",
-      chatGptRecovery: { questionFingerprint: conversationBodyFingerprint("private question"), baselineUserKeys: [],
-        baselineLineageAnchors: [], baselineComplete: true, conversationId: session.conversationId! } };
+    const first: DelegationTurn = { ...makeTurn(session.id, "first", "private question", "private answer", at), submissionState: "submitted" };
     const a = archive.save({ session, turns: [first] });
     now++;
-    const second: DelegationTurn = { ...first, id: "second", prompt: "follow up", answer: "reply",
-      chatGptRecovery: { ...first.chatGptRecovery!, questionFingerprint: conversationBodyFingerprint("follow up"), baselineUserKeys: ["user:first"] } };
+    const second: DelegationTurn = { ...first, id: "second", prompt: "follow up", answer: "reply" };
     const b = archive.save({ session, turns: [first, second] });
     expect(b.turns).toEqual([second]);
     expect(b.session.ownershipReceipt?.authors.map(author => author.turnId)).toEqual(["first", "second"]);
@@ -364,42 +359,14 @@ test("ownership receipt is created at confirmed submission without answer, omitt
   const at = "2026-12-08T00:00:00.000Z";
   const archive = new FileTranscriptArchive({ directory: root, now: () => Date.parse(at) });
   try {
-    const chatGptSession: DelegationSession = {
-      ...makeSession("cg-sub", at), providerId: "chatgpt", mode: "chat", kind: "saved", ownership: "created",
-      accountFingerprint: "a".repeat(64), conversationId: "00000000-1111-2222-3333-444444444444", lastActivityAt: at,
-    };
-    const recovery = { conversationId: chatGptSession.conversationId!, questionFingerprint: conversationBodyFingerprint("ask"),
-      baselineComplete: true, baselineUserKeys: [], baselineLineageAnchors: [] };
-    const unconfirmed = archive.save({ session: chatGptSession, turns: [{
-      id: "t1", sessionId: chatGptSession.id, status: "running", prompt: "ask", submissionState: "unconfirmed",
-      chatGptRecovery: recovery, createdAt: at, updatedAt: at,
-    }] });
-    expect(unconfirmed.session.ownershipReceipt).toBeUndefined();
-
-    const waiting = archive.save({ session: chatGptSession, turns: [{
-      id: "t1", sessionId: chatGptSession.id, status: "waiting_approval", prompt: "ask", submissionState: "submitted",
-      pendingApproval: { cardCount: 1, reason: "disabled" }, chatGptRecovery: recovery, createdAt: at, updatedAt: at,
-    }] });
-    expect(waiting.session.ownershipReceipt?.authors).toEqual([{ turnId: "t1", questionFingerprint: recovery.questionFingerprint }]);
-
-    const completed = archive.save({ session: chatGptSession, turns: [{
-      id: "t1", sessionId: chatGptSession.id, status: "completed", prompt: "ask", answer: "done", submissionState: "submitted",
-      chatGptRecovery: recovery, createdAt: at, updatedAt: at, completedAt: at,
-    }] });
-    expect(completed.session.ownershipReceipt?.authors[0]?.answerFingerprint).toBe(conversationBodyFingerprint("done"));
-
-    // A running follow-up whose route proof is not recorded yet keeps the earlier author.
-    const { conversationId: _route, ...unproven } = recovery;
-    const following = archive.save({ session: chatGptSession, turns: [...completed.turns, {
-      id: "t2", sessionId: chatGptSession.id, status: "running", prompt: "next", submissionState: "submitted",
-      chatGptRecovery: unproven, createdAt: at, updatedAt: at,
-    }] });
-    expect(following.session.ownershipReceipt?.authors.map(author => author.turnId)).toEqual(["t1"]);
-
     const geminiSession: DelegationSession = {
       ...makeSession("gm-sub", at), providerId: "gemini", mode: "task", kind: "saved", ownership: "created",
       accountFingerprint: "b".repeat(64), conversationId: "0123456789abcdef", lastActivityAt: at,
     };
+    const unconfirmed = archive.save({ session: geminiSession, turns: [{
+      id: "g1", sessionId: geminiSession.id, status: "running", prompt: "g-ask", submissionState: "unconfirmed", createdAt: at, updatedAt: at,
+    }] });
+    expect(unconfirmed.session.ownershipReceipt).toBeUndefined();
     const gmWaiting = archive.save({ session: geminiSession, turns: [{
       id: "g1", sessionId: geminiSession.id, status: "waiting_approval", prompt: "g-ask", submissionState: "submitted",
       pendingApproval: { cardCount: 1, reason: "disabled" }, createdAt: at, updatedAt: at,
@@ -408,6 +375,11 @@ test("ownership receipt is created at confirmed submission without answer, omitt
       turnId: "g1", questionFingerprint: conversationBodyFingerprint("g-ask"),
     });
     expect(gmWaiting.session.ownershipReceipt?.authors[0]?.answerFingerprint).toBeUndefined();
+    const completed = archive.save({ session: geminiSession, turns: [{
+      id: "g1", sessionId: geminiSession.id, status: "completed", prompt: "g-ask", answer: "done", submissionState: "submitted",
+      createdAt: at, updatedAt: at, completedAt: at,
+    }] });
+    expect(completed.session.ownershipReceipt?.authors[0]?.answerFingerprint).toBe(conversationBodyFingerprint("done"));
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -431,7 +403,7 @@ test("cleanup rules cover abandoned waiting_approval (7d), replaced sessions (2d
     // Unrecovered replacement does not accelerate cleanup.
     const atNewCreated = new Date(t0 + 60_000).toISOString();
     const unrecovered = archive.save({
-      session: { ...makeSession("rep-unrecovered", atNewCreated), providerId: "chatgpt", mode: "chat", kind: "saved", ownership: "created",
+      session: { ...makeSession("rep-unrecovered", atNewCreated), providerId: "ai-studio", mode: "playground", kind: "saved", ownership: "created",
         accountFingerprint: "a".repeat(64), conversationId: "00000000-1111-2222-3333-444444444444", replacesSessionId: oldWaiting.session.id, lastActivityAt: atNewCreated },
       turns: [{ id: "r1", sessionId: "rep-unrecovered", status: "running", submissionState: "submitted", prompt: "p", createdAt: atNewCreated, updatedAt: atNewCreated }],
     });
@@ -470,28 +442,25 @@ test("remote cleanup deferral rotates fairly across restarts, separates repeated
   let now = t0 + 10 * day;
   const archive = new FileTranscriptArchive({ directory: root, now: () => now });
   try {
-    const questionFingerprint = conversationBodyFingerprint("p");
     const records = Array.from({ length: 7 }, (_, idx) => {
       const at = new Date(t0 + idx * 60_000).toISOString();
       const conversationId = `00000000-1111-2222-3333-${String(idx).padStart(12, "0")}`;
       return archive.save({
-        session: { ...makeSession("s" + idx, at), providerId: "chatgpt", mode: "chat", kind: "saved", ownership: "created",
+        session: { ...makeSession("s" + idx, at), providerId: "gemini", mode: "chat", kind: "saved", ownership: "created",
           accountFingerprint: "a".repeat(64), conversationId, lastActivityAt: at },
         turns: [{ id: "t1", sessionId: "s" + idx, status: "completed", submissionState: "submitted", prompt: "p", answer: "ok",
-          createdAt: at, updatedAt: at, completedAt: at,
-          chatGptRecovery: { questionFingerprint, baselineUserKeys: [], baselineLineageAnchors: [],
-            baselineComplete: true, conversationId } }],
+          createdAt: at, updatedAt: at, completedAt: at }],
       });
     });
 
     // Pass 1 picks oldest 5 (s0..s4). Record unproven on s0..s4.
-    expect(partitionRemoteCleanupCandidates(archive.list({ readOnly: true }), "chatgpt", 2, now).candidates.map(c => c.record.session.id))
+    expect(partitionRemoteCleanupCandidates(archive.list({ readOnly: true }), "gemini", 2, now).candidates.map(c => c.record.session.id))
       .toEqual(["s0", "s1", "s2", "s3", "s4"]);
     for (const r of records.slice(0, 5)) archive.recordRemoteCleanupUnproven(r, now);
 
     // Reload archive (simulates restart): s0..s4 are deferred, so s5..s6 advance.
     const reloaded = new FileTranscriptArchive({ directory: root, now: () => now });
-    const plan1 = partitionRemoteCleanupCandidates(reloaded.list({ readOnly: true }), "chatgpt", 2, now);
+    const plan1 = partitionRemoteCleanupCandidates(reloaded.list({ readOnly: true }), "gemini", 2, now);
     expect(plan1.candidates.map(c => c.record.session.id)).toEqual(["s5", "s6"]);
     expect(plan1.deferred.map(d => d.record.session.id)).toEqual(["s0", "s1", "s2", "s3", "s4"]);
     expect(plan1.manualReview).toEqual([]);
@@ -501,7 +470,7 @@ test("remote cleanup deferral rotates fairly across restarts, separates repeated
     // After deferral expires (1 day), never-attempted s5/s6 or older-attempted rotate fairly; simulate 2 more unproven on s0.
     now += day;
     const s0After1 = reloaded.read("s0")!;
-    expect(partitionRemoteCleanupCandidates(reloaded.list({ readOnly: true }), "chatgpt", 2, now).candidates[0]?.record.session.id).toBe("s5");
+    expect(partitionRemoteCleanupCandidates(reloaded.list({ readOnly: true }), "gemini", 2, now).candidates[0]?.record.session.id).toBe("s5");
     reloaded.recordRemoteCleanupUnproven(s0After1, now);
     now += day;
     const s0After2 = reloaded.read("s0")!;
@@ -510,25 +479,25 @@ test("remote cleanup deferral rotates fairly across restarts, separates repeated
 
     // s0 is now in manualReview and excluded from candidates even after more time passes.
     now += 10 * day;
-    const planManual = partitionRemoteCleanupCandidates(reloaded.list({ readOnly: true }), "chatgpt", 2, now);
+    const planManual = partitionRemoteCleanupCandidates(reloaded.list({ readOnly: true }), "gemini", 2, now);
     expect(planManual.candidates.map(c => c.record.session.id)).not.toContain("s0");
     expect(planManual.manualReview.map(m => m.record.session.id)).toEqual(["s0"]);
 
     // Valid new activity on ready session s0 invalidates stale deferral/manual-review state.
     const newActivityAt = new Date(now).toISOString();
     const resumed = reloaded.save({
-      session: { ...s0Manual.session, updatedAt: newActivityAt, lastActivityAt: newActivityAt },
+      session: { ...s0Manual.session, providerId: "gemini", updatedAt: newActivityAt, lastActivityAt: newActivityAt },
       turns: [...s0Manual.turns, { id: "t2", sessionId: "s0", status: "completed", submissionState: "submitted", prompt: "new", answer: "done",
         createdAt: newActivityAt, updatedAt: newActivityAt, completedAt: newActivityAt }],
     });
     expect(resumed.session.remoteCleanup).toBeUndefined();
     now += 2 * day;
-    expect(partitionRemoteCleanupCandidates(reloaded.list({ readOnly: true }), "chatgpt", 2, now).manualReview).toEqual([]);
+    expect(partitionRemoteCleanupCandidates(reloaded.list({ readOnly: true }), "gemini", 2, now).manualReview).toEqual([]);
 
     // Metadata-only save (e.g. web close) on s1 preserves remoteCleanup, and confirmed remote deletion clears it.
     const s1 = reloaded.read("s1")!;
     expect(s1.session.remoteCleanup).toBeDefined();
-    const closedS1 = reloaded.save({ session: { ...s1.session, status: "closed" }, turns: s1.turns });
+    const closedS1 = reloaded.save({ session: { ...s1.session, providerId: "gemini", status: "closed" }, turns: s1.turns });
     expect(closedS1.session.remoteCleanup).toEqual(s1.session.remoteCleanup);
     const deletedS1 = reloaded.markRemoteDeleted(closedS1);
     expect(deletedS1.session.remoteCleanup).toBeUndefined();

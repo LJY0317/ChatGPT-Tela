@@ -46,14 +46,14 @@ function readRecordedPids(pidLogPath: string): number[] {
     .filter(value => Number.isSafeInteger(value) && value > 0);
 }
 
-test("real Electron broker binds staggered asks to distinct composers, mutation observers and network posts", async () => {
+test("real Electron broker binds staggered asks to distinct composers and mutation observers", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-electron-broker-"));
   const pidLogPath = join(root, "fixture-pids.log");
   const quitLogPath = join(root, "fixture-quit.log");
   const oldRoot = process.env.TELA_PROFILE_ROOT;
   process.env.TELA_PROFILE_ROOT = root;
-  const scope = { providerId: "claude", profileSlot: 1 } as const;
-  const descriptorPath = join(resolveWebProfile("claude", 1).userDataDir, "tela-web-broker-v1.json");
+  const scope = { providerId: "ai-studio", profileSlot: 1 } as const;
+  const descriptorPath = join(resolveWebProfile("ai-studio", 1).userDataDir, "tela-web-broker-v1.json");
   const held = new Map<string, ServerResponse>();
   let both!: () => void;
   let firstAccepted!: () => void;
@@ -67,7 +67,7 @@ test("real Electron broker binds staggered asks to distinct composers, mutation 
       return;
     }
     response.setHeader("Content-Type", "text/html");
-    response.end('<input id="prompt"><button>Send</button><p id="answer"></p><script>const input=document.querySelector("input");const submit=async()=>{const text=input.value;input.value="";const r=await fetch("/backend-api/conversation",{method:"POST",body:text});document.querySelector("p").textContent=await r.text();};document.querySelector("button").addEventListener("click",e=>{if(e.isTrusted)void submit();});document.addEventListener("keydown",e=>{if(e.key==="Enter"&&e.isTrusted)void submit();});</script>');
+    response.end('<input id="prompt"><button>Send</button><p id="answer"></p><script>const input=document.querySelector("input");const submit=async()=>{const text=input.value;input.value="";const r=await fetch("/submit",{method:"POST",body:text});document.querySelector("p").textContent=await r.text();};document.querySelector("button").addEventListener("click",e=>{if(e.isTrusted)void submit();});document.addEventListener("keydown",e=>{if(e.key==="Enter"&&e.isTrusted)void submit();});</script>');
   });
   const pid = () => { try { return JSON.parse(readFileSync(descriptorPath, "utf8")).pid as number; } catch { return undefined; } };
   let ownerPid: number | undefined;
@@ -89,7 +89,7 @@ test("real Electron broker binds staggered asks to distinct composers, mutation 
       import { bindProfileBrokerShutdown, serveProfileBroker } from ${JSON.stringify(broker)};
       import { jobHost, ProfileInputGate, resolveWebProfile, serializeWebPreparation } from ${JSON.stringify(runtime)};
       import { configureProductBrowserStorage, createElectronMainProcessBrowserHost } from ${JSON.stringify(browserHost)};
-      import { BROWSER_PAGE_AUTOMATION, BROWSER_NETWORK_POSTS, BROWSER_INPUT_OWNERSHIP } from ${JSON.stringify(browserCore)};
+      import { BROWSER_PAGE_AUTOMATION, BROWSER_INPUT_OWNERSHIP } from ${JSON.stringify(browserCore)};
       import { FileTranscriptArchive, parseWebDelegationConfig } from ${JSON.stringify(webCore)};
       import { openWebInspectionWindow } from ${JSON.stringify(inspectionWindow)};
       try { appendFileSync(${JSON.stringify(pidLogPath)}, String(process.pid) + "\\n"); } catch {}
@@ -126,8 +126,8 @@ test("real Electron broker binds staggered asks to distinct composers, mutation 
       process.on("SIGINT", () => exitSilently(0));
       process.on("uncaughtException", error => { exitSilently(isPipeClosed(error) ? 0 : 1); });
       process.on("unhandledRejection", error => { exitSilently(isPipeClosed(error) ? 0 : 1); });
-      const scope = { providerId: "claude", profileSlot: 1 } as const;
-      const profile = resolveWebProfile("claude", 1);
+      const scope = { providerId: "ai-studio", profileSlot: 1 } as const;
+      const profile = resolveWebProfile("ai-studio", 1);
       let owns = true;
       try { configureProductBrowserStorage(app, profile.userDataDir); }
       catch { owns = false; void safeWriteStdout("busy\\n").finally(() => exitSilently(1)); }
@@ -138,7 +138,7 @@ test("real Electron broker binds staggered asks to distinct composers, mutation 
         if (exiting) return;
         session.fromPartition(partition).protocol.handle("https", async request => {
           const address = new URL(request.url);
-          if (address.origin !== "https://chatgpt.com") return new Response(null, { status: 404 });
+          if (address.origin !== "https://aistudio.google.com") return new Response(null, { status: 404 });
           const forwarded = await fetch(${JSON.stringify(url)} + (request.method === "POST" ? "accepted" : ""), {
             method: request.method, ...(request.method === "POST" ? { body: await request.text() } : {})
           });
@@ -147,11 +147,11 @@ test("real Electron broker binds staggered asks to distinct composers, mutation 
         const physical = await createElectronMainProcessBrowserHost({
           profileId: profile.profileId, partition, userDataDir: profile.userDataDir,
           timing: { wait: async () => {} },
-          loadRuntime: async () => ({ app, BrowserWindow }), initialUrl: "https://chatgpt.com/"
+          loadRuntime: async () => ({ app, BrowserWindow }), initialUrl: "https://aistudio.google.com/"
         });
         const gate = new ProfileInputGate();
         const service = await serveProfileBroker({
-          scope, config: () => parseWebDelegationConfig({ providers: { claude: { enabled: true } } }), archive: new FileTranscriptArchive({ directory: ${JSON.stringify(join(root,"archive"))} }),
+          scope, config: () => parseWebDelegationConfig({ providers: { "ai-studio": { enabled: true } } }), archive: new FileTranscriptArchive({ directory: ${JSON.stringify(join(root,"archive"))} }),
           idleMilliseconds: 1500,
           inspect: () => {
             const inspection = openWebInspectionWindow({ BrowserWindow,
@@ -165,20 +165,19 @@ test("real Electron broker binds staggered asks to distinct composers, mutation 
           },
           runtime: signal => async () => {
             const host = jobHost(physical, gate, signal);
-            let lease, page, turn, posts, inputOwner;
+            let lease, page, turn, inputOwner;
             return serializeWebPreparation({
               provider: {
-                id: "claude",
-                async getCapabilities() { return { modes: ["chat"], connectors: false, approvals: false, models: [] }; },
+                id: "ai-studio",
+                async getCapabilities() { return { modes: ["playground"], connectors: false, approvals: false, models: [] }; },
                 async openSession(input) {
                   const id = randomUUID();
                   lease = await host.acquire({ taskId: id, epochId: id });
                   page = lease.capability(BROWSER_PAGE_AUTOMATION);
                   inputOwner = lease.capability(BROWSER_INPUT_OWNERSHIP);
-                  posts = lease.capability(BROWSER_NETWORK_POSTS)?.begin();
-                  if (!posts || !inputOwner?.current().available) throw Error("exact renderer evidence is unavailable");
+                  if (!inputOwner?.current().available) throw Error("exact renderer evidence is unavailable");
                   const time = new Date().toISOString();
-                  return { ...input, id, providerId: "claude", status: "ready", createdAt: time, updatedAt: time, conversationId: id };
+                  return { ...input, id, providerId: "ai-studio", status: "ready", createdAt: time, updatedAt: time, conversationId: id };
                 },
                 async submitTurn(session, input) {
                   await page.evaluate("() => { document.querySelector('input').focus(); }", null);
@@ -203,15 +202,11 @@ test("real Electron broker binds staggered asks to distinct composers, mutation 
                 async waitForTurnChange(_s, _id, revision, signal) { await page.waitForDomMutation(revision, signal); },
                 async observeTurn() {
                   const state = await page.evaluate("() => ({answer:document.querySelector('p').textContent,composer:document.querySelector('input').value,route:location.href})", null);
-                  if (state.composer !== "" || state.route !== "https://chatgpt.com/") throw Error("observation escaped the owned surface");
-                  const events = posts.snapshot().events;
-                  if (events.some(event => !event.conversationPost)) throw Error("foreign network evidence observed");
+                  if (state.composer !== "" || state.route !== "https://aistudio.google.com/") throw Error("observation escaped the owned surface");
                   const answer = state.answer;
-                  if (answer && events.filter(event => event.stage === "response" && event.conversationPost).length !== 1)
-                    throw Error("owned network POST witness is missing or mixed with another ask");
                   return answer ? { ...turn, status: "completed", answer, completedAt: new Date().toISOString() } : turn;
                 },
-                async closeSession() { posts?.close(); await host.release(lease.leaseId); },
+                async closeSession() { await host.release(lease.leaseId); },
               },
               close: () => host.close()
             }, gate);
@@ -240,18 +235,18 @@ test("real Electron broker binds staggered asks to distinct composers, mutation 
     const entrypoint = join(root, "fixture.js");
     const start = () => startProfileBroker(electron, entrypoint, scope);
     results.push(invokeProfileBroker(scope, { kind: "ask",
-      request: { ...scope, mode: "chat", prompt: "first" } }, start) as Promise<WebAskCommandResult>);
+      request: { ...scope, mode: "playground", prompt: "first" } }, start) as Promise<WebAskCommandResult>);
     // An ask that settles first carries the real reason; do not hide it behind the timeout.
     const firstEarly = results[0]!.then(result => { throw Error("first ask settled before submitting: " + JSON.stringify(result)); });
     await Promise.race([firstSubmission, firstEarly, new Promise<never>((_, reject) => setTimeout(() => reject(Error("first renderer did not submit")), 12000))]);
     await delay(1200);
     results.push(invokeProfileBroker(scope, { kind: "ask",
-      request: { ...scope, mode: "chat", prompt: "second" } }, start) as Promise<WebAskCommandResult>);
+      request: { ...scope, mode: "playground", prompt: "second" } }, start) as Promise<WebAskCommandResult>);
     const early = Promise.race(results.map(p => p.then(result => { throw Error("fixture completed before both hidden windows sent: " + JSON.stringify(result)); })));
     await Promise.race([accepted, early, new Promise<never>((_, reject) => setTimeout(() => reject(Error("hidden fixture did not accept both sends")), 12000))]);
     ownerPid = pid();
     expect(ownerPid).toBeGreaterThan(0);
-    expect((await webCapacity(parseWebDelegationConfig({ providers: { claude: { enabled: true } } }), "claude"))[0]).toMatchObject({ active: 2, limit: 2, brokerState: "running" });
+    expect((await webCapacity(parseWebDelegationConfig({ providers: { "ai-studio": { enabled: true } } }), "ai-studio"))[0]).toMatchObject({ active: 2, limit: 2, brokerState: "running" });
     expect(await invokeProfileBroker(scope, { kind: "inspect", request: { ...scope, close: true } }, start)).toMatchObject({ error: "delegation_active", active: 2 });
     if (process.platform !== "win32") process.kill(ownerPid!, "SIGTERM");
     held.get("first")!.end("answer-first");
@@ -261,7 +256,7 @@ test("real Electron broker binds staggered asks to distinct composers, mutation 
     expect((await results[1]!).turn.answer).toBe("answer-second");
     expect(await invokeProfileBroker(scope, { kind: "inspect", request: scope }, start))
       .toMatchObject({ status: "inspect_open" });
-    expect(await invokeProfileBroker(scope, { kind: "models", request: { ...scope, mode: "chat" } }, start))
+    expect(await invokeProfileBroker(scope, { kind: "models", request: { ...scope, mode: "playground" } }, start))
       .toMatchObject({ error: "inspect_active", submissionState: "not_submitted" });
     expect(pid()).toBe(ownerPid);
     const closeInspect = () => invokeProfileBroker(scope, { kind: "inspect", request: { ...scope, close: true } }, async () => { throw Error("unexpected broker start"); });
@@ -273,7 +268,7 @@ test("real Electron broker binds staggered asks to distinct composers, mutation 
     else expect(await closeInspect()).toEqual({ status: "inspect_closed", ...scope });
     await new Promise<void>((resolve, reject) => {
       const check = () => { if (!existsSync(descriptorPath)) { watcher.close(); clearTimeout(timer); resolve(); } };
-      const watcher = watch(join(resolveWebProfile("claude", 1).userDataDir), check);
+      const watcher = watch(join(resolveWebProfile("ai-studio", 1).userDataDir), check);
       const timer = setTimeout(() => { watcher.close(); reject(Error("broker did not retire after inspection shutdown")); }, 5000);
       check();
     });
@@ -370,7 +365,7 @@ test("a broker that crashes during startup is reported as a startup failure, not
   try {
     const entrypoint = join(root, "crash.js");
     writeFileSync(entrypoint, "process.abort();\n");
-    const scope = { providerId: "claude", profileSlot: 1 } as const;
+    const scope = { providerId: "ai-studio", profileSlot: 1 } as const;
     // POSIX reports the signal, Windows an exit code; both are startup failures.
     await expect(startProfileBroker(process.execPath, entrypoint, scope)).rejects.toThrow("exited during startup (");
   } finally {

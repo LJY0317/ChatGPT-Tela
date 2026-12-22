@@ -25,41 +25,6 @@ function fixture(classificationDeadlineMs?: number) {
 const down = { type: "mouseDown" as const, x: 20, y: 20, button: "left" as const };
 const up = { ...down, type: "mouseUp" as const };
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
-test.each(["English", "Korean", "testid", "disabled", "duplicate", "outside", "replaced", "drag", "navigation"] as const)(
-  "protected viewer permits only the human's current composer Stop: %s", async scenario => {
-    const f = fixture();
-    let hitStop = true;
-    const attrs: Record<string,string> = scenario === "testid" ? {"data-testid":"stop-button"}
-      : {"aria-label":scenario === "Korean" ? "중지" : "Stop"};
-    if (scenario === "disabled") attrs.disabled = "";
-    const form = { contains: (node:unknown)=>node===button,
-      querySelectorAll:()=>scenario==="duplicate"?[button,other]:[button] };
-    const composer = { getClientRects:()=>[{}],closest:()=>form };
-    const button = { getAttribute:(name:string)=>attrs[name]??null,hasAttribute:(name:string)=>name in attrs,
-      getClientRects:()=>[{}],closest:(selector:string)=>selector.includes("stop-button")?button
-        : selector.startsWith("form")&&scenario!=="outside"?form:null,
-      matches:()=>true,textContent:"Stop" };
-    const other = { ...button, getAttribute:()=>null, closest:()=>null, textContent:"Other", matches:()=>true };
-    f.contents.executeJavaScript=async (code?:string)=>runInNewContext(code!,{
-      document:{elementFromPoint:()=>hitStop?button:other,querySelectorAll:()=>[composer],dispatchEvent(){}},
-      Event:class {},getComputedStyle:()=>({display:"block",visibility:"visible",opacity:"1",userSelect:"none"}),
-    });
-    const stop=f.gate.manualStopCurrent(), owner=f.gate.current();
-    f.contents.sendInputEvent(down); await flush();
-    expect(f.sent).toHaveLength(0);
-    expect(stop.aborted).toBe(false);
-    if (scenario==="replaced") hitStop=false;
-    if (scenario==="navigation") f.listeners.get("did-start-navigation")!();
-    if (scenario==="drag") f.contents.sendInputEvent({...down,type:"mouseMove",x:60});
-    f.contents.sendInputEvent(scenario==="drag"?{...up,x:60}:up); await flush();
-    const allowed=["English","Korean","testid"].includes(scenario);
-    expect(f.sent).toEqual(allowed?[down,up]:[]);
-    expect(stop.aborted).toBe(allowed);
-    expect(f.gate.manualStopCurrent().aborted).toBe(false);
-    expect(f.gate.current()).toEqual(owner);
-    expect(f.gate.observationCurrent().pending).toBe(false);
-    f.gate.dispose();
-  });
 test("viewing proof is pending until classified, survives selection and copy, and never survives unknown or editing input", async () => {
   const f = fixture(); f.gate.setInteractive(true); f.allow();
   const observation = f.gate.observationCurrent(), strict = f.gate.current();
@@ -242,59 +207,13 @@ test("external input diagnostics classify keys without changing authority or rec
   }
 });
 
-test.each([false, true])("real manual consent passes in viewing and interact modes without changing accepted observation: interactive=%s", async interactive => {
-  const f=fixture(); f.gate.setInteractive(interactive);
-  const node={}, registry={manualInputTarget:(target:unknown)=>target===node};
-  f.contents.executeJavaScript=async(code?:string)=>runInNewContext(code!, {
-    document:{elementFromPoint:()=>node,dispatchEvent(){}},Event:class {},
-    [Symbol.for('chatgpt-tela.approval-observations.v1')]:registry,
-  });
-  const before=f.gate.observationCurrent();
-  const strict=f.gate.current();
-  f.contents.sendInputEvent(down); f.contents.sendInputEvent(up);
-  expect(f.sent).toHaveLength(0); expect(f.gate.observationCurrent().pending).toBe(true);
-  await flush();
-  expect(f.sent).toEqual([down,up]); expect(f.gate.observationCurrent()).toEqual(before);
-  expect(f.gate.current().revision).toBe(strict.revision);
-  expect(strict.signal.aborted).toBe(false);
-  f.gate.dispose();
-});
-test("recognized consent preserves large accepted send while an unrelated input still revokes before dispatch", async () => {
-  const f = fixture(); f.gate.setInteractive(true);
-  let target: "approval" | "other" = "approval";
-  let release!: (result: boolean) => void;
-  let pendingTarget = false;
-  (f.contents as { executeJavaScript: () => Promise<unknown> }).executeJavaScript = async () => pendingTarget
-    ? new Promise<{allowed:boolean}>(resolve => { release = value => resolve({allowed:value}); })
-    : { allowed: target === "approval" ? "manual-consent" : false };
-  const initial = f.gate.current(), observed = f.gate.observationCurrent();
-  f.contents.sendInputEvent(down); f.contents.sendInputEvent(up);
-  expect(f.gate.observationCurrent().pending).toBe(true);
-  expect(f.sent).toEqual([]);
-  await flush();
-  expect(f.sent).toEqual([down, up]);
-  expect(f.gate.observationCurrent()).toEqual(observed);
-  expect(initial.signal.aborted).toBe(false);
-  // A longer original request may be visibly truncated: only the unchanged
-  // causal input receipt, not visible text length, can carry its identity.
-  target = "other"; pendingTarget = true;
-  f.contents.sendInputEvent(down); f.contents.sendInputEvent(up);
-  expect(initial.signal.aborted).toBe(false);
-  expect(f.gate.observationCurrent().pending).toBe(true);
-  release!(false);
-  await flush();
-  expect(initial.signal.aborted).toBe(true);
-  expect(f.gate.observationCurrent().revision).toBe(observed.revision + 1);
-  expect(f.sent).toEqual([down, up, down, up]);
-  f.gate.dispose();
-});
-test("unresponsive renderer expires the intercepted gesture without revoking accepted request or replaying late consent", async () => {
+test("unresponsive renderer expires the intercepted gesture without revoking accepted request or replaying a late verdict", async () => {
   const f = fixture(15);
   f.gate.setInteractive(true);
-  let release!: (value: string) => void;
+  let release!: (value: unknown) => void;
   f.contents.executeJavaScript = async (code?: string) =>
     code?.includes("chatgpt-tela-inspection-settled")
-      ? undefined : new Promise<string>(resolve => { release = resolve; });
+      ? undefined : new Promise(resolve => { release = resolve; });
   const owner = f.gate.current(), observation = f.gate.observationCurrent();
   f.contents.sendInputEvent(down); f.contents.sendInputEvent(up);
   expect(f.gate.observationCurrent().pending).toBe(true);
@@ -303,22 +222,22 @@ test("unresponsive renderer expires the intercepted gesture without revoking acc
   expect(f.gate.current().revision).toBe(owner.revision);
   expect(owner.signal.aborted).toBe(false);
   expect(f.sent).toEqual([]);
-  release("manual-consent");
+  release({ allowed: true });
   await flush();
   expect(f.sent).toEqual([]); // A stale promise never authorizes a click.
-  f.contents.executeJavaScript = async () => ({allowed:"manual-consent"});
+  f.contents.executeJavaScript = async () => ({allowed:true});
   f.contents.sendInputEvent(down); f.contents.sendInputEvent(up);
   await flush();
-  expect(f.sent).toEqual([down, up]); // A *new* verified human gesture may proceed.
-  expect(owner.signal.aborted).toBe(false);
+  expect(f.sent).toEqual([down, up]); // A new gesture is delivered, and revokes the owner.
+  expect(owner.signal.aborted).toBe(true);
   f.gate.dispose();
 });
 test("Electron unresponsive event immediately drops pending and new input until responsive, never approving a stale click", async () => {
   const f = fixture(1_000); f.gate.setInteractive(true);
-  let release!: (value: string) => void;
+  let release!: (value: unknown) => void;
   f.contents.executeJavaScript = async (code?: string) =>
     code?.includes("chatgpt-tela-inspection-settled")
-      ? undefined : new Promise<string>(resolve => { release = resolve; });
+      ? undefined : new Promise(resolve => { release = resolve; });
   const owner = f.gate.current(), observed = f.gate.observationCurrent();
   f.contents.sendInputEvent(down); f.contents.sendInputEvent(up);
   expect(f.gate.observationCurrent().pending).toBe(true);
@@ -330,15 +249,15 @@ test("Electron unresponsive event immediately drops pending and new input until 
   expect(f.sent).toEqual([]);
   expect(f.gate.observationCurrent()).toEqual(observed);
   expect(owner.signal.aborted).toBe(false);
-  originalHitTest("manual-consent");
+  originalHitTest({ allowed: true });
   await flush();
   expect(f.sent).toEqual([]);
   f.listeners.get("responsive")!();
-  f.contents.executeJavaScript = async () => ({allowed:"manual-consent"});
+  f.contents.executeJavaScript = async () => ({allowed:true});
   f.contents.sendInputEvent(down); f.contents.sendInputEvent(up);
   await flush();
   expect(f.sent).toEqual([down, up]);
-  expect(owner.signal.aborted).toBe(false);
+  expect(owner.signal.aborted).toBe(true);
   f.gate.dispose();
   expect(f.listeners.size).toBe(0);
 });
@@ -355,15 +274,15 @@ test("failed renderer hit test drops input without inventing an external request
 });
 test("switching interaction mode discards an unresolved click and blocks delayed replay", async () => {
   const f = fixture(30); f.gate.setInteractive(true);
-  let release!: (value: string) => void;
+  let release!: (value: unknown) => void;
   f.contents.executeJavaScript = async (code?: string) =>
     code?.includes("chatgpt-tela-inspection-settled")
-      ? undefined : new Promise<string>(resolve => { release = resolve; });
+      ? undefined : new Promise(resolve => { release = resolve; });
   f.contents.sendInputEvent(down); f.contents.sendInputEvent(up);
   expect(f.gate.observationCurrent().pending).toBe(true);
   f.gate.setInteractive(false);
   expect(f.gate.observationCurrent().pending).toBe(false);
-  release("manual-consent");
+  release({ allowed: true });
   await flush();
   expect(f.sent).toEqual([]);
   f.gate.dispose();

@@ -69,7 +69,7 @@ test("rejects duplicate providers, unknown providers, unsupported modes and inva
   const gemini = provider();
   const manager = new WebDelegationManager([gemini]);
   expect(() => manager.registerProvider(gemini)).toThrow("already registered");
-  await expect(manager.createSession({ providerId: "chatgpt", mode: "chat", profileSlot: 1 }))
+  await expect(manager.createSession({ providerId: "ai-studio", mode: "chat", profileSlot: 1 }))
     .rejects.toThrow("not registered");
   await expect(new WebDelegationManager([provider({
     async getCapabilities() { return { modes: ["chat"], connectors: false, approvals: false, models: [] }; },

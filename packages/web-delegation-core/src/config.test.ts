@@ -13,40 +13,39 @@ import {
 
 test("fresh install starts with all providers disabled and resolves 0, 1, or multiple enabled providers unambiguously", () => {
   expect(enabledWebProviders(DEFAULT_WEB_DELEGATION_CONFIG)).toEqual([]);
-  expect(() => resolveWebDelegationTarget(DEFAULT_WEB_DELEGATION_CONFIG)).toThrow("tela web connect --provider <chatgpt|gemini|ai-studio|claude>");
-  expect(() => resolveWebDelegationTarget(DEFAULT_WEB_DELEGATION_CONFIG, { providerId: "chatgpt" })).toThrow("tela web connect --provider chatgpt");
+  expect(() => resolveWebDelegationTarget(DEFAULT_WEB_DELEGATION_CONFIG)).toThrow("tela web connect --provider <gemini|ai-studio>");
+  expect(() => resolveWebDelegationTarget(DEFAULT_WEB_DELEGATION_CONFIG, { providerId: "ai-studio" })).toThrow("tela web connect --provider ai-studio");
   expect(() => resolveWebDelegationTarget(DEFAULT_WEB_DELEGATION_CONFIG, { providerId: "gemini" })).toThrow("tela web connect --provider gemini");
-  expect(() => resolveWebDelegationTarget(DEFAULT_WEB_DELEGATION_CONFIG, { providerId: "claude" })).toThrow("tela web connect --provider claude");
 
   const singleGemini = parseWebDelegationConfig({ providers: { gemini: { enabled: true } } });
   expect(enabledWebProviders(singleGemini)).toEqual(["gemini"]);
   expect(resolveWebDelegationTarget(singleGemini)).toEqual({ providerId: "gemini", mode: "task" });
   expect(resolveWebDelegationTarget(singleGemini, { mode: "chat" })).toEqual({ providerId: "gemini", mode: "chat" });
-  expect(() => resolveWebDelegationTarget(singleGemini, { providerId: "chatgpt" })).toThrow("chatgpt is disabled");
+  expect(() => resolveWebDelegationTarget(singleGemini, { providerId: "ai-studio" })).toThrow("ai-studio is disabled");
 
   const explicitChat = parseWebDelegationConfig({ providers: { gemini: { enabled: true, mode: "chat" } } });
   expect(resolveWebDelegationTarget(explicitChat)).toEqual({ providerId: "gemini", mode: "chat" });
   expect(resolveWebDelegationTarget(explicitChat, { mode: "task" })).toEqual({ providerId: "gemini", mode: "task" });
 
-  const multiple = parseWebDelegationConfig({ providers: { chatgpt: { enabled: true }, gemini: { enabled: true } } });
-  expect(enabledWebProviders(multiple)).toEqual(["chatgpt", "gemini"]);
-  expect(() => resolveWebDelegationTarget(multiple)).toThrow("Multiple Web delegation providers are enabled (chatgpt, gemini)");
-  expect(resolveWebDelegationTarget(multiple, { providerId: "chatgpt" })).toEqual({ providerId: "chatgpt", mode: "chat" });
+  const multiple = parseWebDelegationConfig({ providers: { "ai-studio": { enabled: true }, gemini: { enabled: true } } });
+  expect(enabledWebProviders(multiple)).toEqual(["gemini", "ai-studio"]);
+  expect(() => resolveWebDelegationTarget(multiple)).toThrow("Multiple Web delegation providers are enabled (gemini, ai-studio)");
+  expect(resolveWebDelegationTarget(multiple, { providerId: "ai-studio" })).toEqual({ providerId: "ai-studio", mode: "playground" });
   expect(resolveWebDelegationTarget(multiple, { providerId: "gemini" })).toEqual({ providerId: "gemini", mode: "task" });
   expect(resolveWebDelegationTarget(multiple, { providerId: "gemini", mode: "chat" })).toEqual({ providerId: "gemini", mode: "chat" });
 });
 
 test("never falls back when the selected provider is disabled", () => {
-  const config = parseWebDelegationConfig({ providers: { chatgpt: { enabled: true }, gemini: { enabled: false } } });
+  const config = parseWebDelegationConfig({ providers: { "ai-studio": { enabled: true }, gemini: { enabled: false } } });
   expect(() => resolveWebDelegationTarget(config, { providerId: "gemini" })).toThrow("gemini is disabled");
-  expect(resolveWebDelegationTarget(config)).toEqual({ providerId: "chatgpt", mode: "chat" });
-  expect(resolveWebDelegationTarget(config, { providerId: "chatgpt" })).toEqual({ providerId: "chatgpt", mode: "chat" });
+  expect(resolveWebDelegationTarget(config)).toEqual({ providerId: "ai-studio", mode: "playground" });
+  expect(resolveWebDelegationTarget(config, { providerId: "ai-studio" })).toEqual({ providerId: "ai-studio", mode: "playground" });
 });
 
 test("rejects invalid policy values and unknown fields", () => {
   for (const invalid of [null, [], { providers: { other: {} } },
-    { providers: { gemini: { enabled: "false" } } }, { providers: { chatgpt: { mode: null } } },
-    { fallbackProvider: "chatgpt" }, { fallback: { mode: "full-access" } },
+    { providers: { gemini: { enabled: "false" } } }, { providers: { "ai-studio": { mode: null } } },
+    { fallbackProvider: "ai-studio" }, { fallback: { mode: "full-access" } },
     { fallback: { mode: "auto", providers: ["unknown"] } },
     { fallback: { mode: "auto", providers: ["gemini", "gemini"] } },
     { fallback: { providers: "gemini" } }]) {
@@ -59,20 +58,20 @@ test("upgrades ignore an obsolete defaultProvider key while preserving explicit 
   try {
     const path = join(root, "web-delegation.json");
     writeFileSync(path, JSON.stringify({
-      defaultProvider: "chatgpt",
+      defaultProvider: "ai-studio",
       approvalAutomation: "off",
-      providers: { chatgpt: { enabled: true, mode: "chat", concurrency: 3 }, gemini: { enabled: true, mode: "task" } },
+      providers: { "ai-studio": { enabled: true, mode: "playground", concurrency: 3 }, gemini: { enabled: true, mode: "task" } },
     }));
     const loaded = readWebDelegationConfig(path);
     expect("defaultProvider" in loaded).toBe(false);
     expect(loaded.approvalAutomation).toBe("off");
-    expect(webConcurrency(loaded, "chatgpt")).toBe(3);
-    expect(() => resolveWebDelegationTarget(loaded)).toThrow("Multiple Web delegation providers are enabled (chatgpt, gemini)");
-    const onlyGemini = parseWebDelegationConfig({ defaultProvider: "chatgpt", providers: { gemini: { enabled: true } } });
+    expect(webConcurrency(loaded, "ai-studio")).toBe(3);
+    expect(() => resolveWebDelegationTarget(loaded)).toThrow("Multiple Web delegation providers are enabled (gemini, ai-studio)");
+    const onlyGemini = parseWebDelegationConfig({ defaultProvider: "ai-studio", providers: { gemini: { enabled: true } } });
     expect(resolveWebDelegationTarget(onlyGemini)).toEqual({ providerId: "gemini", mode: "task" });
     const afterUpdate = await setWebConcurrency(path, "gemini", 4, 2);
     expect(afterUpdate.approvalAutomation).toBe("off");
-    expect(webConcurrency(afterUpdate, "chatgpt")).toBe(3);
+    expect(webConcurrency(afterUpdate, "ai-studio")).toBe(3);
     expect(webConcurrency(afterUpdate, "gemini", 2)).toBe(4);
     expect(JSON.parse(readFileSync(path, "utf8")).defaultProvider).toBeUndefined();
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -88,15 +87,6 @@ test("AI Studio defaults to Playground and rejects incompatible modes", () => {
   expect(() => parseWebDelegationConfig({ providers: { "ai-studio": { mode: "chat" } } })).toThrow("does not support");
   const disabled = parseWebDelegationConfig({ providers: { "ai-studio": { enabled: false } } });
   expect(() => resolveWebDelegationTarget(disabled, { providerId: "ai-studio" })).toThrow("ai-studio is disabled");
-});
-
-test("Claude defaults to Chat and rejects non-Chat modes", () => {
-  const config = parseWebDelegationConfig({ providers: { claude: { enabled: true } } });
-  expect(resolveWebDelegationTarget(config)).toEqual({ providerId: "claude", mode: "chat" });
-  expect(() => resolveWebDelegationTarget(config, { mode: "task" })).toThrow("does not support");
-  expect(() => parseWebDelegationConfig({ providers: { claude: { mode: "playground" } } })).toThrow("does not support");
-  const disabled = parseWebDelegationConfig({ providers: { claude: { enabled: false } } });
-  expect(() => resolveWebDelegationTarget(disabled, { providerId: "claude" })).toThrow("claude is disabled");
 });
 
 test("loads local JSON and only defaults on a missing config file", () => {
@@ -115,8 +105,8 @@ test("quota fallback defaults to ask-first and validates its independent provide
   expect(DEFAULT_WEB_DELEGATION_CONFIG.fallback).toEqual({ mode: "ask-first", providers: [] });
   expect(parseWebDelegationConfig({ fallback: { mode: "auto", providers: ["gemini", "ai-studio"] } }).fallback)
     .toEqual({ mode: "auto", providers: ["gemini", "ai-studio"] });
-  expect(parseWebDelegationConfig({ fallback: { providers: ["chatgpt"] } }).fallback)
-    .toEqual({ mode: "ask-first", providers: ["chatgpt"] });
+  expect(parseWebDelegationConfig({ fallback: { providers: ["ai-studio"] } }).fallback)
+    .toEqual({ mode: "ask-first", providers: ["ai-studio"] });
 });
 
 test("web approval automation defaults to full_access on fresh install while preserving explicit off", () => {
@@ -134,14 +124,12 @@ test("conversation lifecycle defaults and explicit configuration are validated",
   expect(parseWebDelegationConfig({ conversationPolicy: { idleDays: 30 } }).conversationPolicy).toEqual({ idleDays: 2, cleanup: "auto" });
   expect(parseWebDelegationConfig({ conversationPolicy: { idleDays: 15, cleanup: "manual" } }).conversationPolicy).toEqual({ idleDays: 15, cleanup: "manual" });
   expect(parseWebDelegationConfig({ conversationPolicy: { idleDays: 1, cleanup: "auto" } }).conversationPolicy).toEqual({ idleDays: 1, cleanup: "auto" });
-  expect(config.providers.chatgpt.conversationKind).toBe("saved");
-  expect(parseWebDelegationConfig({ conversationPolicy: { idleDays: 15 }, providers: { chatgpt: { conversationKind: "temporary" } } }).providers.chatgpt.conversationKind).toBe("temporary");
   expect(() => parseWebDelegationConfig({ conversationPolicy: { idleDays: null } })).toThrow();
   expect(() => parseWebDelegationConfig({ conversationPolicy: { cleanup: "automatic" } })).toThrow();
-  expect(parseWebDelegationConfig({ providers: { claude: { contextBudgetBytes: 1234 } } }).providers.claude.contextBudgetBytes).toBe(1234);
-  expect(parseWebDelegationConfig({}).providers.chatgpt.contextBudgetBytes).toBeUndefined();
+  expect(parseWebDelegationConfig({ providers: { gemini: { contextBudgetBytes: 1234 } } }).providers.gemini.contextBudgetBytes).toBe(1234);
+  expect(parseWebDelegationConfig({}).providers["ai-studio"].contextBudgetBytes).toBeUndefined();
   for (const contextBudgetBytes of [0, -1, 0.5, null, "1234"]) {
-    expect(() => parseWebDelegationConfig({ providers: { chatgpt: { contextBudgetBytes } } })).toThrow("contextBudgetBytes");
+    expect(() => parseWebDelegationConfig({ providers: { "ai-studio": { contextBudgetBytes } } })).toThrow("contextBudgetBytes");
   }
 });
 
@@ -161,9 +149,9 @@ test("setting provider concurrency does not persist omitted defaults", async () 
   try {
     const path = join(root, "web-delegation.json");
     writeFileSync(path, JSON.stringify({ providers: { gemini: { mode: "chat" } } }));
-    const next = await setWebConcurrency(path, "chatgpt", 3);
+    const next = await setWebConcurrency(path, "ai-studio", 3);
     expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
-      providers: { gemini: { mode: "chat" }, chatgpt: { concurrency: 3 } },
+      providers: { gemini: { mode: "chat" }, "ai-studio": { concurrency: 3 } },
     });
     expect(next).toEqual(readWebDelegationConfig(path));
     expect(next.conversationPolicy).toEqual({ idleDays: 2, cleanup: "auto" });
@@ -178,18 +166,18 @@ test("setting provider and profile concurrency preserves explicitly stored value
       approvalAutomation: "full_access",
       conversationPolicy: { idleDays: 30, cleanup: "manual" },
       providers: {
-        chatgpt: { enabled: false, mode: "chat", conversationKind: "temporary", contextBudgetBytes: 1234, concurrency: 2, profileConcurrency: { "1": 1, "2": 5 } },
+        "ai-studio": { enabled: false, mode: "playground", contextBudgetBytes: 1234, concurrency: 2, profileConcurrency: { "1": 1, "2": 5 } },
         gemini: { enabled: true, mode: "task" },
       },
-      fallback: { providers: ["claude"] },
+      fallback: { providers: ["gemini"] },
     };
     writeFileSync(path, JSON.stringify(original));
-    const next = await setWebConcurrency(path, "chatgpt", 4);
-    original.providers.chatgpt.concurrency = 4;
+    const next = await setWebConcurrency(path, "ai-studio", 4);
+    original.providers["ai-studio"].concurrency = 4;
     expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(original);
     expect(next.conversationPolicy).toEqual({ idleDays: 2, cleanup: "manual" });
-    const profileNext = await setWebConcurrency(path, "chatgpt", 3, 1);
-    original.providers.chatgpt.profileConcurrency["1"] = 3;
+    const profileNext = await setWebConcurrency(path, "ai-studio", 3, 1);
+    original.providers["ai-studio"].profileConcurrency["1"] = 3;
     expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(original);
     expect(profileNext).toEqual(readWebDelegationConfig(path));
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -213,8 +201,8 @@ test("setting concurrency creates a minimal config when the file is missing", as
   try {
     const path = join(root, "provider", "web-delegation.json");
     const profilePath = join(root, "profile", "web-delegation.json");
-    expect(await setWebConcurrency(path, "claude", 4)).toEqual(readWebDelegationConfig(path));
-    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ providers: { claude: { concurrency: 4 } } });
+    expect(await setWebConcurrency(path, "gemini", 4)).toEqual(readWebDelegationConfig(path));
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ providers: { gemini: { concurrency: 4 } } });
     expect(await setWebConcurrency(profilePath, "ai-studio", 1, 99)).toEqual(readWebDelegationConfig(profilePath));
     expect(JSON.parse(readFileSync(profilePath, "utf8"))).toEqual({ providers: { "ai-studio": { profileConcurrency: { "99": 1 } } } });
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -224,15 +212,15 @@ test("setting concurrency refuses invalid original or resulting config without o
   const root = mkdtempSync(join(tmpdir(), "tela-web-config-"));
   try {
     const path = join(root, "web-delegation.json");
-    for (const raw of ["{", "null", "[]", '{"providers":{"chatgpt":{"concurrency":0}}}', '{"unknown":true}']) {
+    for (const raw of ["{", "null", "[]", '{"providers":{"ai-studio":{"concurrency":0}}}', '{"unknown":true}']) {
       writeFileSync(path, raw);
-      await expect(setWebConcurrency(path, "chatgpt", 3)).rejects.toThrow();
+      await expect(setWebConcurrency(path, "ai-studio", 3)).rejects.toThrow();
       expect(readFileSync(path, "utf8")).toBe(raw);
     }
-    const raw = '{"providers":{"chatgpt":{"concurrency":2}}}';
+    const raw = '{"providers":{"ai-studio":{"concurrency":2}}}';
     writeFileSync(path, raw);
-    await expect(setWebConcurrency(path, "chatgpt", 3, 0)).rejects.toThrow("profileConcurrency");
-    await expect(setWebConcurrency(path, "chatgpt", 6)).rejects.toThrow("Web concurrency");
+    await expect(setWebConcurrency(path, "ai-studio", 3, 0)).rejects.toThrow("profileConcurrency");
+    await expect(setWebConcurrency(path, "ai-studio", 6)).rejects.toThrow("Web concurrency");
     expect(readFileSync(path, "utf8")).toBe(raw);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -241,29 +229,29 @@ test("provider enable/disable and approval updates preserve explicit off, other 
   const root = mkdtempSync(join(tmpdir(), "tela-web-onboarding-config-"));
   try {
     const path = join(root, "web-delegation.json");
-    expect(webConcurrency(readWebDelegationConfig(path), "chatgpt", 1)).toBe(2);
+    expect(webConcurrency(readWebDelegationConfig(path), "ai-studio", 1)).toBe(2);
     await setWebApprovalAutomation(path, "off");
-    await setWebConcurrency(path, "chatgpt", 4, 1);
+    await setWebConcurrency(path, "ai-studio", 4, 1);
     await setWebConcurrency(path, "gemini", 3);
-    const enabledChatgpt = await setWebProviderEnabled(path, "chatgpt", true);
-    expect(enabledChatgpt.approvalAutomation).toBe("off");
-    expect(enabledWebProviders(enabledChatgpt)).toEqual(["chatgpt"]);
-    expect(webConcurrency(enabledChatgpt, "chatgpt", 1)).toBe(4);
-    expect(webConcurrency(enabledChatgpt, "gemini", 1)).toBe(3);
+    const enabledAiStudio = await setWebProviderEnabled(path, "ai-studio", true);
+    expect(enabledAiStudio.approvalAutomation).toBe("off");
+    expect(enabledWebProviders(enabledAiStudio)).toEqual(["ai-studio"]);
+    expect(webConcurrency(enabledAiStudio, "ai-studio", 1)).toBe(4);
+    expect(webConcurrency(enabledAiStudio, "gemini", 1)).toBe(3);
 
     const enabledGemini = await setWebProviderEnabled(path, "gemini", true);
     expect(enabledGemini.approvalAutomation).toBe("off");
-    expect(enabledWebProviders(enabledGemini)).toEqual(["chatgpt", "gemini"]);
+    expect(enabledWebProviders(enabledGemini)).toEqual(["gemini", "ai-studio"]);
 
-    const disabledChatgpt = await setWebProviderEnabled(path, "chatgpt", false);
-    expect(disabledChatgpt.approvalAutomation).toBe("off");
-    expect(enabledWebProviders(disabledChatgpt)).toEqual(["gemini"]);
-    expect(webConcurrency(disabledChatgpt, "chatgpt", 1)).toBe(4);
+    const disabledAiStudio = await setWebProviderEnabled(path, "ai-studio", false);
+    expect(disabledAiStudio.approvalAutomation).toBe("off");
+    expect(enabledWebProviders(disabledAiStudio)).toEqual(["gemini"]);
+    expect(webConcurrency(disabledAiStudio, "ai-studio", 1)).toBe(4);
 
     const reEnabledApproval = await setWebApprovalAutomation(path, "full_access");
     expect(reEnabledApproval.approvalAutomation).toBe("full_access");
     expect(enabledWebProviders(reEnabledApproval)).toEqual(["gemini"]);
-    expect(webConcurrency(reEnabledApproval, "chatgpt", 1)).toBe(4);
+    expect(webConcurrency(reEnabledApproval, "ai-studio", 1)).toBe(4);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -275,10 +263,9 @@ test("concurrent cross-process config writers never lose explicit approval off, 
       const path = join(root, `round-${round}`, "web-delegation.json");
       const ops = [
         `await m.setWebApprovalAutomation(${JSON.stringify(path)}, "off")`,
-        `await m.setWebProviderEnabled(${JSON.stringify(path)}, "chatgpt", true)`,
+        `await m.setWebProviderEnabled(${JSON.stringify(path)}, "ai-studio", true)`,
         `await m.setWebProviderEnabled(${JSON.stringify(path)}, "gemini", true)`,
-        `await m.setWebProviderEnabled(${JSON.stringify(path)}, "claude", true)`,
-        `await m.setWebConcurrency(${JSON.stringify(path)}, "chatgpt", 4, 1)`,
+        `await m.setWebConcurrency(${JSON.stringify(path)}, "ai-studio", 4, 1)`,
         `await m.setWebConcurrency(${JSON.stringify(path)}, "gemini", 3)`,
       ];
       const children = ops.map(op => Bun.spawn(
@@ -292,8 +279,8 @@ test("concurrent cross-process config writers never lose explicit approval off, 
       expect(outcomes.every(outcome => outcome.code === 0)).toBe(true);
       const finalConfig = readWebDelegationConfig(path);
       expect(finalConfig.approvalAutomation).toBe("off");
-      expect(enabledWebProviders(finalConfig)).toEqual(["chatgpt", "gemini", "claude"]);
-      expect(webConcurrency(finalConfig, "chatgpt", 1)).toBe(4);
+      expect(enabledWebProviders(finalConfig)).toEqual(["gemini", "ai-studio"]);
+      expect(webConcurrency(finalConfig, "ai-studio", 1)).toBe(4);
       expect(webConcurrency(finalConfig, "gemini", 1)).toBe(3);
       expect(readdirSync(join(root, `round-${round}`)).sort()).toEqual(["web-delegation.json", "web-delegation.json.lock.sqlite"]);
     }
@@ -305,7 +292,7 @@ test("OS-backed config lock never steals a slow live holder, recovers immediatel
   try {
     const path = join(root, "web-delegation.json");
     const lockPath = `${path}.lock.sqlite`;
-    const original = JSON.stringify({ approvalAutomation: "off", providers: { chatgpt: { enabled: true } } }, null, 2) + "\n";
+    const original = JSON.stringify({ approvalAutomation: "off", providers: { "ai-studio": { enabled: true } } }, null, 2) + "\n";
     writeFileSync(path, original);
 
     // A slow live holder is never stolen even if the lock file has an old mtime.
@@ -333,7 +320,7 @@ test("OS-backed config lock never steals a slow live holder, recovers immediatel
     holder.kill("SIGKILL");
     await holder.exited;
     await setWebProviderEnabled(path, "gemini", true, { lockTimeoutMs: 500 });
-    expect(enabledWebProviders(readWebDelegationConfig(path))).toEqual(["chatgpt", "gemini"]);
+    expect(enabledWebProviders(readWebDelegationConfig(path))).toEqual(["gemini", "ai-studio"]);
 
     // Verify in-process SQLite lock also blocks another writer cleanly until released.
     const inProcessDb = new DatabaseSync(lockPath);
@@ -342,7 +329,7 @@ test("OS-backed config lock never steals a slow live holder, recovers immediatel
     try {
       const blocked = Bun.spawn([process.execPath, "-e", `
         import { setWebProviderEnabled } from ${JSON.stringify(fileURLToPath(new URL("./config.ts", import.meta.url)))};
-        await setWebProviderEnabled(${JSON.stringify(path)}, "claude", true, { lockTimeoutMs: 80 });
+        await setWebProviderEnabled(${JSON.stringify(path)}, "ai-studio", false, { lockTimeoutMs: 80 });
       `], { stdout: "pipe", stderr: "pipe" });
       const [code, err] = await Promise.all([blocked.exited, new Response(blocked.stderr).text()]);
       expect(code).not.toBe(0);
@@ -351,7 +338,7 @@ test("OS-backed config lock never steals a slow live holder, recovers immediatel
       inProcessDb.exec("ROLLBACK");
       inProcessDb.close();
     }
-    expect(enabledWebProviders(readWebDelegationConfig(path))).toEqual(["chatgpt", "gemini"]);
+    expect(enabledWebProviders(readWebDelegationConfig(path))).toEqual(["gemini", "ai-studio"]);
 
     // Simulated OS replacement failure (e.g. Windows EPERM/EBUSY or POSIX EACCES) preserves existing file and cleans up temporary file.
     const beforeFailure = readFileSync(path, "utf8");
@@ -364,13 +351,13 @@ test("OS-backed config lock never steals a slow live holder, recovers immediatel
     // Symlink config target or symlink lock target is refused without touching the target.
     const linkPath = join(root, "link-config.json");
     symlinkSync(path, linkPath);
-    await expect(setWebProviderEnabled(linkPath, "claude", true)).rejects.toThrow("regular non-symlink file");
+    await expect(setWebProviderEnabled(linkPath, "ai-studio", false)).rejects.toThrow("regular non-symlink file");
     const linkLockDir = join(root, "link-lock");
     mkdirSync(linkLockDir, { mode: 0o700 });
     const linkLockConfig = join(linkLockDir, "web-delegation.json");
     writeFileSync(linkLockConfig, original);
     symlinkSync(lockPath, `${linkLockConfig}.lock.sqlite`);
-    await expect(setWebProviderEnabled(linkLockConfig, "claude", true)).rejects.toThrow("regular non-symlink file");
+    await expect(setWebProviderEnabled(linkLockConfig, "ai-studio", false)).rejects.toThrow("regular non-symlink file");
     expect(readFileSync(linkLockConfig, "utf8")).toBe(original);
     expect(readFileSync(path, "utf8")).toBe(beforeFailure);
     if (process.platform !== "win32") {
@@ -390,7 +377,7 @@ test("OS-backed config lock never steals a slow live holder, recovers immediatel
 test("per-profile map validates slots, aliases, effective state, and slot selection across providers", () => {
   const config = parseWebDelegationConfig({
     providers: {
-      chatgpt: {
+      "ai-studio": {
         enabled: true,
         profiles: {
           "1": { alias: "Personal" },
@@ -402,64 +389,59 @@ test("per-profile map validates slots, aliases, effective state, and slot select
         enabled: false,
         profiles: {
           "1": { alias: "Work" },
-        },
-      },
-      claude: {
-        enabled: true,
-        profiles: {
           "2": { alias: "Research" },
         },
       },
     },
   });
 
-  expect(webProfileEffectiveState(config, "chatgpt", 1)).toBe("enabled");
-  expect(webProfileEffectiveState(config, "chatgpt", 2)).toBe("disabled_by_profile");
-  expect(webProfileEffectiveState(config, "chatgpt", 3)).toBe("enabled");
+  expect(webProfileEffectiveState(config, "ai-studio", 1)).toBe("enabled");
+  expect(webProfileEffectiveState(config, "ai-studio", 2)).toBe("disabled_by_profile");
+  expect(webProfileEffectiveState(config, "ai-studio", 3)).toBe("enabled");
   expect(webProfileEffectiveState(config, "gemini", 1)).toBe("disabled_by_provider");
-  expect(isWebProfileEnabled(config, "chatgpt", 1)).toBe(true);
-  expect(isWebProfileEnabled(config, "chatgpt", 2)).toBe(false);
+  expect(isWebProfileEnabled(config, "ai-studio", 1)).toBe(true);
+  expect(isWebProfileEnabled(config, "ai-studio", 2)).toBe(false);
   expect(isWebProfileEnabled(config, "gemini", 1)).toBe(false);
-  expect(webProfileAlias(config, "chatgpt", 2)).toBe("Work");
-  expect(configuredWebProfileSlots(config, "chatgpt")).toEqual([1, 2, 3]);
+  expect(webProfileAlias(config, "ai-studio", 2)).toBe("Work");
+  expect(configuredWebProfileSlots(config, "ai-studio")).toEqual([1, 2, 3]);
 
   // Alias lookup is case-insensitive, unambiguous across providers when unique, and rejects ambiguity.
-  expect(resolveWebProfileAlias(config, "research")).toEqual({ providerId: "claude", profileSlot: 2, alias: "Research" });
-  expect(resolveWebProfileAlias(config, "personal")).toEqual({ providerId: "chatgpt", profileSlot: 1, alias: "Personal" });
+  expect(resolveWebProfileAlias(config, "research")).toEqual({ providerId: "gemini", profileSlot: 2, alias: "Research" });
+  expect(resolveWebProfileAlias(config, "personal")).toEqual({ providerId: "ai-studio", profileSlot: 1, alias: "Personal" });
   expect(() => resolveWebProfileAlias(config, "work")).toThrow("matches multiple providers");
-  expect(resolveWebProfileAlias(config, "work", "chatgpt")).toEqual({ providerId: "chatgpt", profileSlot: 2, alias: "Work" });
+  expect(resolveWebProfileAlias(config, "work", "ai-studio")).toEqual({ providerId: "ai-studio", profileSlot: 2, alias: "Work" });
   expect(resolveWebProfileAlias(config, "work", "gemini")).toEqual({ providerId: "gemini", profileSlot: 1, alias: "Work" });
-  expect(() => resolveWebProfileAlias(config, "missing", "chatgpt")).toThrow("Unknown profile alias");
+  expect(() => resolveWebProfileAlias(config, "missing", "ai-studio")).toThrow("Unknown profile alias");
 
   // Target check enforces per-profile enabled without falling back to another slot.
-  expect(resolveWebDelegationTarget(config, { providerId: "chatgpt", profileSlot: 1 })).toEqual({ providerId: "chatgpt", mode: "chat" });
-  expect(() => resolveWebDelegationTarget(config, { providerId: "chatgpt", profileSlot: 2 })).toThrow('chatgpt slot 2 ("Work") is disabled');
+  expect(resolveWebDelegationTarget(config, { providerId: "ai-studio", profileSlot: 1 })).toEqual({ providerId: "ai-studio", mode: "playground" });
+  expect(() => resolveWebDelegationTarget(config, { providerId: "ai-studio", profileSlot: 2 })).toThrow('ai-studio slot 2 ("Work") is disabled');
 
   // Omitted slot selection: single eligible default selects it; multiple eligible preserves slot 1;
   // multiple eligible without slot 1 refuses clearly; zero eligible refuses clearly.
-  expect(resolveWebDelegationProfileSlot(config, "chatgpt", { presentSlots: [1, 2] })).toBe(1);
-  expect(resolveWebDelegationProfileSlot(config, "chatgpt", { presentSlots: [1, 2, 3] })).toBe(1);
-  expect(resolveWebDelegationProfileSlot(config, "chatgpt", { presentSlots: [2, 3] })).toBe(3);
-  expect(() => resolveWebDelegationProfileSlot(config, "chatgpt", { presentSlots: [2] })).toThrow("All available chatgpt profiles are disabled");
-  expect(() => resolveWebDelegationProfileSlot(config, "chatgpt", { explicitSlot: 2 })).toThrow("is disabled");
+  expect(resolveWebDelegationProfileSlot(config, "ai-studio", { presentSlots: [1, 2] })).toBe(1);
+  expect(resolveWebDelegationProfileSlot(config, "ai-studio", { presentSlots: [1, 2, 3] })).toBe(1);
+  expect(resolveWebDelegationProfileSlot(config, "ai-studio", { presentSlots: [2, 3] })).toBe(3);
+  expect(() => resolveWebDelegationProfileSlot(config, "ai-studio", { presentSlots: [2] })).toThrow("All available ai-studio profiles are disabled");
+  expect(() => resolveWebDelegationProfileSlot(config, "ai-studio", { explicitSlot: 2 })).toThrow("is disabled");
 
   const slot1Off = parseWebDelegationConfig({
-    providers: { chatgpt: { enabled: true, profiles: { "1": { enabled: false } } } },
+    providers: { "ai-studio": { enabled: true, profiles: { "1": { enabled: false } } } },
   });
-  expect(resolveWebDelegationProfileSlot(slot1Off, "chatgpt", { presentSlots: [1, 2] })).toBe(2);
-  expect(() => resolveWebDelegationProfileSlot(slot1Off, "chatgpt", { presentSlots: [1, 2, 3] })).toThrow("Multiple chatgpt profiles are enabled");
+  expect(resolveWebDelegationProfileSlot(slot1Off, "ai-studio", { presentSlots: [1, 2] })).toBe(2);
+  expect(() => resolveWebDelegationProfileSlot(slot1Off, "ai-studio", { presentSlots: [1, 2, 3] })).toThrow("Multiple ai-studio profiles are enabled");
 
   // Validation rejects invalid profile slots, duplicate aliases within a provider, and invalid alias strings.
   for (const invalid of [
-    { providers: { chatgpt: { profiles: { "0": { enabled: false } } } } },
-    { providers: { chatgpt: { profiles: { "100": { enabled: false } } } } },
-    { providers: { chatgpt: { profiles: { "1": { enabled: "no" } } } } },
-    { providers: { chatgpt: { profiles: { "1": { alias: "" } } } } },
-    { providers: { chatgpt: { profiles: { "1": { alias: "2" } } } } },
-    { providers: { chatgpt: { profiles: { "1": { alias: "-bad" } } } } },
-    { providers: { chatgpt: { profiles: { "1": { alias: "a\nb" } } } } },
-    { providers: { chatgpt: { profiles: { "1": { alias: "a".repeat(65) } } } } },
-    { providers: { chatgpt: { profiles: { "1": { alias: "Work" }, "2": { alias: "work" } } } } },
+    { providers: { "ai-studio": { profiles: { "0": { enabled: false } } } } },
+    { providers: { "ai-studio": { profiles: { "100": { enabled: false } } } } },
+    { providers: { "ai-studio": { profiles: { "1": { enabled: "no" } } } } },
+    { providers: { "ai-studio": { profiles: { "1": { alias: "" } } } } },
+    { providers: { "ai-studio": { profiles: { "1": { alias: "2" } } } } },
+    { providers: { "ai-studio": { profiles: { "1": { alias: "-bad" } } } } },
+    { providers: { "ai-studio": { profiles: { "1": { alias: "a\nb" } } } } },
+    { providers: { "ai-studio": { profiles: { "1": { alias: "a".repeat(65) } } } } },
+    { providers: { "ai-studio": { profiles: { "1": { alias: "Work" }, "2": { alias: "work" } } } } },
   ]) {
     expect(() => parseWebDelegationConfig(invalid)).toThrow();
   }
@@ -470,35 +452,63 @@ test("per-profile enable, alias, and verified sign-in mutations preserve sibling
   try {
     const path = join(root, "web-delegation.json");
     await setWebApprovalAutomation(path, "off");
-    await setWebConcurrency(path, "chatgpt", 4, 2);
-    await setWebProviderEnabled(path, "chatgpt", true);
-    await setWebProfileEnabled(path, "chatgpt", 2, false);
-    await setWebProfileAlias(path, "chatgpt", 2, "Work");
+    await setWebConcurrency(path, "ai-studio", 4, 2);
+    await setWebProviderEnabled(path, "ai-studio", true);
+    await setWebProfileEnabled(path, "ai-studio", 2, false);
+    await setWebProfileAlias(path, "ai-studio", 2, "Work");
 
     const afterDisable = readWebDelegationConfig(path);
     expect(afterDisable.approvalAutomation).toBe("off");
-    expect(afterDisable.providers.chatgpt.enabled).toBe(true);
-    expect(webConcurrency(afterDisable, "chatgpt", 2)).toBe(4);
-    expect(isWebProfileEnabled(afterDisable, "chatgpt", 1)).toBe(true);
-    expect(isWebProfileEnabled(afterDisable, "chatgpt", 2)).toBe(false);
-    expect(webProfileAlias(afterDisable, "chatgpt", 2)).toBe("Work");
+    expect(afterDisable.providers["ai-studio"].enabled).toBe(true);
+    expect(webConcurrency(afterDisable, "ai-studio", 2)).toBe(4);
+    expect(isWebProfileEnabled(afterDisable, "ai-studio", 1)).toBe(true);
+    expect(isWebProfileEnabled(afterDisable, "ai-studio", 2)).toBe(false);
+    expect(webProfileAlias(afterDisable, "ai-studio", 2)).toBe("Work");
 
     // Verified sign-in on slot 1 keeps slot 2 disabled and preserves its alias.
-    const afterSlot1SignIn = await activateWebProfileOnVerifiedSignIn(path, "chatgpt", 1);
-    expect(isWebProfileEnabled(afterSlot1SignIn, "chatgpt", 1)).toBe(true);
-    expect(isWebProfileEnabled(afterSlot1SignIn, "chatgpt", 2)).toBe(false);
-    expect(webProfileAlias(afterSlot1SignIn, "chatgpt", 2)).toBe("Work");
+    const afterSlot1SignIn = await activateWebProfileOnVerifiedSignIn(path, "ai-studio", 1);
+    expect(isWebProfileEnabled(afterSlot1SignIn, "ai-studio", 1)).toBe(true);
+    expect(isWebProfileEnabled(afterSlot1SignIn, "ai-studio", 2)).toBe(false);
+    expect(webProfileAlias(afterSlot1SignIn, "ai-studio", 2)).toBe("Work");
 
     // Verified sign-in on slot 2 re-enables slot 2 while preserving its alias and concurrency.
-    const afterSlot2SignIn = await activateWebProfileOnVerifiedSignIn(path, "chatgpt", 2);
-    expect(isWebProfileEnabled(afterSlot2SignIn, "chatgpt", 2)).toBe(true);
-    expect(webProfileAlias(afterSlot2SignIn, "chatgpt", 2)).toBe("Work");
-    expect(webConcurrency(afterSlot2SignIn, "chatgpt", 2)).toBe(4);
+    const afterSlot2SignIn = await activateWebProfileOnVerifiedSignIn(path, "ai-studio", 2);
+    expect(isWebProfileEnabled(afterSlot2SignIn, "ai-studio", 2)).toBe(true);
+    expect(webProfileAlias(afterSlot2SignIn, "ai-studio", 2)).toBe("Work");
+    expect(webConcurrency(afterSlot2SignIn, "ai-studio", 2)).toBe(4);
 
     // Duplicate alias is rejected without modifying the file; clearing removes the alias cleanly.
-    await expect(setWebProfileAlias(path, "chatgpt", 1, "work")).rejects.toThrow("Duplicate profile alias");
-    const cleared = await setWebProfileAlias(path, "chatgpt", 2, undefined);
-    expect(webProfileAlias(cleared, "chatgpt", 2)).toBeUndefined();
-    expect(isWebProfileEnabled(cleared, "chatgpt", 2)).toBe(true);
+    await expect(setWebProfileAlias(path, "ai-studio", 1, "work")).rejects.toThrow("Duplicate profile alias");
+    const cleared = await setWebProfileAlias(path, "ai-studio", 2, undefined);
+    expect(webProfileAlias(cleared, "ai-studio", 2)).toBeUndefined();
+    expect(isWebProfileEnabled(cleared, "ai-studio", 2)).toBe(true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("retired ChatGPT and Claude entries load without error, stay inert, and survive reads and updates of the file", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-web-config-retired-"));
+  try {
+    const path = join(root, "web-delegation.json");
+    const retired = {
+      chatgpt: { enabled: true, mode: "chat", conversationKind: "temporary", contextBudgetBytes: 1234, concurrency: 3,
+        profileConcurrency: { "2": 5 }, profiles: { "1": { alias: "Personal" }, "2": { enabled: false, alias: "Work" } } },
+      claude: { enabled: true, mode: "chat", futureSetting: "unknown" },
+    };
+    const raw = JSON.stringify({ approvalAutomation: "off", defaultProvider: "chatgpt",
+      providers: { ...retired, gemini: { enabled: true } }, fallback: { mode: "auto", providers: ["chatgpt", "gemini", "claude"] } });
+    writeFileSync(path, raw);
+    const loaded = readWebDelegationConfig(path);
+    expect(Object.keys(loaded.providers).sort()).toEqual(["ai-studio", "gemini"]);
+    expect(enabledWebProviders(loaded)).toEqual(["gemini"]);
+    expect(resolveWebDelegationTarget(loaded)).toEqual({ providerId: "gemini", mode: "task" });
+    expect(loaded.fallback).toEqual({ mode: "auto", providers: ["gemini"] });
+    expect(loaded.approvalAutomation).toBe("off");
+    expect(() => resolveWebProfileAlias(loaded, "Work")).toThrow("Unknown profile alias");
+    expect(readFileSync(path, "utf8")).toBe(raw);
+
+    await setWebConcurrency(path, "gemini", 4);
+    const updated = JSON.parse(readFileSync(path, "utf8"));
+    expect(updated.providers).toEqual({ ...retired, gemini: { enabled: true, concurrency: 4 } });
+    expect(updated.fallback.providers).toEqual(["chatgpt", "gemini", "claude"]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

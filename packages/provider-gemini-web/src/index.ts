@@ -171,3 +171,4 @@ export * from "./approval";
 export * from "./task";
 export * from "./runtime";
 export * from "./history-ui";
+export * from "./history-title";

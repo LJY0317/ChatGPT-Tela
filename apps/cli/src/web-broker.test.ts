@@ -8,11 +8,10 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ComposerDraftStore, ControlledBrowserHost, BROWSER_PAGE_AUTOMATION, createComposerDraftOwner,
   type BrowserPageAutomation, type BrowserSurfaceLease } from "@tela/browser-host";
-import { WebAskRefusal, classifyDelegationFailure, conversationBodyFingerprint, DelegationProviderFailureError, FileTranscriptArchive, parseWebDelegationConfig, readWebDelegationConfig, type DelegationSession,
+import { WebAskRefusal, classifyDelegationFailure, DelegationProviderFailureError, FileTranscriptArchive, parseWebDelegationConfig, readWebDelegationConfig, type DelegationSession,
   type DelegationTurn, type WebDelegationProvider } from "@tela/web-delegation-core";
-import { historyConversationFingerprint } from "@tela/chatgpt";
-import { GeminiTaskAdapter, type GeminiTask, type GeminiTaskProvider } from "@tela/provider-gemini-web";
-import { brokerRequestFingerprint, invokeProfileBroker, serveProfileBroker, webCapacity, type BrokerRequest, type ProfileScope } from "./web-broker";
+import { GeminiTaskAdapter, historyConversationFingerprint, type GeminiTask, type GeminiTaskProvider } from "@tela/provider-gemini-web";
+import { brokerRequestFingerprint, invokeProfileBroker, serveProfileBroker, waitForWebCapacityIdle, webCapacity, type BrokerRequest, type ProfileScope } from "./web-broker";
 import { jobHost, ProfileInputGate, serializeWebPreparation, resolveWebProfile, type WebRuntimeRequest } from "./web-runtime";
 import { runWebCommand, type WebAskCommandResult } from "./web-command";
 import { withWebInspectionHint } from "./web-inspect";
@@ -37,38 +36,34 @@ const enabledWebConfig = (extra: Record<string, unknown> = {}) => {
   const extraProviders = (extra.providers as Record<string, Record<string, unknown>> | undefined) ?? {};
   return parseWebDelegationConfig({
     ...extra,
-    providers: { chatgpt: { enabled: true, ...(extraProviders.chatgpt ?? {}) }, gemini: { enabled: true, ...(extraProviders.gemini ?? {}) }, claude: { enabled: true, ...(extraProviders.claude ?? {}) }, "ai-studio": { enabled: true, ...(extraProviders["ai-studio"] ?? {}) } },
+    providers: { gemini: { enabled: true, ...(extraProviders.gemini ?? {}) }, "ai-studio": { enabled: true, ...(extraProviders["ai-studio"] ?? {}) } },
   });
 };
 
 function seedCleanupChat(archive: FileTranscriptArchive, n: number, profileSlot = 1) {
   const at = new Date(Date.now() - (3 + n) * 86400000).toISOString();
   const conversationId = "00000000-1111-2222-3333-" + n.toString().padStart(12, "0");
-  const session: DelegationSession = { id: "cleanup-" + n, providerId: "chatgpt", profileSlot, mode: "chat", status: "ready", kind: "saved", ownership: "created",
+  const session: DelegationSession = { id: "cleanup-" + n, providerId: "gemini", profileSlot, mode: "chat", status: "ready", kind: "saved", ownership: "created",
     accountFingerprint: "a".repeat(64), conversationId, createdAt: at, updatedAt: at, lastActivityAt: at };
   return archive.save({ session, turns: [{ id: "first", sessionId: session.id, prompt: "question", answer: "answer",
-    status: "completed", submissionState: "submitted", createdAt: at, updatedAt: at, completedAt: at,
-    chatGptRecovery: { conversationId, questionFingerprint: conversationBodyFingerprint("question"), baselineUserKeys: [],
-      baselineLineageAnchors: [], baselineComplete: true } }] });
+    status: "completed", submissionState: "submitted", createdAt: at, updatedAt: at, completedAt: at }] });
 }
 
 test("cleanup owns the entire selected profile until remote verification and archive release finish", async () => {
   const f = profileFixture();
-  const scope = { providerId: "chatgpt", profileSlot: 1 } as const;
+  const scope = { providerId: "gemini", profileSlot: 1 } as const;
   const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
   const at = new Date(Date.now() - 8 * 86400000).toISOString();
   const conversationId = "00000000-1111-2222-3333-444444444444";
   const session: DelegationSession = { id: "owned", ...scope, mode: "chat", status: "ready", kind: "saved", ownership: "created",
     accountFingerprint: "a".repeat(64), conversationId, createdAt: at, updatedAt: at };
   archive.save({ session, turns: [{ id: "first", sessionId: session.id, prompt: "question", answer: "answer",
-    status: "completed", submissionState: "submitted", createdAt: at, updatedAt: at, completedAt: at,
-    chatGptRecovery: { conversationId, questionFingerprint: conversationBodyFingerprint("question"), baselineUserKeys: [],
-      baselineLineageAnchors: [], baselineComplete: true } }] });
+    status: "completed", submissionState: "submitted", createdAt: at, updatedAt: at, completedAt: at }] });
   const entered = deferred(), finish = deferred();
   const config = () => enabledWebConfig();
   const broker = await serveProfileBroker({ scope, archive, config, idleMilliseconds: 1000,
     runtime: () => async () => ({ provider: {
-      id: "chatgpt", async getCapabilities() { throw Error("no model discovery"); },
+      id: "gemini", async getCapabilities() { throw Error("no model discovery"); },
       async openSession() { throw Error("no regular session"); }, async submitTurn() { throw Error("never submit"); },
       async observeTurn() { return undefined; }, async closeSession() {},
       async cleanupConversation(record, stillCurrent) {
@@ -83,7 +78,7 @@ test("cleanup owns the entire selected profile until remote verification and arc
     expect(await invoke({ kind: "ask", request: { ...scope, mode: "chat", prompt: "blocked" } })).toMatchObject({ error: "cleanup_active" });
     expect(await invoke({ kind: "inspect", request: scope })).toMatchObject({ error: "cleanup_active" });
     expect(await invoke({ kind: "cleanup", request: scope })).toMatchObject({ error: "cleanup_active" });
-    expect((await webCapacity(config(), "chatgpt")).find(row => row.profileSlot === 1)).toMatchObject({ free: 0, cleanupActive: true });
+    expect((await webCapacity(config(), "gemini")).find(row => row.profileSlot === 1)).toMatchObject({ free: 0, cleanupActive: true });
     finish.resolve();
     expect(await cleanup).toMatchObject({ results: [{ sessionId: session.id, status: "deleted" }] });
     expect(archive.read(session.id)).toMatchObject({ session: { status: "closed", remoteDeletedAt: expect.any(String) }, turns: [{ prompt: "question", answer: "answer" }] });
@@ -92,7 +87,7 @@ test("cleanup owns the entire selected profile until remote verification and arc
 
 test("automatic cleanup coalesces asks at idle retirement, waits for inspection, caps attempts and cannot alter ask results", async () => {
   const f = profileFixture();
-  const scope = { providerId: "chatgpt", profileSlot: 1 } as const;
+  const scope = { providerId: "gemini", profileSlot: 1 } as const;
   const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
   for (let n = 1; n <= 7; n++) seedCleanupChat(archive, n);
   seedCleanupChat(archive, 8, 2);
@@ -109,10 +104,10 @@ test("automatic cleanup coalesces asks at idle retirement, waits for inspection,
     runtime: () => async () => {
       let opened = false, turn: DelegationTurn;
       const provider: WebDelegationProvider = {
-        id: "chatgpt", async getCapabilities() { return { modes: ["chat"], connectors: true, approvals: true, models: [] }; },
+        id: "gemini", async getCapabilities() { return { modes: ["chat"], connectors: true, approvals: true, models: [] }; },
         async openSession(input) {
           opened = true; activeAsks++;
-          return { ...input, id: randomUUID(), providerId: "chatgpt", status: "ready", conversationId: randomUUID(), createdAt: now(), updatedAt: now() };
+          return { ...input, id: randomUUID(), providerId: "gemini", status: "ready", conversationId: randomUUID(), createdAt: now(), updatedAt: now() };
         },
         async submitTurn(session, input) {
           const i = Number(input.prompt);
@@ -165,7 +160,7 @@ test("automatic cleanup coalesces asks at idle retirement, waits for inspection,
 
 for (const mode of ["manual", "auto"] as const) test("idle retirement respects live cleanup mode and tolerates automatic runtime failure: " + mode, async () => {
   const f = profileFixture();
-  const scope = { providerId: "chatgpt", profileSlot: 1 } as const;
+  const scope = { providerId: "gemini", profileSlot: 1 } as const;
   const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
   seedCleanupChat(archive, 1);
   let configuredMode: "manual" | "auto" = "auto";
@@ -176,8 +171,8 @@ for (const mode of ["manual", "auto"] as const) test("idle retirement respects l
       if (++runtimeCount > 1) throw Error("fixture automatic runtime unavailable");
       let turn: DelegationTurn;
       const provider: WebDelegationProvider = {
-        id: "chatgpt", async getCapabilities() { return { modes: ["chat"], connectors: true, approvals: true, models: [] }; },
-        async openSession(input) { return { ...input, id: randomUUID(), providerId: "chatgpt", status: "ready", conversationId: randomUUID(), createdAt: now(), updatedAt: now() }; },
+        id: "gemini", async getCapabilities() { return { modes: ["chat"], connectors: true, approvals: true, models: [] }; },
+        async openSession(input) { return { ...input, id: randomUUID(), providerId: "gemini", status: "ready", conversationId: randomUUID(), createdAt: now(), updatedAt: now() }; },
         async submitTurn(session, input) {
           configuredMode = mode;
           return turn = { id: randomUUID(), sessionId: session.id, prompt: input.prompt, status: "completed", answer: "ok",
@@ -197,25 +192,24 @@ for (const mode of ["manual", "auto"] as const) test("idle retirement respects l
 });
 
 test("inspect hint covers uncertain submissions, failed observation and manual approval", () => {
-  const session = { id: "session", providerId: "chatgpt" as const, mode: "chat" as const, profileSlot: 2,
+  const session = { id: "session", providerId: "ai-studio" as const, mode: "playground" as const, profileSlot: 2,
     status: "ready" as const, createdAt: now(), updatedAt: now() };
   const turn = { id: "turn", sessionId: session.id, prompt: "text", status: "completed" as const,
     createdAt: now(), updatedAt: now() };
   expect(withWebInspectionHint({ session, turn })).not.toHaveProperty("inspect");
   expect(withWebInspectionHint({ session, turn: { ...turn, status: "waiting_approval" } }).inspect)
-    .toBe("tela web inspect --provider chatgpt --slot 2 --session session");
+    .toBe("tela web inspect --provider ai-studio --slot 2 --session session");
   expect(withWebInspectionHint({ session, turn: { ...turn, submissionState: "unconfirmed" } })).toHaveProperty("inspect");
   expect(withWebInspectionHint({ session, turn, observationError: "missing answer" })).toHaveProperty("inspect");
-  expect(withWebInspectionHint({ session, turn, reconciliation: { state: "unconfirmed" } })).toHaveProperty("inspect");
-  expect(webInspectionUrl({ profileId: "test", entrypoint: "https://claude.ai/new" }, "https://claude.ai/chat/abc#last"))
-    .toBe("https://claude.ai/chat/abc#last");
-  expect(() => webInspectionUrl({ profileId: "test", entrypoint: "https://claude.ai/new" }, "https://evil.example/")).toThrow();
+  expect(webInspectionUrl({ profileId: "test", entrypoint: "https://gemini.google.com/app" }, "https://gemini.google.com/app/abc#last"))
+    .toBe("https://gemini.google.com/app/abc#last");
+  expect(() => webInspectionUrl({ profileId: "test", entrypoint: "https://gemini.google.com/app" }, "https://evil.example/")).toThrow();
 });
 
 test("inspect is mutually exclusive with jobs and unresolved archives, independent across slots, and releases on close", async () => {
   const f = profileFixture();
-  const scope = { providerId: "claude", profileSlot: 1 } as const;
-  const second = { providerId: "claude", profileSlot: 2 } as const;
+  const scope = { providerId: "ai-studio", profileSlot: 1 } as const;
+  const second = { providerId: "ai-studio", profileSlot: 2 } as const;
   const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
   const running = deferred();
   const finish = deferred();
@@ -235,8 +229,8 @@ test("inspect is mutually exclusive with jobs and unresolved archives, independe
       let session: DelegationSession;
       let turn: DelegationTurn;
       const provider: WebDelegationProvider = {
-        id: "claude", async getCapabilities() { return { modes: ["chat"], connectors: false, approvals: false, models: [] }; },
-        async openSession(input) { session = { ...input, id: randomUUID(), providerId: "claude", status: "ready",
+        id: "ai-studio", async getCapabilities() { return { modes: ["playground"], connectors: false, approvals: false, models: [] }; },
+        async openSession(input) { session = { ...input, id: randomUUID(), providerId: "ai-studio", status: "ready",
           createdAt: now(), updatedAt: now() }; return session; },
         async submitTurn(_s, input) { turn = { id: randomUUID(), sessionId: session.id, prompt: input.prompt,
           status: "running", submissionState: "submitted", createdAt: now(), updatedAt: now() }; running.resolve(); return turn; },
@@ -251,7 +245,7 @@ test("inspect is mutually exclusive with jobs and unresolved archives, independe
   const other = await makeBroker(second);
   const invoke = (owner: typeof scope | typeof second, message: BrokerRequest) => invokeProfileBroker(owner, message, start);
   const inspect = (owner: typeof scope | typeof second) => invoke(owner, { kind: "inspect", request: owner });
-  const ask = invoke(scope, { kind: "ask", request: { ...scope, mode: "chat", prompt: "active" } });
+  const ask = invoke(scope, { kind: "ask", request: { ...scope, mode: "playground", prompt: "active" } });
   try {
     await running.promise;
     expect(await inspect(scope)).toMatchObject({ error: "delegation_active", submissionState: "not_submitted",
@@ -262,12 +256,12 @@ test("inspect is mutually exclusive with jobs and unresolved archives, independe
     complete();
     expect((await ask as WebAskCommandResult).turn.status).toBe("completed");
     const record = archive.list().find(entry => entry.session.profileSlot === 1)!;
-    archive.save({ ...record, turns: [{ ...record.turns[0]!, status: "failed", submissionState: "unconfirmed" }] });
+    archive.save({ session: { ...record.session, providerId: "ai-studio" }, turns: [{ ...record.turns[0]!, status: "failed", submissionState: "unconfirmed" }] });
     // An unconfirmed turn has no live observer, so it can be inspected.
     expect(await inspect(scope)).toMatchObject({ status: "inspect_open" });
     for (const kind of ["ask", "models", "control"] as const) {
-      const message: BrokerRequest = kind === "ask" ? { kind, request: { ...scope, mode: "chat", prompt: "blocked" } }
-        : kind === "models" ? { kind, request: { ...scope, mode: "chat" } }
+      const message: BrokerRequest = kind === "ask" ? { kind, request: { ...scope, mode: "playground", prompt: "blocked" } }
+        : kind === "models" ? { kind, request: { ...scope, mode: "playground" } }
           : { kind, request: { command: "cancel", profileSlot: 1, sessionId: "task" } };
       expect(await invoke(scope, message)).toMatchObject({ error: "inspect_active", submissionState: "not_submitted" });
     }
@@ -286,7 +280,7 @@ test("inspect is mutually exclusive with jobs and unresolved archives, independe
 
 test("inspect --close waits for the selected window's storage release and never starts a broker", async () => {
   const f = profileFixture();
-  const scope = { providerId: "claude", profileSlot: 1 } as const;
+  const scope = { providerId: "ai-studio", profileSlot: 1 } as const;
   const config = () => enabledWebConfig();
   const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
   const closeRequested = deferred(), storageFlushed = deferred();
@@ -324,11 +318,11 @@ test("inspect --close waits for the selected window's storage release and never 
 
 test("one profile broker admits two jobs with isolated leases, drafts and approval policies; changes capacity live and retires on idle", async () => {
   const f = profileFixture();
-  const scope = { providerId: "chatgpt", profileSlot: 1 } as const;
+  const scope = { providerId: "gemini", profileSlot: 1 } as const;
   const path = join(f.root, "web-delegation.json");
-  writeFileSync(path, JSON.stringify({ approvalAutomation: "full_access", providers: { chatgpt: { enabled: true } } }));
+  writeFileSync(path, JSON.stringify({ approvalAutomation: "full_access", providers: { gemini: { enabled: true } } }));
   const config = () => readWebDelegationConfig(path);
-  mkdirSync(resolveWebProfile("chatgpt", 2).userDataDir, { recursive: true });
+  mkdirSync(resolveWebProfile("gemini", 2).userDataDir, { recursive: true });
   const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
   const gate = new ProfileInputGate();
   const pages = new Map<string, { clicks: number; closed: boolean }>();
@@ -352,16 +346,16 @@ test("one profile broker admits two jobs with isolated leases, drafts and approv
     scope, config, archive, idleMilliseconds: 200,
     runtime: signal => async selection => {
       const owner = createComposerDraftOwner();
-      const drafts = owner.run(() => new ComposerDraftStore(resolveWebProfile("chatgpt", 1).userDataDir));
+      const drafts = owner.run(() => new ComposerDraftStore(resolveWebProfile("gemini", 1).userDataDir));
       const host = jobHost(physical, gate, signal);
       let session: DelegationSession, lease: BrowserSurfaceLease, turn: DelegationTurn, job: Job;
       const provider: WebDelegationProvider = {
-        id: "chatgpt",
+        id: "gemini",
         async getCapabilities() { return { modes: ["chat"], connectors: true, approvals: true, models: [] }; },
         async openSession(input) {
           const id = randomUUID();
           lease = await host.acquire({ taskId: id, epochId: id });
-          session = { ...input, id, providerId: "chatgpt", status: "ready", createdAt: now(), updatedAt: now(), conversationId: "conversation-" + id };
+          session = { ...input, id, providerId: "gemini", status: "ready", createdAt: now(), updatedAt: now(), conversationId: "conversation-" + id };
           return session;
         },
         async submitTurn(_session, input) {
@@ -409,17 +403,17 @@ test("one profile broker admits two jobs with isolated leases, drafts and approv
     expect(jobs.get("B")!.selection?.model).toBe("model-b");
     expect(pages.get(jobs.get("A")!.lease!.leaseId)?.clicks).toBe(1);
     expect(pages.get(jobs.get("B")!.lease!.leaseId)?.clicks).toBe(0);
-    const capacity = await runWebCommand(["capacity", "--provider", "chatgpt"], { paths: { configRoot: f.root } });
+    const capacity = await runWebCommand(["capacity", "--provider", "gemini"], { paths: { configRoot: f.root } });
     expect(capacity).toMatchObject({ profiles: [
       { ...scope, active: 2, limit: 2, free: 0, brokerState: "running" },
-      { providerId: "chatgpt", profileSlot: 2, active: 0, limit: 2, free: 2, brokerState: "stopped" },
+      { providerId: "gemini", profileSlot: 2, active: 0, limit: 2, free: 2, brokerState: "stopped" },
     ] });
     expect(await ask("C")).toMatchObject({ error: "profile_capacity", ...scope, active: 2, limit: 2,
-      submissionState: "not_submitted", alternatives: [{ providerId: "chatgpt", profileSlot: 2, free: 2 }] });
-    await runWebCommand(["concurrency", "--provider", "chatgpt", "--slot", "1", "--set", "1"], { paths: { configRoot: f.root } });
+      submissionState: "not_submitted", alternatives: [{ providerId: "gemini", profileSlot: 2, free: 2 }] });
+    await runWebCommand(["concurrency", "--provider", "gemini", "--slot", "1", "--set", "1"], { paths: { configRoot: f.root } });
     expect(await ask("C")).toMatchObject({ error: "profile_capacity", active: 2, limit: 1, submissionState: "not_submitted" });
     expect(physical.activeSurfaceCount).toBe(2);
-    await runWebCommand(["concurrency", "--provider", "chatgpt", "--slot", "1", "--set", "3"], { paths: { configRoot: f.root } });
+    await runWebCommand(["concurrency", "--provider", "gemini", "--slot", "1", "--set", "3"], { paths: { configRoot: f.root } });
     const sessionId = archive.list().find(record => record.turns.some(turn => turn.prompt === "A"))!.session.id;
     expect(await invokeProfileBroker(scope, { kind: "ask", request: { ...scope, mode: "chat", prompt: "duplicate", sessionId } }, start))
       .toMatchObject({ error: "session_busy", submissionState: "not_submitted" });
@@ -436,7 +430,7 @@ test("one profile broker admits two jobs with isolated leases, drafts and approv
     expect((await c).turn.answer).toBe("answer:C");
     await broker.closed;
     expect(physical.activeSurfaceCount).toBe(0);
-    expect((await webCapacity(config(), "chatgpt"))[0]).toMatchObject({ active: 0, limit: 3, brokerState: "stopped" });
+    expect((await webCapacity(config(), "gemini"))[0]).toMatchObject({ active: 0, limit: 3, brokerState: "stopped" });
     expect(archive.list().map(record => record.turns.at(-1)?.answer).sort()).toEqual(["answer:A", "answer:B", "answer:C"]);
   } finally {
     for (const prompt of jobs.keys()) finish(prompt);
@@ -558,7 +552,7 @@ test("two Gemini Tasks route exact live controls, report uncertain steering sepa
 
 test("a connected broker that loses its reply is never restarted or resent", async () => {
   const f = profileFixture();
-  const scope: ProfileScope = { providerId: "claude", profileSlot: 1 };
+  const scope: ProfileScope = { providerId: "ai-studio", profileSlot: 1 };
   const path = join(resolveWebProfile(scope.providerId, scope.profileSlot).userDataDir, "tela-web-broker-v1.json");
   mkdirSync(resolveWebProfile(scope.providerId, scope.profileSlot).userDataDir, { recursive: true });
   let received = 0, starts = 0;
@@ -567,7 +561,7 @@ test("a connected broker that loses its reply is never restarted or resent", asy
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     writeFileSync(path, JSON.stringify({ version: 1, ...scope, pid: process.pid, port: (server.address() as { port: number }).port,
       token: "a".repeat(64), generation: randomUUID() }), { mode: 0o600 });
-    const error = await invokeProfileBroker(scope, { kind: "ask", request: { ...scope, mode: "chat", prompt: "uncertain" } },
+    const error = await invokeProfileBroker(scope, { kind: "ask", request: { ...scope, mode: "playground", prompt: "uncertain" } },
       async () => { starts++; }).catch(error => error);
     expect(error).toBeInstanceOf(WebAskRefusal);
     expect(error).toMatchObject({ code: "submission_unconfirmed", submissionState: "unconfirmed", stage: "broker_transport", message: expect.stringContaining("outcome is unknown") });
@@ -720,8 +714,8 @@ test.each(["complete", "join", "before_submit", "deadline", "shutdown"] as const
 
 test("live conversation steering routes only to the exact active lease without consuming concurrency or opening a new browser", async () => {
   const f = profileFixture();
-  const scope = { providerId: "chatgpt", profileSlot: 1 } as const;
-  const config = () => enabledWebConfig({ providers: { chatgpt: { concurrency: 1 } } });
+  const scope = { providerId: "ai-studio", profileSlot: 1 } as const;
+  const config = () => enabledWebConfig({ providers: { "ai-studio": { concurrency: 1 } } });
   const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
   let sends = 0, runtimeStarts = 0, brokerStarts = 0;
   const ready = deferred();
@@ -734,7 +728,7 @@ test("live conversation steering routes only to the exact active lease without c
   // When no broker is running, live conversation steering must refuse without starting a broker/browser.
   await expect(invokeProfileBroker(scope, {
     kind: "control",
-    request: { command: "steer", providerId: "chatgpt", mode: "chat", profileSlot: 1, sessionId: "missing", instruction: "no browser" },
+    request: { command: "steer", providerId: "ai-studio", mode: "playground", profileSlot: 1, sessionId: "missing", instruction: "no browser" },
   }, async () => { brokerStarts++; throw Error("unexpected broker start"); })).rejects.toThrow("will not open a new browser");
   expect(brokerStarts).toBe(0);
 
@@ -745,10 +739,10 @@ test("live conversation steering routes only to the exact active lease without c
       let session!: DelegationSession;
       let turnId = "";
       const provider: WebDelegationProvider = {
-        id: "chatgpt",
-        async getCapabilities() { return { modes: ["chat"], connectors: true, approvals: true, models: [] }; },
+        id: "ai-studio",
+        async getCapabilities() { return { modes: ["playground"], connectors: true, approvals: true, models: [] }; },
         async openSession(input) {
-          session = { ...input, id: randomUUID(), providerId: "chatgpt", conversationId: "chatgpt-live-conv", status: "ready", createdAt: now(), updatedAt: now() };
+          session = { ...input, id: randomUUID(), providerId: "ai-studio", conversationId: "ai-studio-live-conv", status: "ready", createdAt: now(), updatedAt: now() };
           return session;
         },
         async submitTurn(_session, input) {
@@ -782,12 +776,12 @@ test("live conversation steering routes only to the exact active lease without c
   const invoke = (message: BrokerRequest) => invokeProfileBroker(scope, message, async () => { brokerStarts++; throw Error("unexpected second broker"); });
   const pending: Promise<unknown>[] = [];
   try {
-    const askPromise = invoke({ kind: "ask", request: { ...scope, mode: "chat", prompt: "write summary" } }) as Promise<WebAskCommandResult>;
+    const askPromise = invoke({ kind: "ask", request: { ...scope, mode: "playground", prompt: "write summary" } }) as Promise<WebAskCommandResult>;
     pending.push(askPromise);
     await ready.promise;
     const saved = archive.list()[0]!;
     // Concurrency limit is 1 and occupied by askPromise; a second ask hits profile_capacity...
-    expect(await invoke({ kind: "ask", request: { ...scope, mode: "chat", prompt: "second ask" } }))
+    expect(await invoke({ kind: "ask", request: { ...scope, mode: "playground", prompt: "second ask" } }))
       .toMatchObject({ error: "profile_capacity", active: 1, limit: 1, submissionState: "not_submitted" });
     // ...while web steer routes through the existing lease without consuming concurrency!
     const steerResult = await runWebCommand(["steer", "--session", saved.session.id], {
@@ -795,11 +789,11 @@ test("live conversation steering routes only to the exact active lease without c
       broker: (targetScope, message) => invokeProfileBroker(targetScope, message, async () => { brokerStarts++; throw Error("unexpected start"); }),
     });
     expect(steerResult).toMatchObject({
-      sessionId: saved.session.id, providerId: "chatgpt", mode: "chat", profileSlot: 1,
+      sessionId: saved.session.id, providerId: "ai-studio", mode: "playground", profileSlot: 1,
       confirmed: true, steeringStatus: "queued", lastSteeringStatus: "queued",
       steeringCount: 1, steeringInputBytes: Buffer.byteLength("focus on risks", "utf8"),
     });
-    const uncertainResult = await runWebCommand(["steer", "--session", saved.session.id, "--provider", "chatgpt"], {
+    const uncertainResult = await runWebCommand(["steer", "--session", saved.session.id, "--provider", "ai-studio"], {
       config: config(), archive, readPrompt: async () => "unknown-step",
       broker: (targetScope, message) => invokeProfileBroker(targetScope, message, async () => { brokerStarts++; throw Error("unexpected start"); }),
     });
@@ -815,7 +809,7 @@ test("live conversation steering routes only to the exact active lease without c
     // Different session id must not match the active lease.
     await expect(invoke({
       kind: "control",
-      request: { command: "steer", providerId: "chatgpt", mode: "chat", profileSlot: 1, sessionId: "other-session", instruction: "wrong target" },
+      request: { command: "steer", providerId: "ai-studio", mode: "playground", profileSlot: 1, sessionId: "other-session", instruction: "wrong target" },
     })).rejects.toThrow("No active live turn");
     expect(steered).toEqual(["focus on risks", "unknown-step"]);
     expect(runtimeStarts).toBe(1);
@@ -839,14 +833,14 @@ test("live conversation steering routes only to the exact active lease without c
 
 test("web capacity --wait-idle waits event-driven for active ask and automatic cleanup, respects --provider scope, and preserves normal capacity", async () => {
   const f = profileFixture();
-  const chatScope = { providerId: "chatgpt", profileSlot: 1 } as const;
-  const geminiScope = { providerId: "gemini", profileSlot: 1 } as const;
+  const chatScope = { providerId: "gemini", profileSlot: 1 } as const;
+  const studioScope = { providerId: "ai-studio", profileSlot: 1 } as const;
   const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
   seedCleanupChat(archive, 1);
   const config = () => enabledWebConfig();
   const askStarted = deferred(), finishAsk = deferred();
   const cleanupStarted = deferred(), finishCleanup = deferred();
-  const geminiFinish = deferred();
+  const studioFinish = deferred();
   let brokerStarts = 0;
   const chatBroker = await serveProfileBroker({
     scope: chatScope, archive, config, idleMilliseconds: 250,
@@ -854,9 +848,9 @@ test("web capacity --wait-idle waits event-driven for active ask and automatic c
       let turn: DelegationTurn;
       return {
         provider: {
-          id: "chatgpt",
+          id: "gemini",
           async getCapabilities() { return { modes: ["chat"], connectors: true, approvals: true, models: [] }; },
-          async openSession(input) { return { ...input, id: randomUUID(), providerId: "chatgpt", status: "ready", conversationId: randomUUID(), createdAt: now(), updatedAt: now() }; },
+          async openSession(input) { return { ...input, id: randomUUID(), providerId: "gemini", status: "ready", conversationId: randomUUID(), createdAt: now(), updatedAt: now() }; },
           async submitTurn(session, input) {
             askStarted.resolve(); await finishAsk.promise;
             return turn = { id: randomUUID(), sessionId: session.id, prompt: input.prompt, answer: "secret-answer-42",
@@ -871,18 +865,18 @@ test("web capacity --wait-idle waits event-driven for active ask and automatic c
     },
     close: async () => {},
   });
-  const geminiBroker = await serveProfileBroker({
-    scope: geminiScope, archive, config, idleMilliseconds: 250,
+  const studioBroker = await serveProfileBroker({
+    scope: studioScope, archive, config, idleMilliseconds: 250,
     runtime: () => async () => {
       let turn: DelegationTurn;
       return {
         provider: {
-          id: "gemini",
-          async getCapabilities() { return { modes: ["chat"], connectors: true, approvals: true, models: [] }; },
-          async openSession(input) { return { ...input, id: randomUUID(), providerId: "gemini", status: "ready", conversationId: randomUUID(), createdAt: now(), updatedAt: now() }; },
+          id: "ai-studio",
+          async getCapabilities() { return { modes: ["playground"], connectors: true, approvals: true, models: [] }; },
+          async openSession(input) { return { ...input, id: randomUUID(), providerId: "ai-studio", status: "ready", conversationId: randomUUID(), createdAt: now(), updatedAt: now() }; },
           async submitTurn(session, input) {
-            await geminiFinish.promise;
-            return turn = { id: randomUUID(), sessionId: session.id, prompt: input.prompt, answer: "gemini-done",
+            await studioFinish.promise;
+            return turn = { id: randomUUID(), sessionId: session.id, prompt: input.prompt, answer: "studio-done",
               status: "completed", submissionState: "submitted", createdAt: now(), updatedAt: now(), completedAt: now() };
           },
           async observeTurn() { return turn; },
@@ -895,16 +889,16 @@ test("web capacity --wait-idle waits event-driven for active ask and automatic c
   });
   const chatAsk = invokeProfileBroker(chatScope, { kind: "ask", request: { ...chatScope, mode: "chat", prompt: "secret-prompt-99" } },
     async () => { brokerStarts++; throw Error("unexpected broker start"); });
-  const geminiAsk = invokeProfileBroker(geminiScope, { kind: "ask", request: { ...geminiScope, mode: "chat", prompt: "other-work" } },
+  const studioAsk = invokeProfileBroker(studioScope, { kind: "ask", request: { ...studioScope, mode: "playground", prompt: "other-work" } },
     async () => { brokerStarts++; throw Error("unexpected broker start"); });
   try {
     await askStarted.promise;
     // Normal capacity still reports running state immediately.
-    expect(await runWebCommand(["capacity", "--provider", "chatgpt"], { config: config(), paths: { configRoot: f.root } }))
+    expect(await runWebCommand(["capacity", "--provider", "gemini"], { config: config(), paths: { configRoot: f.root } }))
       .toMatchObject({ profiles: [{ ...chatScope, active: 1, brokerState: "running" }] });
 
     let chatIdleDone = false, allIdleDone = false;
-    const waitChat = runWebCommand(["capacity", "--provider", "chatgpt", "--wait-idle"], { config: config(), paths: { configRoot: f.root } })
+    const waitChat = runWebCommand(["capacity", "--provider", "gemini", "--wait-idle"], { config: config(), paths: { configRoot: f.root } })
       .then(result => { chatIdleDone = true; return result; });
     const waitAll = runWebCommand(["capacity", "--wait-idle"], { config: config(), paths: { configRoot: f.root } })
       .then(result => { allIdleDone = true; return result; });
@@ -913,7 +907,7 @@ test("web capacity --wait-idle waits event-driven for active ask and automatic c
     expect(await chatAsk).toMatchObject({ turn: { status: "completed", answer: "secret-answer-42" } });
     await cleanupStarted.promise;
     // Still running automatic cleanup: neither waiter may resolve early.
-    expect((await webCapacity(config(), "chatgpt"))[0]).toMatchObject({ cleanupActive: true, brokerState: "running" });
+    expect((await webCapacity(config(), "gemini"))[0]).toMatchObject({ cleanupActive: true, brokerState: "running" });
     expect(chatIdleDone).toBe(false);
     expect(allIdleDone).toBe(false);
 
@@ -922,34 +916,34 @@ test("web capacity --wait-idle waits event-driven for active ask and automatic c
     expect(chatResult).toEqual({ profiles: [{ ...chatScope, active: 0, limit: 2, free: 2, brokerState: "stopped" }] });
     expect(JSON.stringify(chatResult)).not.toContain("secret-prompt-99");
     expect(JSON.stringify(chatResult)).not.toContain("secret-answer-42");
-    // Unscoped wait still waits for gemini broker.
+    // Unscoped wait still waits for the AI Studio broker.
     expect(allIdleDone).toBe(false);
 
-    geminiFinish.resolve();
-    await geminiAsk;
+    studioFinish.resolve();
+    await studioAsk;
     const allResult = await waitAll;
     expect(allResult).toEqual({
       profiles: [
         { ...chatScope, active: 0, limit: 2, free: 2, brokerState: "stopped" },
-        { ...geminiScope, active: 0, limit: 2, free: 2, brokerState: "stopped" },
+        { ...studioScope, active: 0, limit: 2, free: 2, brokerState: "stopped" },
       ],
     });
     expect(brokerStarts).toBe(0);
   } finally {
-    finishAsk.resolve(); finishCleanup.resolve(); geminiFinish.resolve();
-    await Promise.allSettled([chatAsk, geminiAsk]);
-    await Promise.all([chatBroker.close(), geminiBroker.close()]);
+    finishAsk.resolve(); finishCleanup.resolve(); studioFinish.resolve();
+    await Promise.allSettled([chatAsk, studioAsk]);
+    await Promise.all([chatBroker.close(), studioBroker.close()]);
     f.cleanup();
   }
 }, 10000);
 
 test("web capacity --wait-idle handles broker replacement, fails on unavailable status, and respects cancellation without interrupting active work", async () => {
   const f = profileFixture();
-  const scope = { providerId: "chatgpt", profileSlot: 1 } as const;
+  const scope = { providerId: "ai-studio", profileSlot: 1 } as const;
   const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
   const config = () => enabledWebConfig();
   const noopRuntime = () => async () => ({
-    provider: { id: "chatgpt" as const, async getCapabilities() { throw Error("unused"); }, async openSession() { throw Error("unused"); }, async submitTurn() { throw Error("unused"); }, async observeTurn() { return undefined; }, async closeSession() {} },
+    provider: { id: "ai-studio" as const, async getCapabilities() { throw Error("unused"); }, async openSession() { throw Error("unused"); }, async submitTurn() { throw Error("unused"); }, async observeTurn() { return undefined; }, async closeSession() {} },
     async close() {},
   });
   let replacement: Awaited<ReturnType<typeof serveProfileBroker>> | undefined;
@@ -962,14 +956,14 @@ test("web capacity --wait-idle handles broker replacement, fails on unavailable 
   try {
     // 1. Cancellation aborts immediately without returning idle or closing the active broker.
     const controller = new AbortController();
-    const cancelled = runWebCommand(["capacity", "--provider", "chatgpt", "--wait-idle"], { config: config(), paths: { configRoot: f.root }, signal: controller.signal });
+    const cancelled = runWebCommand(["capacity", "--provider", "ai-studio", "--wait-idle"], { config: config(), paths: { configRoot: f.root }, signal: controller.signal });
     controller.abort();
     await expect(cancelled).rejects.toThrow("Cancelled");
-    expect((await webCapacity(config(), "chatgpt"))[0]).toMatchObject({ brokerState: "running" });
+    expect((await webCapacity(config(), "ai-studio"))[0]).toMatchObject({ brokerState: "running" });
 
     // 2. Broker replacement: descriptor atomically replaced before first finishes closing; waiter must wait for replacement too.
     let done = false;
-    const waitReplaced = runWebCommand(["capacity", "--provider", "chatgpt", "--wait-idle"], { config: config(), paths: { configRoot: f.root } })
+    const waitReplaced = runWebCommand(["capacity", "--provider", "ai-studio", "--wait-idle"], { config: config(), paths: { configRoot: f.root } })
       .then(result => { done = true; return result; });
     await new Promise(resolve => setTimeout(resolve, 25));
     expect(done).toBe(false);
@@ -987,7 +981,7 @@ test("web capacity --wait-idle handles broker replacement, fails on unavailable 
     await new Promise<void>(resolve => closedPort.close(() => resolve()));
     writeFileSync(endpoint, JSON.stringify({ version: 1, ...scope, pid: process.pid, port, token: "a".repeat(64), generation: "retiring" }), { mode: 0o600 });
     let retired = false;
-    const waitRetiring = runWebCommand(["capacity", "--provider", "chatgpt", "--wait-idle"], { config: config(), paths: { configRoot: f.root } })
+    const waitRetiring = runWebCommand(["capacity", "--provider", "ai-studio", "--wait-idle"], { config: config(), paths: { configRoot: f.root } })
       .then(result => { retired = true; return result; });
     await new Promise(resolve => setTimeout(resolve, 100));
     expect(retired).toBe(false);
@@ -996,7 +990,7 @@ test("web capacity --wait-idle handles broker replacement, fails on unavailable 
 
     // 4. A corrupt endpoint fails explicitly instead of misjudging idle.
     writeFileSync(endpoint, "{invalid", { mode: 0o600 });
-    await expect(runWebCommand(["capacity", "--provider", "chatgpt", "--wait-idle"], { config: config(), paths: { configRoot: f.root } }))
+    await expect(runWebCommand(["capacity", "--provider", "ai-studio", "--wait-idle"], { config: config(), paths: { configRoot: f.root } }))
       .rejects.toThrow("unavailable");
   } finally {
     await Promise.all([first.close(), replacement?.close()]);
@@ -1111,12 +1105,12 @@ test("Gemini broker inherits parent connector on --follow-up, respects --no-conn
 
 test("web capacity --owner distinguishes ownerActive from shared total active without adding per-owner limits or leaking other owners", async () => {
   const f = profileFixture();
-  const chatScope = { providerId: "chatgpt", profileSlot: 1 } as const;
-  const geminiScope = { providerId: "gemini", profileSlot: 1 } as const;
+  const chatScope = { providerId: "gemini", profileSlot: 1 } as const;
+  const studioScope = { providerId: "ai-studio", profileSlot: 1 } as const;
   const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
-  const config = () => enabledWebConfig({ providers: { chatgpt: { concurrency: 2 }, gemini: { concurrency: 2 } } });
-  // Ensure gemini slot 1 directory exists as a stopped profile alongside the running chatgpt broker.
-  mkdirSync(resolveWebProfile(geminiScope.providerId, geminiScope.profileSlot).userDataDir, { recursive: true });
+  const config = () => enabledWebConfig({ providers: { gemini: { concurrency: 2 }, "ai-studio": { concurrency: 2 } } });
+  // Ensure an AI Studio slot 1 directory exists as a stopped profile alongside the running Gemini broker.
+  mkdirSync(resolveWebProfile(studioScope.providerId, studioScope.profileSlot).userDataDir, { recursive: true });
   const startedA = deferred(), finishA = deferred();
   const startedB = deferred(), finishB = deferred();
   const startedB2 = deferred(), finishB2 = deferred();
@@ -1126,9 +1120,9 @@ test("web capacity --owner distinguishes ownerActive from shared total active wi
       let turn: DelegationTurn;
       return {
         provider: {
-          id: "chatgpt",
+          id: "gemini",
           async getCapabilities() { return { modes: ["chat"], connectors: true, approvals: true, models: [] }; },
-          async openSession(input) { return { ...input, id: randomUUID(), providerId: "chatgpt", status: "ready", conversationId: randomUUID(), createdAt: now(), updatedAt: now() }; },
+          async openSession(input) { return { ...input, id: randomUUID(), providerId: "gemini", status: "ready", conversationId: randomUUID(), createdAt: now(), updatedAt: now() }; },
           async submitTurn(session, input) {
             if (input.prompt === "task-a") { startedA.resolve(); await finishA.promise; }
             else if (input.prompt === "task-b") { startedB.resolve(); await finishB.promise; }
@@ -1158,7 +1152,7 @@ test("web capacity --owner distinguishes ownerActive from shared total active wi
     expect(unscoped).toEqual({
       profiles: [
         { ...chatScope, active: 2, limit: 2, free: 0, brokerState: "running" },
-        { ...geminiScope, active: 0, limit: 2, free: 2, brokerState: "stopped" },
+        { ...studioScope, active: 0, limit: 2, free: 2, brokerState: "stopped" },
       ],
     });
 
@@ -1170,12 +1164,12 @@ test("web capacity --owner distinguishes ownerActive from shared total active wi
       ownerActive: 1,
       profiles: [
         { ...chatScope, active: 2, ownerActive: 1, limit: 2, free: 0, brokerState: "running" },
-        { ...geminiScope, active: 0, ownerActive: 0, limit: 2, free: 2, brokerState: "stopped" },
+        { ...studioScope, active: 0, ownerActive: 0, limit: 2, free: 2, brokerState: "stopped" },
       ],
     });
     expect(JSON.stringify(alpha)).not.toContain("owner-beta");
 
-    const gamma = await runWebCommand(["capacity", "--provider", "chatgpt", "--owner", "owner-gamma"], { config: config(), paths: { configRoot: f.root } });
+    const gamma = await runWebCommand(["capacity", "--provider", "gemini", "--owner", "owner-gamma"], { config: config(), paths: { configRoot: f.root } });
     expect(gamma).toEqual({
       owner: "owner-gamma",
       active: 2,
@@ -1196,7 +1190,7 @@ test("web capacity --owner distinguishes ownerActive from shared total active wi
     // When owner-alpha completes, owner-alpha drops to 0 while shared active remains 1 (owner-beta).
     finishA.resolve();
     await askA;
-    const afterAlpha = await runWebCommand(["capacity", "--provider", "chatgpt", "--owner", "owner-alpha"], { config: config(), paths: { configRoot: f.root } });
+    const afterAlpha = await runWebCommand(["capacity", "--provider", "gemini", "--owner", "owner-alpha"], { config: config(), paths: { configRoot: f.root } });
     expect(afterAlpha).toEqual({
       owner: "owner-alpha",
       active: 1,
@@ -1209,7 +1203,7 @@ test("web capacity --owner distinguishes ownerActive from shared total active wi
     // The same owner can occupy both shared slots concurrently (no per-owner limit).
     askB2 = invoke({ kind: "ask", request: { ...chatScope, mode: "chat", owner: "owner-beta", prompt: "task-b2" } });
     await startedB2.promise;
-    expect(await runWebCommand(["capacity", "--provider", "chatgpt", "--owner", "owner-beta"], { config: config(), paths: { configRoot: f.root } })).toEqual({
+    expect(await runWebCommand(["capacity", "--provider", "gemini", "--owner", "owner-beta"], { config: config(), paths: { configRoot: f.root } })).toEqual({
       owner: "owner-beta",
       active: 2,
       ownerActive: 2,
@@ -1221,7 +1215,7 @@ test("web capacity --owner distinguishes ownerActive from shared total active wi
     await askB2;
 
     // Unavailable broker fails closed with null ownerActive and top-level null totals.
-    writeFileSync(join(resolveWebProfile(geminiScope.providerId, geminiScope.profileSlot).userDataDir, "tela-web-broker-v1.json"), "{invalid", { mode: 0o600 });
+    writeFileSync(join(resolveWebProfile(studioScope.providerId, studioScope.profileSlot).userDataDir, "tela-web-broker-v1.json"), "{invalid", { mode: 0o600 });
     const withUnavailable = await runWebCommand(["capacity", "--owner", "owner-beta"], { config: config(), paths: { configRoot: f.root } });
     expect(withUnavailable).toEqual({
       owner: "owner-beta",
@@ -1229,7 +1223,7 @@ test("web capacity --owner distinguishes ownerActive from shared total active wi
       ownerActive: null,
       profiles: [
         { ...chatScope, active: 1, ownerActive: 1, limit: 2, free: 1, brokerState: "running" },
-        { ...geminiScope, active: null, ownerActive: null, limit: 2, free: null, brokerState: "unavailable" },
+        { ...studioScope, active: null, ownerActive: null, limit: 2, free: null, brokerState: "unavailable" },
       ],
     });
 
@@ -1245,11 +1239,11 @@ test("web capacity --owner distinguishes ownerActive from shared total active wi
 
 test("web-runtime records structured rename eligibility skips and unexpected rename errors correlated by request and conversation fingerprints", async () => {
   const f = profileFixture();
-  const scope = { providerId: "chatgpt", profileSlot: 1 } as const;
+  const scope = { providerId: "gemini", profileSlot: 1 } as const;
   const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
-  const config = () => parseWebDelegationConfig({ providers: { chatgpt: { enabled: true } }, conversationPolicy: { cleanup: "manual" } });
-  let activeConvId = "55555555-1111-4111-8111-111111111111";
-  const convFp = (cid = activeConvId) => historyConversationFingerprint("chatgpt", cid)!;
+  const config = () => parseWebDelegationConfig({ providers: { gemini: { enabled: true } }, conversationPolicy: { cleanup: "manual" } });
+  let activeConvId = "";
+  const convFp = (cid = activeConvId) => historyConversationFingerprint("gemini", cid)!;
   let turnStatus: DelegationTurn["status"] = "completed";
   let supportsRename = true;
   let throwOnRename = false;
@@ -1261,11 +1255,11 @@ test("web-runtime records structured rename eligibility skips and unexpected ren
     runtime: () => async () => {
       let turn: DelegationTurn;
       const provider: WebDelegationProvider = {
-        id: "chatgpt",
+        id: "gemini",
         async getCapabilities() { return { modes: ["chat"], connectors: true, approvals: true, models: [] }; },
         async openSession(input) {
-          return { ...input, id: randomUUID(), providerId: "chatgpt", status: "ready", conversationId: input.conversationId ?? activeConvId,
-            kind: input.kind ?? "saved", createdAt: now(), updatedAt: now() };
+          return { ...input, id: randomUUID(), providerId: "gemini", status: "ready", conversationId: input.conversationId ?? activeConvId,
+            kind: "saved", createdAt: now(), updatedAt: now() };
         },
         async submitTurn(session, input) {
           return turn = { id: randomUUID(), sessionId: session.id, prompt: input.prompt,
@@ -1287,40 +1281,18 @@ test("web-runtime records structured rename eligibility skips and unexpected ren
   });
   const invoke = (message: BrokerRequest) => invokeProfileBroker(scope, message, async () => { throw Error("unexpected broker start"); });
   try {
-    // 1. Temporary chat skips rename at eligibility with temporary_chat.
-    events.length = 0;
-    const temp = await invoke({ kind: "ask", request: { ...scope, mode: "chat", temporary: true, prompt: "secret temporary prompt" } });
-    expect(temp).toMatchObject({ turn: { status: "completed" } });
-    expect(events.find(e => e.stage === "web_history_rename_skipped")).toMatchObject({
-      action: "rename", phase: "eligibility", provider_kind: "chatgpt", mode: "chat",
-      skip_reason: "temporary_chat", status: "completed", conversation_fingerprint: convFp(),
-      request_fingerprint: expect.stringMatching(/^[a-f0-9]{24}$/),
-    });
-    expect(renameCalls).toBe(0);
-
-    // 2. Non-completed turn skips rename with turn_not_completed.
+    // 1. Non-completed turn skips rename with turn_not_completed.
     events.length = 0;
     activeConvId = "11111111-1111-4111-8111-111111111111";
     turnStatus = "failed";
     await invoke({ kind: "ask", request: { ...scope, mode: "chat", prompt: "secret failed prompt" } });
     expect(events.find(e => e.stage === "web_history_rename_skipped")).toMatchObject({
-      phase: "eligibility", skip_reason: "turn_not_completed", status: "failed", conversation_fingerprint: convFp(),
+      action: "rename", phase: "eligibility", provider_kind: "gemini", mode: "chat",
+      request_fingerprint: expect.stringMatching(/^[a-f0-9]{24}$/), skip_reason: "turn_not_completed", status: "failed", conversation_fingerprint: convFp(),
     });
 
-    // 3. Reused follow-up conversation skips rename with reused_conversation.
-    events.length = 0;
-    activeConvId = "22222222-1111-4111-8111-111111111111";
     turnStatus = "completed";
-    const first = await invoke({ kind: "ask", request: { ...scope, mode: "chat", prompt: "secret first prompt" } }) as { session: { id: string } };
-    expect(renameCalls).toBe(1);
-    events.length = 0;
-    await invoke({ kind: "ask", request: { ...scope, mode: "chat", sessionId: first.session.id, followUp: true, prompt: "secret follow-up" } });
-    expect(events.find(e => e.stage === "web_history_rename_skipped")).toMatchObject({
-      phase: "eligibility", skip_reason: "reused_conversation", status: "completed", conversation_fingerprint: convFp(),
-    });
-    expect(renameCalls).toBe(1);
-
-    // 4. Provider without renameCreatedConversation skips with provider_unsupported.
+    // 2. Provider without renameCreatedConversation skips with provider_unsupported.
     events.length = 0;
     activeConvId = "33333333-1111-4111-8111-111111111111";
     supportsRename = false;
@@ -1329,7 +1301,7 @@ test("web-runtime records structured rename eligibility skips and unexpected ren
       phase: "eligibility", skip_reason: "provider_unsupported", conversation_fingerprint: convFp(),
     });
 
-    // 5. Unexpected throw in renameCreatedConversation never fails ask and emits web_history_mutation_unproven.
+    // 3. Unexpected throw in renameCreatedConversation never fails ask and emits web_history_mutation_unproven.
     events.length = 0;
     activeConvId = "44444444-1111-4111-8111-111111111111";
     supportsRename = true;
@@ -1337,7 +1309,7 @@ test("web-runtime records structured rename eligibility skips and unexpected ren
     const res = await invoke({ kind: "ask", request: { ...scope, mode: "chat", prompt: "secret throwing prompt" } });
     expect(res).toMatchObject({ turn: { status: "completed", answer: "done" } });
     expect(events.find(e => e.stage === "web_history_mutation_unproven")).toMatchObject({
-      action: "rename", phase: "eligibility", provider_kind: "chatgpt", reason_class: "timeout", conversation_fingerprint: convFp(),
+      action: "rename", phase: "eligibility", provider_kind: "gemini", reason_class: "timeout", conversation_fingerprint: convFp(),
     });
     expect(JSON.stringify(events)).not.toContain("secret");
     expect(JSON.stringify(events)).not.toContain("111111111111");
@@ -1366,7 +1338,7 @@ test("web-runtime admits eligible Tela-created Gemini follow-ups for missing-pre
           return {
             ...input, id: randomUUID(), providerId: "gemini", status: "ready",
             conversationId: input.conversationId ?? convId,
-            kind: input.kind ?? "saved", createdAt: now(), updatedAt: now(),
+            kind: "saved", createdAt: now(), updatedAt: now(),
           };
         },
         async submitTurn(session, input) {
@@ -1412,7 +1384,7 @@ test("web-runtime admits eligible Tela-created Gemini follow-ups for missing-pre
     // 3. Reused Gemini conversation whose ownership is not "created" is skipped without invoking renameCreatedConversation.
     const saved = archive.read(first.session.id)!;
     const adopted = archive.save({
-      session: { ...saved.session, id: "adopted-gemini-session", ownership: "adopted" },
+      session: { ...saved.session, providerId: "gemini", id: "adopted-gemini-session", ownership: "adopted" },
       turns: saved.turns.map(t => ({ ...t, sessionId: "adopted-gemini-session" })),
     });
     events.length = 0;
@@ -1426,7 +1398,7 @@ test("web-runtime admits eligible Tela-created Gemini follow-ups for missing-pre
 
 test("broker admission rejects a disabled provider cleanly as not_submitted without starting a runtime", async () => {
   const f = profileFixture();
-  const scope = { providerId: "chatgpt", profileSlot: 1 } as const;
+  const scope = { providerId: "ai-studio", profileSlot: 1 } as const;
   const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
   let runtimeCalls = 0;
   const broker = await serveProfileBroker({
@@ -1441,7 +1413,7 @@ test("broker admission rejects a disabled provider cleanly as not_submitted with
     close: async () => {},
   });
   try {
-    const error = await invokeProfileBroker(scope, { kind: "ask", request: { ...scope, mode: "chat", prompt: "blocked" } },
+    const error = await invokeProfileBroker(scope, { kind: "ask", request: { ...scope, mode: "playground", prompt: "blocked" } },
       async () => { throw Error("unexpected broker start"); }).catch(e => e);
     expect(error).toBeInstanceOf(WebAskRefusal);
     expect(error).toMatchObject({ code: "invalid_request", stage: "broker_admission", submissionState: "not_submitted" });
@@ -1449,22 +1421,22 @@ test("broker admission rejects a disabled provider cleanly as not_submitted with
   } finally { await broker.close(); f.cleanup(); }
 });
 
-test("live broker enforces per-profile disable for new asks, cleanup, and alternatives while preserving live-job join and cancel", async () => {
+test("live broker enforces per-profile disable for new asks, cleanup, and alternatives while preserving the live job", async () => {
   const f = profileFixture();
-  const slot1 = { providerId: "chatgpt", profileSlot: 1 } as const;
-  const slot2 = { providerId: "chatgpt", profileSlot: 2 } as const;
+  const slot1 = { providerId: "gemini", profileSlot: 1 } as const;
+  const slot2 = { providerId: "gemini", profileSlot: 2 } as const;
   const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
-  mkdirSync(resolveWebProfile("chatgpt", 2).userDataDir, { recursive: true });
+  mkdirSync(resolveWebProfile("gemini", 2).userDataDir, { recursive: true });
   seedCleanupChat(archive, 1, 2);
   let slot2Enabled = true;
   const liveConfig = () => parseWebDelegationConfig({
     providers: {
-      chatgpt: {
+      gemini: {
         enabled: true,
         concurrency: 1,
         profiles: { "2": { enabled: slot2Enabled, alias: "Work" } },
       },
-      gemini: { enabled: false },
+      "ai-studio": { enabled: false },
     },
   });
   const started = deferred(), finish = deferred();
@@ -1482,10 +1454,10 @@ test("live broker enforces per-profile disable for new asks, cleanup, and altern
       const sessionId = "live-slot2-session";
       return {
         provider: {
-          id: "chatgpt",
+          id: "gemini",
           async getCapabilities() { return { modes: ["chat"], connectors: true, approvals: true, models: [] }; },
           async openSession(input) {
-            return { ...input, id: sessionId, providerId: "chatgpt", status: "ready", conversationId: randomUUID(), createdAt: now(), updatedAt: now() };
+            return { ...input, id: sessionId, providerId: "gemini", status: "ready", conversationId: randomUUID(), createdAt: now(), updatedAt: now() };
           },
           async submitTurn(session, input) {
             started.resolve();
@@ -1515,9 +1487,9 @@ test("live broker enforces per-profile disable for new asks, cleanup, and altern
     idleMilliseconds: 1000,
     runtime: () => async () => ({
       provider: {
-        id: "chatgpt",
+        id: "gemini",
         async getCapabilities() { return { modes: ["chat"], connectors: true, approvals: true, models: [] }; },
-        async openSession(input) { return { ...input, id: randomUUID(), providerId: "chatgpt", status: "ready", conversationId: randomUUID(), createdAt: now(), updatedAt: now() }; },
+        async openSession(input) { return { ...input, id: randomUUID(), providerId: "gemini", status: "ready", conversationId: randomUUID(), createdAt: now(), updatedAt: now() }; },
         async submitTurn(session, input) {
           await finish.promise;
           return { id: randomUUID(), sessionId: session.id, prompt: input.prompt, answer: "slot1-ok", status: "completed", submissionState: "submitted", createdAt: now(), updatedAt: now(), completedAt: now() };
@@ -1542,7 +1514,7 @@ test("live broker enforces per-profile disable for new asks, cleanup, and altern
     await accepted.promise;
     expect(receipt).toContain("session_id=live-slot2-session turn_id=live-turn");
     const options = { archive, config: liveConfig() };
-    expect(await runWebCommand(["sessions", "--provider", "chatgpt", "--slot", "2", "--brief", "--limit", "1"], options))
+    expect(await runWebCommand(["sessions", "--provider", "gemini", "--slot", "2", "--brief", "--limit", "1"], options))
       .toMatchObject({ sessions: [{ sessionId: "live-slot2-session", state: "running", nextAction: "wait" }] });
     expect(await runWebCommand(["transcripts", "--session", "live-slot2-session"], options))
       .toMatchObject({ transcripts: [{ session: { status: "running" }, nextAction: "wait" }] });
@@ -1552,13 +1524,10 @@ test("live broker enforces per-profile disable for new asks, cleanup, and altern
     const rejected = await invoke(slot2, { kind: "ask", request: { ...slot2, mode: "chat", prompt: "blocked-new" } }).catch(e => e);
     expect(rejected).toBeInstanceOf(WebAskRefusal);
     expect(rejected).toMatchObject({ code: "invalid_request", stage: "broker_admission", submissionState: "not_submitted" });
-    expect((rejected as Error).message).toContain('chatgpt slot 2 ("Work") is disabled');
+    expect((rejected as Error).message).toContain('gemini slot 2 ("Work") is disabled');
     expect(runtimeCalls).toBe(1);
 
-    // Empty-stdin observation on the accepted in-flight session still joins the live job even while slot 2 is disabled!
-    const joined = invoke(slot2, { kind: "ask", request: { ...slot2, mode: "chat", sessionId: "live-slot2-session", prompt: "" } });
-
-    // Meanwhile slot 1 hits capacity=1 and MUST NOT list disabled slot 2 in alternatives.
+    // Slot 1 hits capacity=1 and MUST NOT list disabled slot 2 in alternatives.
     const slot1Busy = invoke(slot1, { kind: "ask", request: { ...slot1, mode: "chat", prompt: "slot1-job" } });
     await new Promise(resolve => setTimeout(resolve, 25));
     const cap = await invoke(slot1, { kind: "ask", request: { ...slot1, mode: "chat", prompt: "slot1-second" } });
@@ -1566,7 +1535,6 @@ test("live broker enforces per-profile disable for new asks, cleanup, and altern
 
     broker2Done = true; broker2Revision++; finish.resolve();
     expect(await inFlight).toMatchObject({ turn: { status: "completed", answer: "completed-in-flight" } });
-    expect(await joined).toMatchObject({ turn: { status: "completed", answer: "completed-in-flight" } });
     expect(await slot1Busy).toMatchObject({ turn: { status: "completed", answer: "slot1-ok" } });
 
     // Wait for broker2 idle retirement: automatic cleanup MUST NOT run on disabled slot 2.
@@ -1575,7 +1543,7 @@ test("live broker enforces per-profile disable for new asks, cleanup, and altern
   } finally { broker2Done = true; broker2Revision++; finish.resolve(); await broker1.close(); await broker2.close(); f.cleanup(); }
 });
 
-test("live broker allows cancel while refusing steer on a disabled Gemini profile", async () => {
+test("live broker allows joining and cancel while refusing steer on a disabled Gemini profile", async () => {
   const f = profileFixture();
   const scope = { providerId: "gemini", profileSlot: 2 } as const;
   const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
@@ -1651,6 +1619,8 @@ test("live broker allows cancel while refusing steer on a disabled Gemini profil
     expect(isCliRefusalError(steerErr)).toBe(true);
     expect((steerErr as Error).message).toContain('gemini slot 2 ("Secondary") is disabled');
 
+    // Empty-stdin observation on the accepted Task still joins the live job while its slot is disabled.
+    const joined = invoke({ kind: "ask", request: { ...scope, mode: "task", sessionId, prompt: "" } });
     const cancelResult = await invoke({
       kind: "control",
       request: { command: "cancel", providerId: "gemini", mode: "task", profileSlot: 2, sessionId },
@@ -1658,6 +1628,7 @@ test("live broker allows cancel while refusing steer on a disabled Gemini profil
     expect(cancelResult).toMatchObject({ status: "cancelled", confirmed: true, profileSlot: 2 });
     expect(cancelCalls).toBe(1);
     expect(await askPromise).toMatchObject({ turn: { status: "cancelled" } });
+    expect(await joined).toMatchObject({ turn: { status: "cancelled" } });
   } finally { turnStatus = "cancelled"; revision++; events.emit("change"); await broker.close(); f.cleanup(); }
 });
 
@@ -1846,6 +1817,223 @@ test("broker correlates submitted receipt and final outcome once per ask across 
     taskCompleted = true; revision++; events.emit("change"); finishCompleted.resolve();
     stopObserving?.();
     if (priorDiag === undefined) delete process.env.TELA_DIAGNOSTIC_FILE; else process.env.TELA_DIAGNOSTIC_FILE = priorDiag;
+    await broker.close();
+    f.cleanup();
+  }
+});
+
+test.each(["attached", "detached"] as const)(
+  "settled unproven Gemini Task releases local observer (%s), drops active to 0 for wait-idle, and recovers on read-only resume",
+  async callerMode => {
+    const f = profileFixture();
+    const scope = { providerId: "gemini", profileSlot: 1 } as const;
+    const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
+    const directory = join(f.root, "gemini-tasks", "Profile1");
+    const waiting = deferred(), detached = deferred();
+    const events = new EventEmitter();
+    let revision = 0, sends = 0, cancels = 0, restores = 0, readOnlyObservations = 0;
+    let status: "running" | "completed" = "running";
+    let unconfirmedReason: string | undefined;
+    const emitChange = () => { revision++; events.emit("change"); };
+    const stop = observeDiagnosticEvents(event => {
+      if (event.stage === "web_observer_detached") detached.resolve();
+    });
+    const config = () => enabledWebConfig({ conversationPolicy: { cleanup: "manual" } });
+    const startBroker = () => serveProfileBroker({
+      scope, archive, config, idleMilliseconds: 60, detachedObservationMilliseconds: 60_000,
+      runtime: () => async () => {
+        let turnId: string, prompt: string, createdAt: string;
+        const provider: GeminiTaskProvider & WebDelegationProvider = {
+          id: "gemini",
+          async getCapabilities() { return { modes: ["task"], connectors: true, approvals: true, models: [] }; },
+          async openSession(input) {
+            return { ...input, id: randomUUID(), providerId: "gemini", status: "ready", createdAt: now(), updatedAt: now() };
+          },
+          async submitTurn(session, input) {
+            sends++; prompt = input.prompt; turnId = randomUUID(); createdAt = now();
+            return { id: turnId, sessionId: session.id, status: "running", submissionState: "submitted", prompt, createdAt, updatedAt: createdAt };
+          },
+          async turnRevision() { return revision; },
+          async waitForTurnChange(_session, _id, seen, owner) {
+            waiting.resolve();
+            if (seen === revision) await once(events, "change", { ...(owner ? { signal: owner } : {}) });
+          },
+          async observeTurn(session, id, readOnly?: boolean) {
+            if (readOnly) readOnlyObservations++;
+            return {
+              id, sessionId: session.id, status, submissionState: "submitted", prompt, createdAt, updatedAt: now(),
+              ...(status === "completed" ? { answer: "recovered final answer", completedAt: now() } : {}),
+            };
+          },
+          getObservationUnconfirmedReason() { return status === "running" ? unconfirmedReason : undefined; },
+          getConversationId() { return "conv-stale-observer"; },
+          getTurnCheckpoint() { return { id: turnId, prompt, createdAt, baselineUserCount: 0, baselineAssistantCount: 0 }; },
+          restoreTurn(_session, checkpoint) { restores++; ({ id: turnId, prompt, createdAt } = checkpoint); },
+          async closeSession() {},
+          async steerTask() { throw Error("unexpected steering"); },
+          async cancelTurn() { cancels++; return true; },
+          async approvePendingToolCall() { throw Error("unexpected approval"); },
+          async observeApprovalProgress() { throw Error("unexpected approval"); },
+        };
+        const adapter = new GeminiTaskAdapter({ provider, profileSlot: 1, storageDirectory: directory });
+        return { provider, geminiTasks: adapter, close: () => adapter.close() };
+      },
+      async close() {},
+    });
+    let broker = await startBroker();
+    const start = async () => { throw Error("unexpected broker start"); };
+    const invoke = (message: BrokerRequest) => invokeProfileBroker(scope, message, start);
+    const sockets: ReturnType<typeof httpRequest>[] = [];
+    try {
+      let attachedPromise: Promise<unknown> | undefined;
+      if (callerMode === "attached") {
+        attachedPromise = invoke({ kind: "ask", request: { ...scope, mode: "task", prompt: "original task prompt" } });
+      } else {
+        const descriptor = JSON.parse(readFileSync(join(resolveWebProfile("gemini", 1).userDataDir, "tela-web-broker-v1.json"), "utf8"));
+        const body = JSON.stringify({ kind: "ask", request: { ...scope, mode: "task", prompt: "original task prompt" } });
+        const socket = httpRequest({
+          host: "127.0.0.1", port: descriptor.port, path: "/web", method: "POST", agent: false,
+          headers: { Authorization: "Bearer " + descriptor.token, "Content-Length": Buffer.byteLength(body) },
+        }, response => response.resume());
+        socket.on("error", () => {});
+        sockets.push(socket);
+        socket.end(body);
+      }
+      await waiting.promise;
+      expect((await webCapacity(config(), "gemini")).find(row => row.profileSlot === 1)?.active).toBe(1);
+      if (callerMode === "detached") {
+        sockets[0]!.destroy();
+        await detached.promise;
+      }
+      const saved = archive.list()[0]!;
+      const sessionId = saved.session.id;
+
+      // Start wait-idle while observer is still active; release should unblock it without waiting 60s.
+      const waitIdle = waitForWebCapacityIdle(config(), "gemini", AbortSignal.timeout(5000));
+      unconfirmedReason = "history_shape";
+      emitChange();
+      if (attachedPromise) {
+        const released = await attachedPromise as WebAskCommandResult & { reconciliation?: { state: string; reason?: string } };
+        expect(released.turn).toMatchObject({ status: "running", submissionState: "submitted" });
+        expect(released.reconciliation).toEqual({ state: "unconfirmed", reason: "history_shape" });
+        expect(released.observationError).toContain("history_shape");
+        expect(released.observationError).toContain(`--session ${sessionId}`);
+      }
+      const idleProfiles = await waitIdle;
+      expect(idleProfiles.every(row => row.brokerState === "stopped" && row.active === 0)).toBe(true);
+      await broker.closed;
+      expect(sends).toBe(1);
+      expect(cancels).toBe(0);
+      expect(archive.read(sessionId)?.turns[0]).toMatchObject({ status: "running", submissionState: "submitted" });
+
+      // Later read-only resume with the same --session recovers the matching completed answer without resending.
+      unconfirmedReason = undefined;
+      status = "completed";
+      broker = await startBroker();
+      const resumed = await invoke({ kind: "ask", request: { ...scope, mode: "task", sessionId, prompt: "" } }) as WebAskCommandResult;
+      expect(resumed.turn).toMatchObject({ id: saved.turns[0]!.id, status: "completed", answer: "recovered final answer" });
+      expect(sends).toBe(1);
+      expect(cancels).toBe(0);
+      expect({ restores, readOnlyObservations }).toEqual({ restores: 1, readOnlyObservations: 1 });
+    } finally {
+      sockets.forEach(socket => socket.destroy());
+      status = "completed"; emitChange();
+      await broker.close();
+      stop?.();
+      f.cleanup();
+    }
+  },
+  10000,
+);
+
+test("sending, approval, and generating Gemini Tasks remain protected from stale-observer release", async () => {
+  const f = profileFixture();
+  const scope = { providerId: "gemini", profileSlot: 1 } as const;
+  const archive = new FileTranscriptArchive({ directory: join(f.root, "archive") });
+  const directory = join(f.root, "gemini-tasks", "Profile1");
+  const submitEntered = deferred(), releaseSubmit = deferred(), generatingEntered = deferred(), approvalEntered = deferred();
+  const events = new EventEmitter();
+  let revision = 0, sends = 0;
+  let status: "running" | "waiting_approval" | "completed" = "running";
+  const emitChange = () => { revision++; events.emit("change"); };
+  const config = () => enabledWebConfig({ conversationPolicy: { cleanup: "manual" } });
+  const broker = await serveProfileBroker({
+    scope, archive, config, idleMilliseconds: 60,
+    runtime: signal => async () => {
+      let turnId: string, prompt: string, createdAt: string;
+      const provider: GeminiTaskProvider & WebDelegationProvider = {
+        id: "gemini",
+        async getCapabilities() { return { modes: ["task"], connectors: true, approvals: true, models: [] }; },
+        async openSession(input) {
+          return { ...input, id: randomUUID(), providerId: "gemini", status: "ready", createdAt: now(), updatedAt: now() };
+        },
+        async submitTurn(session, input) {
+          submitEntered.resolve();
+          await releaseSubmit.promise;
+          sends++; prompt = input.prompt; turnId = randomUUID(); createdAt = now();
+          return { id: turnId, sessionId: session.id, status: "running", submissionState: "submitted", prompt, createdAt, updatedAt: createdAt };
+        },
+        async turnRevision() { return revision; },
+        async waitForTurnChange(_session, _id, seen, owner) {
+          generatingEntered.resolve();
+          if (seen === revision) await once(events, "change", { ...(owner ? { signal: owner } : {}) });
+        },
+        async observeTurn(session, id) {
+          return {
+            id, sessionId: session.id, status, submissionState: "submitted", prompt, createdAt, updatedAt: now(),
+            ...(status === "waiting_approval" ? { pendingApproval: { cardCount: 1, reason: "disabled" as const } } : {}),
+            ...(status === "completed" ? { answer: "protected final answer", completedAt: now() } : {}),
+          };
+        },
+        getObservationUnconfirmedReason() { return undefined; },
+        getConversationId() { return "conv-protected"; },
+        getTurnCheckpoint() { return { id: turnId, prompt, createdAt, baselineUserCount: 0, baselineAssistantCount: 0 }; },
+        restoreTurn(_session, checkpoint) { ({ id: turnId, prompt, createdAt } = checkpoint); },
+        async closeSession() {},
+        async steerTask() { throw Error("unexpected steering"); },
+        async cancelTurn() { throw Error("unexpected cancel"); },
+        async approvePendingToolCall() { throw Error("unexpected approval"); },
+        async observeApprovalProgress() { throw Error("unexpected approval"); },
+      };
+      const adapter = new GeminiTaskAdapter({ provider, profileSlot: 1, storageDirectory: directory });
+      return {
+        provider, geminiTasks: adapter, close: () => adapter.close(),
+        async continueAfterApproval(_pending, resume) {
+          approvalEntered.resolve();
+          await once(events, "change", { signal });
+          return resume(signal);
+        },
+      };
+    },
+    async close() {},
+  });
+  try {
+    const askPromise = invokeProfileBroker(scope, { kind: "ask", request: { ...scope, mode: "task", prompt: "protected work" } },
+      async () => { throw Error("unexpected broker start"); });
+    // 1) Protected while sending.
+    await submitEntered.promise;
+    expect((await webCapacity(config(), "gemini")).find(row => row.profileSlot === 1)?.active).toBe(1);
+    releaseSubmit.resolve();
+
+    // 2) Protected while actively generating.
+    await generatingEntered.promise;
+    expect((await webCapacity(config(), "gemini")).find(row => row.profileSlot === 1)?.active).toBe(1);
+
+    // 3) Protected while waiting for approval.
+    status = "waiting_approval";
+    emitChange();
+    await approvalEntered.promise;
+    expect((await webCapacity(config(), "gemini")).find(row => row.profileSlot === 1)?.active).toBe(1);
+
+    // 4) Completes cleanly once approval finishes.
+    status = "completed";
+    emitChange();
+    const completed = await askPromise as WebAskCommandResult;
+    expect(completed.turn).toMatchObject({ status: "completed", answer: "protected final answer" });
+    expect(sends).toBe(1);
+  } finally {
+    releaseSubmit.resolve();
+    status = "completed"; emitChange();
     await broker.close();
     f.cleanup();
   }

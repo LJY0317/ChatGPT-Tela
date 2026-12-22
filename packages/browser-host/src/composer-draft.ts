@@ -218,11 +218,6 @@ export class ComposerDraftStore {
   }
 }
 
-export function composerDraftRoute(url: string): string {
-  const parsed = new URL(url);
-  return parsed.origin + parsed.pathname;
-}
-
 /** The only text normalization permitted for ownership: CRLF/CR is represented
  * as LF by HTML textareas and the existing rich-editor readers. Never trim,
  * fold spaces, normalize Unicode, or accept a prefix. */

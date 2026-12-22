@@ -1,5 +1,5 @@
 import { BrowserPointerTargetChangedError, waitForDomMutationOrRecheck, type BrowserPageAutomation } from "@tela/browser-host";
-import { settleHistoryAnimations } from "@tela/chatgpt";
+import { settleHistoryAnimations } from "./history-title";
 import { GEMINI_UI_SELECTION_TIMEOUT_MS } from "./model-discovery";
 import { geminiDiagnostic, geminiFailureReason } from "./diagnostics";
 

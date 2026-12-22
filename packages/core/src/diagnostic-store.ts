@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { randomUUID } from "node:crypto";
 import { constants, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { WEB_OBSERVATION_DIAGNOSTIC_REASONS } from "./web-observation-error";
+import { WEB_OBSERVATION_DIAGNOSTIC_REASONS } from "./web-observation-reasons";
 import { PRODUCT_IDENTIFIERS } from "./product-identity";
 
 const LOG_FILE_BYTES = 4 * 1024 * 1024;

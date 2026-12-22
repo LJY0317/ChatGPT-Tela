@@ -209,18 +209,4 @@ export class ControlledBrowserHost implements BrowserHost {
     if (!surface) throw new Error("selected browser surface is no longer owned");
     await surface.controller.reveal();
   }
-
-  singleActiveCapability<T>(capability: BrowserSurfaceCapability<T>): {
-    readonly activeSurfaceCount: number;
-    readonly capability?: T;
-  } {
-    const activeSurfaceCount = this.#surfaces.size;
-    if (activeSurfaceCount !== 1) return Object.freeze({ activeSurfaceCount });
-    const surface = this.#surfaces.values().next().value as OwnedSurface | undefined;
-    const value = surface?.controller.capability?.(capability);
-    return Object.freeze({
-      activeSurfaceCount,
-      ...(value === undefined ? {} : { capability: value }),
-    });
-  }
 }

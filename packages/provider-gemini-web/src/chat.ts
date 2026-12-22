@@ -42,7 +42,7 @@ import {
   type GeminiApprovalSnapshot,
 } from "./approval";
 import { selectGeminiConnector } from "./connector";
-import { describeHistoryEntry, HistoryRenameFence, hasAgentHistoryPrefix, historyConversationFingerprint, historyPrefixState, settleHistoryAnimations, type ObservedHistoryPrefix } from "@tela/chatgpt";
+import { describeHistoryEntry, HistoryRenameFence, hasAgentHistoryPrefix, historyConversationFingerprint, historyPrefixState, settleHistoryAnimations, type ObservedHistoryPrefix } from "./history-title";
 import { geminiDiagnostic, geminiFailureReason } from "./diagnostics";
 import { discoverGeminiModels, GEMINI_HISTORY_LOAD_TIMEOUT_MS, GEMINI_UI_SELECTION_TIMEOUT_MS, selectGeminiEffort, selectGeminiModel } from "./model-discovery";
 import {
@@ -162,6 +162,8 @@ interface GeminiTurnState {
   approvalBodyFingerprint?: string;
   /** Read from the existing approval observer, never a second DOM recognizer. */
   observedApprovalFingerprint?: string;
+  /** Settled without ownership proof since this time; any other observation clears it. */
+  unconfirmed?: { readonly reason: TaskCompletionReason; readonly since: number };
   ownershipMismatchState?: "generating" | "settled";
   responseMismatchReported?: boolean;
   taskCompletionEvidence?: string;
@@ -818,6 +820,20 @@ type TaskCompletionReason = "record_missing" | "receipt_invalid" | "session_mism
   | "history_shape" | "author_mismatch" | "duplicate_author" | "prior_answer_missing" | "prior_answer_mismatch"
   | "prior_response_unavailable" | "response_missing" | "response_empty" | "response_incomplete"
   | "response_busy" | "response_failed" | "latest_answer_mismatch" | "approval_body" | "completed" | "reconciled";
+
+/** Ownership and generation evidence can flap for seconds while Gemini rerenders.
+ * Only a state that stays settled and unproven this long may end observation. */
+const UNPROVEN_SETTLED_CONFIRMATION_MS = 30_000;
+
+function unprovenSettledRemaining(turn: GeminiTurnState | undefined): number | undefined {
+  return turn?.unconfirmed && Math.max(0, turn.unconfirmed.since + UNPROVEN_SETTLED_CONFIRMATION_MS - Date.now());
+}
+
+function isUnprovenSettledTaskReason(reason: TaskCompletionReason): boolean {
+  return reason !== "reconciled" && reason !== "completed" && reason !== "active_response"
+    && reason !== "response_missing" && reason !== "response_empty" && reason !== "response_incomplete"
+    && reason !== "response_busy" && reason !== "response_failed" && reason !== "approval_body";
+}
 
 /** Report only changes in bounded, content-free completion evidence. In
  * particular, streaming text/length changes must not generate a log stream. */
@@ -1872,7 +1888,11 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
   async turnRevision(session: DelegationSession, turnId: string, recoveryRecord?: ArchivedDelegationTranscript): Promise<number> {
     const state = this.requireSession(session);
     const turn = await this.observeTurn(session, turnId, false, recoveryRecord);
-    const approvalFingerprint = state.turns.get(turnId)?.observedApprovalFingerprint;
+    const turnState = state.turns.get(turnId);
+    const approvalFingerprint = turnState?.observedApprovalFingerprint;
+    // Wake once when the state settles, so the wait gets a deadline, and once when it is confirmed.
+    const unconfirmed = turn?.status === "running" && turnState?.unconfirmed
+      ? { reason: turnState.unconfirmed.reason, confirmed: unprovenSettledRemaining(turnState) === 0 } : undefined;
     // Only observable turn boundaries participate. Streaming answer text and
     // updatedAt change during generation, but must never wake the outer Task
     // observer. Final text is included only after the adapter accepts it.
@@ -1880,6 +1900,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       status: turn?.status ?? "missing",
       ...((turn?.status === "running" || turn?.status === "waiting_approval") && approvalFingerprint
         ? { approvalFingerprint } : {}),
+      ...(unconfirmed ? { unconfirmed } : {}),
       ...(turn?.status === "waiting_approval" ? { approval: turn.pendingApproval } : {}),
       ...(turn?.status === "completed" ? { answer: turn.answer } : {}),
       ...(turn?.status === "failed" ? { error: turn.error, failure: turn.failure } : {}),
@@ -1902,9 +1923,11 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
         domRevision = await state.page.waitForDomMutation(domRevision, waitSignal);
       }
     };
-    const dispatch = state.turns.get(turnId)?.approvalDispatch;
-    const remaining = dispatch ? dispatch.sentAt + APPROVAL_DISPATCH_OBSERVATION_TIMEOUT_MS - Date.now() : undefined;
-    // Keep the existing approval-dispatch deadline; generic DOM changes are
+    const turnState = state.turns.get(turnId);
+    const dispatch = turnState?.approvalDispatch;
+    const remaining = dispatch ? dispatch.sentAt + APPROVAL_DISPATCH_OBSERVATION_TIMEOUT_MS - Date.now()
+      : unprovenSettledRemaining(turnState);
+    // Keep the approval-dispatch and settled-confirmation deadlines; generic DOM changes are
     // rechecked with the existing turn/approval recognizers before returning.
     if (remaining !== undefined) {
       if (remaining <= 0) return;
@@ -1931,6 +1954,8 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       return this.observeTurn(session, turnId, readOnly, recoveryRecord);
     }
     if (beforeSteering !== turnState.steering) return this.observeTurn(session, turnId, readOnly, recoveryRecord);
+    const previousUnconfirmed = turnState.unconfirmed;
+    delete turnState.unconfirmed;
     const now = new Date().toISOString();
     const connectorBodyFingerprint = geminiConnectorBodyFingerprint(turnState.selectedConnector, turnState.prompt);
     const connector = connectorBodyFingerprint ? { connectorBodyFingerprint } : {};
@@ -2092,6 +2117,11 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
             assistant_count: snapshot.assistantMessages.length, baseline_user_count: turnState.baselineUserCount });
           return Object.freeze({ ...base, status: "completed", answer: recovered.response.text, completedAt: now });
         }
+        if (!snapshot.generating && !snapshot.stopControlCount && !snapshot.approval.cards.length
+          && isUnprovenSettledTaskReason(reason)) {
+          turnState.unconfirmed = previousUnconfirmed?.reason === reason
+            ? previousUnconfirmed : { reason, since: Date.now() };
+        }
       } else {
         const reason = responseFingerprint !== undefined && responseFingerprint === turnState.approvalBodyFingerprint
           ? "approval_body" : snapshot.generating ? "active_response" : taskResponseBlocker(response) ?? "completed";
@@ -2181,6 +2211,11 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       ...(turn.approvalAttemptedFingerprints ? { approvalAttemptedFingerprints: [...turn.approvalAttemptedFingerprints] } : {}),
       ...(turn.approvalBodyFingerprint ? { approvalBodyFingerprint: turn.approvalBodyFingerprint } : {}),
     });
+  }
+
+  getObservationUnconfirmedReason(session: DelegationSession, turnId: string): string | undefined {
+    const turn = this.requireSession(session).turns.get(turnId);
+    return unprovenSettledRemaining(turn) === 0 ? turn?.unconfirmed?.reason : undefined;
   }
 
   restoreTurn(session: DelegationSession, checkpoint: GeminiTurnCheckpoint): void {
@@ -2888,7 +2923,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
   ): Promise<GeminiPageSnapshot> {
     const baselineUserCount = (expected.steering?.at(-1) ?? expected).baselineUserCount;
     const started = Date.now();
-    // As in ChatGPT, the timeout bounds *observation after Send*, not the
+    // The timeout bounds *observation after Send*, not the
     // permission to send again. Aborting the page wait cannot undo the Send.
     const timeout = AbortSignal.timeout(WEB_ACCEPTANCE_OBSERVATION_TIMEOUT_MS);
     const owner = AbortSignal.any([signal, timeout]);

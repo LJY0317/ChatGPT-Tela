@@ -19,7 +19,6 @@
     "package:build": "bun run apps/package-build/src/main.ts",
     "package:smoke": "bun run apps/package-smoke/src/main.ts",
     "package:physical-fs": "bun run apps/package-smoke/src/physical-payload-proof.ts",
-    "profile:setup:build": "bun build apps/profile-setup/src/main.ts --target=node --format=cjs --external electron --outfile=build/profile-setup/main.cjs",
     "gemini:profile:setup:build": "bun build apps/gemini-profile-setup/src/main.ts --target=node --format=cjs --external electron --outfile=build/gemini-profile-setup/main.cjs",
     "gemini:profile:setup": "bun run gemini:profile:setup:build && electron build/gemini-profile-setup/main.cjs",
     "menu-bar:build": "bun run apps/menu-bar-macos/build.ts",

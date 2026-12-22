@@ -31,14 +31,13 @@ test("the standalone Chat compilation root excludes Work execution modules", () 
     for (const module of ["apps/packaged-launcher/src/main.ts", "apps/packaged-launcher/src/entrypoint.ts",
       "apps/packaged-launcher/src/application-update.ts",
       "apps/packaged-launcher/src/update-work.ts",
-      "apps/packaged-launcher/src/work-maintenance.ts", "apps/cli/src/profile-ownership.ts",
+      "apps/packaged-launcher/src/work-maintenance.ts",
       "packages/default-desktop-target/src/doctor.ts",
       "apps/cli/src/delegation-command.ts", "apps/cli/src/web-command.ts", "apps/cli/src/web-runtime.ts",
       "apps/packaged-launcher/src/web.ts"]) expect(contains(module)).toBe(false);
-    for (const directory of ["apps/profile-setup/",
-      "packages/chatgpt/", "packages/browser-host/", "packages/electron-host/",
-      "packages/setup/", "packages/chatgpt-profile/", "packages/web-delegation-core/",
-      "packages/provider-gemini-web/", "packages/provider-ai-studio-web/", "packages/provider-claude-web/", "apps/gemini-profile-setup/"]) {
+    for (const directory of ["packages/browser-host/", "packages/electron-host/",
+      "packages/setup/", "packages/web-delegation-core/",
+      "packages/provider-gemini-web/", "packages/provider-ai-studio-web/", "apps/gemini-profile-setup/"]) {
       expect(modules.some(module => module.startsWith(directory) || module.includes("/" + directory))).toBe(false);
     }
   } finally { rmSync(root, { recursive: true, force: true }); }

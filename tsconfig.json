@@ -15,13 +15,10 @@
     "baseUrl": ".",
     "paths": {
       "@tela/browser-host": ["packages/browser-host/src/index.ts"],
-      "@tela/chatgpt": ["packages/chatgpt/src/index.ts"],
       "@tela/chat-service": ["packages/chat-service/src/index.ts"],
       "@tela/core": ["packages/core/src/index.ts"],
       "@tela/credential-store": ["packages/credential-store/src/index.ts"],
       "@tela/default-desktop-target": ["packages/default-desktop-target/src/index.ts"],
-      "@tela/chatgpt-profile": ["packages/chatgpt-profile/src/index.ts"],
-      "@tela/chatgpt-profile/browser-profile": ["packages/chatgpt-profile/src/browser-profile.ts"],
       "@tela/electron-host": ["packages/electron-host/src/index.ts"],
       "@tela/http-host": ["packages/http-host/src/index.ts"],
       "@tela/gateway": ["packages/gateway/src/index.ts"],
@@ -32,7 +29,6 @@
       "@tela/product-config": ["packages/product-config/src/index.ts"],
       "@tela/provider-gemini-web": ["packages/provider-gemini-web/src/index.ts"],
       "@tela/provider-ai-studio-web": ["packages/provider-ai-studio-web/src/index.ts"],
-      "@tela/provider-claude-web": ["packages/provider-claude-web/src/index.ts"],
 
 
       "@tela/service-protocol": ["packages/service-protocol/src/index.ts"],

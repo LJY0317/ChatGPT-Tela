@@ -12,15 +12,15 @@ import {
 } from "./activity";
 
 describe("product activity lease", () => {
-  test("one live profile setup blocks a duplicate owner until exact release", () => {
+  test("one live Web broker blocks a duplicate owner until exact release", () => {
     const root = mkdtempSync(join(tmpdir(), "tela-activity-"));
-    const path = productActivityPath(root, "profile-setup", "1");
+    const path = productActivityPath(root, "web-broker", "gemini-1");
     try {
-      const record = acquireProductActivity({ path, installId: "install-1", kind: "profile-setup", scope: "1" });
-      expect(observeProductActivity({ path, installId: "install-1", kind: "profile-setup", scope: "1" })).toBe("active");
+      const record = acquireProductActivity({ path, installId: "install-1", kind: "web-broker", scope: "gemini-1" });
+      expect(observeProductActivity({ path, installId: "install-1", kind: "web-broker", scope: "gemini-1" })).toBe("active");
       let caught: unknown;
       try {
-        acquireProductActivity({ path, installId: "install-1", kind: "profile-setup", scope: "1" });
+        acquireProductActivity({ path, installId: "install-1", kind: "web-broker", scope: "gemini-1" });
       } catch (error) {
         caught = error;
       }
@@ -28,7 +28,7 @@ describe("product activity lease", () => {
       expect(isCliRefusalError(caught)).toBe(true);
       expect((caught as Error).message).toContain("already active");
       releaseProductActivity({ path, expected: record });
-      expect(observeProductActivity({ path, installId: "install-1", kind: "profile-setup", scope: "1" })).toBe("missing");
+      expect(observeProductActivity({ path, installId: "install-1", kind: "web-broker", scope: "gemini-1" })).toBe("missing");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -36,11 +36,11 @@ describe("product activity lease", () => {
 
   test("foreign activity state is preserved instead of overwritten", () => {
     const root = mkdtempSync(join(tmpdir(), "tela-activity-drift-"));
-    const path = productActivityPath(root, "profile-setup", "1");
+    const path = productActivityPath(root, "web-broker", "gemini-1");
     try {
-      const record = acquireProductActivity({ path, installId: "foreign", kind: "profile-setup", scope: "1" });
-      expect(observeProductActivity({ path, installId: "install-1", kind: "profile-setup", scope: "1" })).toBe("drift");
-      expect(() => acquireProductActivity({ path, installId: "install-1", kind: "profile-setup", scope: "1" }))
+      const record = acquireProductActivity({ path, installId: "foreign", kind: "web-broker", scope: "gemini-1" });
+      expect(observeProductActivity({ path, installId: "install-1", kind: "web-broker", scope: "gemini-1" })).toBe("drift");
+      expect(() => acquireProductActivity({ path, installId: "install-1", kind: "web-broker", scope: "gemini-1" }))
         .toThrow("different ownership");
       releaseProductActivity({ path, expected: record });
     } finally {
@@ -50,11 +50,11 @@ describe("product activity lease", () => {
 
   test("malformed lock state fails closed instead of being overwritten", () => {
     const root = mkdtempSync(join(tmpdir(), "tela-activity-unsafe-"));
-    const path = productActivityPath(root, "profile-setup", "1");
+    const path = productActivityPath(root, "web-broker", "gemini-1");
     try {
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, "not-json", { flag: "wx" });
-      expect(() => acquireProductActivity({ path, installId: "install-1", kind: "profile-setup", scope: "1" })).toThrow();
+      expect(() => acquireProductActivity({ path, installId: "install-1", kind: "web-broker", scope: "gemini-1" })).toThrow();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

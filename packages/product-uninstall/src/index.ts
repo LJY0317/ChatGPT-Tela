@@ -1,5 +1,3 @@
-import { profileSetupActivityBlockers } from "./profile-activity";
-export { profileSetupActivityBlockers } from "./profile-activity";
 import { readTelaEnv } from "@tela/core";
 import { CliRefusalError, PRODUCT_BRAND } from "@tela/core";
 import { coordinatorResource, finalizeUninstall, readUninstallCheckpoint, startUninstallCheckpoint, clearUninstallCheckpoint, writeUninstallCheckpoint } from "./coordination";
@@ -175,7 +173,6 @@ async function runProductUninstallOwned(input: ProductUninstallOptions): Promise
       })
     : undefined;
   const activityBlockers = [
-    ...profileSetupActivityBlockers(paths, manifest.installId),
     ...webBrokerActivityBlockers(paths, manifest.installId),
   ];
   const managedWorktreesRoot = join(paths.serviceState("chat"), "managed-worktrees");

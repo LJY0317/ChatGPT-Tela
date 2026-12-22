@@ -1,7 +1,9 @@
 import { CliRefusalError, diagnosticFingerprint, emitDiagnosticIncident } from "@tela/core";
 import { isWebCallerReason, isWebCallerReasonNote } from "./caller-reason";
 import { isDelegationFailureCode, type DelegationSubmissionState, type DelegationFailureCode } from "./failure";
-import type { WebExecutionMode, WebProviderId } from "./index";
+import type { WebExecutionMode } from "./index";
+import { isRetiredWebProviderId, type ArchivedWebProviderId, type WebProviderId } from "./provider";
+import type { ArchivedDelegationTranscript } from "./transcript-archive";
 
 const actions = {
   invalid_request: "correct_target", unknown_session: "select_session",
@@ -32,6 +34,21 @@ export class WebAskRefusal extends CliRefusalError {
     this.name = "WebAskRefusal";
   }
 }
+/** The one rule for retired providers: their saved records stay readable, and
+ * anything that would act stops here, before a browser or provider is touched. */
+export function requireActiveWebProvider(providerId: ArchivedWebProviderId): WebProviderId {
+  if (!isRetiredWebProviderId(providerId)) return providerId;
+  const [name, agent] = providerId === "chatgpt" ? ["ChatGPT", "codex"] : ["Claude", "claude"];
+  throw new WebAskRefusal("invalid_request",
+    `${name} web delegation was removed; nothing was sent. Use tela agent ask --provider ${agent} --cwd <project folder> instead, with the prompt on stdin or in --prompt. Saved transcripts stay readable.`,
+    "request_validation");
+}
+
+export function requireActiveWebRecord(record: ArchivedDelegationTranscript): ArchivedDelegationTranscript<WebProviderId> {
+  requireActiveWebProvider(record.session.providerId);
+  return record as ArchivedDelegationTranscript<WebProviderId>;
+}
+
 export function validateCallerReason(reason: unknown, continuing: boolean, note?: unknown): void {
   if (note !== undefined && (!reason || !isWebCallerReasonNote(note))) {
     throw new WebAskRefusal("invalid_request", "--reason-note requires --reason and one nonempty line up to 240 characters", "request_validation");
@@ -64,7 +81,7 @@ const SENT_STATE_MENTIONED: Readonly<Record<DelegationSubmissionState, RegExp>> 
   submitted: /\b(?:do not resend|already sent|already submitted)\b/i,
 };
 
-const NEXT_ACTION_MENTIONED = /\b(?:send the same request again|send it again|try again|wait for it to finish|inspect saved sessions|inspect or recover|recover (?:that|the) turn|observe (?:that|the) (?:turn|previous turn)|use --prompt|tela web connect)\b/i;
+const NEXT_ACTION_MENTIONED = /\b(?:send the same request again|send it again|try again|wait for it to finish|inspect saved sessions|inspect or recover|recover (?:that|the) turn|observe (?:that|the) (?:turn|previous turn)|use --prompt|tela web connect|tela agent ask)\b/i;
 
 export function formatWebAskFailureMessage(
   message: string,

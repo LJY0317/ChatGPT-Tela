@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { CliRefusalError, diagnosticFailureClass, diagnosticFingerprint, emitDiagnosticEvent, isCliRefusalError, ProfileBrowserInUseError, withDiagnosticContext } from "@tela/core";
 import {
-  isRemoteCleanupSupportedProvider, isWebProfileEnabled, REMOTE_CLEANUP_LIMIT, resolveWebDelegationTarget,
+  isRemoteCleanupSupportedProvider, isWebProfileEnabled, REMOTE_CLEANUP_LIMIT, resolveWebDelegationTarget, WEB_PROVIDER_IDS,
   webConcurrency, type WebDelegationConfig, type WebProviderId,
 } from "@tela/web-delegation-core";
 import type { WebAskRequest, WebCleanupRequest, WebInspectRequest, WebModelsRequest } from "./web-command";
@@ -65,12 +65,10 @@ function isLiveOnlyControl(message: BrokerRequest): boolean {
 }
 
 export function isReadOnlyAskObservation(
-  request: Pick<WebAskRequest, "providerId" | "mode" | "sessionId" | "prompt" | "followUp" | "rotate" | "temporary">,
+  request: Pick<WebAskRequest, "providerId" | "mode" | "sessionId" | "prompt" | "followUp" | "rotate">,
 ): boolean {
-  if (request.sessionId === undefined || request.followUp || request.rotate || request.temporary) return false;
-  if (request.providerId === "gemini" && request.mode === "task") return true;
-  if (request.providerId === "chatgpt" && request.mode === "chat" && !request.prompt.trim()) return true;
-  return false;
+  if (request.sessionId === undefined || request.followUp || request.rotate) return false;
+  return request.providerId === "gemini" && request.mode === "task";
 }
 
 export function presentWebProfileSlots(providerId: WebProviderId): number[] {
@@ -151,12 +149,11 @@ function emitBrokerAskOutcome(
   const archiveError = Boolean(askResult.archiveError);
   const observationError = Boolean(askResult.observationError);
   const runtimeError = Boolean(askResult.runtimeError);
-  const unconfirmedReconciliation = askResult.reconciliation?.state === "unconfirmed";
   const reasonCode = askResult.turn.failure?.code ?? askResult.failure?.code ?? askResult.turn.code;
   const outcome =
     submissionState === "not_submitted" ? "pre_send_refusal"
     : archiveError ? "archive_failed"
-    : submitted && (observationError || runtimeError || unconfirmedReconciliation) ? "submitted_observer_error"
+    : submitted && (observationError || runtimeError) ? "submitted_observer_error"
     : submissionState === "unconfirmed" ? "submission_unconfirmed"
     : askResult.turn.status === "completed" ? "completed"
     : askResult.turn.status === "waiting_approval" ? "waiting_approval"
@@ -166,14 +163,14 @@ function emitBrokerAskOutcome(
   const failureStage: WebAskFailureStage | undefined =
     submissionState === "not_submitted" ? (askResult.session.status === "failed" ? "provider_open" : "provider_submit")
     : archiveError ? "archive"
-    : observationError || unconfirmedReconciliation ? "observation"
+    : observationError ? "observation"
     : runtimeError ? "runtime"
     : submissionState === "unconfirmed" ? "provider_submit"
     : undefined;
   const reasonClass =
     reasonCode
     ?? (archiveError ? "transcript_unsaved"
-      : observationError || runtimeError || unconfirmedReconciliation ? "request_failed"
+      : observationError || runtimeError ? "request_failed"
       : submissionState === "unconfirmed" ? "submission_unconfirmed"
       : askResult.turn.status === "failed" ? "provider_error"
       : undefined);
@@ -255,7 +252,7 @@ export async function runningWebSessions(scopes: readonly ProfileScope[]): Promi
   return new Set(observations.flatMap(item => item.status === "fulfilled" ? item.value : []));
 }
 
-const providers: readonly WebProviderId[] = ["chatgpt", "gemini", "claude", "ai-studio"];
+const providers = WEB_PROVIDER_IDS;
 const descriptorName = "tela-web-broker-v1.json";
 const idleMs = 3000;
 // Generation and human approval have no general provider deadline. Bound only
@@ -894,7 +891,7 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
           finally { disconnect(); }
           return;
         }
-        if (!(scope.providerId === "gemini" && mode === "task" || scope.providerId === "chatgpt" && mode === "chat")) {
+        if (!(scope.providerId === "gemini" && mode === "task")) {
           // Refused before any provider input: report it as not submitted.
           throw new WebAskRefusal("invalid_request", "No live delegation to resume for this session; nothing was sent. "
             + "Read its saved answers with web transcripts --session " + sessionId + " --full, or pass a prompt to send a new turn", "broker_admission");

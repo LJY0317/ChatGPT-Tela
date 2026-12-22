@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  FileTranscriptArchive, WebDelegationManager, WebDelegationOrchestrator, conversationPolicy, conversationBodyFingerprint, parseWebDelegationConfig,
+  FileTranscriptArchive, WebDelegationManager, WebDelegationOrchestrator, conversationPolicy, parseWebDelegationConfig,
   type DelegationSession, type DelegationTurn, type ProviderModel, type WebDelegationProvider,
   type WebExecutionMode, type WebProviderId,
 } from "./index";
@@ -17,7 +17,7 @@ type Step = "running" | "waiting_approval" | "completed" | "failed" | Error
   | ((turn: DelegationTurn) => Promise<DelegationTurn>);
 
 function provider(id: WebProviderId, prefix: string = id, exposeMetadata = true) {
-  const modes: readonly WebExecutionMode[] = id === "chatgpt" ? ["chat"] : ["chat", "task"];
+  const modes: readonly WebExecutionMode[] = id === "ai-studio" ? ["playground"] : ["chat", "task"];
   const opens: { mode: WebExecutionMode; profileSlot: number; conversationId?: string }[] = [];
   const prompts: string[] = [];
   const closes: string[] = [];
@@ -35,7 +35,7 @@ function provider(id: WebProviderId, prefix: string = id, exposeMetadata = true)
   const adapter: WebDelegationProvider = {
     id,
     async getCapabilities() {
-      return { modes, connectors: true, approvals: true, models: id === "chatgpt" ? [model("chat")] : [] };
+      return { modes, connectors: true, approvals: true, models: id === "ai-studio" ? [model("playground")] : [] };
     },
     async openSession(input) {
       opens.push(input);
@@ -109,7 +109,7 @@ async function withArchive(run: (archive: FileTranscriptArchive) => Promise<void
 }
 
 function enabledConfig(
-  providers: readonly WebProviderId[] = ["chatgpt"],
+  providers: readonly WebProviderId[] = ["ai-studio"],
   extra: Record<string, unknown> = {},
 ) {
   const extraProviders = (extra.providers as Record<string, Record<string, unknown>> | undefined) ?? {};
@@ -119,61 +119,39 @@ function enabledConfig(
   return parseWebDelegationConfig({ ...extra, providers: merged });
 }
 
-test("a pre-send checkpoint survives an uncertain ChatGPT receipt without being promoted to a submitted session", () => withArchive(async archive => {
-  const base = provider("chatgpt");
-  const checkpoint = { questionFingerprint: "z".repeat(43), baselineUserKeys: ["before"],
-    baselineLineageAnchors: ["before-anchor"], baselineComplete: true,
-    conversationId: "00000000-1111-2222-3333-444444444444" };
-  const adapter: WebDelegationProvider = { ...base.adapter,
-    async submitTurn(_session, input) {
-      await input.onRecoveryCheckpoint?.((({ conversationId: _id, ...rest }) => rest)(checkpoint));
-      await input.onRecoveryCheckpoint?.(checkpoint);
-      throw new Error("acceptance receipt lost after send");
-    },
-  };
-  const manager = new WebDelegationManager([adapter]);
-  const result = await new WebDelegationOrchestrator({ manager, archive, config: enabledConfig(["chatgpt"]), pollIntervalMs: 1 }).ask({
-    providerId: "chatgpt", prompt: "sensitive original prompt",
-  });
-  expect(result.turn).toMatchObject({ submissionState: "unconfirmed", status: "failed", chatGptRecovery: checkpoint });
-  expect(result.session.conversationId).toBeUndefined();
-  expect(archive.read(result.session.id)?.turns[0]?.chatGptRecovery).toEqual(checkpoint);
-  expect(archive.read(result.session.id)?.turns).toHaveLength(1);
-}));
-
 test("ask applies defaults, preserves exact content, and reuses the owning live session", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
+  const aiStudio = provider("ai-studio");
   const gemini = provider("gemini");
-  const manager = new WebDelegationManager([chatgpt.adapter, gemini.adapter]);
-  const orchestrator = new WebDelegationOrchestrator({ manager, archive, config: enabledConfig(["chatgpt"]), pollIntervalMs: 1 });
+  const manager = new WebDelegationManager([aiStudio.adapter, gemini.adapter]);
+  const orchestrator = new WebDelegationOrchestrator({ manager, archive, config: enabledConfig(["ai-studio"]), pollIntervalMs: 1 });
   const prompt = "  원문 질문\r\nsecond line\n";
-  chatgpt.steps.push("running", "completed");
+  aiStudio.steps.push("running", "completed");
   const first = await orchestrator.ask({ prompt });
-  expect(first.session).toMatchObject({ providerId: "chatgpt", mode: "chat", profileSlot: 1,
+  expect(first.session).toMatchObject({ providerId: "ai-studio", mode: "playground", profileSlot: 1,
     conversationId: first.session.id + "-conversation", updatedAt: finishedAt });
   expect(first.turn).toMatchObject({ status: "completed", prompt, answer: "  정확한 응답\n" });
   expect(archive.read(first.session.id)).toEqual(first.transcript);
-  expect(first.transcript).toMatchObject({ model: { provider: "chatgpt", mode: "chat", selectionId: "chatgpt-model" }, reasoningEffort: "high" });
+  expect(first.transcript).toMatchObject({ model: { provider: "ai-studio", mode: "playground", selectionId: "ai-studio-model" }, reasoningEffort: "high" });
 
   const changed = new WebDelegationOrchestrator({ manager, archive,
-    config: enabledConfig(["chatgpt", "gemini"], { providers: { gemini: { mode: "task" } } }) });
+    config: enabledConfig(["ai-studio", "gemini"], { providers: { gemini: { mode: "task" } } }) });
   const second = await changed.ask({ sessionId: first.session.id, prompt: "follow-up" });
   expect(second.session.id).toBe(first.session.id);
-  const third = await changed.ask({ providerId: "chatgpt", conversationId: first.session.conversationId!, prompt: "again" });
+  const third = await changed.ask({ providerId: "ai-studio", conversationId: first.session.conversationId!, prompt: "again" });
   expect(third.session.id).toBe(first.session.id);
-  expect(chatgpt.opens).toHaveLength(1);
+  expect(aiStudio.opens).toHaveLength(1);
   expect(gemini.opens).toHaveLength(0);
-  expect(chatgpt.prompts).toEqual([prompt, "follow-up", "again"]);
-  expect(third.transcript?.turns.map(turn => turn.prompt)).toEqual(chatgpt.prompts);
+  expect(aiStudio.prompts).toEqual([prompt, "follow-up", "again"]);
+  expect(third.transcript?.turns.map(turn => turn.prompt)).toEqual(aiStudio.prompts);
   await expect(changed.ask({ sessionId: first.session.id, providerId: "gemini", prompt: "wrong owner" })).rejects.toThrow("session owner");
   await expect(changed.ask({ sessionId: first.session.id, conversationId: "foreign", prompt: "wrong conversation" })).rejects.toThrow("session owner");
-  expect(chatgpt.prompts).toHaveLength(3);
+  expect(aiStudio.prompts).toHaveLength(3);
 }));
 
 test("model discovery uses the selected enabled provider and releases its disposable session", () => withArchive(async archive => {
   const gemini = provider("gemini", "gemini", false);
-  const chatgpt = provider("chatgpt");
-  const manager = new WebDelegationManager([chatgpt.adapter, gemini.adapter]);
+  const aiStudio = provider("ai-studio");
+  const manager = new WebDelegationManager([aiStudio.adapter, gemini.adapter]);
   const config = enabledConfig(["gemini"], { providers: { gemini: { mode: "task" } } });
   const orchestrator = new WebDelegationOrchestrator({ manager, archive, config, profileSlot: 2 });
   expect(await orchestrator.listModels()).toMatchObject([{ provider: "gemini", mode: "task" }]);
@@ -181,15 +159,15 @@ test("model discovery uses the selected enabled provider and releases its dispos
   expect(gemini.opens).toEqual([{ mode: "task", profileSlot: 2 }]);
   expect(gemini.closes).toHaveLength(1);
   expect(manager.listSessions()).toEqual([]);
-  const both = new WebDelegationOrchestrator({ manager, archive, config: enabledConfig(["chatgpt", "gemini"]), profileSlot: 2 });
-  expect(await both.listModels({ providerId: "chatgpt" })).toMatchObject([{ provider: "chatgpt", mode: "chat" }]);
-  expect(chatgpt.opens).toHaveLength(0);
+  const both = new WebDelegationOrchestrator({ manager, archive, config: enabledConfig(["ai-studio", "gemini"]), profileSlot: 2 });
+  expect(await both.listModels({ providerId: "ai-studio" })).toMatchObject([{ provider: "ai-studio", mode: "playground" }]);
+  expect(aiStudio.opens).toHaveLength(0);
   await expect(orchestrator.listModels({ profileSlot: 1 })).rejects.toThrow("different profile slot");
-  await expect(both.listModels({ providerId: "chatgpt", mode: "task" })).rejects.toThrow("does not support task");
+  await expect(both.listModels({ providerId: "ai-studio", mode: "task" })).rejects.toThrow("does not support task");
   gemini.failDiscovery(new Error("picker unavailable"));
   await expect(orchestrator.listModels()).rejects.toThrow("picker unavailable");
   expect(gemini.closes).toHaveLength(2);
-  expect(chatgpt.prompts).toEqual([]);
+  expect(aiStudio.prompts).toEqual([]);
   expect(orchestrator.listTranscripts()).toEqual([]);
   const answer = await orchestrator.ask({ prompt: "Gemini Task" });
   expect(answer.session).toMatchObject({ providerId: "gemini", mode: "task", profileSlot: 2,
@@ -229,14 +207,14 @@ test("a conversation learned after opening cannot change its session ownership",
 }));
 
 test("concurrent requests cannot submit twice to the same live conversation", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
-  const manager = new WebDelegationManager([chatgpt.adapter]);
-  const orchestrator = new WebDelegationOrchestrator({ manager, archive, config: enabledConfig(["chatgpt"]) });
+  const aiStudio = provider("ai-studio");
+  const manager = new WebDelegationManager([aiStudio.adapter]);
+  const orchestrator = new WebDelegationOrchestrator({ manager, archive, config: enabledConfig(["ai-studio"]) });
   let entered!: () => void;
   let release!: () => void;
   const observing = new Promise<void>(resolve => { entered = resolve; });
   const gate = new Promise<void>(resolve => { release = resolve; });
-  chatgpt.steps.push(async turn => {
+  aiStudio.steps.push(async turn => {
     entered();
     await gate;
     return { ...turn, status: "completed", answer: "done", completedAt: finishedAt, updatedAt: finishedAt };
@@ -247,7 +225,7 @@ test("concurrent requests cannot submit twice to the same live conversation", ()
     const session = manager.listSessions()[0]!;
     await expect(orchestrator.ask({ sessionId: session.id, prompt: "parallel" })).rejects.toThrow("active request");
     await expect(orchestrator.ask({ conversationId: "existing", prompt: "parallel" })).rejects.toThrow("active request");
-    expect(chatgpt.prompts).toEqual(["first"]);
+    expect(aiStudio.prompts).toEqual(["first"]);
   } finally { release(); await first; }
 }));
 
@@ -276,20 +254,20 @@ test("an archived session reopens its proven conversation with a fresh runtime i
 }));
 
 test("disabled or unavailable providers and execution failure never switch providers", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
+  const aiStudio = provider("ai-studio");
   const gemini = provider("gemini");
-  const manager = new WebDelegationManager([chatgpt.adapter, gemini.adapter]);
+  const manager = new WebDelegationManager([aiStudio.adapter, gemini.adapter]);
   const fresh = new WebDelegationOrchestrator({ manager, archive });
   await expect(fresh.ask({ prompt: "fresh" })).rejects.toThrow("No Web delegation providers are enabled");
-  const disabled = new WebDelegationOrchestrator({ manager, archive, config: enabledConfig(["chatgpt"], {
+  const disabled = new WebDelegationOrchestrator({ manager, archive, config: enabledConfig(["ai-studio"], {
     providers: { gemini: { enabled: false } },
   }) });
   await expect(disabled.ask({ providerId: "gemini", prompt: "disabled" })).rejects.toThrow("gemini is disabled");
   await expect(disabled.listModels({ providerId: "gemini" })).rejects.toThrow("gemini is disabled");
-  const multi = new WebDelegationOrchestrator({ manager, archive, config: enabledConfig(["chatgpt", "gemini"]) });
+  const multi = new WebDelegationOrchestrator({ manager, archive, config: enabledConfig(["ai-studio", "gemini"]) });
   await expect(multi.ask({ prompt: "ambiguous" })).rejects.toThrow("Multiple Web delegation providers are enabled");
-  const unavailable = new WebDelegationOrchestrator({ manager: new WebDelegationManager([gemini.adapter]), archive, config: enabledConfig(["chatgpt"]) });
-  await expect(unavailable.ask({ prompt: "missing ChatGPT" })).rejects.toThrow("not registered");
+  const unavailable = new WebDelegationOrchestrator({ manager: new WebDelegationManager([gemini.adapter]), archive, config: enabledConfig(["ai-studio"]) });
+  await expect(unavailable.ask({ prompt: "missing AI Studio" })).rejects.toThrow("not registered");
   gemini.steps.push("failed");
   const orchestrator = new WebDelegationOrchestrator({ manager, archive, config: enabledConfig(["gemini"]) });
   const failed = await orchestrator.ask({ providerId: "gemini", prompt: "failed" });
@@ -300,37 +278,37 @@ test("disabled or unavailable providers and execution failure never switch provi
   expect(uncertain.turn).toMatchObject({ status: "failed", prompt: "uncertain", error: "Submission outcome unconfirmed: connection lost" });
   expect(uncertain.turn.completedAt).toBeUndefined();
   await expect(orchestrator.ask({ sessionId: uncertain.session.id, prompt: "do not retry" })).rejects.toThrow("unresolved turn");
-  expect(chatgpt.prompts).toEqual([]);
+  expect(aiStudio.prompts).toEqual([]);
   expect(gemini.prompts).toEqual(["failed", "uncertain"]);
   expect(disabled.listTranscripts({ providerId: "gemini", limit: 1 })).toHaveLength(1);
   expect(disabled.readTranscript(failed.session.id, "gemini")?.turns[0]?.status).toBe("failed");
-  expect(disabled.readTranscript(failed.session.id, "chatgpt")).toBeUndefined();
+  expect(disabled.readTranscript(failed.session.id, "ai-studio")).toBeUndefined();
 }));
 
 test("observation failure or aborted wait preserves the accepted turn for exact observation", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
-  const manager = new WebDelegationManager([chatgpt.adapter]);
-  const orchestrator = new WebDelegationOrchestrator({ manager, archive, config: enabledConfig(["chatgpt"]), pollIntervalMs: 1 });
-  chatgpt.steps.push(new Error("observation lost"));
+  const aiStudio = provider("ai-studio");
+  const manager = new WebDelegationManager([aiStudio.adapter]);
+  const orchestrator = new WebDelegationOrchestrator({ manager, archive, config: enabledConfig(["ai-studio"]), pollIntervalMs: 1 });
+  aiStudio.steps.push(new Error("observation lost"));
   const first = await orchestrator.ask({ prompt: "question" });
   expect(first).toMatchObject({ turn: { status: "running" }, observationError: "observation lost" });
   expect(archive.read(first.session.id)?.turns[0]?.id).toBe(first.turn.id);
   const controller = new AbortController();
-  chatgpt.steps.push(async turn => { controller.abort(new Error("stop waiting")); return turn; });
+  aiStudio.steps.push(async turn => { controller.abort(new Error("stop waiting")); return turn; });
   const interrupted = await orchestrator.waitForTurn(first.session.id, first.turn.id, controller.signal);
   expect(interrupted.turn.status).toBe("running");
   expect(interrupted.observationError).toBeDefined();
   const completed = await orchestrator.waitForTurn(first.session.id, first.turn.id);
   expect(completed.turn.status).toBe("completed");
-  expect(chatgpt.prompts).toEqual(["question"]);
+  expect(aiStudio.prompts).toEqual(["question"]);
 }));
 
 test("archive failure preserves the final result and can be repaired without submitting again", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
+  const aiStudio = provider("ai-studio");
   let fail = true;
   const orchestrator = new WebDelegationOrchestrator({
-    manager: new WebDelegationManager([chatgpt.adapter]),
-    config: enabledConfig(["chatgpt"]),
+    manager: new WebDelegationManager([aiStudio.adapter]),
+    config: enabledConfig(["ai-studio"]),
     archive: { read: id => archive.read(id), list: () => archive.list(), release: record => archive.release(record), save(input) {
       if (fail && !input.turns.some(turn => turn.id.startsWith("intent:"))) throw new Error("disk unavailable");
       return archive.save(input);
@@ -344,18 +322,18 @@ test("archive failure preserves the final result and can be repaired without sub
   const restored = await orchestrator.waitForTurn(result.session.id, result.turn.id);
   expect(restored.transcript?.turns).toEqual([result.turn]);
   expect(restored.archiveError).toBeUndefined();
-  expect(chatgpt.prompts).toEqual(["preserve this"]);
+  expect(aiStudio.prompts).toEqual(["preserve this"]);
 }));
 
 test("ask-first returns explicit approval and available allowlisted candidates for a pre-submit zero-percent quota failure", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
+  const aiStudio = provider("ai-studio");
   const gemini = provider("gemini");
-  chatgpt.failSubmit(new DelegationProviderFailureError("Usage limit reached: 0% remaining",
+  aiStudio.failSubmit(new DelegationProviderFailureError("Usage limit reached: 0% remaining",
     classifyDelegationFailure({ detail: "Usage limit reached: 0% remaining", submissionState: "not_submitted" })));
-  const manager = new WebDelegationManager([chatgpt.adapter, gemini.adapter]);
-  const config = enabledConfig(["chatgpt", "gemini"], { fallback: { mode: "ask-first", providers: ["gemini"] } });
+  const manager = new WebDelegationManager([aiStudio.adapter, gemini.adapter]);
+  const config = enabledConfig(["ai-studio", "gemini"], { fallback: { mode: "ask-first", providers: ["gemini"] } });
   const orchestrator = new WebDelegationOrchestrator({ manager, archive, config });
-  const result = await orchestrator.ask({ providerId: "chatgpt", prompt: "not sent" });
+  const result = await orchestrator.ask({ providerId: "ai-studio", prompt: "not sent" });
   expect(result).toMatchObject({ code: "quota_exhausted", quotaExhausted: true, remainingPercent: 0,
     resetAt: null, submissionState: "not_submitted", fallback: { mode: "ask-first",
       action: "user_approval_required", candidates: ["gemini"] } });
@@ -366,62 +344,62 @@ test("ask-first returns explicit approval and available allowlisted candidates f
 }));
 
 test("auto opt-in assesses a safe new-session transition but never silently changes the owner or resends", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
+  const aiStudio = provider("ai-studio");
   const gemini = provider("gemini");
-  chatgpt.failSubmit(new DelegationProviderFailureError("Quota exhausted: 0% remaining",
+  aiStudio.failSubmit(new DelegationProviderFailureError("Quota exhausted: 0% remaining",
     classifyDelegationFailure({ detail: "Quota exhausted: 0% remaining", submissionState: "not_submitted" })));
-  const manager = new WebDelegationManager([chatgpt.adapter, gemini.adapter]);
-  const config = enabledConfig(["chatgpt", "gemini"], { fallback: { mode: "auto", providers: ["gemini"] } });
+  const manager = new WebDelegationManager([aiStudio.adapter, gemini.adapter]);
+  const config = enabledConfig(["ai-studio", "gemini"], { fallback: { mode: "auto", providers: ["gemini"] } });
   const orchestrator = new WebDelegationOrchestrator({ manager, archive, config });
-  const result = await orchestrator.ask({ providerId: "chatgpt", prompt: "not sent" });
-  expect(result).toMatchObject({ session: { providerId: "chatgpt" }, submissionState: "not_submitted",
+  const result = await orchestrator.ask({ providerId: "ai-studio", prompt: "not sent" });
+  expect(result).toMatchObject({ session: { providerId: "ai-studio" }, submissionState: "not_submitted",
     fallback: { mode: "auto", action: "auto_failover_available", candidates: ["gemini"] } });
-  expect(manager.listSessions().map(session => session.providerId)).toEqual(["chatgpt"]);
-  expect(chatgpt.prompts).toEqual(["not sent"]);
+  expect(manager.listSessions().map(session => session.providerId)).toEqual(["ai-studio"]);
+  expect(aiStudio.prompts).toEqual(["not sent"]);
   expect(gemini.prompts).toEqual([]);
 }));
 
 test("auto does not move an existing session owner to another provider", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
+  const aiStudio = provider("ai-studio");
   const gemini = provider("gemini");
-  const manager = new WebDelegationManager([chatgpt.adapter, gemini.adapter]);
-  const config = enabledConfig(["chatgpt", "gemini"], { fallback: { mode: "auto", providers: ["gemini"] } });
+  const manager = new WebDelegationManager([aiStudio.adapter, gemini.adapter]);
+  const config = enabledConfig(["ai-studio", "gemini"], { fallback: { mode: "auto", providers: ["gemini"] } });
   const orchestrator = new WebDelegationOrchestrator({ manager, archive, config });
-  const first = await orchestrator.ask({ providerId: "chatgpt", prompt: "first" });
-  chatgpt.failSubmit(new DelegationProviderFailureError("Quota exhausted: 0% remaining",
+  const first = await orchestrator.ask({ providerId: "ai-studio", prompt: "first" });
+  aiStudio.failSubmit(new DelegationProviderFailureError("Quota exhausted: 0% remaining",
     classifyDelegationFailure({ detail: "Quota exhausted: 0% remaining", submissionState: "not_submitted" })));
   const second = await orchestrator.ask({ sessionId: first.session.id, prompt: "second" });
-  expect(second).toMatchObject({ session: { id: first.session.id, providerId: "chatgpt" },
+  expect(second).toMatchObject({ session: { id: first.session.id, providerId: "ai-studio" },
     fallback: { mode: "auto", action: "blocked_by_session_owner", candidates: ["gemini"] } });
   expect(manager.listSessions().map(session => session.id)).toEqual([first.session.id]);
   expect(gemini.prompts).toEqual([]);
 }));
 
 test("auto never considers an unconfirmed or already-submitted quota turn safe to resend", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
+  const aiStudio = provider("ai-studio");
   const gemini = provider("gemini");
-  const manager = new WebDelegationManager([chatgpt.adapter, gemini.adapter]);
-  const config = enabledConfig(["chatgpt", "gemini"], { fallback: { mode: "auto", providers: ["gemini"] } });
+  const manager = new WebDelegationManager([aiStudio.adapter, gemini.adapter]);
+  const config = enabledConfig(["ai-studio", "gemini"], { fallback: { mode: "auto", providers: ["gemini"] } });
   const orchestrator = new WebDelegationOrchestrator({ manager, archive, config, pollIntervalMs: 1 });
-  chatgpt.failSubmit(new Error("Quota exhausted: 0% remaining; submission outcome unknown"));
-  const uncertain = await orchestrator.ask({ providerId: "chatgpt", prompt: "possibly sent" });
+  aiStudio.failSubmit(new Error("Quota exhausted: 0% remaining; submission outcome unknown"));
+  const uncertain = await orchestrator.ask({ providerId: "ai-studio", prompt: "possibly sent" });
   expect(uncertain).toMatchObject({ code: "submission_unconfirmed", submissionState: "unconfirmed",
     fallback: { action: "blocked_by_submission", candidates: ["gemini"] } });
   expect(gemini.prompts).toEqual([]);
 
-  chatgpt.failSubmit();
-  chatgpt.steps.push(async turn => ({ ...turn, status: "failed", error: "Usage limit reached: 0% remaining",
+  aiStudio.failSubmit();
+  aiStudio.steps.push(async turn => ({ ...turn, status: "failed", error: "Usage limit reached: 0% remaining",
     ...classifyDelegationFailure({ detail: "Usage limit reached: 0% remaining", submissionState: "submitted" }),
     completedAt: finishedAt, updatedAt: finishedAt }));
-  const submitted = await orchestrator.ask({ providerId: "chatgpt", prompt: "already sent" });
+  const submitted = await orchestrator.ask({ providerId: "ai-studio", prompt: "already sent" });
   expect(submitted).toMatchObject({ code: "quota_exhausted", submissionState: "submitted",
     fallback: { action: "blocked_by_submission", candidates: ["gemini"] } });
   expect(gemini.prompts).toEqual([]);
 }));
 
 test("rotation uses only the supplied prompt, creates a new identity and links its predecessor", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
-  const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([chatgpt.adapter]), archive, config: enabledConfig(["chatgpt"]) });
+  const aiStudio = provider("ai-studio");
+  const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([aiStudio.adapter]), archive, config: enabledConfig(["ai-studio"]) });
   const first = await orchestrator.ask({ prompt: "original" });
   const second = await orchestrator.ask({ sessionId: first.session.id, rotate: true, callerReason: "new_topic", callerReasonNote: "Independent check", prompt: "new context" });
   expect(second.session.id).not.toBe(first.session.id);
@@ -432,17 +410,17 @@ test("rotation uses only the supplied prompt, creates a new identity and links i
   expect(archive.read(second.session.id)?.session.callerReason).toBe("new_topic");
   expect(second.session.replacesSessionId).toBeUndefined();
   expect(second.conversationPolicy?.reused).toBe(false);
-  expect(chatgpt.prompts).toEqual(["original", "new context"]);
+  expect(aiStudio.prompts).toEqual(["original", "new context"]);
   expect(archive.read(first.session.id)?.turns[0]?.prompt).toBe("original");
 }));
 
 test("settled sessions reuse below a configured budget and rotate before submission when the next prompt reaches it", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
-  const manager = new WebDelegationManager([chatgpt.adapter]);
-  const first = await new WebDelegationOrchestrator({ manager, archive, config: enabledConfig(["chatgpt"]) }).ask({ prompt: "first" });
+  const aiStudio = provider("ai-studio");
+  const manager = new WebDelegationManager([aiStudio.adapter]);
+  const first = await new WebDelegationOrchestrator({ manager, archive, config: enabledConfig(["ai-studio"]) }).ask({ prompt: "first" });
   const usage = first.session.usage!;
   const threshold = usage.inputBytes + usage.outputBytes + 100;
-  const config = enabledConfig(["chatgpt"], { providers: { chatgpt: { contextBudgetBytes: threshold } } });
+  const config = enabledConfig(["ai-studio"], { providers: { "ai-studio": { contextBudgetBytes: threshold } } });
   const orchestrator = new WebDelegationOrchestrator({ manager, archive, config });
   const second = await orchestrator.ask({ sessionId: first.session.id, prompt: "small" });
   expect(second.session.id).toBe(first.session.id);
@@ -450,61 +428,59 @@ test("settled sessions reuse below a configured budget and rotate before submiss
   const rotated = await orchestrator.ask({ sessionId: first.session.id, prompt: "x".repeat(100) });
   expect(rotated.session).toMatchObject({ predecessorSessionId: first.session.id, rotationReason: "context_budget_reached" });
   expect(rotated.webContext).toMatchObject({ rotated: true, rotationReason: "context_budget_reached", requiresAttention: true });
-  expect(chatgpt.prompts).toEqual(["first", "small", "x".repeat(100)]);
-  expect(chatgpt.opens).toHaveLength(2);
+  expect(aiStudio.prompts).toEqual(["first", "small", "x".repeat(100)]);
+  expect(aiStudio.opens).toHaveLength(2);
 }));
 
 test("two-day idle expiration rotates before opening the old route, while unresolved sessions cannot rotate", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
+  const aiStudio = provider("ai-studio");
   const old = new Date(Date.now() - 2 * 86400000 - 1000).toISOString();
-  const session: DelegationSession = { id: "old", providerId: "chatgpt", mode: "chat", profileSlot: 1,
+  const session: DelegationSession = { id: "old", providerId: "ai-studio", mode: "playground", profileSlot: 1,
     conversationId: "old-conversation", kind: "saved", ownership: "created", status: "ready", createdAt: old, updatedAt: old };
   archive.save({ session, turns: [] });
   const pending = { ...session, id: "pending", conversationId: "pending-conversation" };
   archive.save({ session: pending, turns: [{ id: "intent", sessionId: pending.id, status: "waiting_approval",
     submissionState: "unconfirmed", prompt: "possibly sent", createdAt: old, updatedAt: old }] });
-  const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([chatgpt.adapter]), archive, config: enabledConfig(["chatgpt"]) });
+  const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([aiStudio.adapter]), archive, config: enabledConfig(["ai-studio"]) });
   await expect(orchestrator.ask({ sessionId: pending.id, prompt: "next" })).rejects.toThrow("unresolved");
   await expect(orchestrator.ask({ sessionId: pending.id, rotate: true, prompt: "next" })).rejects.toThrow("unresolved");
   const result = await orchestrator.ask({ sessionId: session.id, prompt: "next" });
   expect(result.session).toMatchObject({ predecessorSessionId: session.id, rotationReason: "idle_expired" });
-  expect(chatgpt.opens).toEqual([{ mode: "chat", profileSlot: 1 }]);
-  expect(chatgpt.prompts).toEqual(["next"]);
+  expect(aiStudio.opens).toEqual([{ mode: "playground", profileSlot: 1 }]);
+  expect(aiStudio.prompts).toEqual(["next"]);
 }));
 
 test("cleanup-due and verified remotely deleted sessions rotate even with a longer custom idle window", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
+  const gemini = provider("gemini");
   const at = new Date(Date.now() - 2 * 86400000 - 1000).toISOString();
-  const session: DelegationSession = { id: "due", providerId: "chatgpt", mode: "chat", profileSlot: 1,
+  const session: DelegationSession = { id: "due", providerId: "gemini", mode: "chat", profileSlot: 1,
     conversationId: "00000000-1111-2222-3333-444444444444", kind: "saved", ownership: "created", status: "ready",
     accountFingerprint: "a".repeat(64), createdAt: at, updatedAt: at, lastActivityAt: at };
   const record = archive.save({ session, turns: [{ id: "turn", sessionId: session.id, status: "completed",
-    submissionState: "submitted", prompt: "old question", answer: "old answer", createdAt: at, updatedAt: at, completedAt: at,
-    chatGptRecovery: { conversationId: session.conversationId!, questionFingerprint: conversationBodyFingerprint("old question"),
-      baselineComplete: true, baselineUserKeys: [], baselineLineageAnchors: [] } }] });
-  const config = enabledConfig(["chatgpt"], { conversationPolicy: { idleDays: 15, cleanup: "manual" } });
+    submissionState: "submitted", prompt: "old question", answer: "old answer", createdAt: at, updatedAt: at, completedAt: at }] });
+  const config = enabledConfig(["gemini"], { conversationPolicy: { idleDays: 15, cleanup: "manual" } });
   expect(conversationPolicy(record.session, record.turns, true, config.conversationPolicy.idleDays)).toMatchObject({ state: "expired", reopenable: false, rotationRecommended: true });
-  const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([chatgpt.adapter]), archive, config });
+  const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([gemini.adapter]), archive, config });
   const rotated = await orchestrator.ask({ sessionId: session.id, prompt: "new question" });
   expect(rotated.session).toMatchObject({ predecessorSessionId: session.id, rotationReason: "idle_expired" });
   const deleted = archive.markRemoteDeleted(record);
   expect(conversationPolicy(deleted.session, deleted.turns)).toMatchObject({ state: "unavailable", reopenable: false, rotationRecommended: true });
   const next = await orchestrator.ask({ sessionId: session.id, prompt: "after deletion" });
   expect(next.session).toMatchObject({ predecessorSessionId: session.id, rotationReason: "conversation_unavailable" });
-  expect(chatgpt.opens).toHaveLength(2);
-  expect(chatgpt.opens.every(input => input.conversationId === undefined)).toBe(true);
-  expect(chatgpt.prompts).toEqual(["new question", "after deletion"]);
+  expect(gemini.opens).toHaveLength(2);
+  expect(gemini.opens.every(input => input.conversationId === undefined)).toBe(true);
+  expect(gemini.prompts).toEqual(["new question", "after deletion"]);
   expect(archive.read(session.id)?.turns).toEqual(record.turns);
 }));
 
 test("explicit missing-conversation evidence rotates once without sending to the missing route", () => withArchive(async archive => {
-  const first = provider("chatgpt");
-  const seed = await new WebDelegationOrchestrator({ manager: new WebDelegationManager([first.adapter]), archive, config: enabledConfig(["chatgpt"]) }).ask({ prompt: "seed" });
-  const reopened = provider("chatgpt", "reopened");
+  const first = provider("ai-studio");
+  const seed = await new WebDelegationOrchestrator({ manager: new WebDelegationManager([first.adapter]), archive, config: enabledConfig(["ai-studio"]) }).ask({ prompt: "seed" });
+  const reopened = provider("ai-studio", "reopened");
   reopened.failOpenWhen(input => input.conversationId === seed.session.conversationId
     ? new DelegationProviderFailureError("conversation not found", classifyDelegationFailure({ code: "conversation_unavailable", submissionState: "not_submitted" }))
     : undefined);
-  const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([reopened.adapter]), archive, config: enabledConfig(["chatgpt"]) });
+  const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([reopened.adapter]), archive, config: enabledConfig(["ai-studio"]) });
   const result = await orchestrator.ask({ sessionId: seed.session.id, prompt: "new" });
   expect(result.session).toMatchObject({ predecessorSessionId: seed.session.id, rotationReason: "conversation_unavailable" });
   expect(result.webContext).toMatchObject({ rotationReason: "conversation_unavailable", rotated: true });
@@ -514,13 +490,13 @@ test("explicit missing-conversation evidence rotates once without sending to the
 }));
 
 test("unproven home redirect on reopen refuses pre-submit without marking conversation unavailable or deleted, while explicit absence preserves code without an owner", () => withArchive(async archive => {
-  const first = provider("chatgpt");
-  const seed = await new WebDelegationOrchestrator({ manager: new WebDelegationManager([first.adapter]), archive, config: enabledConfig(["chatgpt"]) }).ask({ prompt: "seed" });
-  const redirected = provider("chatgpt", "redirected");
+  const first = provider("ai-studio");
+  const seed = await new WebDelegationOrchestrator({ manager: new WebDelegationManager([first.adapter]), archive, config: enabledConfig(["ai-studio"]) }).ask({ prompt: "seed" });
+  const redirected = provider("ai-studio", "redirected");
   redirected.failOpenWhen(input => input.conversationId === seed.session.conversationId
-    ? new Error("ChatGPT browser surface redirected to home instead of the requested conversation; absence is unconfirmed")
+    ? new Error("AI Studio browser surface redirected to home instead of the requested conversation; absence is unconfirmed")
     : undefined);
-  const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([redirected.adapter]), archive, config: enabledConfig(["chatgpt"]) });
+  const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([redirected.adapter]), archive, config: enabledConfig(["ai-studio"]) });
   const refusal = await orchestrator.ask({ sessionId: seed.session.id, prompt: "follow-up" }).catch(error => error);
   expect(refusal).toMatchObject({ code: "provider_error", stage: "provider_open", submissionState: "not_submitted" });
   const stored = archive.read(seed.session.id);
@@ -530,44 +506,44 @@ test("unproven home redirect on reopen refuses pre-submit without marking conver
   expect(redirected.opens).toHaveLength(1);
   expect(redirected.prompts).toEqual([]);
 
-  const unownedMissing = provider("chatgpt", "unowned");
-  unownedMissing.failOpenWhen(() => new DelegationProviderFailureError("ChatGPT saved conversation not found",
+  const unownedMissing = provider("ai-studio", "unowned");
+  unownedMissing.failOpenWhen(() => new DelegationProviderFailureError("AI Studio saved conversation not found",
     classifyDelegationFailure({ code: "conversation_unavailable", submissionState: "not_submitted" })));
-  const directRefusal = await new WebDelegationOrchestrator({ manager: new WebDelegationManager([unownedMissing.adapter]), archive, config: enabledConfig(["chatgpt"]) })
+  const directRefusal = await new WebDelegationOrchestrator({ manager: new WebDelegationManager([unownedMissing.adapter]), archive, config: enabledConfig(["ai-studio"]) })
     .ask({ conversationId: "00000000-1111-2222-3333-444444444444", prompt: "direct" }).catch(error => error);
   expect(directRefusal).toMatchObject({ code: "conversation_unavailable", stage: "provider_open", submissionState: "not_submitted" });
 }));
 
 test("a failure to persist submission intent never submits the prompt", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
+  const aiStudio = provider("ai-studio");
   const orchestrator = new WebDelegationOrchestrator({
-    manager: new WebDelegationManager([chatgpt.adapter]),
-    config: enabledConfig(["chatgpt"]),
+    manager: new WebDelegationManager([aiStudio.adapter]),
+    config: enabledConfig(["ai-studio"]),
     archive: { read: id => archive.read(id), list: () => archive.list(), release: record => archive.release(record), save() { throw new Error("disk unavailable"); } },
   });
   await expect(orchestrator.ask({ prompt: "do not send" })).rejects.toThrow("no prompt was sent");
-  expect(chatgpt.prompts).toEqual([]);
+  expect(aiStudio.prompts).toEqual([]);
 }));
 
 test("explicit provider context limit recommends rotation but never replays", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
-  chatgpt.failSubmit(new DelegationProviderFailureError("maximum context length exceeded",
+  const aiStudio = provider("ai-studio");
+  aiStudio.failSubmit(new DelegationProviderFailureError("maximum context length exceeded",
     classifyDelegationFailure({ detail: "maximum context length exceeded", submissionState: "not_submitted" })));
-  const result = await new WebDelegationOrchestrator({ manager: new WebDelegationManager([chatgpt.adapter]), archive, config: enabledConfig(["chatgpt"]) }).ask({ prompt: "limit" });
+  const result = await new WebDelegationOrchestrator({ manager: new WebDelegationManager([aiStudio.adapter]), archive, config: enabledConfig(["ai-studio"]) }).ask({ prompt: "limit" });
   expect(result.conversationPolicy).toMatchObject({ reason: "provider_context_limit", rotationRecommended: true, usage: { submittedTurns: 0 } });
-  expect(chatgpt.prompts).toEqual(["limit"]);
+  expect(aiStudio.prompts).toEqual(["limit"]);
 }));
 
 test("proven not_submitted context_limit on a reused session records observed usage and auto-rotates once to a new conversation", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
-  const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([chatgpt.adapter]), archive, config: enabledConfig(["chatgpt"]) });
+  const aiStudio = provider("ai-studio");
+  const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([aiStudio.adapter]), archive, config: enabledConfig(["ai-studio"]) });
   const first = await orchestrator.ask({ prompt: "first prompt" });
   expect(first.turn.status).toBe("completed");
   const expectedInputBytes = Buffer.byteLength("first prompt", "utf8");
   const expectedOutputBytes = Buffer.byteLength("  정확한 응답\n", "utf8");
 
   // Next reused turn fails before submission with structural context_limit
-  chatgpt.failSubmitWhen(session => session.id === first.session.id
+  aiStudio.failSubmitWhen(session => session.id === first.session.id
     ? new DelegationProviderFailureError("이 대화의 최대 길이에 도달했으나, 새 채팅을 시작해 대화를 계속할 수 있습니다.",
       classifyDelegationFailure({ code: "context_limit", detail: "이 대화의 최대 길이에 도달했으나, 새 채팅을 시작해 대화를 계속할 수 있습니다.", submissionState: "not_submitted" }))
     : undefined);
@@ -586,7 +562,7 @@ test("proven not_submitted context_limit on a reused session records observed us
     sessionId: rotated.session.id,
   });
   // Sent once to old (rejected pre-submit) and once to new conversation
-  expect(chatgpt.prompts).toEqual(["first prompt", "second prompt", "second prompt"]);
+  expect(aiStudio.prompts).toEqual(["first prompt", "second prompt", "second prompt"]);
   const oldRecord = archive.read(first.session.id)!;
   expect(oldRecord.session.contextLimitObserved).toBe(true);
   expect(oldRecord.session.contextLimitUsage).toMatchObject({
@@ -603,18 +579,18 @@ test("proven not_submitted context_limit on a reused session records observed us
 }));
 
 test("pre-open not_submitted context_limit on a reopened archived session records usage and auto-rotates once", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
-  const firstOrch = new WebDelegationOrchestrator({ manager: new WebDelegationManager([chatgpt.adapter]), archive, config: enabledConfig(["chatgpt"]) });
+  const aiStudio = provider("ai-studio");
+  const firstOrch = new WebDelegationOrchestrator({ manager: new WebDelegationManager([aiStudio.adapter]), archive, config: enabledConfig(["ai-studio"]) });
   const first = await firstOrch.ask({ prompt: "seed turn" });
   await firstOrch.ask({ sessionId: first.session.id, prompt: "turn two" });
 
   // New orchestrator reopens archived session; openSession detects context_limit before submission
-  const reopened = provider("chatgpt", "reopened");
+  const reopened = provider("ai-studio", "reopened");
   reopened.failOpenWhen(input => input.conversationId === first.session.conversationId
     ? new DelegationProviderFailureError("You've reached the maximum length for this conversation",
       classifyDelegationFailure({ code: "context_limit", detail: "You've reached the maximum length for this conversation", submissionState: "not_submitted" }))
     : undefined);
-  const secondOrch = new WebDelegationOrchestrator({ manager: new WebDelegationManager([reopened.adapter]), archive, config: enabledConfig(["chatgpt"]) });
+  const secondOrch = new WebDelegationOrchestrator({ manager: new WebDelegationManager([reopened.adapter]), archive, config: enabledConfig(["ai-studio"]) });
   const result = await secondOrch.ask({ sessionId: first.session.id, prompt: "after limit" });
   expect(result.turn.status).toBe("completed");
   expect(result.previousSessionId).toBe(first.session.id);
@@ -638,12 +614,12 @@ test("pre-open not_submitted context_limit on a reopened archived session record
 }));
 
 test("submitted or unconfirmed context_limit never auto-rotates or resends", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
-  const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([chatgpt.adapter]), archive, config: enabledConfig(["chatgpt"]) });
+  const aiStudio = provider("ai-studio");
+  const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([aiStudio.adapter]), archive, config: enabledConfig(["ai-studio"]) });
   const first = await orchestrator.ask({ prompt: "first" });
 
   // Case 1: submitted context_limit -> no resend, records contextLimitObserved + usage + webContext
-  chatgpt.steps.push(async turn => ({
+  aiStudio.steps.push(async turn => ({
     ...turn, status: "failed", error: "이 대화의 최대 길이에 도달했으나, 새 채팅을 시작해 대화를 계속할 수 있습니다.",
     ...classifyDelegationFailure({ code: "context_limit", detail: "이 대화의 최대 길이에 도달했으나, 새 채팅을 시작해 대화를 계속할 수 있습니다.", submissionState: "submitted" }),
     failure: classifyDelegationFailure({ code: "context_limit", detail: "이 대화의 최대 길이에 도달했으나, 새 채팅을 시작해 대화를 계속할 수 있습니다.", submissionState: "submitted" }),
@@ -669,11 +645,11 @@ test("submitted or unconfirmed context_limit never auto-rotates or resends", () 
     submittedTurns: 2,
     submissionState: "submitted",
   });
-  expect(chatgpt.prompts).toEqual(["first", "already sent"]);
+  expect(aiStudio.prompts).toEqual(["first", "already sent"]);
 
   // Case 2: unconfirmed submission -> never resends, stays submission_unconfirmed
-  const other = provider("chatgpt", "uncertain");
-  const orch2 = new WebDelegationOrchestrator({ manager: new WebDelegationManager([other.adapter]), archive, config: enabledConfig(["chatgpt"]) });
+  const other = provider("ai-studio", "uncertain");
+  const orch2 = new WebDelegationOrchestrator({ manager: new WebDelegationManager([other.adapter]), archive, config: enabledConfig(["ai-studio"]) });
   const s2 = await orch2.ask({ prompt: "ok" });
   other.failSubmit(new Error("이 대화의 최대 길이에 도달했으나, 새 채팅을 시작해 대화를 계속할 수 있습니다."));
   const unconfirmed = await orch2.ask({ sessionId: s2.session.id, prompt: "maybe sent" });
@@ -684,10 +660,10 @@ test("submitted or unconfirmed context_limit never auto-rotates or resends", () 
 }));
 
 test("not_submitted context_limit auto-rotates at most once and stops if the new conversation also hits context_limit", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
-  const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([chatgpt.adapter]), archive, config: enabledConfig(["chatgpt"]) });
+  const aiStudio = provider("ai-studio");
+  const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([aiStudio.adapter]), archive, config: enabledConfig(["ai-studio"]) });
   const first = await orchestrator.ask({ prompt: "first" });
-  chatgpt.failSubmit(new DelegationProviderFailureError("Max length reached",
+  aiStudio.failSubmit(new DelegationProviderFailureError("Max length reached",
     classifyDelegationFailure({ code: "context_limit", detail: "Max length reached", submissionState: "not_submitted" })));
   const result = await orchestrator.ask({ sessionId: first.session.id, prompt: "second" });
   expect(result.code).toBe("context_limit");
@@ -709,20 +685,20 @@ test("not_submitted context_limit auto-rotates at most once and stops if the new
     nextAction: "start_new_conversation",
   });
   // Original failed once pre-submit, then rotated conversation failed once pre-submit (no further retries)
-  expect(chatgpt.prompts).toEqual(["first", "second", "second"]);
+  expect(aiStudio.prompts).toEqual(["first", "second", "second"]);
 }));
 
 test("opening cancellation preserves the original error instead of classifying a provider failure", () => withArchive(async archive => {
-  const chatgpt = provider("chatgpt");
-  const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([chatgpt.adapter]), archive, config: enabledConfig(["chatgpt"]) });
+  const aiStudio = provider("ai-studio");
+  const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([aiStudio.adapter]), archive, config: enabledConfig(["ai-studio"]) });
   const abort = new DOMException("cancelled during opening", "AbortError");
-  chatgpt.failOpenWhen(() => abort);
+  aiStudio.failOpenWhen(() => abort);
   expect(await orchestrator.ask({ prompt: "not sent" }).catch(error => error)).toBe(abort);
   const controller = new AbortController();
   const reason = new Error("cancelled by caller");
-  chatgpt.failOpenWhen(() => { controller.abort(reason); return reason; });
+  aiStudio.failOpenWhen(() => { controller.abort(reason); return reason; });
   expect(await orchestrator.ask({ prompt: "not sent", signal: controller.signal }).catch(error => error)).toBe(reason);
-  expect(chatgpt.prompts).toEqual([]);
+  expect(aiStudio.prompts).toEqual([]);
   expect(archive.list()).toEqual([]);
 }));
 
@@ -741,10 +717,10 @@ test("live turn steering serializes observation and control, records pending/out
 
   // Structural provider implementation without importing any dedicated steering type.
   const adapter: WebDelegationProvider = {
-    id: "chatgpt",
-    async getCapabilities() { return { modes: ["chat"], connectors: true, approvals: true, models: [] }; },
+    id: "ai-studio",
+    async getCapabilities() { return { modes: ["playground"], connectors: true, approvals: true, models: [] }; },
     async openSession(input) {
-      return { ...input, id: "live-session", providerId: "chatgpt", conversationId: "conv-live", status: "ready", createdAt: startedAt, updatedAt: startedAt };
+      return { ...input, id: "live-session", providerId: "ai-studio", conversationId: "conv-live", status: "ready", createdAt: startedAt, updatedAt: startedAt };
     },
     async submitTurn(session, input) {
       return { id: "turn-live", sessionId: session.id, status: "running", prompt: input.prompt, createdAt: startedAt, updatedAt: startedAt };
@@ -792,7 +768,7 @@ test("live turn steering serializes observation and control, records pending/out
   const orchestrator = new WebDelegationOrchestrator({
     manager: new WebDelegationManager([adapter]),
     archive,
-    config: enabledConfig(["chatgpt"]),
+    config: enabledConfig(["ai-studio"]),
     eventDriven: true,
   });
   const askPromise = orchestrator.ask({ prompt: "initial task" });
@@ -802,7 +778,7 @@ test("live turn steering serializes observation and control, records pending/out
   bump();
   const queued = await orchestrator.steerTurn("live-session", "turn-live", "queue-me", "op-1");
   expect(queued).toMatchObject({
-    sessionId: "live-session", turnId: "turn-live", providerId: "chatgpt", mode: "chat",
+    sessionId: "live-session", turnId: "turn-live", providerId: "ai-studio", mode: "playground",
     confirmed: true, steeringStatus: "queued", lastSteeringStatus: "queued",
     steeringCount: 1, steeringInputBytes: Buffer.byteLength("queue-me", "utf8"),
   });

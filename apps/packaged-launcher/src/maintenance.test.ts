@@ -44,7 +44,7 @@ function fixture(root: string) {
       menuBarSourcePath: join(input, "menu-bar"),
       maintenanceUISourcePath: join(input, "maintenance"),
       services: { gateway: { executableSourcePath: join(input, "gateway") }, chat: { executableSourcePath: join(input, "chat") } },
-      profileRuntime: { electronBundleSourcePath: join(input, "electron"), electronExecutableRelativePath: "bin/electron", setupEntrypointSourcePath: join(input, "profile.cjs") },});
+      profileRuntime: { electronBundleSourcePath: join(input, "electron"), electronExecutableRelativePath: "bin/electron", geminiSetupEntrypointSourcePath: join(input, "profile.cjs") },});
     return payload;
   };
   return { home, first: build("1.0.0"), second: build("2.0.0"), runner: new FakeManager(home) };

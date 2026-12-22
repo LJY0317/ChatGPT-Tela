@@ -15,11 +15,12 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { PRODUCT_IDENTIFIERS, readTelaEnv } from "@tela/core";
 import { isWebCallerReason, isWebCallerReasonNote } from "./caller-reason";
-import type { ChatGptTurnRecovery, DelegationSession, DelegationTurn, ProviderModel, RemoteCleanupState } from "./index";
-import { isWebProviderId, isWebExecutionMode } from "./config";
+import type { DelegationSession, DelegationTurn, ProviderModel, RemoteCleanupState } from "./index";
+import { isWebExecutionMode } from "./config";
+import { isArchivedWebProviderId, type ArchivedWebProviderId, type WebProviderId } from "./provider";
 import {
   unresolvedDelegationTurn, hasRecoverableConversation, isAbandonedApprovalTurn, conversationUsage, conversationOwnershipReceipt,
-  hasRemoteCleanupReceipt, isRemoteCleanupSupportedProvider, activeRemoteCleanup,
+  hasRemoteCleanupReceipt, activeRemoteCleanup,
   MAX_CONVERSATION_AUTHOR_RECEIPTS, REMOTE_CLEANUP_MAX_UNPROVEN_ATTEMPTS, REMOTE_CLEANUP_UNPROVEN_DEFER_MS,
 } from "./conversation-policy";
 import { isDelegationFailure, isDelegationFallback, isDelegationFailureCode, isDelegationSubmissionState } from "./failure";
@@ -35,11 +36,11 @@ export const DEFAULT_TRANSCRIPT_ARCHIVE_MAX_SESSIONS = 1000;
 export const DEFAULT_TRANSCRIPT_ARCHIVE_MAX_TURNS = 256;
 const RELEASED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
-export interface ArchivedDelegationTranscript {
+export interface ArchivedDelegationTranscript<P extends ArchivedWebProviderId = ArchivedWebProviderId> {
   readonly owner: typeof ARCHIVE_OWNER;
   readonly schemaVersion: typeof ARCHIVE_SCHEMA_VERSION;
-  readonly session: DelegationSession;
-  readonly model?: ProviderModel;
+  readonly session: DelegationSession<P>;
+  readonly model?: ProviderModel<P>;
   readonly reasoningEffort?: string;
   readonly turns: readonly DelegationTurn[];
   readonly archivedAt: string;
@@ -130,7 +131,7 @@ function validTurnModelObservation(value: unknown): boolean {
 }
 
 function validConversationReceipt(value: unknown, session: Record<string, unknown>): boolean {
-  if (!isRecord(value) || value.version !== 1 || !isWebProviderId(session.providerId) || !isRemoteCleanupSupportedProvider(session.providerId) || session.ownership !== "created"
+  if (!isRecord(value) || value.version !== 1 || (session.providerId !== "gemini" && session.providerId !== "chatgpt") || session.ownership !== "created"
     || typeof value.conversationId !== "string" || value.conversationId !== session.conversationId
     || typeof value.accountFingerprint !== "string" || value.accountFingerprint !== session.accountFingerprint
     || !Array.isArray(value.authors) || value.authors.length < 1 || value.authors.length > MAX_CONVERSATION_AUTHOR_RECEIPTS) return false;
@@ -157,33 +158,14 @@ function validRemoteCleanupState(value: unknown): value is RemoteCleanupState {
   return value.unprovenCount < REMOTE_CLEANUP_MAX_UNPROVEN_ATTEMPTS && value.deferredUntil !== undefined;
 }
 
-function validRecovery(value: unknown): value is ChatGptTurnRecovery {
-  if (!isRecord(value) || typeof value.questionFingerprint !== "string"
-    || !/^[a-zA-Z0-9_-]{43}$/.test(value.questionFingerprint)
-    || value.presentationFingerprint !== undefined && (typeof value.presentationFingerprint !== "string"
-      || !/^[a-zA-Z0-9_-]{43}$/.test(value.presentationFingerprint))
-    || value.spacedFingerprint !== undefined && (typeof value.spacedFingerprint !== "string"
-      || !/^[a-zA-Z0-9_-]{43}$/.test(value.spacedFingerprint))
-    || value.connectorBodyFingerprint !== undefined && !validFingerprint(value.connectorBodyFingerprint)
-    || !validConnectorLengths(value)
-    || typeof value.baselineComplete !== "boolean"
-    || value.conversationId !== undefined && (typeof value.conversationId !== "string"
-      || !/^[a-zA-Z0-9_-]{1,128}$/.test(value.conversationId))) return false;
-  const fields = [value.baselineUserKeys, value.baselineLineageAnchors,
-    value.preSubmitApprovalCardFingerprints ?? [], value.preSubmitApprovalRevisions ?? []];
-  return fields.every(field => Array.isArray(field) && field.length <= 256
-    && field.every(item => typeof item === "string" && item.length > 0 && item.length <= 256))
-    && Buffer.byteLength(JSON.stringify(value), "utf8") <= 64 * 1024;
-}
-
 function validateTranscript(value: unknown): ArchivedDelegationTranscript {
   if (!isRecord(value) || value.owner !== ARCHIVE_OWNER || value.schemaVersion !== ARCHIVE_SCHEMA_VERSION
     || !isRecord(value.session) || !Array.isArray(value.turns) || !validDate(value.archivedAt)) {
     throw new Error("delegation transcript archive record is invalid");
   }
-  const session = value.session as unknown as DelegationSession;
+  const session = value.session as unknown as DelegationSession<ArchivedWebProviderId>;
   if (typeof session.id !== "string" || !session.id.trim()
-    || !isWebProviderId(session.providerId) || !isWebExecutionMode(session.mode)
+    || !isArchivedWebProviderId(session.providerId) || !isWebExecutionMode(session.mode)
     || (session.providerId === "ai-studio") !== (session.mode === "playground")
     || (session.providerId === "claude" && session.mode !== "chat")
     || !Number.isSafeInteger(session.profileSlot) || session.profileSlot < 1 || session.profileSlot > 99
@@ -244,7 +226,6 @@ function validateTranscript(value: unknown): ArchivedDelegationTranscript {
       || (item.submissionState !== undefined && !isDelegationSubmissionState(item.submissionState))
       || (item.connectorBodyFingerprint !== undefined && !validFingerprint(item.connectorBodyFingerprint))
       || (item.modelObservation !== undefined && !validTurnModelObservation(item.modelObservation))
-      || (item.chatGptRecovery !== undefined && (session.providerId !== "chatgpt" || !validRecovery(item.chatGptRecovery)))
       || (item.failure !== undefined && !isDelegationFailure(item.failure))
       || (item.fallback !== undefined && !isDelegationFallback(item.fallback))
       || (item.completedAt !== undefined && !validDate(item.completedAt))) {
@@ -304,7 +285,7 @@ export class FileTranscriptArchive {
     } finally { db.close(); }
   }
 
-  save(input: SaveDelegationTranscriptInput, expected?: ArchivedDelegationTranscript): ArchivedDelegationTranscript {
+  save(input: SaveDelegationTranscriptInput, expected?: ArchivedDelegationTranscript): ArchivedDelegationTranscript<WebProviderId> {
     return this.withWriter(() => this.saveOwned(input, expected));
   }
 
@@ -387,7 +368,7 @@ export class FileTranscriptArchive {
     });
   }
 
-  private saveOwned(input: SaveDelegationTranscriptInput, expected?: ArchivedDelegationTranscript): ArchivedDelegationTranscript {
+  private saveOwned(input: SaveDelegationTranscriptInput, expected?: ArchivedDelegationTranscript): ArchivedDelegationTranscript<WebProviderId> {
     if (input.turns.some(turn => turn.sessionId !== input.session.id)) {
       throw new Error("delegation transcript contains a turn from another session");
     }
@@ -429,7 +410,7 @@ export class FileTranscriptArchive {
       && !input.turns.some(unresolvedDelegationTurn);
     const candidateSession = { ...session, ...(existing?.record.session.historyTruncated ? { historyTruncated: true } : {}) };
     const receipt = conversationOwnershipReceipt(candidateSession, input.turns, existing?.record.session.ownershipReceipt);
-    let record: ArchivedDelegationTranscript = {
+    let record: ArchivedDelegationTranscript<WebProviderId> = {
       owner: ARCHIVE_OWNER, schemaVersion: ARCHIVE_SCHEMA_VERSION, session: { ...session,
         ...(existing?.record.session.historyTruncated ? { historyTruncated: true } : {}),
         ...(keepCleanup ? { remoteCleanup: existingCleanup } : {}),
@@ -570,7 +551,7 @@ export class FileTranscriptArchive {
     return bytes > this.maxSessionBytes || record.turns.length > this.maxTurnsPerSession;
   }
 
-  private fitSession(record: ArchivedDelegationTranscript): ArchivedDelegationTranscript {
+  private fitSession<P extends ArchivedWebProviderId>(record: ArchivedDelegationTranscript<P>): ArchivedDelegationTranscript<P> {
     if (record.session.kind === undefined) return record;
     while (this.overSessionLimit(record)) {
       const index = record.turns.findIndex(turn => !unresolvedDelegationTurn(turn));

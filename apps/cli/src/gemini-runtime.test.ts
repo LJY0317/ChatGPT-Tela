@@ -25,7 +25,6 @@ class FakeWebContents implements ElectronWebContentsLike {
 
   async executeJavaScript(): Promise<unknown> { return 0; }
   sendInputEvent(): void {}
-  async capturePage() { return { toJPEG: () => Uint8Array.of(1, 2, 3) }; }
   isDestroyed(): boolean { return this.destroyed; }
 }
 

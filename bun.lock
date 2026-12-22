@@ -26,8 +26,6 @@
       "dependencies": {
         "@tela/browser-host": "workspace:*",
         "@tela/chat-service": "workspace:*",
-        "@tela/chatgpt": "workspace:*",
-        "@tela/chatgpt-profile": "workspace:*",
         "@tela/core": "workspace:*",
         "@tela/default-desktop-target": "workspace:*",
         "@tela/electron-host": "workspace:*",
@@ -36,7 +34,6 @@
         "@tela/product-lifecycle": "workspace:*",
         "@tela/product-uninstall": "workspace:*",
         "@tela/provider-ai-studio-web": "workspace:*",
-        "@tela/provider-claude-web": "workspace:*",
         "@tela/provider-gemini-web": "workspace:*",
         "@tela/service-protocol": "workspace:*",
         "@tela/service-supervisor": "workspace:*",
@@ -62,7 +59,6 @@
         "@tela/core": "workspace:*",
         "@tela/electron-host": "workspace:*",
         "@tela/provider-ai-studio-web": "workspace:*",
-        "@tela/provider-claude-web": "workspace:*",
         "@tela/provider-gemini-web": "workspace:*",
       },
     },
@@ -99,27 +95,19 @@
       "version": "0.0.0",
       "dependencies": {
         "@tela/chat-service": "workspace:*",
-        "@tela/chatgpt-profile": "workspace:*",
         "@tela/core": "workspace:*",
         "@tela/default-desktop-target": "workspace:*",
         "@tela/gateway": "workspace:*",
         "@tela/product-config": "workspace:*",
         "@tela/product-lifecycle": "workspace:*",
         "@tela/product-uninstall": "workspace:*",
+        "@tela/provider-gemini-web": "workspace:*",
         "@tela/service-protocol": "workspace:*",
         "@tela/service-supervisor": "workspace:*",
         "@tela/tailscale-ingress": "workspace:*",
       },
       "devDependencies": {
         "@modelcontextprotocol/sdk": "^1.30.0",
-      },
-    },
-    "apps/profile-setup": {
-      "name": "@tela/profile-setup",
-      "version": "0.0.0",
-      "dependencies": {
-        "@tela/chatgpt-profile": "workspace:*",
-        "@tela/core": "workspace:*",
       },
     },
     "packages/browser-host": {
@@ -137,25 +125,6 @@
         "@tela/http-host": "workspace:*",
         "@tela/product-lifecycle": "workspace:*",
         "@tela/service-protocol": "workspace:*",
-      },
-    },
-    "packages/chatgpt": {
-      "name": "@tela/chatgpt",
-      "version": "0.0.0",
-      "dependencies": {
-        "@tela/browser-host": "workspace:*",
-        "@tela/core": "workspace:*",
-        "@tela/web-delegation-core": "workspace:*",
-      },
-    },
-    "packages/chatgpt-profile": {
-      "name": "@tela/chatgpt-profile",
-      "version": "0.0.0",
-      "dependencies": {
-        "@tela/browser-host": "workspace:*",
-        "@tela/chatgpt": "workspace:*",
-        "@tela/core": "workspace:*",
-        "@tela/electron-host": "workspace:*",
       },
     },
     "packages/core": {
@@ -246,21 +215,11 @@
         "@tela/web-delegation-core": "workspace:*",
       },
     },
-    "packages/provider-claude-web": {
-      "name": "@tela/provider-claude-web",
-      "version": "0.0.0",
-      "dependencies": {
-        "@tela/browser-host": "workspace:*",
-        "@tela/core": "workspace:*",
-        "@tela/web-delegation-core": "workspace:*",
-      },
-    },
     "packages/provider-gemini-web": {
       "name": "@tela/provider-gemini-web",
       "version": "0.0.0",
       "dependencies": {
         "@tela/browser-host": "workspace:*",
-        "@tela/chatgpt": "workspace:*",
         "@tela/core": "workspace:*",
         "@tela/web-delegation-core": "workspace:*",
       },
@@ -313,10 +272,6 @@
 
     "@tela/chat-service": ["@tela/chat-service@workspace:packages/chat-service"],
 
-    "@tela/chatgpt": ["@tela/chatgpt@workspace:packages/chatgpt"],
-
-    "@tela/chatgpt-profile": ["@tela/chatgpt-profile@workspace:packages/chatgpt-profile"],
-
     "@tela/cli": ["@tela/cli@workspace:apps/cli"],
 
     "@tela/core": ["@tela/core@workspace:packages/core"],
@@ -351,18 +306,13 @@
 
     "@tela/product-uninstall": ["@tela/product-uninstall@workspace:packages/product-uninstall"],
 
-    "@tela/profile-setup": ["@tela/profile-setup@workspace:apps/profile-setup"],
-
     "@tela/provider-ai-studio-web": ["@tela/provider-ai-studio-web@workspace:packages/provider-ai-studio-web"],
-
-    "@tela/provider-claude-web": ["@tela/provider-claude-web@workspace:packages/provider-claude-web"],
 
     "@tela/provider-gemini-web": ["@tela/provider-gemini-web@workspace:packages/provider-gemini-web"],
 
     "@tela/service-protocol": ["@tela/service-protocol@workspace:packages/service-protocol"],
 
     "@tela/service-supervisor": ["@tela/service-supervisor@workspace:packages/service-supervisor"],
-
 
     "@tela/tailscale-ingress": ["@tela/tailscale-ingress@workspace:packages/tailscale-ingress"],
 
@@ -566,13 +516,9 @@
 
     "wrappy": ["wrappy@1.0.2", "", {}, "sha512-l4Sp/DRseor9wL6EvV2+TuQn63dMkPjZ/sp9XkghTEbV9KlPS1xUsZ3u7/IQO4wxtcFB4bgpQPRcR3QCvezPcQ=="],
 
-    "zod": ["zod@3.25.76", "", {}, "sha512-gzUt/qt81nXsFGKIFcC3YnfEAx5NkunCfnDlvuBSSFS02bcXu4Lmea0AFIUwbLWxWPx3d9p8S5QoaujKcNQxcQ=="],
+    "zod": ["zod@4.4.3", "", {}, "sha512-ytENFjIJFl2UwYglde2jchW2Hwm4GJFLDiSXWdTrJQBIN9Fcyp7n4DhxJEiWNAJMV1/BqWfW/kkg71UDcHJyTQ=="],
 
     "zod-to-json-schema": ["zod-to-json-schema@3.25.2", "", { "peerDependencies": { "zod": "^3.25.28 || ^4" } }, "sha512-O/PgfnpT1xKSDeQYSCfRI5Gy3hPf91mKVDuYLUHZJMiDFptvP41MSnWofm8dnCm0256ZNfZIM7DSzuSMAFnjHA=="],
-
-    "@modelcontextprotocol/sdk/zod": ["zod@4.4.3", "", {}, "sha512-ytENFjIJFl2UwYglde2jchW2Hwm4GJFLDiSXWdTrJQBIN9Fcyp7n4DhxJEiWNAJMV1/BqWfW/kkg71UDcHJyTQ=="],
-
-    "@tela/mcp/zod": ["zod@4.4.3", "", {}, "sha512-ytENFjIJFl2UwYglde2jchW2Hwm4GJFLDiSXWdTrJQBIN9Fcyp7n4DhxJEiWNAJMV1/BqWfW/kkg71UDcHJyTQ=="],
 
     "body-parser/content-type": ["content-type@2.1.0", "", {}, "sha512-mj7UPXE0jaqaOsukNZRUEfEi2AcL7C/vwmwcHV0O97eO1E1pxBZuyjlZrx5seTaNBg1U6+o35wpa35Qfcc+7ag=="],
 

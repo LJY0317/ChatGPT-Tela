@@ -1,5 +1,4 @@
-import type { WebProviderId } from "./index";
-import { isWebProviderId } from "./config";
+import { isArchivedWebProviderId, type ArchivedWebProviderId } from "./provider";
 
 export const DELEGATION_FAILURE_CODES = [
   "quota_exhausted", "rate_limited", "model_unavailable", "authentication_required",
@@ -15,7 +14,7 @@ export type DelegationFallbackAction = "none" | "user_approval_required" | "no_c
 export interface DelegationFallback {
   readonly mode: DelegationFallbackMode;
   readonly action: DelegationFallbackAction;
-  readonly candidates: readonly WebProviderId[];
+  readonly candidates: readonly ArchivedWebProviderId[];
 }
 
 export interface DelegationFailure {
@@ -121,7 +120,7 @@ export function isDelegationFallback(value: unknown): value is DelegationFallbac
   return (item.mode === "ask-first" || item.mode === "auto")
     && ["none", "user_approval_required", "no_candidates", "auto_failover_available", "blocked_by_submission", "blocked_by_session_owner"].includes(String(item.action))
     && Array.isArray(item.candidates)
-    && item.candidates.every(isWebProviderId)
+    && item.candidates.every(isArchivedWebProviderId)
     && new Set(item.candidates).size === item.candidates.length;
 }
 

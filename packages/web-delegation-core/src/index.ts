@@ -1,6 +1,7 @@
 import type { SaveDelegationTranscriptInput } from "./transcript-archive";
 
-export type WebProviderId = "chatgpt" | "gemini" | "ai-studio" | "claude";
+export * from "./provider";
+import type { ArchivedWebProviderId, WebProviderId } from "./provider";
 
 export type WebExecutionMode = "chat" | "task" | "playground";
 
@@ -38,11 +39,11 @@ export interface DelegationSteeringResult {
   readonly error?: string | undefined;
 }
 
-export interface ProviderModel {
+export interface ProviderModel<P extends ArchivedWebProviderId = WebProviderId> {
   /** Provider-owned picker value, independent of the mutable display label. */
   readonly selectionId: string;
   readonly displayName: string;
-  readonly provider: WebProviderId;
+  readonly provider: P;
   readonly mode: WebExecutionMode;
   readonly available: boolean;
   readonly locked: boolean;
@@ -65,9 +66,10 @@ export interface RemoteCleanupState {
   readonly manualReviewAt?: string;
 }
 
-export interface DelegationSession {
+/** A live session always has an active provider; only an archived one may name a retired provider. */
+export interface DelegationSession<P extends ArchivedWebProviderId = WebProviderId> {
   readonly id: string;
-  readonly providerId: WebProviderId;
+  readonly providerId: P;
   readonly mode: WebExecutionMode;
   readonly profileSlot: number;
   readonly conversationId?: string;
@@ -116,26 +118,6 @@ export interface DelegationPendingApproval {
   readonly reason: "disabled" | "ambiguous" | "unrecognized" | "dispatch_unconfirmed";
 }
 
-/** Bounded, payload-free ChatGPT pre-send witness. A conversation ID here is
- * observed, not accepted: only exact read-only reconciliation may promote it. */
-export interface ChatGptTurnRecovery {
-  readonly questionFingerprint: string;
-  /** Optional full-body presentation comparison; old exact-only checkpoints remain valid. */
-  readonly presentationFingerprint?: string;
-  readonly spacedFingerprint?: string;
-  /** Full sent author body, including the proven selected connector name. */
-  readonly connectorBodyFingerprint?: string;
-  /** Lengths only; diagnostic evidence, not ownership authority. */
-  readonly connectorNameLength?: number;
-  readonly connectorQuestionLength?: number;
-  readonly baselineUserKeys: readonly string[];
-  readonly baselineLineageAnchors: readonly string[];
-  readonly baselineComplete: boolean;
-  readonly conversationId?: string;
-  readonly preSubmitApprovalCardFingerprints?: readonly string[];
-  readonly preSubmitApprovalRevisions?: readonly string[];
-}
-
 /** Pre-send UI model observation recorded per turn. Request model is distinct
  * from observed; absence means unknown and never proves backend execution. */
 export interface TurnModelObservation {
@@ -169,7 +151,6 @@ export interface DelegationTurn {
   readonly submissionState?: import("./failure").DelegationSubmissionState;
   readonly connectorBodyFingerprint?: string;
   readonly modelObservation?: TurnModelObservation;
-  readonly chatGptRecovery?: ChatGptTurnRecovery;
   readonly failure?: import("./failure").DelegationFailure;
   readonly fallback?: import("./failure").DelegationFallback;
   readonly createdAt: string;
@@ -190,7 +171,6 @@ export interface CreateDelegationSessionInput {
   readonly conversationId?: string;
   readonly conversationUrl?: string;
   readonly minimumHistory?: DelegationHistoryMinimum;
-  readonly kind?: WebConversationKind;
   /** Expected archived account, when known; adapters must not act on another account. */
   readonly expectedAccountFingerprint?: string;
   /** Consent to replace a draft before a new-session mode transition. */
@@ -201,8 +181,6 @@ export interface SubmitDelegationTurnInput {
   readonly prompt: string;
   /** Explicit owner consent for this submission only. */
   readonly replaceDraft?: boolean;
-  /** Persist a pre-send ChatGPT witness and any subsequently observed route. */
-  readonly onRecoveryCheckpoint?: (checkpoint: ChatGptTurnRecovery) => Promise<void>;
 }
 
 export interface WebDelegationProvider {
@@ -237,11 +215,6 @@ export interface WebDelegationProvider {
   renameCreatedConversation?(record: import("./transcript-archive").ArchivedDelegationTranscript): Promise<void>;
   cleanupConversation?(record: import("./transcript-archive").ArchivedDelegationTranscript,
     stillCurrent: () => boolean, signal?: AbortSignal): Promise<"deleted" | "already_missing" | "user_continued" | "unproven">;
-  /** Recover an archived unresolved turn without invoking the submission path. */
-  recoverArchivedTurn?(record: import("./transcript-archive").ArchivedDelegationTranscript,
-    onUpdate: (turn: DelegationTurn) => void | Promise<void>): Promise<{
-      readonly turn: DelegationTurn; readonly reason?: string;
-    }>;
 }
 
 /** Provider registry and session ownership for optional web delegation runtimes. */
@@ -307,7 +280,6 @@ export class WebDelegationManager {
       ...(input.conversationId ? { conversationId: input.conversationId } : {}),
       ...(input.conversationUrl ? { conversationUrl: input.conversationUrl } : {}),
       ...(input.minimumHistory ? { minimumHistory: input.minimumHistory } : {}),
-      ...(input.kind === "temporary" ? { kind: input.kind } : {}),
       ...(input.expectedAccountFingerprint ? { expectedAccountFingerprint: input.expectedAccountFingerprint } : {}),
       ...(input.replaceDraft === true ? { replaceDraft: true } : {}),
     });
@@ -321,7 +293,6 @@ export class WebDelegationManager {
     if (input.conversationId === undefined && input.conversationUrl !== undefined && session.conversationUrl !== input.conversationUrl) {
       throw new Error(provider.id + " returned a session for a different conversation URL");
     }
-    if (input.kind === "temporary" && session.kind !== "temporary") throw new Error("Provider did not open a temporary conversation");
     if (!session.id.trim() || this.sessions.has(session.id)) {
       throw new Error(`${provider.id} returned an invalid or duplicate session id`);
     }

@@ -1,4 +1,4 @@
-import { expect, test, spyOn } from "bun:test";
+import { expect, test, spyOn, setSystemTime } from "bun:test";
 import { observeDiagnosticEvents, structuralDiagnosticEvent, type StructuralDiagnosticEvent } from "@tela/core";
 import { APPROVAL_DISPATCH_OBSERVATION_TIMEOUT_MS, WEB_ACCEPTANCE_OBSERVATION_TIMEOUT_MS, DelegationProviderFailureError, ExistingDraftError, WebAskRefusal, formatWebAskFailureMessage, summarizeExistingDraft, FileTranscriptArchive, conversationUsage, webAskNextAction, type DelegationTurn, type DelegationSession } from "@tela/web-delegation-core";
 import { BROWSER_PAGE_AUTOMATION, BrowserPointerTargetChangedError, BrowserPageTransitionTimeoutError, ComposerDraftStore, observePageTransition, type BrowserHost, type BrowserPageAutomation, type BrowserSurfaceLease } from "@tela/browser-host";
@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { GeminiTaskAdapter, GeminiWebChatProvider, selectGeminiConnector, type GeminiApprovalPolicy } from "./index";
 import { geminiEffortComposerFixture, geminiPickerFixture, withGeminiDom } from "./dom-fixture";
 import { geminiAccountFingerprintFromEmail } from "./history-ui";
-import { classifyGeminiSurfaceOrigin, observeTaskCompletion, shiftedTaskAuthorContent } from "./chat";
+import { GEMINI_WEB_ENTRYPOINT, classifyGeminiSurfaceOrigin, observeTaskCompletion, shiftedTaskAuthorContent } from "./chat";
 
 const emptyHistory = { userCount: 0, assistantCount: 0 };
 
@@ -3116,4 +3116,103 @@ test("openSession includes inspect guidance when Gemini opens a foreign non-veri
   ]);
   await expect(foreign.provider.openSession({ mode: "task", profileSlot: 1 }))
     .rejects.toThrow("Gemini opened a different provider origin (https://www.google.com, surface: foreign). Run `tela web inspect --provider gemini --slot 1` to inspect the browser profile before retrying.");
+});
+
+test("settled unproven Task does not promote 0/0->1/1 mismatch, wakes turnRevision, and recovers on matching resume", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "tela-gemini-stale-observer-"));
+  const now = new Date().toISOString();
+  const conversationId = "stale-observer-1";
+  const url = new URL("app/" + conversationId, GEMINI_WEB_ENTRYPOINT).href;
+  const accountEmail = "owner@example.com";
+  const accountFingerprint = geminiAccountFingerprintFromEmail(accountEmail)!;
+  const turnId = "00000000-0000-4000-8000-000000000301";
+  const prompt = "Original task prompt";
+  const answer = "Verified final answer";
+  const archiveSession: DelegationSession = {
+    id: "00000000-0000-4000-8000-000000000300", providerId: "gemini", mode: "task", profileSlot: 1,
+    status: "ready", kind: "saved", ownership: "created", conversationId, conversationUrl: url,
+    accountFingerprint, createdAt: now, updatedAt: now,
+  };
+  const turns: DelegationTurn[] = [{
+    id: turnId, sessionId: archiveSession.id, prompt, submissionState: "submitted", status: "running",
+    createdAt: now, updatedAt: now,
+  }];
+  const record = new FileTranscriptArchive({ directory }).save({
+    session: { ...archiveSession, usage: conversationUsage(turns) }, turns,
+  });
+  const emptyGenerating = {
+    ...pageSnapshot({ mode: "task", url, conversationId, users: [], assistants: [], generating: true }),
+    accountEmail, historyPaired: true, stopControlCount: 1, userMessageDetails: [] as { content: string; collapsed: boolean }[],
+  };
+  const emptySettled = { ...emptyGenerating, generating: false, stopControlCount: 0 };
+  const mismatchedOneToOne = {
+    ...pageSnapshot({
+      mode: "task", url, conversationId,
+      users: ["Unrelated prompt"],
+      assistants: [{ text: "Unrelated answer", complete: true, busy: false, failed: false }],
+      generating: false,
+    }),
+    accountEmail, historyPaired: true, stopControlCount: 0,
+    userMessageDetails: [{ content: "Unrelated prompt", collapsed: false }],
+  };
+  const matchingCompleted = {
+    ...pageSnapshot({
+      mode: "task", url, conversationId,
+      users: [prompt],
+      assistants: [{ text: answer, complete: true, busy: false, failed: false }],
+      generating: false,
+    }),
+    assistantMessages: [{ text: answer, complete: true, busy: false, failed: false, taskCompletion: { marker: true, action: false, scopedAction: false } }],
+    accountEmail, historyPaired: true, stopControlCount: 0,
+    userMessageDetails: [{ content: prompt, collapsed: false }],
+  };
+  let current: typeof emptyGenerating | typeof matchingCompleted = emptyGenerating;
+  const harness = providerHarness([emptyGenerating], 1, [], undefined, () => current);
+  try {
+    const session = await harness.provider.openSession({
+      mode: "task", profileSlot: 1, conversationId, conversationUrl: url, expectedAccountFingerprint: accountFingerprint, minimumHistory: { userCount: 0, assistantCount: 0 },
+    });
+    try {
+      harness.provider.restoreTurn(session, { id: turnId, prompt, createdAt: now, baselineUserCount: 0, baselineAssistantCount: 0 });
+      // 1) While generating=true on 0/0, keep observing (no unconfirmedReason).
+      expect(await harness.provider.observeTurn(session, turnId, false, record)).toMatchObject({ status: "running", submissionState: "submitted" });
+      expect(harness.provider.getObservationUnconfirmedReason(session, turnId)).toBeUndefined();
+      const generatingRev = await harness.provider.turnRevision(session, turnId, record);
+
+      // 2) Once generating=false on 0/0, keep status=running (never guess completed/failed), record history_shape, and wake turnRevision.
+      current = emptySettled;
+      expect(await harness.provider.observeTurn(session, turnId, false, record)).toMatchObject({ status: "running", submissionState: "submitted" });
+      expect(harness.provider.getObservationUnconfirmedReason(session, turnId)).toBeUndefined();
+      const settledRev = await harness.provider.turnRevision(session, turnId, record);
+      expect(settledRev).not.toBe(generatingRev);
+
+      // A generating rerender restarts confirmation; only a sustained settled state is reported.
+      setSystemTime(Date.now() + 29_000);
+      current = emptyGenerating;
+      await harness.provider.observeTurn(session, turnId, false, record);
+      current = emptySettled;
+      await harness.provider.observeTurn(session, turnId, false, record);
+      setSystemTime(Date.now() + 29_000);
+      await harness.provider.observeTurn(session, turnId, false, record);
+      expect(harness.provider.getObservationUnconfirmedReason(session, turnId)).toBeUndefined();
+      setSystemTime(Date.now() + 2_000);
+      expect(await harness.provider.turnRevision(session, turnId, record)).not.toBe(settledRev);
+      // The confirmation deadline returns the wait without any DOM change.
+      await harness.provider.waitForTurnChange(session, turnId, settledRev, undefined, record);
+      expect(harness.provider.getObservationUnconfirmedReason(session, turnId)).toBe("history_shape");
+
+      // 3) 0/0 -> 1/1 with mismatched prompt must NOT promote to completed.
+      current = mismatchedOneToOne;
+      expect(await harness.provider.observeTurn(session, turnId, true, record)).toMatchObject({ status: "running", submissionState: "submitted" });
+      expect(harness.provider.getObservationUnconfirmedReason(session, turnId)).toBe("history_shape");
+
+      // 4) Read-only resume once matching prompt and completed response appear recovers the answer.
+      current = matchingCompleted;
+      expect(await harness.provider.observeTurn(session, turnId, true, record)).toMatchObject({ status: "completed", answer });
+      expect(harness.provider.getObservationUnconfirmedReason(session, turnId)).toBeUndefined();
+      expect(harness.typed).toEqual([]);
+      expect(harness.pressed).toEqual([]);
+      expect(harness.clicked).toEqual([]);
+    } finally { await harness.provider.closeSession(session); }
+  } finally { setSystemTime(); rmSync(directory, { recursive: true, force: true }); }
 });

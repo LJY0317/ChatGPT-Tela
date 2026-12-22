@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { BrowserPointerTargetChangedError, observePageTransition, waitOutsideRendererBudget, type BrowserMemoryFile, type BrowserPageAutomation,
+import { BrowserPointerTargetChangedError, observePageTransition, type BrowserMemoryFile, type BrowserPageAutomation,
   type BrowserPageInspection, type BrowserPageNavigation, type BrowserPageTransitionOptions } from "@tela/browser-host";
 import { browserInput, CHARACTER_DELAY_RANGE_MS, pauseForRange, type InputTiming } from "./input-pacing";
 
@@ -21,11 +21,6 @@ export interface ElectronWebContentsLike {
         readonly keyCode: string;
         readonly modifiers?: readonly string[];
       }): void;
-  capturePage?(rect?: undefined, options?: { stayHidden?: boolean }): Promise<{
-    toJPEG(quality: number): Uint8Array;
-    getSize?(): { width: number; height: number };
-    crop?(rectangle: { x: number; y: number; width: number; height: number }): { toJPEG(quality: number): Uint8Array };
-  }>;
   debugger?: {
     attach(protocolVersion?: string): void;
     detach(): void;
@@ -558,7 +553,7 @@ export class ElectronWebContentsPageAutomation implements BrowserPageAutomation 
       }
       for (const character of text) {
         if (signal?.aborted) throw abortError();
-        await waitOutsideRendererBudget(() => pauseForRange(CHARACTER_DELAY_RANGE_MS, this.timing, signal));
+        await pauseForRange(CHARACTER_DELAY_RANGE_MS, this.timing, signal);
         if (signal?.aborted) throw abortError();
         try {
           await sendInputEvent({ type: "keyDown", keyCode: character });
@@ -566,7 +561,7 @@ export class ElectronWebContentsPageAutomation implements BrowserPageAutomation 
           await sendInputEvent({ type: "keyUp", keyCode: character });
         } finally {
           // A partial character still needs its trailing interval on abort.
-          await waitOutsideRendererBudget(() => pauseForRange(CHARACTER_DELAY_RANGE_MS, this.timing));
+          await pauseForRange(CHARACTER_DELAY_RANGE_MS, this.timing);
         }
       }
     }, signal, this.timing);

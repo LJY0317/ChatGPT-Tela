@@ -10,7 +10,7 @@ import {
   AGENT_HISTORY_PREFIX, agentHistoryTitle, hasAgentHistoryPrefix, historyConversationFingerprint, historyPrefixState,
   describeHistoryEntry, HISTORY_TITLE_READ_LIMIT, historyEditorEvidence, historyEditorMatches, historyFailureCode,
   prependFocusedHistoryTitle, settleHistoryAnimations, type HistoryTriggerState, type ObservedHistoryPrefix,
-} from "@tela/chatgpt";
+} from "./history-title";
 import { geminiDiagnostic } from "./diagnostics";
 
 // Observed Gemini rename input maxLength; used only as a settle hint to give

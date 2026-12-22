@@ -6,7 +6,6 @@ import { resolveProductPaths } from "@tela/product-lifecycle";
 import { activateWebProfileOnVerifiedSignIn } from "@tela/web-delegation-core";
 import { GeminiWebProfileManager } from "@tela/provider-gemini-web";
 import { ensureAiStudioUserDataDirectory, inspectAiStudioLogin, resolveAiStudioWebProfile } from "@tela/provider-ai-studio-web";
-import { ensureClaudeUserDataDirectory, inspectClaudeLogin, resolveClaudeWebProfile } from "@tela/provider-claude-web";
 import {
   createGeminiSetupCompletion,
   createGeminiSetupWindowCloseHandler,
@@ -18,16 +17,13 @@ async function main(): Promise<void> {
   const options = parseGeminiProfileSetupArguments(process.argv.slice(2));
   const profiles = new GeminiWebProfileManager();
   const gemini = options.provider === "gemini" ? profiles.resolve(options.slot) : undefined;
-  const claude = options.provider === "claude" ? resolveClaudeWebProfile({ slot: options.slot }) : undefined;
-  const profile = gemini ?? claude ?? resolveAiStudioWebProfile({ slot: options.slot });
+  const profile = gemini ?? resolveAiStudioWebProfile({ slot: options.slot });
   if (gemini) profiles.ensureUserDataDirectory(gemini);
-  else if (claude) ensureClaudeUserDataDirectory(claude);
   else ensureAiStudioUserDataDirectory(profile);
-  const name = gemini ? "Gemini" : claude ? "Claude" : "AI Studio";
+  const name = gemini ? "Gemini" : "AI Studio";
   const next = gemini
     ? "Sign in to Google for Gemini chat delegation. Connect Tela Remote MCP in Gemini only if delegating file or command tools (Tela Local MCP is for standalone local hosts, not Gemini web). Then choose Finish setup from the app menu."
-    : claude ? "Sign in to Claude for chat delegation (connect Tela Remote MCP only if delegating file or command tools), then choose Finish setup from the app menu."
-      : "Sign in to Google in the AI Studio Playground for text delegation, then choose Finish setup from the app menu.";
+    : "Sign in to Google in the AI Studio Playground for text delegation, then choose Finish setup from the app menu.";
   try { configureProductBrowserStorage(app, profile.userDataDir); }
   catch (error) {
     if (!(error instanceof ProfileBrowserInUseError)) throw error;
@@ -48,7 +44,7 @@ async function main(): Promise<void> {
   const completion = createGeminiSetupCompletion({
     inspectLogin: async () => gemini ? profiles.inspectLogin(window.webContents.session)
       : new URL(window.webContents.getURL()).origin === new URL(profile.entrypoint).origin
-        ? claude ? inspectClaudeLogin(window.webContents.session) : inspectAiStudioLogin(window.webContents.session)
+        ? inspectAiStudioLogin(window.webContents.session)
         : "signed_out",
     saveSetup: async () => {
       if (gemini) profiles.saveSetup(gemini, { loginStatus: "signed_in" });

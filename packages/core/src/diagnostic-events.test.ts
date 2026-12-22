@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { diagnosticDurationMs, diagnosticFingerprint, emitDiagnosticEvent } from "./diagnostic-events";
-import { diagnosticLogPaths, listDiagnosticIncidents } from "./diagnostic-store";
+import { diagnosticLogPaths } from "./diagnostic-store";
 
 const originalDiagnosticFile = process.env.TELA_DIAGNOSTIC_FILE;
 
@@ -42,18 +42,6 @@ describe("privacy-safe diagnostic events", () => {
       expect(result.status).toBe(0);
       expect(JSON.parse(readFileSync(path, "utf8").trim()).stage).toBe("worker_started");
       expect(diagnosticLogPaths(path).filter(file => file !== path).map(file => readFileSync(file).length)).toEqual([65_537]);
-    } finally { rmSync(root, { recursive: true, force: true }); }
-  });
-  test("ordinary auth renewal stays in events while destructive removal retains an incident", async () => {
-    const root = mkdtempSync(join(tmpdir(), "tela-auth-incident-"));
-    process.env.TELA_DIAGNOSTIC_FILE = join(root, "events.jsonl");
-    try {
-      emitDiagnosticEvent("chatgpt_tela_web_auth", "auth_entry_removed", { removal_cause: "overwrite", removed: true });
-      await new Promise<void>(resolve => setImmediate(resolve));
-      expect(listDiagnosticIncidents(join(root, "diagnostics"))).toHaveLength(0);
-      emitDiagnosticEvent("chatgpt_tela_web_auth", "auth_entry_removed", { removal_cause: "expired", removed: true });
-      await new Promise<void>(resolve => setImmediate(resolve));
-      expect(listDiagnosticIncidents(join(root, "diagnostics"))).toHaveLength(1);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
   test("fingerprints correlate without returning the source value", () => {

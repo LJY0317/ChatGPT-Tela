@@ -2,27 +2,22 @@ import { ApplicationUpdateAdmissionError } from "@tela/product-lifecycle";
 import { CliRefusalError, ProfileBrowserInUseError, diagnosticFingerprint, emitDiagnosticEvent, readDiagnosticIncident, readDiagnosticTail } from "@tela/core";
 import { expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { WebAskRefusal, classifyDelegationFailure, conversationBodyFingerprint, DelegationProviderFailureError, FileTranscriptArchive, parseWebDelegationConfig,
+import { WebAskRefusal, classifyDelegationFailure, DelegationProviderFailureError, ExistingDraftError, FileTranscriptArchive, parseWebDelegationConfig, summarizeExistingDraft,
   type DelegationTurn, type WebDelegationProvider, type WebProviderId } from "@tela/web-delegation-core";
-import { BROWSER_PAGE_AUTOMATION, BROWSER_USER_HIDE, BROWSER_INSPECTION_INPUT, ControlledBrowserHost, withInputQueueWaitObserver, type BrowserPageAutomation, type BrowserSurfaceCapability } from "@tela/browser-host";
-import {
-  CHATGPT_SURFACE_DRIVER, ChatGptDomSurfaceDriver, ChatGptExistingDraftError, ChatGptWebDelegationAdapter,
-  chatGptWebFamilyKey, chatGptWebModelId, summarizeExistingDraft,
-  type ChatGptSurfaceDriver, type ChatGptWebEffort, type SemanticObservation,
-} from "@tela/chatgpt";
+import { BROWSER_PAGE_AUTOMATION, BROWSER_USER_HIDE, BROWSER_INSPECTION_INPUT, ControlledBrowserHost, type BrowserPageAutomation, type BrowserSurfaceCapability } from "@tela/browser-host";
 import { GeminiTaskAdapter, GeminiWebChatProvider, GEMINI_TASK_RECOVERY_WARNING, type GeminiTask, type GeminiTaskProvider } from "@tela/provider-gemini-web";
 import type { ElectronWebContentsLike } from "@tela/electron-host";
 import { looksLikePowerShellAsciiLoss, ownRemoteConnectorName, readStandardInput, runWebCli, runWebCommand, type WebAskCommandResult, type WebAskRequest, type WebConnectRequest, type WebExistingDraftResult, type WebModelsRequest } from "./web-command";
 import { invokeProfileBroker, serveProfileBroker, type BrokerRequest, type ProfileScope } from "./web-broker";
-import { approvalContinuation, createElectronWebRuntime, createProfileWebHost, ProfileInputGate, withChatGptSurfaceDriver, type WebRuntimeFactory, type WebRuntimeRequest } from "./web-runtime";
+import { approvalContinuation, createElectronWebRuntime, createProfileWebHost, ProfileInputGate, type WebRuntimeFactory, type WebRuntimeRequest } from "./web-runtime";
 import { ignoreBrokenPipe, writeStreamIgnoringBrokenPipe } from "./web-runtime-output";
 import { EventEmitter } from "node:events";
 
 function enabledConfig(
-  providers: readonly WebProviderId[] = ["chatgpt", "gemini", "ai-studio", "claude"],
+  providers: readonly WebProviderId[] = ["gemini", "ai-studio"],
   extra: Record<string, unknown> = {},
 ) {
   const extraProviders = (extra.providers as Record<string, Record<string, unknown>> | undefined) ?? {};
@@ -39,7 +34,7 @@ test("web help describes each command without reading config or executing a runt
     connect() { throw new Error("unexpected connect"); },
   } };
   const help = await runWebCommand(["--help"], options);
-  expect(help).toContain("web connect --provider chatgpt|gemini|ai-studio|claude [--slot N]");
+  expect(help).toContain("web connect --provider gemini|ai-studio [--slot N]");
   expect(help).not.toContain("web profile setup");
   expect(help).not.toContain("tela setup");
   expect(help).toContain("web inspect --provider");
@@ -48,7 +43,7 @@ test("web help describes each command without reading config or executing a runt
   expect(help).toContain("web transcripts");
   expect(help).toContain("web tasks [--slot N]");
   expect(help).toContain("web steer --session ID [--slot N]");
-  expect(help).toContain("web steer --session ID [--slot N] [--provider gemini|chatgpt|ai-studio|claude]");
+  expect(help).toContain("web steer --session ID [--slot N] [--provider gemini|ai-studio]");
   expect(help).toContain("web cancel --session ID [--slot N]");
   expect(help).toContain("web config");
   expect(help).toContain("web disable --provider");
@@ -57,75 +52,28 @@ test("web help describes each command without reading config or executing a runt
   expect(help).toContain("Fresh installs start with all Web providers disabled");
   expect(help).toContain("connect Tela Remote MCP in Gemini web");
   expect(help).toContain("Tela Local MCP is for standalone local hosts");
-  expect(help).toContain("--model selects a model for ChatGPT or Gemini");
-  expect(help).toContain("--effort selects a supported ChatGPT effort or an exact Gemini thinking level label");
+  expect(help).toContain("--model selects a model by ID or unique display name");
+  expect(help).toContain("--effort selects an exact Gemini thinking level label");
   expect(help).toContain("Missing, locked, unavailable or ambiguous Gemini choices fail before prompt submission");
+  expect(help).toContain("For Codex and Claude use tela agent ask --provider codex or claude");
   expect(help).toContain("Fallback defaults to ask-first");
   expect(help).toContain("Submitted or unconfirmed turns are never automatically resent");
   expect(await runWebCommand(["ask", "--help"], options)).toContain("--session ID");
-  expect(await runWebCommand(["connect", "--help"], options)).toContain("Usage: tela web connect --provider chatgpt|gemini|ai-studio|claude [--slot N]");
+  expect(await runWebCommand(["connect", "--help"], options)).toContain("Usage: tela web connect --provider gemini|ai-studio [--slot N]");
   expect(await runWebCommand(["inspect", "--help"], options)).toContain("--session ID|--close");
 });
 
 test("inspect requires an explicit provider and slot, never reads prompt or creates a delegation", async () => {
   const calls: unknown[] = [];
   const options = { handlers: { inspect: (request: unknown) => { calls.push(request); return { status: "inspect_open" }; } } };
-  expect(await runWebCommand(["inspect", "--provider", "claude", "--slot", "3", "--session", "conversation"], options))
+  expect(await runWebCommand(["inspect", "--provider", "ai-studio", "--slot", "3", "--session", "conversation"], options))
     .toEqual({ status: "inspect_open" });
-  expect(calls).toEqual([{ providerId: "claude", profileSlot: 3, sessionId: "conversation" }]);
+  expect(calls).toEqual([{ providerId: "ai-studio", profileSlot: 3, sessionId: "conversation" }]);
   await expect(runWebCommand(["inspect", "--slot", "3"], options)).rejects.toThrow("requires --provider");
-  await expect(runWebCommand(["inspect", "--provider", "claude"], options)).rejects.toThrow("requires --provider and --slot");
-  await expect(runWebCommand(["inspect", "--provider", "claude", "--slot", "3", "--session", "conversation", "--close"], options)).rejects.toThrow("cannot be combined");
-  await runWebCommand(["inspect", "--provider", "claude", "--slot", "3", "--close"], options);
-  expect(calls).toEqual([{ providerId: "claude", profileSlot: 3, sessionId: "conversation" }, { providerId: "claude", profileSlot: 3, close: true }]);
-});
-
-test("empty ChatGPT stdin reconciles one archived turn without ever entering a submission path", async () => {
-  const root = mkdtempSync(join(tmpdir(), "tela-chatgpt-readonly-"));
-  try {
-    const archive = new FileTranscriptArchive({ directory: root });
-    const now = new Date().toISOString();
-    const id = "00000000-1111-2222-3333-444444444444";
-    const session = { id: "reconcile-session", providerId: "chatgpt" as const, mode: "chat" as const,
-      profileSlot: 2, kind: "saved" as const, status: "ready" as const,
-      accountFingerprint: "a".repeat(64), createdAt: now, updatedAt: now };
-    const turn = { id: "unconfirmed-turn", sessionId: session.id, prompt: "exact prompt",
-      status: "failed" as const, submissionState: "unconfirmed" as const,
-      chatGptRecovery: { questionFingerprint: "a".repeat(43), baselineUserKeys: [],
-        baselineLineageAnchors: [], baselineComplete: true, conversationId: id },
-      createdAt: now, updatedAt: now };
-    archive.save({ session, turns: [turn] });
-    let submissions = 0;
-    const createRuntime: WebRuntimeFactory = async () => ({
-      provider: {
-        id: "chatgpt", getCapabilities: async () => { throw new Error("not a model request"); },
-        openSession: async () => { throw new Error("recovery must not open a regular session"); },
-        submitTurn: async () => { submissions++; throw new Error("must never send"); },
-        observeTurn: async () => undefined, closeSession: async () => {},
-        recoverArchivedTurn: async (record, onUpdate) => {
-          expect(record.turns).toHaveLength(1);
-          const adopted = { ...turn, status: "running" as const, submissionState: "submitted" as const };
-          await onUpdate(adopted);
-          const completed = { ...adopted, status: "completed" as const, answer: "recovered",
-            completedAt: now };
-          await onUpdate(completed);
-          return { turn: completed };
-        },
-      }, close: async () => {},
-    });
-    const steered = { ...session, id: "queued-session" };
-    archive.save({ session: steered, turns: [{ ...turn, sessionId: steered.id, status: "running",
-      submissionState: "submitted", lastSteeringStatus: "queued", steeringCount: 1 }] });
-    expect(await runWebCommand(["ask", "--session", steered.id], {
-      archive, createRuntime, config: enabledConfig(["chatgpt"]), readPrompt: async () => "",
-    })).toMatchObject({ reconciliation: { state: "unconfirmed", reason: "steering_lineage_unconfirmed" } });
-    const result = await runWebCommand(["ask", "--provider", "chatgpt", "--slot", "2", "--session", session.id], {
-      archive, createRuntime, config: enabledConfig(["chatgpt"]), readPrompt: async () => "",
-    }) as WebAskCommandResult;
-    expect(submissions).toBe(0);
-    expect(result.turn).toMatchObject({ status: "completed", answer: "recovered", submissionState: "submitted" });
-    expect(archive.read(session.id)?.turns[0]).toMatchObject({ status: "completed", submissionState: "submitted" });
-  } finally { rmSync(root, { recursive: true, force: true }); }
+  await expect(runWebCommand(["inspect", "--provider", "ai-studio"], options)).rejects.toThrow("requires --provider and --slot");
+  await expect(runWebCommand(["inspect", "--provider", "ai-studio", "--slot", "3", "--session", "conversation", "--close"], options)).rejects.toThrow("cannot be combined");
+  await runWebCommand(["inspect", "--provider", "ai-studio", "--slot", "3", "--close"], options);
+  expect(calls).toEqual([{ providerId: "ai-studio", profileSlot: 3, sessionId: "conversation" }, { providerId: "ai-studio", profileSlot: 3, close: true }]);
 });
 
 test("web ask releases proven user-continued conversations before any new intent or send", async () => {
@@ -134,15 +82,13 @@ test("web ask releases proven user-continued conversations before any new intent
     const archive = new FileTranscriptArchive({ directory: root });
     const now = new Date().toISOString();
     const conversationId = "00000000-1111-2222-3333-444444444444";
-    const session = { id: "created", providerId: "chatgpt", mode: "chat", profileSlot: 2, kind: "saved", ownership: "created",
+    const session = { id: "created", providerId: "gemini", mode: "chat", profileSlot: 2, kind: "saved", ownership: "created",
       status: "ready", conversationId, accountFingerprint: "a".repeat(64), createdAt: now, updatedAt: now } as const;
     archive.save({ session, turns: [{ id: "first", sessionId: session.id, prompt: "question", answer: "answer", status: "completed",
-      submissionState: "submitted", createdAt: now, updatedAt: now, completedAt: now,
-      chatGptRecovery: { questionFingerprint: conversationBodyFingerprint("question"), baselineUserKeys: [],
-        baselineLineageAnchors: [], baselineComplete: true, conversationId } }] });
+      submissionState: "submitted", createdAt: now, updatedAt: now, completedAt: now }] });
     let inspected = 0, sent = 0, closed = 0;
     const createRuntime: WebRuntimeFactory = async () => ({ provider: {
-      id: "chatgpt", getCapabilities: async () => ({ modes: ["chat"], connectors: true, approvals: true, models: [] }),
+      id: "gemini", getCapabilities: async () => ({ modes: ["chat"], connectors: true, approvals: true, models: [] }),
       openSession: async input => { expect(input.conversationId).toBe(conversationId); return { ...session, id: "runtime" }; },
       inspectConversation: async (active, record) => {
         inspected++;
@@ -154,7 +100,7 @@ test("web ask releases proven user-continued conversations before any new intent
       submitTurn: async () => { sent++; throw new Error("must not send"); },
       observeTurn: async () => undefined, closeSession: async () => { closed++; },
     }, close: async () => {} });
-    const options = { archive, createRuntime, config: enabledConfig(["chatgpt"]), readPrompt: async () => "new request" };
+    const options = { archive, createRuntime, config: enabledConfig(["gemini"]), readPrompt: async () => "new request" };
     await expect(runWebCommand(["ask", "--session", session.id], options)).rejects.toThrow("ownership released. No prompt was sent");
     expect([inspected, sent, closed]).toEqual([1, 0, 1]);
     expect(archive.read(session.id)).toMatchObject({ session: { ownership: "released", status: "closed" }, turns: [] });
@@ -174,8 +120,8 @@ test("Web approval automation defaults to full_access, preserves explicit off, a
     readPrompt: async () => "question",
   };
   try {
-    const args = ["ask", "--provider", "chatgpt"];
-    writeFileSync(join(root, "web-delegation.json"), JSON.stringify({ providers: { chatgpt: { enabled: true }, gemini: { enabled: true } } }));
+    const args = ["ask", "--provider", "ai-studio"];
+    writeFileSync(join(root, "web-delegation.json"), JSON.stringify({ providers: { "ai-studio": { enabled: true }, gemini: { enabled: true } } }));
     await expect(runWebCommand(args, options)).rejects.toThrow(stop.message);
     expect(selections.at(-1)?.approvalAutomation).toBe("full_access");
     await expect(runWebCommand(["ask", "--provider", "gemini"], options)).rejects.toThrow(stop.message);
@@ -184,31 +130,27 @@ test("Web approval automation defaults to full_access, preserves explicit off, a
     expect(selections.at(-1)?.approvalAutomation ?? "off").toBe("off");
     writeFileSync(join(root, "web-delegation.json"), JSON.stringify({
       approvalAutomation: "off",
-      providers: { chatgpt: { enabled: true }, gemini: { enabled: true } },
+      providers: { "ai-studio": { enabled: true }, gemini: { enabled: true } },
     }));
     await expect(runWebCommand(args, options)).rejects.toThrow(stop.message);
     expect(selections.at(-1)?.approvalAutomation ?? "off").toBe("off");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("web connect routes all four providers with default slot 1 and optional --slot", async () => {
+test("web connect routes both providers with default slot 1 and optional --slot", async () => {
   const requests: WebConnectRequest[] = [];
   const options = { config: parseWebDelegationConfig({}), handlers: {
     connect(request: WebConnectRequest) { requests.push(request); return { connected: true }; },
   } };
   expect(await runWebCommand(["connect", "--provider", "gemini"], options)).toEqual({ connected: true });
-  expect(await runWebCommand(["connect", "--provider", "chatgpt"], options)).toEqual({ connected: true });
   expect(await runWebCommand(["connect", "--provider", "ai-studio", "--slot", "2"], options)).toEqual({ connected: true });
-  expect(await runWebCommand(["connect", "--provider", "claude", "--slot", "3"], options)).toEqual({ connected: true });
   expect(requests).toEqual([
     { providerId: "gemini", profileSlot: 1 },
-    { providerId: "chatgpt", profileSlot: 1 },
     { providerId: "ai-studio", profileSlot: 2 },
-    { providerId: "claude", profileSlot: 3 },
   ]);
   await expect(runWebCommand(["connect"], options)).rejects.toThrow("web connect requires --provider");
   await expect(runWebCommand(["profile", "setup", "--provider", "gemini", "--slot", "1"], options)).rejects.toThrow("Unknown web command");
-  expect(requests).toHaveLength(4);
+  expect(requests).toHaveLength(2);
 });
 
 test("default web connect executes the existing package script with default slot 1 or explicit slot", async () => {
@@ -259,48 +201,16 @@ test("AI Studio commands preserve Playground scope and reject Task-only options"
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-test("Claude commands preserve Chat scope, connector, follow-up and transcript selection", async () => {
-  const calls: unknown[] = [];
-  const config = enabledConfig(["claude"]);
-  const options = { config, readPrompt: async () => "review", handlers: {
-    connect(request: WebConnectRequest) { calls.push(request); },
-    models(request: WebModelsRequest) { calls.push(request); },
-    ask(request: WebAskRequest) { calls.push(request); },
-  } };
-  await runWebCommand(["connect", "--provider", "claude", "--slot", "2"], options);
-  await runWebCommand(["models", "--provider", "claude", "--slot", "2"], options);
-  await runWebCommand(["ask", "--slot", "2", "--model", "Opus", "--connector", "DevSpace", "--session", "id", "--follow-up"], options);
-  expect(calls).toEqual([
-    { providerId: "claude", profileSlot: 2 },
-    { providerId: "claude", mode: "chat", profileSlot: 2 },
-    { providerId: "claude", mode: "chat", profileSlot: 2, model: "Opus", connector: "DevSpace",
-      sessionId: "id", followUp: true, prompt: "review" },
-  ]);
-  await expect(runWebCommand(["ask", "--mode", "task"], options)).rejects.toThrow("does not support");
-  await expect(runWebCommand(["ask", "--effort", "high"], options)).rejects.toThrow("does not support");
-  const directory = mkdtempSync(join(tmpdir(), "tela-claude-cli-"));
-  try {
-    const archive = new FileTranscriptArchive({ directory });
-    const now = new Date().toISOString();
-    archive.save({ session: { id: "claude", providerId: "claude", mode: "chat", profileSlot: 2,
-      conversationId: "chat-id", status: "ready", createdAt: now, updatedAt: now }, turns: [] });
-    expect(await runWebCommand(["transcripts", "--provider", "claude"], { archive })).toMatchObject({
-      transcripts: [{ sessionId: "claude", providerId: "claude", mode: "chat", turnCount: 0 }],
-    });
-    expect(await runWebCommand(["transcripts", "--provider", "gemini"], { archive })).toEqual({ transcripts: [] });
-  } finally { rmSync(directory, { recursive: true, force: true }); }
-});
-
 test("web models preserves provider, profile and configured or explicit mode", async () => {
   const requests: WebModelsRequest[] = [];
-  const options = { config: enabledConfig(["chatgpt", "gemini"], { providers: { gemini: { mode: "task" } } }), handlers: {
+  const options = { config: enabledConfig(["ai-studio", "gemini"], { providers: { gemini: { mode: "task" } } }), handlers: {
     models(request: WebModelsRequest) { requests.push(request); return { models: ["provider-model"] }; },
   } };
   expect(await runWebCommand(["models", "--provider", "gemini", "--slot", "2"], options)).toEqual({ models: ["provider-model"] });
-  await runWebCommand(["models", "--provider", "chatgpt", "--slot", "1", "--mode", "task"], options);
+  await runWebCommand(["models", "--provider", "ai-studio", "--slot", "1", "--mode", "playground"], options);
   expect(requests).toEqual([
     { providerId: "gemini", profileSlot: 2, mode: "task" },
-    { providerId: "chatgpt", profileSlot: 1, mode: "task" },
+    { providerId: "ai-studio", profileSlot: 1, mode: "playground" },
   ]);
   await expect(runWebCommand(["models", "--slot", "1"], options)).rejects.toThrow("--provider");
   await expect(runWebCommand(["models", "--provider", "gemini"], options)).rejects.toThrow("--slot");
@@ -315,18 +225,18 @@ test("web ask resolves 0, 1, or multiple enabled providers and forwards explicit
       ask(request: WebAskRequest) { requests.push(request); return { answer: "ok" }; },
     } };
     await expect(runWebCommand(["ask"], options)).rejects.toThrow("No Web delegation providers are enabled");
-    writeFileSync(join(root, "web-delegation.json"), JSON.stringify({ providers: { chatgpt: { enabled: true } } }));
+    writeFileSync(join(root, "web-delegation.json"), JSON.stringify({ providers: { "ai-studio": { enabled: true } } }));
     expect(await runWebCommand(["ask"], options)).toEqual({ answer: "ok" });
     writeFileSync(join(root, "web-delegation.json"), JSON.stringify({ providers: { gemini: { enabled: true } } }));
     await runWebCommand(["ask"], options);
-    writeFileSync(join(root, "web-delegation.json"), JSON.stringify({ providers: { chatgpt: { enabled: true }, gemini: { enabled: true } } }));
+    writeFileSync(join(root, "web-delegation.json"), JSON.stringify({ providers: { "ai-studio": { enabled: true }, gemini: { enabled: true } } }));
     await expect(runWebCommand(["ask"], options)).rejects.toThrow("Multiple Web delegation providers are enabled");
-    await runWebCommand(["ask", "--provider", "chatgpt", "--mode", "chat", "--slot", "3", "--session", "session-1",
+    await runWebCommand(["ask", "--provider", "gemini", "--mode", "chat", "--slot", "3", "--session", "session-1",
       "--model", "model-1", "--effort", "high", "--connector", "DevSpace"], options);
     expect(requests).toEqual([
-      { providerId: "chatgpt", mode: "chat", profileSlot: 1, prompt },
+      { providerId: "ai-studio", mode: "playground", profileSlot: 1, prompt },
       { providerId: "gemini", mode: "task", profileSlot: 1, prompt },
-      { providerId: "chatgpt", mode: "chat", profileSlot: 3, prompt, sessionId: "session-1",
+      { providerId: "gemini", mode: "chat", profileSlot: 3, prompt, sessionId: "session-1",
         model: "model-1", effort: "high", connector: "DevSpace" },
     ]);
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -412,13 +322,13 @@ test("Gemini Task web ask exposes structured pre-submit quota failure and ask-fi
 test("web rejects invalid input before invoking handlers or reading stdin", async () => {
   let reads = 0;
   let calls = 0;
-  const options = { config: enabledConfig(["chatgpt"]), readPrompt: async () => { reads++; return "question"; },
+  const options = { config: enabledConfig(["ai-studio"]), readPrompt: async () => { reads++; return "question"; },
     handlers: { ask() { calls++; }, models() { calls++; }, profileSetup() { calls++; } } };
   for (const args of [
     ["bogus"], ["profile", "bogus"], ["ask", "--provider", "auto"], ["ask", "--mode", "work"],
     ["ask", "--slot", "0"], ["ask", "--slot", "100"], ["ask", "--model"], ["ask", "--connector", " "],
-    ["ask", "--provider", "gemini", "--provider", "chatgpt"], ["ask", "--unknown", "x"], ["ask", "extra"],
-    ["ask", "--follow-up"], ["ask", "--provider", "chatgpt", "--session", "id", "--follow-up"],
+    ["ask", "--provider", "gemini", "--provider", "ai-studio"], ["ask", "--unknown", "x"], ["ask", "extra"],
+    ["ask", "--follow-up"], ["ask", "--provider", "ai-studio", "--session", "id", "--follow-up"],
     ["ask", "--provider", "gemini", "--mode", "chat", "--session", "id", "--follow-up"],
     ["ask", "--session", "id", "--follow-up", "--follow-up"], ["models", "--follow-up"],
     ["transcripts", "--limit", "0"], ["transcripts", "--limit", "1.5"], ["models", "--provider", "gemini", "--slot", "2", "--session", "id"],
@@ -434,12 +344,12 @@ test("web rejects invalid input before invoking handlers or reading stdin", asyn
 test("disabled and failing providers never dispatch to a substitute", async () => {
   const requests: WebProviderId[] = [];
   const handlers = { ask(request: WebAskRequest) { requests.push(request.providerId); throw new Error("runtime failed"); } };
-  const config = enabledConfig(["chatgpt"], { providers: { gemini: { enabled: false } } });
+  const config = enabledConfig(["ai-studio"], { providers: { gemini: { enabled: false } } });
   await expect(runWebCommand(["ask", "--provider", "gemini"], { config, handlers })).rejects.toThrow("gemini is disabled");
   expect(requests).toEqual([]);
-  await expect(runWebCommand(["ask", "--provider", "chatgpt"], { config, handlers, readPrompt: async () => "question" })).rejects.toThrow("runtime failed");
-  expect(requests).toEqual(["chatgpt"]);
-  await expect(runWebCommand(["ask"], { config: enabledConfig(["chatgpt"]) })).rejects.toThrow("Web broker is unavailable");
+  await expect(runWebCommand(["ask", "--provider", "ai-studio"], { config, handlers, readPrompt: async () => "question" })).rejects.toThrow("runtime failed");
+  expect(requests).toEqual(["ai-studio"]);
+  await expect(runWebCommand(["ask"], { config: enabledConfig(["ai-studio"]) })).rejects.toThrow("Web broker is unavailable");
   await expect(runWebCommand(["models", "--provider", "gemini", "--slot", "1"], { config: enabledConfig(["gemini"]) })).rejects.toThrow("Web broker is unavailable");
 });
 
@@ -539,8 +449,8 @@ test("Gemini --model and --effort reach the production Electron composition befo
     Object.defineProperty(process.versions, "electron", { value: "fixture", configurable: true });
     Object.defineProperty(process, "type", { value: "browser", configurable: true });
     const shared = { host: await createProfileWebHost("gemini", 1, mainRuntime, { wait: async () => {} }), input: new ProfileInputGate() };
-    await expect(createElectronWebRuntime({ providerId: "chatgpt", mode: "chat", profileSlot: 1, effort }, shared))
-      .rejects.toThrow("ChatGPT --effort must be one of");
+    await expect(createElectronWebRuntime({ providerId: "ai-studio", mode: "playground", profileSlot: 1, effort }, shared))
+      .rejects.toThrow("AI Studio supports playground mode and model selection only");
     const options = {
       config: enabledConfig(["gemini"]),
       archive: new FileTranscriptArchive({ directory: join(root, "transcripts") }),
@@ -615,7 +525,7 @@ test("web task controls reject invalid flags, missing identity, disabled Gemini 
   const options = { config: enabledConfig(["gemini"]),
     createRuntime: async () => { launches++; throw new Error("unexpected runtime"); },
     readPrompt: async () => { reads++; return " \n"; } };
-  for (const args of [["tasks", "--slot", "0"], ["tasks", "--provider", "chatgpt"], ["steer"], ["cancel"],
+  for (const args of [["tasks", "--slot", "0"], ["tasks", "--provider", "gemini"], ["steer"], ["cancel"],
     ["steer", "--session", " "], ["cancel", "--session", "id", "--slot", "100"],
     ["steer", "--session", "id", "--session", "another"], ["cancel", "--session", "id", "--mode", "chat"]]) {
     await expect(runWebCommand(args, options)).rejects.toThrow();
@@ -670,7 +580,7 @@ test("web steer and cancel use the real Task adapter to recover the exact existi
       return { provider, geminiTasks: adapter, close: () => adapter.close() };
     };
     const instruction = "  precise instruction\nsecond line\n";
-    const options = { config: enabledConfig(["chatgpt", "gemini"], { providers: { gemini: { mode: "chat" } } }), createRuntime,
+    const options = { config: enabledConfig(["gemini", "ai-studio"], { providers: { gemini: { mode: "chat" } } }), createRuntime,
       readPrompt: async () => instruction };
     await expect(runWebCommand(["cancel", "--session", "missing", "--slot", "2"], options)).rejects.toThrow("not found");
     await expect(runWebCommand(["cancel", "--session", taskId, "--slot", "1"], options)).rejects.toThrow("not found");
@@ -748,49 +658,110 @@ test("web transcripts reads the existing archive, applies provider filtering bef
     const save = (id: string, providerId: WebProviderId) => {
       const timestamp = new Date(now++).toISOString();
       return archive.save({
-        session: { id, providerId, mode: "chat", profileSlot: 1, status: "ready", createdAt: timestamp, updatedAt: timestamp },
+        session: { id, providerId, mode: providerId === "ai-studio" ? "playground" : "chat", profileSlot: 1, status: "ready", createdAt: timestamp, updatedAt: timestamp },
         turns: [{ id: "turn-" + id, sessionId: id, status: "completed", prompt: "question " + id,
           answer: "answer " + id, createdAt: timestamp, updatedAt: timestamp, completedAt: timestamp }],
       });
     };
     const older = save("gemini-old", "gemini");
     const newer = save("gemini-new", "gemini");
-    const latest = save("chatgpt-new", "chatgpt");
+    const latest = save("ai-studio-new", "ai-studio");
     const options = { archive, config: parseWebDelegationConfig({ providers: { gemini: { enabled: false } } }) };
     const listing = await runWebCommand(["transcripts"], options);
     expect(listing).toMatchObject({ transcripts: [
-      { sessionId: latest.session.id, providerId: "chatgpt", turnCount: 1, updatedAt: latest.session.updatedAt },
+      { sessionId: latest.session.id, providerId: "ai-studio", turnCount: 1, updatedAt: latest.session.updatedAt },
       { sessionId: newer.session.id, providerId: "gemini", turnCount: 1 },
       { sessionId: older.session.id, providerId: "gemini", turnCount: 1 },
     ] });
     expect(JSON.stringify(listing)).not.toContain('"turns"');
-    expect(JSON.stringify(listing)).not.toContain("answer chatgpt-new");
+    expect(JSON.stringify(listing)).not.toContain("answer ai-studio-new");
     expect(await runWebCommand(["transcripts", "--full"], options)).toEqual({ transcripts: [latest, newer, older] });
     expect(await runWebCommand(["transcripts", "--provider", "gemini", "--limit", "1"], options))
       .toMatchObject({ transcripts: [{ sessionId: newer.session.id, turnCount: 1 }] });
     expect(await runWebCommand(["transcripts", "--full", "--provider", "gemini", "--limit", "1"], options)).toEqual({ transcripts: [newer] });
     expect(await runWebCommand(["transcripts", "--session", older.session.id], options)).toEqual({ transcripts: [older] });
-    expect(await runWebCommand(["transcripts", "--session", older.session.id, "--provider", "chatgpt"], options)).toEqual({ transcripts: [] });
+    expect(await runWebCommand(["transcripts", "--session", older.session.id, "--provider", "ai-studio"], options)).toEqual({ transcripts: [] });
     expect(await runWebCommand(["transcripts", "--session", "missing"], options)).toEqual({ transcripts: [] });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-function proven<T>(value: T): SemanticObservation<T> {
-  return { state: "proven", value, evidence: ["fixture"] };
-}
+test("saved ChatGPT and Claude conversations stay readable while every acting command refuses them before anything runs", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-web-retired-"));
+  try {
+    const at = new Date().toISOString();
+    const directory = join(root, "transcripts");
+    const archive = new FileTranscriptArchive({ directory });
+    const conversationId = "00000000-1111-2222-3333-444444444444";
+    archive.save({ session: { id: "active", providerId: "gemini", mode: "chat", profileSlot: 1, status: "ready", createdAt: at, updatedAt: at }, turns: [] });
+    // Records exactly as the removed ChatGPT and Claude web providers left them on disk.
+    const seed = (session: Record<string, unknown>, turn: Record<string, unknown>) => {
+      const id = String(session.id);
+      const path = join(directory, "transcript_" + createHash("sha256").update(id).digest("hex").slice(0, 32) + ".json");
+      const text = JSON.stringify({ owner: "tela-web-delegation-transcripts-v1", schemaVersion: 1, archivedAt: at,
+        session: { mode: "chat", profileSlot: 2, status: "ready", createdAt: at, updatedAt: at, ...session },
+        turns: [{ sessionId: id, createdAt: at, updatedAt: at, ...turn }] }, null, 2) + "\n";
+      writeFileSync(path, text, { mode: 0o600 });
+      return { path, text };
+    };
+    const files = [
+      seed({ id: "old-saved", providerId: "chatgpt", kind: "saved", ownership: "created", conversationId, accountFingerprint: "a".repeat(64) },
+        { id: "t1", status: "failed", submissionState: "unconfirmed", prompt: "unresolved question",
+          chatGptRecovery: { questionFingerprint: "a".repeat(43), baselineUserKeys: [], baselineLineageAnchors: [], baselineComplete: true, conversationId } }),
+      seed({ id: "old-temporary", providerId: "chatgpt", kind: "temporary" },
+        { id: "t2", status: "completed", submissionState: "submitted", prompt: "temporary question", answer: "temporary answer", completedAt: at }),
+      seed({ id: "old-claude", providerId: "claude", conversationId: "claude-chat" },
+        { id: "t3", status: "completed", submissionState: "submitted", prompt: "claude question", answer: "claude answer", completedAt: at }),
+    ];
+    const configPath = join(root, "web-delegation.json");
+    const config = JSON.stringify({ providers: { chatgpt: { enabled: true, conversationKind: "temporary" }, claude: { enabled: true }, gemini: { enabled: true } } });
+    writeFileSync(configPath, config);
+    const touched: string[] = [];
+    const touch = (name: string) => () => { touched.push(name); throw new Error("unexpected " + name); };
+    const options = { paths: { configRoot: root }, archive, listPresentProfiles: () => [1, 2], readPrompt: touch("stdin"), createRuntime: touch("runtime"),
+      broker: touch("broker"), handlers: { connect: touch("connect"), inspect: touch("inspect"), models: touch("models") } };
 
-test("CLI persists Gemini Task and transcript together, resumes the exact approval turn, and preserves ChatGPT follow-up", async () => {
+    expect(await runWebCommand(["sessions", "--provider", "chatgpt"], options)).toMatchObject({ sessions: expect.arrayContaining([
+      expect.objectContaining({ sessionId: "old-saved", conversationPolicy: expect.objectContaining({ reopenable: false, reason: "provider_retired" }) }),
+      expect.objectContaining({ sessionId: "old-temporary" }),
+    ]) });
+    expect(await runWebCommand(["sessions", "--brief", "--provider", "claude", "--slot", "2"], options))
+      .toMatchObject({ sessions: [{ sessionId: "old-claude", firstPromptPreview: "claude question", reopenable: false }] });
+    expect((await runWebCommand(["sessions"], options) as { sessions: unknown[] }).sessions).toHaveLength(4);
+    expect((await runWebCommand(["transcripts", "--provider", "chatgpt"], options) as { transcripts: unknown[] }).transcripts).toHaveLength(2);
+    for (const [index, id] of ["old-saved", "old-temporary", "old-claude"].entries()) {
+      expect(await runWebCommand(["transcripts", "--session", id, "--full"], options)).toEqual({ transcripts: [JSON.parse(files[index]!.text)] });
+    }
+    expect(await runWebCommand(["transcripts", "--session", "old-claude", "--turn", "t3"], options)).toMatchObject({ sessionId: "old-claude", turn: { answer: "claude answer" } });
+
+    for (const [provider, id, replacement] of [["chatgpt", "old-saved", "codex"], ["claude", "old-claude", "claude"]] as const) {
+      const p = ["--provider", provider], session = ["--session", id];
+      for (const args of [
+        ["ask", ...p], ["ask", ...p, ...session], ["ask", ...session], ["ask", ...session, "--rotate"],
+        ["connect", ...p], ["inspect", ...p, "--slot", "2"], ["models", ...p, "--slot", "2"], ["capacity", ...p], ["cleanup", ...p, "--slot", "2"],
+        ["concurrency", ...p, "--set", "3"], ["profiles", ...p], ["enable", ...p], ["disable", ...p],
+        ["steer", ...session, ...p], ["steer", ...session], ["cancel", ...session], ["close", ...session],
+      ]) {
+        await expect(runWebCommand(args, options), args.join(" ")).rejects.toThrow(
+          "web delegation was removed; nothing was sent. Use tela agent ask --provider " + replacement
+            + " --cwd <project folder> instead, with the prompt on stdin or in --prompt.");
+      }
+    }
+    expect(touched).toEqual([]);
+    for (const { path, text } of files) expect(readFileSync(path, "utf8")).toBe(text);
+    expect(readFileSync(configPath, "utf8")).toBe(config);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("CLI persists Gemini Task and transcript together, resumes the exact approval turn, and preserves AI Studio follow-up", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-web-cli-integration-"));
   const oldRoot = process.env.TELA_PROFILE_ROOT;
   const archive = new FileTranscriptArchive({ directory: join(root, "transcripts") });
-  const latest = chatGptWebFamilyKey("Latest");
-  const modelId = chatGptWebModelId(latest);
+  const modelId = "studio-model";
   const conversationId = "00000000-1111-2222-3333-444444444444";
   const geminiConversationId = "gemini-task-1";
   const requests: WebRuntimeRequest[] = [];
-  const navigations: string[] = [];
+  const resumed: string[] = [];
   const prompts: string[] = [];
-  const selections: string[] = [];
   const hosts: ControlledBrowserHost[] = [];
   let approvals = 0;
   let deferApproval = true;
@@ -844,7 +815,7 @@ test("CLI persists Gemini Task and transcript together, resumes the exact approv
         } as unknown as BrowserPageAutomation;
         return {
           async navigate(value: string) {
-            navigations.push(value); url = value;
+            url = value;
             if (value.endsWith("/task/" + geminiConversationId)) users.push(geminiSubmitted);
           },
           async reveal() {}, async hide() {}, async close() {},
@@ -870,73 +841,58 @@ test("CLI persists Gemini Task and transcript together, resumes the exact approv
         async close() { await tasks.close(); await host.close(); },
       };
     }
-    const states: { url: string; closed: boolean }[] = [];
-    const host = new ControlledBrowserHost(async () => {
-      const state = { url: "", closed: false };
-      states.push(state);
-      const driver: Pick<ChatGptSurfaceDriver, "observe"> = {
-        async observe() { return { url: state.url, revision: "1", composers: [], sendControls: [], turns: [] }; },
-      };
-      return {
-        async navigate(url: string) { state.url = url; navigations.push(url); },
-        async reveal() {}, async hide() {}, async close() { state.closed = true; },
-        capability<T>(capability: BrowserSurfaceCapability<T>): T | undefined {
-          return capability.key === CHATGPT_SURFACE_DRIVER.key ? driver as T : undefined;
-        },
-      };
-    });
-    hosts.push(host);
-    const provider = new ChatGptWebDelegationAdapter({
-      browserHost: withChatGptSurfaceDriver(host), profileSlot: request.profileSlot,
-      ...(request.model !== undefined ? { modelId: request.model } : {}),
-      ...(request.effort !== undefined ? { reasoningEffort: request.effort as ChatGptWebEffort } : {}),
-      discoverModels: async () => [{ key: latest, label: "Latest", availableEfforts: ["high", "xhigh"] }],
-      selectModel: async (_surface, selection) => { selections.push(selection.effort); },
-      semanticProvider: {
-        async observeCapabilities() { return proven({ observed: new Set(["composer"]) }); },
-        async submitPrompt(surface, request) {
-          prompts.push(request.prompt);
-          await request.beforeSend?.();
-          const state = states.find(item => !item.closed)!;
-          state.url = "https://chatgpt.com/c/" + conversationId;
-          await request.onRecoveryProof?.({ conversationId, questionFingerprint: "fixture", persistedChat: true });
-          return proven({ sessionId: surface.taskId, turnId: request.turnId, providerTurnId: "chatgpt-turn" });
-        },
-        inspectApprovalWait() { return undefined; },
-        async waitForTurnEvent() { return proven({ kind: "completed" as const, providerTurnId: "chatgpt-turn", answer: "ChatGPT answer" }); },
+    const now = new Date().toISOString();
+    const model = { selectionId: modelId, displayName: "Studio Model", provider: "ai-studio", mode: "playground",
+      available: true, locked: false, supportsAuto: false } as const;
+    let turns: DelegationTurn[] = [];
+    const provider: WebDelegationProvider = {
+      id: "ai-studio",
+      async getCapabilities() { return { modes: ["playground"], connectors: false, approvals: false, models: [model] }; },
+      getTranscript(session) { return { session, turns, model }; },
+      async openSession(input) {
+        if (input.conversationId) resumed.push(input.conversationId);
+        return { ...input, id: randomUUID(), providerId: "ai-studio", status: "ready", createdAt: now, updatedAt: now };
       },
-    });
-    return { provider, close: () => host.close() };
+      async submitTurn(session, input) {
+        prompts.push(input.prompt);
+        (session as { conversationId?: string }).conversationId = conversationId;
+        turns = [{ id: randomUUID(), sessionId: session.id, prompt: input.prompt, answer: "Studio answer", status: "completed",
+          submissionState: "submitted", createdAt: now, updatedAt: now, completedAt: now }];
+        return turns[0]!;
+      },
+      async observeTurn() { return undefined; },
+      async closeSession() {},
+    };
+    return { provider, close: async () => {} };
   };
-  let prompt = "  ChatGPT 원문\r\nnext line\n";
+  let prompt = "  Studio 원문\r\nnext line\n";
   const options = { paths: { configRoot: root }, archive, createRuntime, readPrompt: async () => prompt };
   try {
     process.env.TELA_PROFILE_ROOT = root;
-    writeFileSync(join(root, "web-delegation.json"), JSON.stringify({ providers: { chatgpt: { enabled: true } } }));
-    expect(await runWebCommand(["models", "--provider", "chatgpt", "--slot", "2"], options))
-      .toMatchObject({ providerId: "chatgpt", models: [{ selectionId: modelId, provider: "chatgpt" }] });
-    const first = await runWebCommand(["ask", "--slot", "2", "--model", modelId, "--effort", "high"], options) as WebAskCommandResult;
-    expect(first.session).toMatchObject({ providerId: "chatgpt", conversationId, profileSlot: 2 });
-    expect(first.turn).toMatchObject({ prompt, answer: "ChatGPT answer", status: "completed" });
-    expect(first.transcript).toMatchObject({ model: { selectionId: modelId }, reasoningEffort: "high" });
+    writeFileSync(join(root, "web-delegation.json"), JSON.stringify({ providers: { "ai-studio": { enabled: true } } }));
+    expect(await runWebCommand(["models", "--provider", "ai-studio", "--slot", "2"], options))
+      .toMatchObject({ providerId: "ai-studio", models: [{ selectionId: modelId, provider: "ai-studio" }] });
+    const first = await runWebCommand(["ask", "--slot", "2", "--model", modelId], options) as WebAskCommandResult;
+    expect(first.session).toMatchObject({ providerId: "ai-studio", conversationId, profileSlot: 2 });
+    expect(first.turn).toMatchObject({ prompt, answer: "Studio answer", status: "completed" });
+    expect(first.transcript).toMatchObject({ model: { selectionId: modelId } });
     expect(first.transcript).toMatchObject({ sessionId: first.session.id, turnCount: 1 });
     expect(first.transcript).not.toHaveProperty("turns");
     expect(await runWebCommand(["transcripts", "--session", first.session.id], { archive })).toEqual({ transcripts: [archive.read(first.session.id)] });
 
-    writeFileSync(join(root, "web-delegation.json"), JSON.stringify({ providers: { chatgpt: { enabled: true }, gemini: { enabled: true, mode: "task" } } }));
+    writeFileSync(join(root, "web-delegation.json"), JSON.stringify({ providers: { "ai-studio": { enabled: true }, gemini: { enabled: true, mode: "task" } } }));
     prompt = "  follow-up\n";
     expect(first.reuseHint).toContain("web sessions --brief");
     const followUp = await runWebCommand(["ask", "--session", first.session.id], options) as WebAskCommandResult;
     expect(followUp.reuseHint).toBeUndefined();
     expect(await runWebCommand(["sessions", "--brief", "--slot", "2"], options)).toMatchObject({
-      sessions: [{ firstPromptPreview: "ChatGPT 원문 next line", latestPromptPreview: "follow-up", nextAction: "continue" }],
+      sessions: [{ firstPromptPreview: "Studio 원문 next line", latestPromptPreview: "follow-up", nextAction: "continue" }],
     });
-    expect(followUp.session).toMatchObject({ providerId: "chatgpt", conversationId, profileSlot: 2 });
+    expect(followUp.session).toMatchObject({ providerId: "ai-studio", conversationId, profileSlot: 2 });
     expect(followUp.session.id).toBe(first.session.id);
     expect(followUp.runtimeSessionId).not.toBe(first.session.id);
-    expect(requests.at(-1)).toMatchObject({ providerId: "chatgpt", profileSlot: 2, model: modelId, effort: "high" });
-    expect(navigations).toContain("https://chatgpt.com/c/" + conversationId);
-    expect(selections).toEqual(["high", "high"]);
+    expect(requests.at(-1)).toMatchObject({ providerId: "ai-studio", profileSlot: 2, model: modelId });
+    expect(resumed).toEqual([conversationId]);
     const count = requests.length;
     await expect(runWebCommand(["ask", "--session", first.session.id, "--provider", "gemini"], options)).rejects.toThrow("session owner");
     expect(requests).toHaveLength(count);
@@ -969,7 +925,7 @@ test("CLI persists Gemini Task and transcript together, resumes the exact approv
     const saved = await runWebCommand(["ask", "--session", gemini.taskId!, "--slot", "1"], options) as WebAskCommandResult;
     expect(saved.transcript).toEqual(gemini.transcript);
     expect(saved.turn).toEqual(gemini.turn);
-    expect(prompts).toEqual(["  ChatGPT 원문\r\nnext line\n", "  follow-up\n", "  Gemini 원문\n"]);
+    expect(prompts).toEqual(["  Studio 원문\r\nnext line\n", "  follow-up\n", "  Gemini 원문\n"]);
     expect(approvals).toBe(1);
     expect(hosts.every(host => host.activeSurfaceCount === 0)).toBe(true);
   } finally {
@@ -1263,24 +1219,6 @@ test.each(["follow_up", "cancel", "still_running", "cancel_running", "resume_com
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("production ChatGPT bridge adds the semantic driver without replacing page automation", async () => {
-  const page = {} as BrowserPageAutomation;
-  const host = new ControlledBrowserHost(async () => ({
-    async navigate() {}, async reveal() {}, async hide() {}, async close() {},
-    capability<T>(capability: BrowserSurfaceCapability<T>): T | undefined {
-      return capability.key === BROWSER_PAGE_AUTOMATION.key ? page as T : undefined;
-    },
-  }));
-  const bridge = withChatGptSurfaceDriver(host);
-  try {
-    const surface = await bridge.acquire({ taskId: "test", epochId: "test" });
-    expect(surface.capability(CHATGPT_SURFACE_DRIVER)).toBeInstanceOf(ChatGptDomSurfaceDriver);
-    expect(surface.capability(BROWSER_PAGE_AUTOMATION)).toBe(page);
-    await bridge.release(surface.leaseId);
-    expect(host.activeSurfaceCount).toBe(0);
-  } finally { await bridge.close(); }
-});
-
 test("closing a recoverable Gemini Task approval view ends the local wait without replaying or cancelling the Task", async () => {
   let userHide: (() => void) | undefined;
   let closed = 0;
@@ -1357,14 +1295,14 @@ test("web sessions and close are local, filter owners, expose idle state, and re
     const now = new Date().toISOString();
     const old = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000 - 1000).toISOString();
     const archive = new FileTranscriptArchive({ directory: root });
-    const session = { id: "saved", providerId: "chatgpt", mode: "chat", profileSlot: 2, conversationId: "owned", status: "ready", kind: "saved", createdAt: old, updatedAt: old } as const;
+    const session = { id: "saved", providerId: "gemini", mode: "chat", profileSlot: 2, conversationId: "owned", status: "ready", kind: "saved", createdAt: old, updatedAt: old } as const;
     archive.save({ session, turns: [] });
     archive.save({ session: { ...session, id: "pending", conversationId: "pending", createdAt: now, updatedAt: now },
       turns: [{ id: "intent", sessionId: "pending", prompt: "waiting", status: "running", submissionState: "unconfirmed", createdAt: now, updatedAt: now }] });
-    const options = { config: enabledConfig(["chatgpt"]), archive,
+    const options = { config: enabledConfig(["gemini"]), archive,
       createRuntime: async (): Promise<never> => { throw new Error("unexpected browser runtime"); },
       readPrompt: async () => "do not send" };
-    expect(await runWebCommand(["sessions", "--provider", "chatgpt", "--slot", "2"], options)).toMatchObject({ sessions: expect.arrayContaining([
+    expect(await runWebCommand(["sessions", "--provider", "gemini", "--slot", "2"], options)).toMatchObject({ sessions: expect.arrayContaining([
       expect.objectContaining({ sessionId: "saved", conversationPolicy: expect.objectContaining({ state: "expired", rotationRecommended: true }) }),
       expect.objectContaining({ sessionId: "pending", conversationPolicy: expect.objectContaining({ state: "active" }) }),
     ]) });
@@ -1393,29 +1331,29 @@ test("web ask returns structured existing_draft result by default and allows exp
   expect(help).toContain("--replace-draft");
   expect(help).toContain("existing_draft");
 
-  const config = enabledConfig(["chatgpt", "claude"]);
+  const config = enabledConfig(["gemini", "ai-studio"]);
   const archive = new FileTranscriptArchive({ directory: root });
   const seenRequests: WebRuntimeRequest[] = [];
   let draftText = "실수로 친 초안 " + "ㅎ".repeat(90);
   const conversationId = "11111111-2222-3333-4444-555555555555";
   const now = new Date().toISOString();
   archive.save({
-    session: { id: "sess-draft", providerId: "chatgpt", mode: "chat", profileSlot: 1, conversationId, status: "ready", createdAt: now, updatedAt: now },
+    session: { id: "sess-draft", providerId: "gemini", mode: "chat", profileSlot: 1, conversationId, status: "ready", createdAt: now, updatedAt: now },
     turns: [{ id: "t0", sessionId: "sess-draft", status: "completed", prompt: "prior", answer: "ok", submissionState: "submitted", createdAt: now, updatedAt: now, completedAt: now }],
   });
   const createRuntime: WebRuntimeFactory = async request => {
     seenRequests.push(request);
     const provider: WebDelegationProvider = {
-      id: "chatgpt",
+      id: "gemini",
       async getCapabilities() {
         return { modes: ["chat"], connectors: true, approvals: true, models: [] };
       },
       async openSession() {
         if (draftText.length > 0 && request.replaceDraft !== true) {
-          throw new ChatGptExistingDraftError(summarizeExistingDraft(draftText));
+          throw new ExistingDraftError(summarizeExistingDraft(draftText));
         }
         if (request.replaceDraft === true) draftText = "";
-        return { id: "runtime-1", providerId: "chatgpt", mode: "chat", profileSlot: 1, conversationId, status: "ready", createdAt: now, updatedAt: now };
+        return { id: "runtime-1", providerId: "gemini", mode: "chat", profileSlot: 1, conversationId, status: "ready", createdAt: now, updatedAt: now };
       },
       async submitTurn(session, input) {
         return { id: "t1", sessionId: session.id, status: "completed", prompt: input.prompt, answer: "replaced-and-sent", submissionState: "submitted", createdAt: now, updatedAt: now, completedAt: now };
@@ -1426,9 +1364,9 @@ test("web ask returns structured existing_draft result by default and allows exp
     return { provider, close: async () => {} };
   };
   try {
-    await expect(runWebCommand(["ask", "--provider", "claude", "--replace-draft"], {
+    await expect(runWebCommand(["ask", "--provider", "ai-studio", "--replace-draft"], {
       config, archive, createRuntime, readPrompt: async () => "hi",
-    })).rejects.toThrow("--replace-draft is supported only for ChatGPT Chat or Gemini Chat/Task");
+    })).rejects.toThrow("--replace-draft is supported only for Gemini Chat/Task");
     await expect(runWebCommand(["ask", "--session", "sess-draft", "--replace-draft"], {
       config, archive, createRuntime, readPrompt: async () => "   ",
     })).rejects.toThrow("--replace-draft requires a prompt on standard input");
@@ -1453,7 +1391,7 @@ test("web ask returns structured existing_draft result by default and allows exp
     const refused = JSON.parse(printed.at(-1)!) as WebExistingDraftResult;
     expect(refused).toEqual({
       error: "existing_draft",
-      providerId: "chatgpt",
+      providerId: "gemini",
       mode: "chat",
       profileSlot: 1,
       sessionId: "sess-draft",
@@ -1555,27 +1493,24 @@ test("the canonical Tela Remote name selects this device's own Remote connector 
 test("--replaces rejects invalid flag combinations or ineligible sessions and preserves replacesSessionId through Gemini Task", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-web-replaces-"));
   const archive = new FileTranscriptArchive({ directory: join(root, "transcripts") });
-  const config = enabledConfig(["chatgpt", "gemini"]);
+  const config = enabledConfig(["gemini"]);
   const now = new Date().toISOString();
   try {
     const oldCreated = archive.save({
-      session: { id: "old-created", providerId: "chatgpt", mode: "chat", profileSlot: 1, kind: "saved", ownership: "created",
+      session: { id: "old-created", providerId: "gemini", mode: "chat", profileSlot: 1, kind: "saved", ownership: "created",
         status: "ready", conversationId: "00000000-1111-2222-3333-444444444444", accountFingerprint: "a".repeat(64),
         createdAt: now, updatedAt: now, lastActivityAt: now },
       turns: [{ id: "t1", sessionId: "old-created", status: "failed", submissionState: "submitted", prompt: "old", error: "boom",
-        createdAt: now, updatedAt: now, completedAt: now,
-        chatGptRecovery: { conversationId: "00000000-1111-2222-3333-444444444444", baselineComplete: true,
-          questionFingerprint: conversationBodyFingerprint("old"), baselineUserKeys: [], baselineLineageAnchors: [] } }],
+        createdAt: now, updatedAt: now, completedAt: now }],
     });
     archive.save({
-      session: { id: "old-adopted", providerId: "chatgpt", mode: "chat", profileSlot: 1, kind: "saved", ownership: "adopted",
+      session: { id: "old-adopted", providerId: "gemini", mode: "chat", profileSlot: 1, kind: "saved", ownership: "adopted",
         status: "ready", conversationId: "00000000-1111-2222-3333-555555555555", createdAt: now, updatedAt: now },
       turns: [{ id: "t2", sessionId: "old-adopted", status: "completed", prompt: "p", answer: "a", createdAt: now, updatedAt: now, completedAt: now }],
     });
     const options = { config, archive, readPrompt: async () => "retry prompt" };
     await expect(runWebCommand(["ask", "--replaces", "old-created", "--session", "old-created"], options)).rejects.toThrow("--replaces");
     await expect(runWebCommand(["ask", "--replaces", "old-created", "--session", "old-created", "--rotate"], options)).rejects.toThrow("--replaces");
-    await expect(runWebCommand(["ask", "--replaces", "old-created", "--temporary"], options)).rejects.toThrow("--replaces");
     await expect(runWebCommand(["ask", "--replaces", "missing-session"], options)).rejects.toThrow("Unknown delegation session");
     await expect(runWebCommand(["ask", "--replaces", "old-adopted"], options)).rejects.toThrow("Tela-created");
 
@@ -1623,9 +1558,9 @@ test("ask refusal JSON preserves the session and records only structural continu
   process.env.TELA_DIAGNOSTIC_FILE = join(root, "web.diagnostics.jsonl");
   try {
     const now = new Date().toISOString();
-    const original = archive.save({ session: { id: "private-logical-id", providerId: "chatgpt", mode: "chat", profileSlot: 1,
+    const original = archive.save({ session: { id: "private-logical-id", providerId: "gemini", mode: "chat", profileSlot: 1,
       status: "ready", createdAt: now, updatedAt: now }, turns: [] });
-    const options = { archive, config: enabledConfig(["chatgpt"]), readPrompt: async () => "private prompt",
+    const options = { archive, config: enabledConfig(["gemini"]), readPrompt: async () => "private prompt",
       broker: async () => { throw new ApplicationUpdateAdmissionError(); } };
     await runWebCli(["ask", "--session", original.session.id], options);
     const update = JSON.parse(printed.at(-1)!);
@@ -1696,8 +1631,8 @@ test("web steer resolves saved non-task sessions by provider, mode and slot, sup
     const archive = new FileTranscriptArchive({ directory: join(root, "archive") });
     const now = "2026-12-13T10:00:00.000Z";
     archive.save({
-      session: { id: "chatgpt-s1", providerId: "chatgpt", mode: "chat", profileSlot: 3, conversationId: "c-1", status: "ready", createdAt: now, updatedAt: now },
-      turns: [{ id: "t-1", sessionId: "chatgpt-s1", status: "running", prompt: "hello", submissionState: "submitted", createdAt: now, updatedAt: now }],
+      session: { id: "studio-s1", providerId: "ai-studio", mode: "playground", profileSlot: 3, conversationId: "c-1", status: "ready", createdAt: now, updatedAt: now },
+      turns: [{ id: "t-1", sessionId: "studio-s1", status: "running", prompt: "hello", submissionState: "submitted", createdAt: now, updatedAt: now }],
     });
     archive.save({
       session: { id: "gemini-chat-s1", providerId: "gemini", mode: "chat", profileSlot: 2, conversationId: "g-1", status: "ready", createdAt: now, updatedAt: now },
@@ -1706,7 +1641,7 @@ test("web steer resolves saved non-task sessions by provider, mode and slot, sup
     const brokerCalls: { scope: unknown; request: unknown }[] = [];
     let runtimeCalls = 0;
     const options = {
-      config: enabledConfig(["chatgpt", "gemini", "claude"]),
+      config: enabledConfig(["gemini", "ai-studio"]),
       archive,
       readPrompt: async () => "steer now",
       createRuntime: async () => { runtimeCalls++; throw new Error("unexpected runtime"); },
@@ -1716,10 +1651,10 @@ test("web steer resolves saved non-task sessions by provider, mode and slot, sup
       },
     };
     // Automatically selects provider, mode, and slot from saved archive without requiring --provider/--slot.
-    await runWebCommand(["steer", "--session", "chatgpt-s1"], options);
+    await runWebCommand(["steer", "--session", "studio-s1"], options);
     expect(brokerCalls.at(-1)).toEqual({
-      scope: { providerId: "chatgpt", profileSlot: 3 },
-      request: { kind: "control", request: { command: "steer", providerId: "chatgpt", mode: "chat", profileSlot: 3, sessionId: "chatgpt-s1", instruction: "steer now" } },
+      scope: { providerId: "ai-studio", profileSlot: 3 },
+      request: { kind: "control", request: { command: "steer", providerId: "ai-studio", mode: "playground", profileSlot: 3, sessionId: "studio-s1", instruction: "steer now" } },
     });
     // Gemini chat session routes as mode "chat", never as Gemini Task.
     await runWebCommand(["steer", "--session", "gemini-chat-s1"], options);
@@ -1728,21 +1663,21 @@ test("web steer resolves saved non-task sessions by provider, mode and slot, sup
       request: { kind: "control", request: { command: "steer", providerId: "gemini", mode: "chat", profileSlot: 2, sessionId: "gemini-chat-s1", instruction: "steer now" } },
     });
     // Explicit --provider works when session is not yet in archive.
-    await runWebCommand(["steer", "--session", "live-claude-id", "--provider", "claude", "--slot", "2"], options);
+    await runWebCommand(["steer", "--session", "live-studio-id", "--provider", "ai-studio", "--slot", "2"], options);
     expect(brokerCalls.at(-1)).toEqual({
-      scope: { providerId: "claude", profileSlot: 2 },
-      request: { kind: "control", request: { command: "steer", providerId: "claude", mode: "chat", profileSlot: 2, sessionId: "live-claude-id", instruction: "steer now" } },
+      scope: { providerId: "ai-studio", profileSlot: 2 },
+      request: { kind: "control", request: { command: "steer", providerId: "ai-studio", mode: "playground", profileSlot: 2, sessionId: "live-studio-id", instruction: "steer now" } },
     });
     // Mismatched --provider or --slot is rejected.
-    await expect(runWebCommand(["steer", "--session", "chatgpt-s1", "--provider", "claude"], options)).rejects.toThrow("does not match");
-    await expect(runWebCommand(["steer", "--session", "chatgpt-s1", "--slot", "1"], options)).rejects.toThrow("does not match");
+    await expect(runWebCommand(["steer", "--session", "studio-s1", "--provider", "gemini"], options)).rejects.toThrow("does not match");
+    await expect(runWebCommand(["steer", "--session", "studio-s1", "--slot", "1"], options)).rejects.toThrow("does not match");
     // Disabled provider is rejected before reading stdin.
     let readCount = 0;
-    await expect(runWebCommand(["steer", "--session", "chatgpt-s1"], {
+    await expect(runWebCommand(["steer", "--session", "studio-s1"], {
       ...options,
-      config: parseWebDelegationConfig({ providers: { chatgpt: { enabled: false } } }),
+      config: parseWebDelegationConfig({ providers: { "ai-studio": { enabled: false } } }),
       readPrompt: async () => { readCount++; return "steer"; },
-    })).rejects.toThrow("chatgpt is disabled");
+    })).rejects.toThrow("ai-studio is disabled");
     expect(readCount).toBe(0);
     // Without a broker, non-task sessions refuse instead of falling back to Gemini Task runtime.
     await expect(runWebCommand(["steer", "--session", "gemini-chat-s1"], {
@@ -1751,14 +1686,14 @@ test("web steer resolves saved non-task sessions by provider, mode and slot, sup
     })).rejects.toThrow("No active live turn");
     expect(runtimeCalls).toBe(0);
     // web cancel remains Gemini Task only and rejects --provider.
-    await expect(runWebCommand(["cancel", "--session", "chatgpt-s1", "--provider", "chatgpt"], options)).rejects.toThrow("Unknown web option");
+    await expect(runWebCommand(["cancel", "--session", "studio-s1", "--provider", "ai-studio"], options)).rejects.toThrow("Unknown web option");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test("--no-connector parses cleanly, rejects conflicts with --connector, and rejects AI Studio", async () => {
   const asks: WebAskRequest[] = [];
   const options = {
-    config: enabledConfig(["gemini", "chatgpt", "ai-studio", "claude"]),
+    config: enabledConfig(["gemini", "ai-studio"]),
     readPrompt: async () => "follow-up prompt",
     handlers: {
       ask: (request: WebAskRequest) => {
@@ -2142,33 +2077,11 @@ test("Gemini Task --follow-up invokes the real connector selector on inherited t
   }
 });
 
-test("ProfileInputGate suspends renderer preparation budget while waiting for another slot job", async () => {
-  const gate = new ProfileInputGate();
-  let releaseFirst!: () => void;
-  const firstStarted = new Promise<void>(resolve => {
-    void gate.run(async () => {
-      resolve();
-      await new Promise<void>(done => { releaseFirst = done; });
-    });
-  });
-  await firstStarted;
-
-  const phases: string[] = [];
-  const second = withInputQueueWaitObserver({
-    suspend: () => { phases.push("suspend"); return () => phases.push("resume"); },
-  }, () => gate.run(async () => { phases.push("execute"); return "ok"; }));
-  await Promise.resolve();
-  expect(phases).toEqual(["suspend"]);
-  releaseFirst();
-  expect(await second).toBe("ok");
-  expect(phases).toEqual(["suspend", "resume", "execute"]);
-});
-
 test("web ask and web capacity validate --owner, respect TELA_WEB_OWNER on ask only, and reject --owner with --wait-idle", async () => {
   const previousOwner = process.env.TELA_WEB_OWNER;
   const calls: WebAskRequest[] = [];
   const options = {
-    config: enabledConfig(["chatgpt"]),
+    config: enabledConfig(["ai-studio"]),
     readPrompt: async () => "question",
     handlers: { ask(request: WebAskRequest) { calls.push(request); return { ok: true }; } },
   };
@@ -2211,10 +2124,8 @@ test("web config, disable, and approval manage onboarding state while preserving
     };
     expect(initial.approvalAutomation).toBe("full_access");
     expect(initial.enabledProviders).toEqual([]);
-    expect(initial.providers.chatgpt).toMatchObject({ enabled: false, concurrency: 2 });
     expect(initial.providers.gemini).toMatchObject({ enabled: false, concurrency: 2 });
     expect(initial.providers["ai-studio"]).toMatchObject({ enabled: false, concurrency: 2 });
-    expect(initial.providers.claude).toMatchObject({ enabled: false, concurrency: 2 });
     expect(await runWebCommand(["approval"], { paths })).toEqual({ approvalAutomation: "full_access" });
 
     expect(await runWebCommand(["approval", "--set", "off"], { paths })).toEqual({ approvalAutomation: "off" });
@@ -2222,12 +2133,12 @@ test("web config, disable, and approval manage onboarding state while preserving
     writeFileSync(join(root, "web-delegation.json"), JSON.stringify({
       approvalAutomation: "off",
       providers: {
-        chatgpt: { enabled: true },
+        "ai-studio": { enabled: true },
         gemini: { enabled: true, profileConcurrency: { "2": 4 } },
       },
     }));
-    const disabled = await runWebCommand(["disable", "--provider", "chatgpt"], { paths });
-    expect(disabled).toEqual({ providerId: "chatgpt", enabled: false, enabledProviders: ["gemini"] });
+    const disabled = await runWebCommand(["disable", "--provider", "ai-studio"], { paths });
+    expect(disabled).toEqual({ providerId: "ai-studio", enabled: false, enabledProviders: ["gemini"] });
     const afterDisable = await runWebCommand(["config"], { paths }) as {
       approvalAutomation: string;
       enabledProviders: string[];
@@ -2240,15 +2151,15 @@ test("web config, disable, and approval manage onboarding state while preserving
     const archive = new FileTranscriptArchive({ directory: join(root, "transcripts") });
     const now = new Date().toISOString();
     archive.save({
-      session: { id: "chatgpt-owned", providerId: "chatgpt", mode: "chat", profileSlot: 1,
+      session: { id: "studio-owned", providerId: "ai-studio", mode: "playground", profileSlot: 1,
         conversationId: "conv-1", status: "ready", createdAt: now, updatedAt: now },
       turns: [],
     });
     let runtimeStarts = 0;
-    await expect(runWebCommand(["ask", "--session", "chatgpt-owned"], {
+    await expect(runWebCommand(["ask", "--session", "studio-owned"], {
       paths, archive, readPrompt: async () => "continue",
       createRuntime: async () => { runtimeStarts++; throw new Error("unexpected runtime"); },
-    })).rejects.toThrow("chatgpt is disabled");
+    })).rejects.toThrow("ai-studio is disabled");
     expect(runtimeStarts).toBe(0);
 
     await expect(runWebCommand(["disable"], { paths })).rejects.toThrow("requires --provider");
@@ -2260,15 +2171,15 @@ test("an already-enabled provider is not automatically disabled when login is re
   const root = mkdtempSync(join(tmpdir(), "tela-web-auth-keep-enabled-"));
   try {
     const configPath = join(root, "web-delegation.json");
-    writeFileSync(configPath, JSON.stringify({ approvalAutomation: "off", providers: { chatgpt: { enabled: true } } }));
+    writeFileSync(configPath, JSON.stringify({ approvalAutomation: "off", providers: { "ai-studio": { enabled: true } } }));
     const archive = new FileTranscriptArchive({ directory: join(root, "transcripts") });
     const createRuntime: WebRuntimeFactory = async () => ({
       provider: {
-        id: "chatgpt",
-        async getCapabilities() { return { modes: ["chat"], connectors: true, approvals: true, models: [] }; },
+        id: "ai-studio",
+        async getCapabilities() { return { modes: ["playground"], connectors: false, approvals: false, models: [] }; },
         async openSession() {
-          throw new DelegationProviderFailureError("ChatGPT sign-in required",
-            classifyDelegationFailure({ code: "authentication_required", detail: "ChatGPT sign-in required", submissionState: "not_submitted" }));
+          throw new DelegationProviderFailureError("Google sign-in required",
+            classifyDelegationFailure({ code: "authentication_required", detail: "Google sign-in required", submissionState: "not_submitted" }));
         },
         async submitTurn() { throw new Error("never submit"); },
         async observeTurn() { return undefined; },
@@ -2276,18 +2187,18 @@ test("an already-enabled provider is not automatically disabled when login is re
       },
       async close() {},
     });
-    const error = await runWebCommand(["ask", "--provider", "chatgpt"], {
+    const error = await runWebCommand(["ask", "--provider", "ai-studio"], {
       paths: { configRoot: root }, archive, createRuntime, readPrompt: async () => "hello",
     }).catch(e => e);
     expect(error).toMatchObject({ code: "authentication_required", submissionState: "not_submitted" });
     expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual({
       approvalAutomation: "off",
-      providers: { chatgpt: { enabled: true } },
+      providers: { "ai-studio": { enabled: true } },
     });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("per-profile disable/enable, aliases, single-eligible slot selection, and off-profile read-only recovery work end-to-end", async () => {
+test("per-profile disable/enable, aliases, single-eligible slot selection, and off-profile local reads work end-to-end", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-web-profile-controls-cli-"));
   try {
     const paths = { configRoot: root };
@@ -2295,129 +2206,95 @@ test("per-profile disable/enable, aliases, single-eligible slot selection, and o
     writeFileSync(configPath, JSON.stringify({
       approvalAutomation: "off",
       providers: {
-        chatgpt: { enabled: true, profileConcurrency: { "2": 4 } },
+        "ai-studio": { enabled: true, profileConcurrency: { "2": 4 } },
         gemini: { enabled: true },
       },
     }));
     const presentByProvider: Record<WebProviderId, number[]> = {
-      chatgpt: [1, 2],
+      "ai-studio": [1, 2],
       gemini: [1, 2],
-      "ai-studio": [],
-      claude: [],
     };
     const listPresentProfiles = (provider: WebProviderId) => presentByProvider[provider];
 
     // Fresh unconnected provider/slot cannot be enabled without connect.
-    await expect(runWebCommand(["enable", "--provider", "claude"], { paths, listPresentProfiles }))
-      .rejects.toThrow("tela web connect --provider claude");
-    await expect(runWebCommand(["enable", "--provider", "chatgpt", "--slot", "5"], { paths, listPresentProfiles }))
-      .rejects.toThrow("tela web connect --provider chatgpt --slot 5");
+    await expect(runWebCommand(["enable", "--provider", "ai-studio"], { paths, listPresentProfiles: () => [] }))
+      .rejects.toThrow("tela web connect --provider ai-studio");
+    await expect(runWebCommand(["enable", "--provider", "ai-studio", "--slot", "5"], { paths, listPresentProfiles }))
+      .rejects.toThrow("tela web connect --provider ai-studio --slot 5");
 
-    // Set alias and disable ChatGPT slot 2 independently while slot 1 stays usable.
-    const labeled = await runWebCommand(["profiles", "--provider", "chatgpt", "--slot", "2", "--set-alias", "Work"], { paths, listPresentProfiles });
-    expect(labeled).toMatchObject({ providerId: "chatgpt", profileSlot: 2, alias: "Work", present: true, enabled: true, effectiveState: "enabled", concurrency: 4 });
+    // Set alias and disable AI Studio slot 2 independently while slot 1 stays usable.
+    const labeled = await runWebCommand(["profiles", "--provider", "ai-studio", "--slot", "2", "--set-alias", "Work"], { paths, listPresentProfiles });
+    expect(labeled).toMatchObject({ providerId: "ai-studio", profileSlot: 2, alias: "Work", present: true, enabled: true, effectiveState: "enabled", concurrency: 4 });
     const disabled2 = await runWebCommand(["disable", "--profile", "work"], { paths, listPresentProfiles });
     expect(disabled2).toEqual({
-      providerId: "chatgpt", profileSlot: 2, alias: "Work",
+      providerId: "ai-studio", profileSlot: 2, alias: "Work",
       providerEnabled: true, profileEnabled: false, enabled: false, effectiveState: "disabled_by_profile",
     });
 
     // Listing profiles and web config reflect isolated per-profile state without mutating concurrency.
-    const listed = await runWebCommand(["profiles", "--provider", "chatgpt"], { paths, listPresentProfiles }) as { profiles: unknown[] };
+    const listed = await runWebCommand(["profiles", "--provider", "ai-studio"], { paths, listPresentProfiles }) as { profiles: unknown[] };
     expect(listed.profiles).toEqual([
-      { providerId: "chatgpt", profileSlot: 1, present: true, providerEnabled: true, enabled: true, effectiveState: "enabled", concurrency: 2 },
-      { providerId: "chatgpt", profileSlot: 2, alias: "Work", present: true, providerEnabled: true, profileEnabled: false, enabled: false, effectiveState: "disabled_by_profile", concurrency: 4 },
+      { providerId: "ai-studio", profileSlot: 1, present: true, providerEnabled: true, enabled: true, effectiveState: "enabled", concurrency: 2 },
+      { providerId: "ai-studio", profileSlot: 2, alias: "Work", present: true, providerEnabled: true, profileEnabled: false, enabled: false, effectiveState: "disabled_by_profile", concurrency: 4 },
     ]);
     const cfg = await runWebCommand(["config"], { paths }) as { providers: Record<string, { profiles?: unknown }> };
-    expect(cfg.providers.chatgpt?.profiles).toEqual({ "2": { alias: "Work", enabled: false } });
+    expect(cfg.providers["ai-studio"]?.profiles).toEqual({ "2": { alias: "Work", enabled: false } });
 
     // New ask targeting disabled slot 2 (by --slot or --profile) is refused without invoking runtime.
     let askCalls: WebAskRequest[] = [];
     const handlers = { ask: (req: WebAskRequest) => { askCalls.push(req); return { ok: true }; } };
-    await expect(runWebCommand(["ask", "--provider", "chatgpt", "--slot", "2"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" }))
-      .rejects.toThrow('chatgpt slot 2 ("Work") is disabled');
+    await expect(runWebCommand(["ask", "--provider", "ai-studio", "--slot", "2"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" }))
+      .rejects.toThrow('ai-studio slot 2 ("Work") is disabled');
     await expect(runWebCommand(["ask", "--profile", "Work"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" }))
-      .rejects.toThrow('chatgpt slot 2 ("Work") is disabled');
-    await expect(runWebCommand(["ask", "--provider", "chatgpt", "--slot", "1", "--profile", "Work"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" }))
+      .rejects.toThrow('ai-studio slot 2 ("Work") is disabled');
+    await expect(runWebCommand(["ask", "--provider", "ai-studio", "--slot", "1", "--profile", "Work"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" }))
       .rejects.toThrow("cannot be combined");
     expect(askCalls).toHaveLength(0);
 
     // Slot 1 remains usable, and omitted slot selects sole eligible slot 1 automatically.
-    await runWebCommand(["ask", "--provider", "chatgpt"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" });
+    await runWebCommand(["ask", "--provider", "ai-studio"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" });
     expect(askCalls.at(-1)?.profileSlot).toBe(1);
 
     // If slot 1 is turned off and slot 2 is turned on, omitted slot naturally selects sole eligible slot 2.
-    await runWebCommand(["enable", "--provider", "chatgpt", "--slot", "2"], { paths, listPresentProfiles });
-    await runWebCommand(["disable", "--provider", "chatgpt", "--slot", "1"], { paths, listPresentProfiles });
-    await runWebCommand(["ask", "--provider", "chatgpt"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" });
+    await runWebCommand(["enable", "--provider", "ai-studio", "--slot", "2"], { paths, listPresentProfiles });
+    await runWebCommand(["disable", "--provider", "ai-studio", "--slot", "1"], { paths, listPresentProfiles });
+    await runWebCommand(["ask", "--provider", "ai-studio"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" });
     expect(askCalls.at(-1)?.profileSlot).toBe(2);
 
     // If multiple slots are enabled while slot 1 is off, omitted slot refuses clearly.
-    presentByProvider.chatgpt = [1, 2, 3];
-    await expect(runWebCommand(["ask", "--provider", "chatgpt"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" }))
-      .rejects.toThrow("Multiple chatgpt profiles are enabled");
+    presentByProvider["ai-studio"] = [1, 2, 3];
+    await expect(runWebCommand(["ask", "--provider", "ai-studio"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" }))
+      .rejects.toThrow("Multiple ai-studio profiles are enabled");
     await runWebCommand(["ask", "--profile", "Work"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" });
     expect(askCalls.at(-1)?.profileSlot).toBe(2);
 
     // Disabling provider master then safely re-enabling preserves per-profile off override on slot 1.
-    await runWebCommand(["disable", "--provider", "chatgpt"], { paths, listPresentProfiles });
-    const reEnabledProvider = await runWebCommand(["enable", "--provider", "chatgpt"], { paths, listPresentProfiles });
-    expect(reEnabledProvider).toEqual({ providerId: "chatgpt", enabled: true, enabledProviders: ["chatgpt", "gemini"] });
-    await expect(runWebCommand(["ask", "--provider", "chatgpt", "--slot", "1"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" }))
-      .rejects.toThrow("chatgpt slot 1 is disabled");
+    await runWebCommand(["disable", "--provider", "ai-studio"], { paths, listPresentProfiles });
+    const reEnabledProvider = await runWebCommand(["enable", "--provider", "ai-studio"], { paths, listPresentProfiles });
+    expect(reEnabledProvider).toEqual({ providerId: "ai-studio", enabled: true, enabledProviders: ["gemini", "ai-studio"] });
+    await expect(runWebCommand(["ask", "--provider", "ai-studio", "--slot", "1"], { paths, listPresentProfiles, handlers, readPrompt: async () => "hi" }))
+      .rejects.toThrow("ai-studio slot 1 is disabled");
 
-    // Off profile keeps existing accepted work (read-only ChatGPT reconciliation, Gemini Task observation/cancel)
+    // Off profile keeps existing accepted work (Gemini Task observation/cancel)
     // and local reads obtainable, while refusing new turns/follow-ups and verifying session ownership first.
     const archive = new FileTranscriptArchive({ directory: join(root, "archive") });
     const now = new Date().toISOString();
-    const convId = "00000000-1111-2222-3333-444444444444";
-    const cgTurn = {
-      id: "cg-turn", sessionId: "cg-slot1-session", prompt: "orig",
-      status: "failed" as const, submissionState: "unconfirmed" as const,
-      chatGptRecovery: { questionFingerprint: "a".repeat(43), baselineUserKeys: [], baselineLineageAnchors: [], baselineComplete: true, conversationId: convId },
-      createdAt: now, updatedAt: now,
-    };
     archive.save({
-      session: { id: "cg-slot1-session", providerId: "chatgpt", mode: "chat", profileSlot: 1, kind: "saved", status: "ready", accountFingerprint: "a".repeat(64), conversationId: convId, createdAt: now, updatedAt: now },
-      turns: [cgTurn],
+      session: { id: "studio-slot1-session", providerId: "ai-studio", mode: "playground", profileSlot: 1, status: "ready", conversationId: "prompt-1", createdAt: now, updatedAt: now },
+      turns: [{ id: "studio-turn", sessionId: "studio-slot1-session", prompt: "orig", answer: "ok", status: "completed", submissionState: "submitted", createdAt: now, updatedAt: now, completedAt: now }],
     });
     let runtimeCalls = 0;
-    const recoveryRuntime: WebRuntimeFactory = async () => {
-      runtimeCalls++;
-      return {
-        provider: {
-          id: "chatgpt",
-          getCapabilities: async () => { throw new Error("unexpected"); },
-          openSession: async () => { throw new Error("unexpected"); },
-          submitTurn: async () => { throw new Error("unexpected"); },
-          observeTurn: async () => undefined,
-          closeSession: async () => {},
-          recoverArchivedTurn: async (_record, onUpdate) => {
-            const done = { ...cgTurn, status: "completed" as const, submissionState: "submitted" as const, answer: "ok", completedAt: now };
-            await onUpdate(done);
-            return { turn: done };
-          },
-        },
-        close: async () => {},
-      };
-    };
+    const createRuntime: WebRuntimeFactory = async () => { runtimeCalls++; throw new Error("unexpected runtime"); };
     // Wrong slot on existing session fails target_mismatch BEFORE opening remote.
-    await expect(runWebCommand(["ask", "--session", "cg-slot1-session", "--slot", "2"], {
-      paths, archive, listPresentProfiles, createRuntime: recoveryRuntime, readPrompt: async () => "",
+    await expect(runWebCommand(["ask", "--session", "studio-slot1-session", "--slot", "2"], {
+      paths, archive, listPresentProfiles, createRuntime, readPrompt: async () => "",
     })).rejects.toThrow("does not match the session owner");
     expect(runtimeCalls).toBe(0);
     // Non-empty new turn on disabled slot 1 is refused BEFORE opening remote.
-    await expect(runWebCommand(["ask", "--session", "cg-slot1-session"], {
-      paths, archive, listPresentProfiles, createRuntime: recoveryRuntime, readPrompt: async () => "new turn",
-    })).rejects.toThrow("chatgpt slot 1 is disabled");
+    await expect(runWebCommand(["ask", "--session", "studio-slot1-session"], {
+      paths, archive, listPresentProfiles, createRuntime, readPrompt: async () => "new turn",
+    })).rejects.toThrow("ai-studio slot 1 is disabled");
     expect(runtimeCalls).toBe(0);
-    // Empty-stdin read-only reconciliation on disabled slot 1 SUCCEEDS.
-    const reconciled = await runWebCommand(["ask", "--session", "cg-slot1-session"], {
-      paths, archive, listPresentProfiles, createRuntime: recoveryRuntime, readPrompt: async () => "",
-    });
-    expect(reconciled).toMatchObject({ turn: { status: "completed", answer: "ok" }, reconciliation: { state: "adopted" } });
-    expect(runtimeCalls).toBe(1);
-
     // Disabled Gemini profile still permits web cancel and archived reads.
     await runWebCommand(["disable", "--provider", "gemini", "--slot", "2"], { paths, listPresentProfiles });
     const brokerCalls: unknown[] = [];
@@ -2426,8 +2303,8 @@ test("per-profile disable/enable, aliases, single-eligible slot selection, and o
     });
     expect(cancelled).toEqual({ cancelled: true });
     expect(brokerCalls).toEqual([{ scope: { providerId: "gemini", profileSlot: 2 }, req: { kind: "control", request: { command: "cancel", sessionId: "gem-task", profileSlot: 2 } } }]);
-    expect(await runWebCommand(["transcripts", "--provider", "chatgpt"], { paths, archive })).toMatchObject({ transcripts: [{ sessionId: "cg-slot1-session" }] });
-    expect(await runWebCommand(["sessions", "--provider", "chatgpt", "--slot", "1"], { paths, archive })).toMatchObject({ sessions: [{ sessionId: "cg-slot1-session" }] });
+    expect(await runWebCommand(["transcripts", "--provider", "ai-studio"], { paths, archive })).toMatchObject({ transcripts: [{ sessionId: "studio-slot1-session" }] });
+    expect(await runWebCommand(["sessions", "--provider", "ai-studio", "--slot", "1"], { paths, archive })).toMatchObject({ sessions: [{ sessionId: "studio-slot1-session" }] });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

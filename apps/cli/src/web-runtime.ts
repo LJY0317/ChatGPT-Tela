@@ -4,27 +4,17 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { BROWSER_INSPECTION_INPUT, BROWSER_INPUT_PREPARATION, BROWSER_PAGE_AUTOMATION, BROWSER_USER_HIDE, waitOutsideRendererBudget, type BrowserHost, type BrowserSurfaceCapability, type BrowserSurfaceLease, type BrowserPageAutomation } from "@tela/browser-host";
-import {
-  CHATGPT_SAVED_CHAT_URL, CHATGPT_SURFACE_DRIVER, CHATGPT_WEB_EFFORTS,
-  ChatGptDomSurfaceDriver, ChatGptWebDelegationAdapter, historyConversationFingerprint, observeChatGptAccountIdentity,
-  type ChatGptWebEffort,
-} from "@tela/chatgpt";
-import {
-  assertChatGptTelaAccountBinding,
-  readChatGptTelaAccountBinding, resolveChatGptTelaBrowserProfile,
-} from "@tela/chatgpt-profile/browser-profile";
+import { BROWSER_INSPECTION_INPUT, BROWSER_INPUT_PREPARATION, BROWSER_PAGE_AUTOMATION, BROWSER_USER_HIDE, type BrowserHost, type BrowserSurfaceCapability, type BrowserSurfaceLease, type BrowserPageAutomation } from "@tela/browser-host";
 import { createElectronMainProcessBrowserHost, type ElectronMainRuntimeLike, type InputTiming } from "@tela/electron-host";
 import {
-  createGeminiWebRuntime, GeminiWebProfileManager, GeminiWebChatProvider, GeminiTaskAdapter, GEMINI_TASK_RECOVERY_WARNING, geminiConnectorBodyFingerprint, geminiTaskError, geminiTaskBlocksFollowUp, hasGeminiTaskConversation, isGeminiTaskGroupProtected, taskSteeringProofs, unresolvedGeminiTask, type GeminiTask, type GeminiTaskSnapshot,
+  createGeminiWebRuntime, GeminiWebProfileManager, GeminiWebChatProvider, GeminiTaskAdapter, GEMINI_TASK_RECOVERY_WARNING, geminiConnectorBodyFingerprint, geminiTaskError, geminiTaskBlocksFollowUp, hasGeminiTaskConversation, historyConversationFingerprint, isGeminiTaskGroupProtected, taskSteeringProofs, unresolvedGeminiTask, type GeminiTask, type GeminiTaskSnapshot,
 } from "@tela/provider-gemini-web";
 import { AiStudioWebProvider, ensureAiStudioUserDataDirectory, resolveAiStudioWebProfile } from "@tela/provider-ai-studio-web";
-import { ClaudeWebProvider, ensureClaudeUserDataDirectory, resolveClaudeWebProfile } from "@tela/provider-claude-web";
 import { resolveProductPaths, type ProductPaths } from "@tela/product-lifecycle";
 import {
-  WebAskRefusal, validateCallerReason, type WebAskNextAction, FileTranscriptArchive, readWebDelegationConfig, WebDelegationManager, WebDelegationOrchestrator,
+  WebAskRefusal, requireActiveWebRecord, validateCallerReason, type WebAskNextAction, FileTranscriptArchive, readWebDelegationConfig, WebDelegationManager, WebDelegationOrchestrator,
   isExistingDraftError, type ExistingDraftSummary,
-  conversationPolicy, cumulativeConversationUsage, hasSteeringActivity, unresolvedDelegationTurn, isRemoteCleanupSupportedProvider, partitionRemoteCleanupCandidates, remoteCleanupCandidates, REMOTE_CLEANUP_LIMIT,
+  conversationPolicy, cumulativeConversationUsage, unresolvedDelegationTurn, isRemoteCleanupSupportedProvider, partitionRemoteCleanupCandidates, remoteCleanupCandidates, REMOTE_CLEANUP_LIMIT,
   type ActiveTurnIdentity, type WebDelegationAskResult, type WebDelegationConfig, type WebDelegationProvider, type WebDelegationSteerResult,
   type WebApprovalAutomation, type WebExecutionMode, type WebProviderId, type DelegationSession, type DelegationTurn, type ArchivedDelegationTranscript,
 } from "@tela/web-delegation-core";
@@ -49,7 +39,8 @@ export interface WebAskResult extends WebDelegationAskResult {
   readonly lastSteeringError?: string;
   /** The browser lease may acquire a new id on recovery; the archive keeps its original id. */
   readonly runtimeError?: string;
-  readonly reconciliation?: { readonly state: "adopted" | "unconfirmed"; readonly reason?: string };
+  /** The prompt was sent, but the settled conversation cannot prove its answer. */
+  readonly reconciliation?: { readonly state: "unconfirmed"; readonly reason: string };
 }
 
 export interface WebExistingDraftResult {
@@ -234,7 +225,7 @@ export async function runWebTaskControl(request: WebTaskControlRequest, createRu
       try {
         const task = adapter.listTasks().find(candidate => candidate.taskId === taskId);
         const record = recovery.archive.read(saved.archiveSessionId ?? saved.sessionId ?? saved.taskId);
-        if (task && record) syncTaskArchive(record, task, recovery.archive);
+        if (task && record && archiveOwnsTask(record, task)) syncTaskArchive(record, task, recovery.archive);
       } catch (error) {
         runtimeError = "Task transcript synchronization: " + (error instanceof Error ? error.message : String(error));
       }
@@ -282,37 +273,6 @@ export async function launchWebProfileSetup(executable: string, entrypoint: stri
   } finally { process.removeListener("SIGINT", interrupt); process.removeListener("SIGTERM", terminate); }
 }
 
-function chatGptEffort(value: string | undefined): ChatGptWebEffort | undefined {
-  if (value === undefined) return undefined;
-  const effort = CHATGPT_WEB_EFFORTS.find(candidate => candidate === value);
-  if (!effort) throw new CliRefusalError("ChatGPT --effort must be one of " + CHATGPT_WEB_EFFORTS.join(", "));
-  return effort;
-}
-
-/** Adapt the production page-automation lease to Slice 4A's explicit semantic capability. */
-export function withChatGptSurfaceDriver(host: BrowserHost): BrowserHost {
-  return {
-    async acquire(input) {
-      const lease = await host.acquire(input);
-      if (lease.capability(CHATGPT_SURFACE_DRIVER)) return lease;
-      const page = lease.capability(BROWSER_PAGE_AUTOMATION);
-      if (!page) {
-        await host.release(lease.leaseId);
-        throw new Error("ChatGPT browser surface does not expose page automation");
-      }
-      const driver = new ChatGptDomSurfaceDriver(page);
-      return Object.freeze({
-        ...lease,
-        capability<T>(capability: BrowserSurfaceCapability<T>): T | undefined {
-          return capability.key === CHATGPT_SURFACE_DRIVER.key ? driver as T : lease.capability(capability);
-        },
-      });
-    },
-    release: id => host.release(id),
-    close: () => host.close(),
-  };
-}
-
 type RevealableHost = Awaited<ReturnType<typeof createElectronMainProcessBrowserHost>>;
 
 export function approvalContinuation(host: BrowserHost, providerId: WebProviderId, progress = (message: string) => console.error(message), jobSignal?: AbortSignal): NonNullable<WebRuntime["continueAfterApproval"]> {
@@ -324,7 +284,7 @@ export function approvalContinuation(host: BrowserHost, providerId: WebProviderI
       throw new Error("The browser runtime cannot reveal the pending approval");
     }
     const browserSessionId = initial.runtimeSessionId ?? initial.session.id;
-    const taskId = providerId === "gemini" || providerId === "claude" ? providerId + "-web-" + browserSessionId : browserSessionId;
+    const taskId = providerId === "gemini" ? "gemini-web-" + browserSessionId : browserSessionId;
     const surfaces = physical.listSurfaces().filter(surface => surface.taskId === taskId);
     if (surfaces.length !== 1) throw new Error("The pending approval browser is not uniquely owned");
     const id = surfaces[0]!.id;
@@ -392,7 +352,7 @@ export class ProfileInputGate {
     const previous = this.tail;
     let release!: () => void;
     this.tail = new Promise<void>(resolve => { release = resolve; });
-    await waitOutsideRendererBudget(() => previous);
+    await previous;
     const owner = { active: true, preparations: new Map<object, Promise<() => Promise<void>>>() };
     try { return await this.context.run(owner, action); }
     finally {
@@ -470,9 +430,7 @@ export function serializeWebPreparation(runtime: WebRuntime, gate: ProfileInputG
 
 export function resolveWebProfile(providerId: WebProviderId, slot: number) {
   switch (providerId) {
-    case "chatgpt": return { ...resolveChatGptTelaBrowserProfile({ slot }), entrypoint: CHATGPT_SAVED_CHAT_URL, partition: undefined };
     case "gemini": return new GeminiWebProfileManager().resolve(slot);
-    case "claude": return resolveClaudeWebProfile({ slot });
     case "ai-studio": return resolveAiStudioWebProfile({ slot });
   }
 }
@@ -482,7 +440,7 @@ export async function createProfileWebHost(providerId: WebProviderId, slot: numb
   const { app, BrowserWindow } = mainRuntime;
   return createElectronMainProcessBrowserHost({
     profileId: profile.profileId, userDataDir: profile.userDataDir, ...(timing ? { timing } : {}),
-    ...(profile.partition ? { partition: profile.partition } : {}),
+    partition: profile.partition,
     window: { title: "Tela " + providerId, width: 1280, height: 900, minWidth: 800, minHeight: 600 },
     loadRuntime: async () => ({ app, BrowserWindow, screen: mainRuntime.screen } as unknown as ElectronMainRuntimeLike),
   });
@@ -494,23 +452,8 @@ export async function createElectronWebRuntime(
   shared: { host: RevealableHost; input: ProfileInputGate; progress?: (message: string) => void; signal?: AbortSignal },
 ): Promise<WebRuntime> {
   requireWebElectronMain(request.providerId);
-  if (request.providerId === "chatgpt" && request.mode !== "chat") {
-    throw new CliRefusalError("ChatGPT independent Web runtime supports chat mode only");
-  }
-  const effort = request.providerId === "chatgpt" ? chatGptEffort(request.effort) : undefined;
   const physical = shared.host;
   const host = jobHost(physical, shared.input, shared.signal);
-  if (request.providerId === "claude") {
-    if (request.mode !== "chat" || request.effort !== undefined) throw new CliRefusalError("Claude supports chat mode, model and connector selection only");
-    const profile = resolveClaudeWebProfile({ slot: request.profileSlot });
-    ensureClaudeUserDataDirectory(profile);
-    try {
-      const provider = new ClaudeWebProvider({ browserHost: host, profileSlot: profile.slot, profileUserDataDir: profile.userDataDir,
-        ...(request.model !== undefined ? { model: request.model } : {}),
-        ...(request.connector !== undefined ? { connectorName: request.connector } : {}) });
-      return { provider, continueAfterApproval: approvalContinuation(physical, "claude", shared?.progress, shared?.signal), close: () => host.close() };
-    } catch (error) { await host.close(); throw error; }
-  }
   if (request.providerId === "ai-studio") {
     if (request.mode !== "playground" || request.connector !== undefined || request.effort !== undefined) {
       throw new CliRefusalError("AI Studio supports playground mode and model selection only");
@@ -523,55 +466,22 @@ export async function createElectronWebRuntime(
       return { provider, close: () => host.close() };
     } catch (error) { await host.close(); throw error; }
   }
-  if (request.providerId === "gemini") {
-    const profiles = new GeminiWebProfileManager();
-    const profile = profiles.resolve(request.profileSlot);
-    profiles.ensureUserDataDirectory(profile);
-    try {
-      const runtime = createGeminiWebRuntime({
-        profile, browserHost: host,
-        wrapProvider: (provider: GeminiWebChatProvider) => serializeProviderPreparation(provider, shared.input),
-        approvalPolicy: request.approvalAutomation === "full_access" ? "always" : "off",
-        ...(request.connector !== undefined ? { connectorName: request.connector } : {}),
-        // Task creation supplies its selection explicitly; steering must not reopen its picker.
-        ...(request.mode === "chat" && request.model ? { model: request.model } : {}),
-        ...(request.mode === "chat" && request.effort ? { effort: request.effort } : {}),
-      });
-      return { provider: runtime.provider, geminiTasks: runtime.tasks,
-        continueAfterApproval: approvalContinuation(physical, "gemini", shared?.progress, shared?.signal), close: () => runtime.close() };
-    } catch (error) { await host.close(); throw error; }
-  }
-  const profile = resolveChatGptTelaBrowserProfile({ slot: request.profileSlot });
-  if (!readChatGptTelaAccountBinding(profile)) {
-    throw new CliRefusalError(profile.profileId + " has no verified account binding; complete ChatGPT profile setup first");
-  }
+  const profiles = new GeminiWebProfileManager();
+  const profile = profiles.resolve(request.profileSlot);
+  profiles.ensureUserDataDirectory(profile);
   try {
-    let accountFingerprint: string;
-    const probeId = randomUUID();
-    const probe = await host.acquire({ taskId: "chatgpt-tela-account-observation", epochId: probeId });
-    try {
-      await probe.navigate(CHATGPT_SAVED_CHAT_URL);
-      const identity = await observeChatGptAccountIdentity(probe);
-      assertChatGptTelaAccountBinding(profile, identity.accountFingerprint);
-      accountFingerprint = identity.accountFingerprint;
-    } finally { await host.release(probe.leaseId); }
-    return {
-      provider: new ChatGptWebDelegationAdapter({
-        browserHost: withChatGptSurfaceDriver(host), profileSlot: profile.slot,
-        profileUserDataDir: profile.userDataDir, accountFingerprint,
-        approvalAutomationMode: request.approvalAutomation ?? "off",
-        ...(request.replaceDraft === true ? { replaceDraft: true } : {}),
-        ...(request.model !== undefined ? { modelId: request.model } : {}),
-        ...(effort !== undefined ? { reasoningEffort: effort } : {}),
-        ...(request.connector !== undefined ? { connectorName: request.connector } : {}),
-      }),
-      continueAfterApproval: approvalContinuation(physical, "chatgpt", shared?.progress, shared?.signal),
-      close: () => host.close(),
-    };
-  } catch (error) {
-    await host.close();
-    throw error;
-  }
+    const runtime = createGeminiWebRuntime({
+      profile, browserHost: host,
+      wrapProvider: (provider: GeminiWebChatProvider) => serializeProviderPreparation(provider, shared.input),
+      approvalPolicy: request.approvalAutomation === "full_access" ? "always" : "off",
+      ...(request.connector !== undefined ? { connectorName: request.connector } : {}),
+      // Task creation supplies its selection explicitly; steering must not reopen its picker.
+      ...(request.mode === "chat" && request.model ? { model: request.model } : {}),
+      ...(request.mode === "chat" && request.effort ? { effort: request.effort } : {}),
+    });
+    return { provider: runtime.provider, geminiTasks: runtime.tasks,
+      continueAfterApproval: approvalContinuation(physical, "gemini", shared?.progress, shared?.signal), close: () => runtime.close() };
+  } catch (error) { await host.close(); throw error; }
 }
 
 function orchestrator(runtime: WebRuntime, request: WebRuntimeRequest, options: WebExecutionOptions): WebDelegationOrchestrator {
@@ -669,7 +579,7 @@ export async function runWebCleanup(request: WebCleanupRequest, options: WebExec
     if (!runtime.provider.cleanupConversation) return { ...request, limit: REMOTE_CLEANUP_LIMIT, supported: false as const, results: [] };
     for (const candidate of candidates) {
       options.signal?.throwIfAborted();
-      let record = candidate.record;
+      let record = requireActiveWebRecord(candidate.record);
       if (record !== candidate.original) {
         try { record = options.archive.save(record, candidate.original); }
         catch { results.push({ ...cleanupSummary(candidate), status: "archive_changed" }); continue; }
@@ -711,7 +621,7 @@ function taskTurnId(task: GeminiTask): string {
   return task.turn?.id ?? (task.failure?.submissionState === "not_submitted" ? "not-submitted:" : "unconfirmed:") + task.taskId;
 }
 
-function archiveOwnsTask(record: ArchivedDelegationTranscript, task: GeminiTask): boolean {
+function archiveOwnsTask(record: ArchivedDelegationTranscript, task: GeminiTask): record is ArchivedDelegationTranscript<WebProviderId> {
   return record.session.providerId === "gemini" && record.session.mode === "task"
     && record.session.profileSlot === task.profileSlot
     && (record.session.accountFingerprint === undefined || task.accountFingerprint === undefined
@@ -770,7 +680,7 @@ function resolveInheritedGeminiTaskConnector(
 
 /** Repair only the matching persisted turn and missing route. A cached final
  * answer, later sibling turns and their session activity remain authoritative. */
-function syncTaskArchive(record: ArchivedDelegationTranscript, task: GeminiTask, archive: WebCommandArchive): ArchivedDelegationTranscript {
+function syncTaskArchive(record: ArchivedDelegationTranscript<WebProviderId>, task: GeminiTask, archive: WebCommandArchive): ArchivedDelegationTranscript<WebProviderId> {
   if (!archiveOwnsTask(record, task) || record.session.status === "closed") return record;
   const saved = record.turns.find(turn => turn.id === taskTurnId(task) && turn.prompt === task.prompt);
   if (!saved) return record;
@@ -834,14 +744,19 @@ function applyTaskFallback(result: WebAskResult, config: WebDelegationConfig, ar
   }
 }
 
+function geminiUnconfirmedObservationMessage(sessionId: string, reason: string): string {
+  return `Gemini Task is not generating and ownership could not be proven (${reason}); local observation ended. The prompt was already sent; do not resend. Resume read-only with \`tela web ask --provider gemini --mode task --session ${sessionId} < /dev/null\`.`;
+}
+
 /** Use the Task adapter as the only submit/restore owner. The archive is a projection, not a second sender. */
 async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskRequest, archive: WebCommandArchive,
   onActive: (taskId: string, sessionId: string) => Promise<void>, config: WebDelegationConfig, eventDriven = false, jobSignal?: AbortSignal,
   claimTask?: WebExecutionOptions["claimTask"], recoveryOnly = false, onSubmittedTurn?: WebExecutionOptions["onSubmittedTurn"],
   inheritedConnector?: InheritedGeminiConnector) {
   let task!: GeminiTaskSnapshot;
-  let previous: ArchivedDelegationTranscript | undefined;
+  let previous: ArchivedDelegationTranscript<WebProviderId> | undefined;
   let observationError: string | undefined;
+  let reconciliation: WebAskResult["reconciliation"];
   let parent: GeminiTask | undefined;
   let predecessor: DelegationSession | undefined;
   let rotationReason: string | undefined;
@@ -1006,7 +921,8 @@ async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskR
       ...(turn.error !== undefined ? { error: turn.error } : {}),
       ...(task.parentTaskId !== undefined ? { parentTaskId: task.parentTaskId } : {}),
       ...(task.sessionId !== undefined && task.sessionId !== sessionId ? { runtimeSessionId: task.sessionId } : {}),
-      ...(observationError !== undefined ? { observationError } : {}) };
+      ...(observationError !== undefined ? { observationError } : {}),
+      ...(reconciliation !== undefined ? { reconciliation } : {}) };
     let saved: WebAskResult;
     try {
       const model = task.model ?? previous?.model;
@@ -1028,6 +944,20 @@ async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskR
         if (!observed) throw new Error("Gemini Task disappeared during observation");
         task = observed;
         observationError = undefined;
+        reconciliation = undefined;
+        if (task.status === "running" && observed.observationUnconfirmedReason) {
+          reconciliation = { state: "unconfirmed", reason: observed.observationUnconfirmedReason };
+          observationError = geminiUnconfirmedObservationMessage(sessionId, observed.observationUnconfirmedReason);
+          emitDiagnosticEvent("chatgpt_tela_work", "web_observer_released_unconfirmed", {
+            provider_kind: "gemini",
+            profile_slot: task.profileSlot,
+            mode: "task",
+            reason_class: observed.observationUnconfirmedReason,
+            turn_fingerprint: diagnosticFingerprint(taskTurnId(task)),
+            task_fingerprint: diagnosticFingerprint(task.taskId),
+          });
+          return result = record();
+        }
         // The adapter already persists each observation. Refresh the transcript on
         // a status boundary, not on every running poll.
         if (task.status !== "running" || result.turn.status !== "running" || result.session.conversationId !== task.conversationId
@@ -1075,7 +1005,10 @@ async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskR
       const observed = await adapter.restoreTask(task.taskId, true, previous);
       if (!observed) throw new Error("Gemini Task disappeared during read-only recovery");
       task = observed;
-      if (task.status === "running" || task.status === "waiting_approval") {
+      if (task.status === "running" && observed.observationUnconfirmedReason) {
+        reconciliation = { state: "unconfirmed", reason: observed.observationUnconfirmedReason };
+        observationError = geminiUnconfirmedObservationMessage(sessionId, observed.observationUnconfirmedReason);
+      } else if (task.status === "running" || task.status === "waiting_approval") {
         observationError = "Gemini Task final answer is not yet proven; the submitted turn was not replayed";
       }
     } catch (error) { observationError = error instanceof Error ? error.message : String(error); }
@@ -1103,23 +1036,6 @@ export async function runWebAsk(request: WebAskRequest, options: WebExecutionOpt
     throw new WebAskRefusal("invalid_request", "Pass the prompt on standard input", "request_validation");
   }
   const { prompt, owner: _owner, sessionId, noAutoApproval, noConnector, callerReason: _callerReason, callerReasonNote: _note, ...selection } = request;
-  if (selection.providerId === "chatgpt" && selection.mode === "chat"
-    && sessionId !== undefined && !prompt.trim() && !request.rotate && !request.followUp) {
-    const record = options.archive.read(sessionId);
-    if (!record || record.session.providerId !== "chatgpt" || record.session.profileSlot !== selection.profileSlot
-      || record.session.mode !== "chat") throw new WebAskRefusal("target_mismatch", "ChatGPT recovery session does not match the selected profile", "session_lookup");
-    const pending = record.turns.filter(unresolvedDelegationTurn);
-    // A live observer can prove the new author. The archived recovery proof
-    // identifies only the original prompt, whose answer may now be stale.
-    if (pending.length === 1 && hasSteeringActivity(pending[0]!)) {
-      return { session: record.session, turn: pending[0]!, transcript: record,
-        reconciliation: { state: "unconfirmed", reason: "steering_lineage_unconfirmed" } };
-    }
-    if (pending.length === 1 && !pending[0]!.chatGptRecovery?.conversationId) {
-      return { session: record.session, turn: pending[0]!, transcript: record,
-        reconciliation: { state: "unconfirmed", reason: "conversation_missing" } };
-    }
-  }
   const approvalAutomation = noAutoApproval ? "off" : options.config.approvalAutomation;
   if (!options.createRuntime) throw Error("Web broker runtime is required");
   const inheritedConnector = selection.providerId === "gemini"
@@ -1160,30 +1076,6 @@ export async function runWebAsk(request: WebAskRequest, options: WebExecutionOpt
   let runtimeError: string | undefined;
   let unregisterTask: (() => void) | undefined;
   try {
-    if (selection.providerId === "chatgpt" && selection.mode === "chat"
-      && sessionId !== undefined && !prompt.trim() && !request.rotate && !request.followUp) {
-      const record = options.archive.read(sessionId);
-      if (!record || record.session.providerId !== "chatgpt" || record.session.profileSlot !== selection.profileSlot
-        || record.session.mode !== "chat") throw new WebAskRefusal("target_mismatch", "ChatGPT recovery session does not match the selected profile", "session_lookup");
-      if (!runtime.provider.recoverArchivedTurn) throw new Error("ChatGPT read-only reconciliation is unavailable");
-      let transcript = record;
-      const recovered = await runtime.provider.recoverArchivedTurn(record, turn => {
-        const turns = record.turns.map(item => item.id === turn.id ? turn : item);
-        transcript = options.archive.save({ session: {
-          ...record.session, ...(turn.chatGptRecovery?.conversationId ? {
-            conversationId: turn.chatGptRecovery.conversationId,
-          } : {}), updatedAt: turn.updatedAt, lastActivityAt: turn.updatedAt, usage: cumulativeConversationUsage(turns, record),
-        }, turns,
-          ...(record.model ? { model: record.model } : {}),
-          ...(record.reasoningEffort ? { reasoningEffort: record.reasoningEffort } : {}) });
-      });
-      emitDiagnosticEvent("chatgpt_tela_work", "web_archived_recovery_result", {
-        turn_fingerprint: diagnosticFingerprint(recovered.turn.id),
-        status: recovered.turn.status, reason_class: recovered.reason ?? "terminal_recovered",
-      });
-      result = { session: transcript.session, turn: recovered.turn, transcript,
-        reconciliation: recovered.reason ? { state: "unconfirmed", reason: recovered.reason } : { state: "adopted" } };
-    } else {
     let resume: (signal?: AbortSignal) => Promise<WebAskResult>;
     if (selection.providerId === "gemini" && selection.mode === "task") {
       if (runtime.provider.id !== "gemini") throw new Error("Web runtime returned a different provider");
@@ -1208,8 +1100,7 @@ export async function runWebAsk(request: WebAskRequest, options: WebExecutionOpt
         ...(request.replaceDraft === true ? { replaceDraft: true } : {}),
         ...(request.rotate ? { rotate: true } : {}), ...(request.replacesSessionId !== undefined ? { replacesSessionId: request.replacesSessionId } : {}),
         ...(request.callerReason !== undefined ? { callerReason: request.callerReason } : {}),
-        ...(request.callerReasonNote !== undefined ? { callerReasonNote: request.callerReasonNote } : {}),
-        ...(request.temporary ? { kind: "temporary" as const } : {}) });
+        ...(request.callerReasonNote !== undefined ? { callerReasonNote: request.callerReasonNote } : {}) });
       const pending = result;
       resume = signal => execution.waitForTurn(pending.session.id, pending.turn.id, signal);
     }
@@ -1231,7 +1122,7 @@ export async function runWebAsk(request: WebAskRequest, options: WebExecutionOpt
     }
     if (result) {
       const conversationId = result.transcript?.session.conversationId ?? result.session.conversationId;
-      const conversationFingerprint = selection.providerId === "chatgpt" || selection.providerId === "gemini"
+      const conversationFingerprint = selection.providerId === "gemini"
         ? historyConversationFingerprint(selection.providerId, conversationId)
         : undefined;
       const isContinuingFollowUp = selection.mode === "task"
@@ -1243,8 +1134,7 @@ export async function runWebAsk(request: WebAskRequest, options: WebExecutionOpt
         && result.transcript?.session.kind === "saved"
         && result.transcript.session.ownership === "created";
       const renameSkipReason =
-        result.session.kind === "temporary" ? "temporary_chat"
-        : result.turn.status !== "completed" ? "turn_not_completed"
+        result.turn.status !== "completed" ? "turn_not_completed"
         : !result.transcript ? "transcript_missing"
         : result.conversationPolicy?.reused === true && !canRepairReusedTitle ? "reused_conversation"
         : result.conversationPolicy?.reused !== true && result.conversationPolicy?.reused !== false ? "conversation_policy_unproven"
@@ -1274,7 +1164,6 @@ export async function runWebAsk(request: WebAskRequest, options: WebExecutionOpt
           });
         }
       }
-    }
     }
   } catch (error) {
     if (!isExistingDraftError(error)) throw error;

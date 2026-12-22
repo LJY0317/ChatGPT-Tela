@@ -20,26 +20,6 @@ export interface BrowserSurfaceLease {
   capability<T>(capability: BrowserSurfaceCapability<T>): T | undefined;
 }
 
-export interface BrowserPreviewRegion {
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
-  readonly viewportWidth: number;
-  readonly viewportHeight: number;
-  readonly identity: string;
-}
-
-export interface BrowserReadOnlyPreview {
-  /** Capture the currently rendered surface without revealing, focusing, or sending input to it. */
-  captureJpeg(lowerViewport?: boolean, signal?: AbortSignal,
-    readRegion?: (signal?: AbortSignal) => Promise<BrowserPreviewRegion | undefined>): Promise<Uint8Array>;
-}
-
-export const BROWSER_READ_ONLY_PREVIEW = createBrowserSurfaceCapability<BrowserReadOnlyPreview>(
-  "browser-read-only-preview",
-);
-
 export const BROWSER_INSPECTION_INPUT = createBrowserSurfaceCapability<{
   setInteractive(interactive: boolean): void;
 }>("browser-inspection-input");
@@ -57,8 +37,6 @@ export const BROWSER_INPUT_OWNERSHIP = createBrowserSurfaceCapability<{
   current(): { readonly revision: number; readonly available: boolean; readonly signal: AbortSignal };
   /** Optional post-acceptance fence. Proven viewing gestures preserve it; unknown input does not. */
   observationCurrent?(): { readonly revision: number; readonly available: boolean; readonly pending: boolean };
-  /** Explicit human Stop on this surface, not ordinary viewing or consent. */
-  manualStopCurrent?(): AbortSignal;
 }>("browser-input-ownership");
 
 /** A user closing this exact browser window, not a document/navigation or
@@ -81,30 +59,6 @@ export const BROWSER_MAIN_FRAME_HTTP_STATUS = createBrowserSurfaceCapability<{
   current(): { readonly url: string; readonly status: number } | undefined;
 }>("browser-main-frame-http-status");
 
-/** Transport metadata already observed by the host's passive webRequest listener.
- * No URL, headers, body, cookies or request payload cross this capability. */
-export interface BrowserNetworkPostEvent {
-  readonly requestId: number;
-  readonly stage: "sent" | "response";
-  readonly timestampMs: number;
-  /** Strict ChatGPT conversation-submission endpoint, not title/other API POSTs. */
-  readonly conversationPost: boolean;
-  /** In-place turn adjustment, distinct from starting a new answer stream. */
-  readonly steeringPost?: true;
-  readonly streamCandidate: boolean;
-  readonly httpStatus?: number;
-}
-
-export interface BrowserNetworkPostWindow {
-  snapshot(): { readonly revision: number; readonly events: readonly BrowserNetworkPostEvent[]; readonly overflowed: boolean };
-  waitForChange(revision: number, signal?: AbortSignal): Promise<void>;
-  close(): void;
-}
-
-export const BROWSER_NETWORK_POSTS = createBrowserSurfaceCapability<{
-  begin(): BrowserNetworkPostWindow;
-}>("browser-network-posts");
-
 export interface BrowserHost {
   /** All surfaces owned by this profile host, including non-task operations. */
   readonly activeSurfaceCount?: number;
@@ -120,9 +74,7 @@ export interface BrowserHost {
 export * from "./controlled";
 export * from "./page-automation";
 export * from "./page-transition";
-export * from "./diagnostics";
 
 export * from "./profile";
 
 export * from "./composer-draft";
-export * from "./input-wait-budget";

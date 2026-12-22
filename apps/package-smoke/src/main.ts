@@ -90,8 +90,8 @@ async function main(): Promise<void> {
     for (const service of ["gateway", "chat"] as const) {
       regularFile(join(output, manifest.services[service]!.executable), `packaged ${service} service`);
     }
-    if (!manifest.profileRuntime.setupEntrypoint) throw new Error("package is missing the login setup entrypoint");
-    regularFile(join(output, ...manifest.profileRuntime.setupEntrypoint.split("/")), "packaged login setup entrypoint");
+    if (!manifest.profileRuntime.geminiSetupEntrypoint) throw new Error("package is missing the login setup entrypoint");
+    regularFile(join(output, ...manifest.profileRuntime.geminiSetupEntrypoint.split("/")), "packaged login setup entrypoint");
     regularFile(join(output, ...manifest.profileRuntime.executable.split("/")), "packaged Electron executable");
     if (process.platform === "darwin") {
       if (!manifest.menuBar) throw new Error("macOS package smoke payload is missing menu bar metadata");

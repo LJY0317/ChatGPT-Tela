@@ -2,8 +2,9 @@ import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { chmodSync, closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import type { WebExecutionMode, WebProviderId } from "./index";
-import { DEFAULT_CONVERSATION_IDLE_DAYS, type WebConversationKind } from "./conversation-policy";
+import type { WebExecutionMode } from "./index";
+import { DEFAULT_CONVERSATION_IDLE_DAYS } from "./conversation-policy";
+import { isArchivedWebProviderId, isWebProviderId, RETIRED_WEB_PROVIDER_IDS, WEB_PROVIDER_IDS, type WebProviderId } from "./provider";
 import type { DelegationFallbackMode } from "./failure";
 
 export interface WebProfileConfig {
@@ -23,7 +24,6 @@ export interface WebProfileAliasMatch {
 export interface WebProviderConfig {
   readonly enabled: boolean;
   readonly mode: WebExecutionMode;
-  readonly conversationKind?: WebConversationKind;
   readonly concurrency?: number;
   readonly profileConcurrency?: Readonly<Record<string, number>>;
   readonly profiles?: Readonly<Record<string, WebProfileConfig>>;
@@ -40,27 +40,20 @@ export interface WebDelegationConfig {
   readonly fallback: { readonly mode: DelegationFallbackMode; readonly providers: readonly WebProviderId[] };
 }
 
-export const WEB_PROVIDER_IDS: readonly WebProviderId[] = Object.freeze(["chatgpt", "gemini", "ai-studio", "claude"]);
 const WEB_PROFILE_SLOT_KEYS: readonly string[] = Object.freeze(Array.from({ length: 99 }, (_, i) => String(i + 1)));
 const WEB_PROFILE_ALIAS_MAX_LENGTH = 64;
 
-// Each provider has its own default mode. Existing Codex delegation is separate.
+// Each provider has its own default mode. Codex and Claude use the CLI agent route.
 // Fresh installations keep every Web provider disabled until its login is verified.
 export const DEFAULT_WEB_DELEGATION_CONFIG: WebDelegationConfig = Object.freeze({
   approvalAutomation: "full_access",
   conversationPolicy: Object.freeze({ idleDays: DEFAULT_CONVERSATION_IDLE_DAYS, cleanup: "auto" }),
   providers: Object.freeze({
     gemini: Object.freeze({ enabled: false, mode: "task" }),
-    chatgpt: Object.freeze({ enabled: false, mode: "chat", conversationKind: "saved" }),
     "ai-studio": Object.freeze({ enabled: false, mode: "playground" }),
-    claude: Object.freeze({ enabled: false, mode: "chat" }),
   }),
   fallback: Object.freeze({ mode: "ask-first", providers: Object.freeze([]) }),
 });
-
-export function isWebProviderId(value: unknown): value is WebProviderId {
-  return value === "chatgpt" || value === "gemini" || value === "ai-studio" || value === "claude";
-}
 
 export function isWebExecutionMode(value: unknown): value is WebExecutionMode {
   return value === "chat" || value === "task" || value === "playground";
@@ -85,7 +78,7 @@ export function validateWebProfileAlias(value: unknown): string {
 }
 
 function validateMode(provider: WebProviderId, mode: WebExecutionMode): void {
-  if ((provider === "ai-studio") !== (mode === "playground") || (provider === "claude" && mode !== "chat")) {
+  if ((provider === "ai-studio") !== (mode === "playground")) {
     throw new Error(provider + " does not support " + mode + " mode");
   }
 }
@@ -116,17 +109,17 @@ export function parseWebDelegationConfig(value: unknown): WebDelegationConfig {
   if (cleanup !== "auto" && cleanup !== "manual") throw new Error("conversationPolicy.cleanup must be auto or manual");
   const approvalAutomation = raw.approvalAutomation === undefined ? DEFAULT_WEB_DELEGATION_CONFIG.approvalAutomation : raw.approvalAutomation;
   if (approvalAutomation !== "off" && approvalAutomation !== "full_access") throw new Error("approvalAutomation must be off or full_access");
-  const providers = raw.providers === undefined ? {} : record(raw.providers, "providers", WEB_PROVIDER_IDS);
+  // Entries of retired providers are ignored, not validated: an older file must
+  // keep loading, and updates leave them in place.
+  const providers = raw.providers === undefined ? {} : record(raw.providers, "providers", [...WEB_PROVIDER_IDS, ...RETIRED_WEB_PROVIDER_IDS]);
   function parseProvider(id: WebProviderId): WebProviderConfig {
     const defaults = DEFAULT_WEB_DELEGATION_CONFIG.providers[id];
-    const provider = providers[id] === undefined ? {} : record(providers[id], id, ["enabled", "mode", "concurrency", "profileConcurrency", "profiles", "contextBudgetBytes", ...(id === "chatgpt" ? ["conversationKind"] : [])]);
+    const provider = providers[id] === undefined ? {} : record(providers[id], id, ["enabled", "mode", "concurrency", "profileConcurrency", "profiles", "contextBudgetBytes"]);
     const enabled = provider.enabled === undefined ? defaults.enabled : provider.enabled;
     const mode = provider.mode === undefined ? defaults.mode : provider.mode;
     if (typeof enabled !== "boolean") throw new Error(`${id}.enabled must be a boolean`);
     if (!isWebExecutionMode(mode)) throw new Error(`${id}.mode must be chat, task or playground`);
     validateMode(id, mode);
-    const conversationKind = provider.conversationKind === undefined ? defaults.conversationKind : provider.conversationKind;
-    if (conversationKind !== undefined && conversationKind !== "saved" && conversationKind !== "temporary") throw new Error("chatgpt.conversationKind must be saved or temporary");
     const concurrency = provider.concurrency === undefined ? undefined : validateConcurrency(provider.concurrency);
     const contextBudgetBytes = provider.contextBudgetBytes;
     if (contextBudgetBytes !== undefined && (typeof contextBudgetBytes !== "number" || !Number.isSafeInteger(contextBudgetBytes) || contextBudgetBytes < 1)) {
@@ -174,22 +167,20 @@ export function parseWebDelegationConfig(value: unknown): WebDelegationConfig {
     return Object.freeze({ enabled, mode, ...(concurrency === undefined ? {} : { concurrency }),
       ...(contextBudgetBytes === undefined ? {} : { contextBudgetBytes }),
       ...(profileConcurrency === undefined ? {} : { profileConcurrency: Object.freeze(profileConcurrency) }),
-      ...(profiles === undefined ? {} : { profiles }), ...(conversationKind !== undefined ? { conversationKind } : {}) });
+      ...(profiles === undefined ? {} : { profiles }) });
   }
   const fallback = raw.fallback === undefined ? DEFAULT_WEB_DELEGATION_CONFIG.fallback
     : record(raw.fallback, "fallback", ["mode", "providers"]);
   const fallbackMode = fallback.mode === undefined ? DEFAULT_WEB_DELEGATION_CONFIG.fallback.mode : fallback.mode;
   const fallbackProviders = fallback.providers === undefined ? DEFAULT_WEB_DELEGATION_CONFIG.fallback.providers : fallback.providers;
   if (fallbackMode !== "ask-first" && fallbackMode !== "auto") throw new Error("fallback.mode must be ask-first or auto");
-  if (!Array.isArray(fallbackProviders) || fallbackProviders.some(provider => !isWebProviderId(provider))) {
-    throw new Error("fallback.providers must contain only chatgpt, gemini, ai-studio or claude provider ids");
+  if (!Array.isArray(fallbackProviders) || fallbackProviders.some(provider => !isArchivedWebProviderId(provider))) {
+    throw new Error("fallback.providers must contain only gemini or ai-studio provider ids");
   }
   if (new Set(fallbackProviders).size !== fallbackProviders.length) throw new Error("fallback.providers must not contain duplicates");
   return Object.freeze({ approvalAutomation, conversationPolicy: Object.freeze({ idleDays, cleanup }), providers: Object.freeze({
-    chatgpt: parseProvider("chatgpt"), gemini: parseProvider("gemini"),
-    "ai-studio": parseProvider("ai-studio"),
-    claude: parseProvider("claude"),
-  }), fallback: Object.freeze({ mode: fallbackMode, providers: Object.freeze([...fallbackProviders]) }) });
+    gemini: parseProvider("gemini"), "ai-studio": parseProvider("ai-studio"),
+  }), fallback: Object.freeze({ mode: fallbackMode, providers: Object.freeze(fallbackProviders.filter(isWebProviderId)) }) });
 }
 
 function readRawWebDelegationConfig(path: string): unknown {
@@ -285,7 +276,7 @@ export function resolveWebDelegationTarget(config: WebDelegationConfig, input: {
   if (providerId === undefined) {
     const enabled = enabledWebProviders(config);
     if (enabled.length === 0) {
-      throw new Error("No Web delegation providers are enabled. Connect a provider first with tela web connect --provider <chatgpt|gemini|ai-studio|claude>, or in Tela Work.");
+      throw new Error("No Web delegation providers are enabled. Connect a provider first with tela web connect --provider <gemini|ai-studio>, or in Tela Work.");
     }
     if (enabled.length > 1) {
       throw new Error(`Multiple Web delegation providers are enabled (${enabled.join(", ")}). Choose one with --provider <${enabled.join("|")}>.`);

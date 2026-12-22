@@ -20,38 +20,38 @@ precondition(!TelaStartPresentation(webConfigured: true, chatReady: true, gatewa
 precondition(TelaRequestBudget.seconds(path: "v1/ingress?public=1", method: "GET") == 30)
 
 let freshWebConfig = try! JSONDecoder().decode(TelaWebConfig.self, from: Data("""
-  {"approvalAutomation":"full_access","enabledProviders":[],"providers":{"chatgpt":{"enabled":false,"mode":"chat","concurrency":2},"gemini":{"enabled":false,"mode":"task","concurrency":2}}}
+  {"approvalAutomation":"full_access","enabledProviders":[],"providers":{"ai-studio":{"enabled":false,"mode":"playground","concurrency":2},"gemini":{"enabled":false,"mode":"task","concurrency":2}}}
   """.utf8))
-precondition(freshWebConfig.valid && freshWebConfig.autoApproveToolRequests && !freshWebConfig.isEnabled("chatgpt") && !freshWebConfig.isEnabled("gemini"))
+precondition(freshWebConfig.valid && freshWebConfig.autoApproveToolRequests && !freshWebConfig.isEnabled("ai-studio") && !freshWebConfig.isEnabled("gemini"))
 let offWebConfig = try! JSONDecoder().decode(TelaWebConfig.self, from: Data("""
-  {"approvalAutomation":"off","enabledProviders":["gemini"],"providers":{"chatgpt":{"enabled":false,"mode":"chat","concurrency":2},"gemini":{"enabled":true,"mode":"task","concurrency":2}}}
+  {"approvalAutomation":"off","enabledProviders":["gemini"],"providers":{"ai-studio":{"enabled":false,"mode":"playground","concurrency":2},"gemini":{"enabled":true,"mode":"task","concurrency":2}}}
   """.utf8))
-precondition(offWebConfig.valid && !offWebConfig.autoApproveToolRequests && !offWebConfig.isEnabled("chatgpt") && offWebConfig.isEnabled("gemini"))
+precondition(offWebConfig.valid && !offWebConfig.autoApproveToolRequests && !offWebConfig.isEnabled("ai-studio") && offWebConfig.isEnabled("gemini"))
 precondition(TelaWebProviderPresentation(enabled: false) == TelaWebProviderPresentation(enabled: false))
 let profileWebConfig = try! JSONDecoder().decode(TelaWebConfig.self, from: Data("""
-  {"approvalAutomation":"full_access","enabledProviders":["chatgpt"],"providers":{"chatgpt":{"enabled":true,"mode":"chat","concurrency":2,"profiles":{"2":{"enabled":false,"alias":"Work"}}},"gemini":{"enabled":false,"mode":"task","concurrency":2}}}
+  {"approvalAutomation":"full_access","enabledProviders":["ai-studio"],"providers":{"ai-studio":{"enabled":true,"mode":"playground","concurrency":2,"profiles":{"2":{"enabled":false,"alias":"Work"}}},"gemini":{"enabled":false,"mode":"task","concurrency":2}}}
   """.utf8))
-precondition(profileWebConfig.effectiveProfileState("chatgpt", slot: 1) == "enabled")
-precondition(profileWebConfig.effectiveProfileState("chatgpt", slot: 2) == "disabled_by_profile")
+precondition(profileWebConfig.effectiveProfileState("ai-studio", slot: 1) == "enabled")
+precondition(profileWebConfig.effectiveProfileState("ai-studio", slot: 2) == "disabled_by_profile")
 precondition(profileWebConfig.effectiveProfileState("gemini", slot: 1) == "disabled_by_provider")
-precondition(profileWebConfig.profileAlias("chatgpt", slot: 2) == "Work")
+precondition(profileWebConfig.profileAlias("ai-studio", slot: 2) == "Work")
 let decodedProfiles = try! JSONDecoder().decode(TelaWebProfiles.self, from: Data("""
   {"profiles":[
-    {"providerId":"chatgpt","profileSlot":1,"present":true,"providerEnabled":true,"enabled":true,"effectiveState":"enabled","concurrency":2},
-    {"providerId":"chatgpt","profileSlot":2,"alias":"Work","present":true,"providerEnabled":true,"profileEnabled":false,"enabled":false,"effectiveState":"disabled_by_profile","concurrency":4}
+    {"providerId":"ai-studio","profileSlot":1,"present":true,"providerEnabled":true,"enabled":true,"effectiveState":"enabled","concurrency":2},
+    {"providerId":"ai-studio","profileSlot":2,"alias":"Work","present":true,"providerEnabled":true,"profileEnabled":false,"enabled":false,"effectiveState":"disabled_by_profile","concurrency":4}
   ]}
   """.utf8))
 precondition(decodedProfiles.profiles.count == 2 && decodedProfiles.profiles[1].alias == "Work")
 let enabledRow = TelaWebProfileRowPresentation(
-  providerName: "ChatGPT", slot: 1, alias: nil, present: true, providerEnabled: true,
+  providerName: "AI Studio", slot: 1, alias: nil, present: true, providerEnabled: true,
   profileEnabled: nil, effectiveState: "enabled", activityStatus: "In use"
 )
-precondition(enabledRow.title == "ChatGPT · Profile 1" && enabledRow.subtitle == "Enabled · In use" && enabledRow.toggleAction == .disable && enabledRow.toggleActionTitle == "Turn off…" && enabledRow.canEditAlias)
+precondition(enabledRow.title == "AI Studio · Profile 1" && enabledRow.subtitle == "Enabled · In use" && enabledRow.toggleAction == .disable && enabledRow.toggleActionTitle == "Turn off…" && enabledRow.canEditAlias)
 let disabledRow = TelaWebProfileRowPresentation(
-  providerName: "ChatGPT", slot: 2, alias: "Work", present: true, providerEnabled: true,
+  providerName: "AI Studio", slot: 2, alias: "Work", present: true, providerEnabled: true,
   profileEnabled: false, effectiveState: "disabled_by_profile", activityStatus: nil
 )
-precondition(disabledRow.title == "ChatGPT · Profile 2 (Work)" && disabledRow.subtitle == "Off" && disabledRow.toggleAction == .enable && disabledRow.toggleActionTitle == "Turn on" && disabledRow.canEditAlias)
+precondition(disabledRow.title == "AI Studio · Profile 2 (Work)" && disabledRow.subtitle == "Off" && disabledRow.toggleAction == .enable && disabledRow.toggleActionTitle == "Turn on" && disabledRow.canEditAlias)
 let providerOffRow = TelaWebProfileRowPresentation(
   providerName: "Gemini", slot: 1, alias: nil, present: true, providerEnabled: false,
   profileEnabled: nil, effectiveState: "disabled_by_provider", activityStatus: nil
@@ -61,11 +61,11 @@ precondition(TelaWebProviderPresentation(enabled: false).statusLabel == "Not con
 precondition(TelaWebProviderPresentation(enabled: true).statusLabel == "Connected" && TelaWebProviderPresentation(enabled: true).primaryActionTitle == "Sign in again…" && TelaWebProviderPresentation(enabled: true).canDisable)
 precondition(TelaWebProviderPresentation(enabled: nil).statusLabel == "Status unavailable" && !TelaWebProviderPresentation(enabled: nil).canDisable)
 precondition(TelaWorkFirstPromptPresentation(enabledProviders: []) == nil)
-let firstGeminiPrompt = TelaWorkFirstPromptPresentation(enabledProviders: ["chatgpt", "gemini"], preferredProvider: "gemini")
+let firstGeminiPrompt = TelaWorkFirstPromptPresentation(enabledProviders: ["ai-studio", "gemini"], preferredProvider: "gemini")
 precondition(firstGeminiPrompt?.providerId == "gemini" && firstGeminiPrompt?.providerName == "Gemini")
 precondition(firstGeminiPrompt?.prompt == "Ask Gemini to review this plan and point out anything missing.")
-let fallbackPrompt = TelaWorkFirstPromptPresentation(enabledProviders: ["claude"], preferredProvider: "gemini")
-precondition(fallbackPrompt?.providerId == "claude" && fallbackPrompt?.prompt == "Ask Claude to review this plan and point out anything missing.")
+let fallbackPrompt = TelaWorkFirstPromptPresentation(enabledProviders: ["ai-studio"], preferredProvider: "gemini")
+precondition(fallbackPrompt?.providerId == "ai-studio" && fallbackPrompt?.prompt == "Ask AI Studio to review this plan and point out anything missing.")
 
 #if !TELA_CHAT_GUI
 let geminiHome = FileManager.default.temporaryDirectory.appendingPathComponent("tela-gemini-profile-" + UUID().uuidString)

@@ -14,8 +14,8 @@ describe("packaged CLI top-level error reporting", () => {
 
   test("expected refusals print one actionable line without stack traces", () => {
     const refusals = [
-      new ProfileBrowserInUseError("ChatGPT profile 1 is busy with a running delegation; try again when it finishes."),
-      new ProductActivityActiveError("profile-setup", "1"),
+      new ProfileBrowserInUseError("Gemini profile 1 is busy with a running delegation; try again when it finishes."),
+      new ProductActivityActiveError("web-broker", "gemini-1"),
       new CliRefusalError("line one\nline two", { exitCode: 2 }),
     ];
 
@@ -95,10 +95,10 @@ describe("packaged CLI top-level error reporting", () => {
     process.env.TELA_PROFILE_ROOT = root;
     try {
       const script = join(root, "refusal-broker.js");
-      writeFileSync(script, 'process.stdout.write("refusal:Web profile chatgpt-1 is already active; try again when its running delegation finishes.\\n"); process.exit(1);\n');
+      writeFileSync(script, 'process.stdout.write("refusal:Web profile gemini-1 is already active; try again when its running delegation finishes.\\n"); process.exit(1);\n');
       let caught: unknown;
       try {
-        await startProfileBroker(process.execPath, script, { providerId: "chatgpt", profileSlot: 1 });
+        await startProfileBroker(process.execPath, script, { providerId: "gemini", profileSlot: 1 });
       } catch (error) {
         caught = error;
       }
@@ -111,7 +111,7 @@ describe("packaged CLI top-level error reporting", () => {
       });
       expect(code).toBe(1);
       expect(unexpected).toEqual([]);
-      expect(lines).toEqual(["Web profile chatgpt-1 is already active; try again when its running delegation finishes.\n"]);
+      expect(lines).toEqual(["Web profile gemini-1 is already active; try again when its running delegation finishes.\n"]);
     } finally {
       if (previousRoot === undefined) delete process.env.TELA_PROFILE_ROOT;
       else process.env.TELA_PROFILE_ROOT = previousRoot;

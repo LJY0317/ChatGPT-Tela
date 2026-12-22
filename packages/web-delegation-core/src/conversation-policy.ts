@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import type { DelegationSession, DelegationTurn, RemoteCleanupState, WebProviderId } from "./index";
+import type { DelegationSession, DelegationTurn, RemoteCleanupState } from "./index";
+import { isWebProviderId, type ArchivedWebProviderId } from "./provider";
 import type { ArchivedDelegationTranscript } from "./transcript-archive";
 import type { DelegationSubmissionState } from "./failure";
 
@@ -27,7 +28,7 @@ export interface WebConversationPolicyResult {
   readonly reopenable: boolean;
   readonly state: WebConversationState;
   readonly rotationRecommended: boolean;
-  readonly reason: "unresolved_turn" | "temporary_chat" | "closed" | MeasuredRotationReason | "ready";
+  readonly reason: "unresolved_turn" | "temporary_chat" | "provider_retired" | "closed" | MeasuredRotationReason | "ready";
   readonly nextAction: "recover_turn" | "start_new_conversation" | "reopen" | "continue";
   readonly usage: WebConversationUsage;
   readonly accountVerified: boolean;
@@ -40,9 +41,8 @@ export function unresolvedDelegationTurn(turn: DelegationTurn): boolean {
 }
 
 /** A conversation Tela observed at the provider, so an unresolved turn in it can still be recovered. */
-export function hasRecoverableConversation(record: Pick<ArchivedDelegationTranscript, "session" | "turns">): boolean {
-  return Boolean(record.session.conversationId || record.session.conversationUrl
-    || record.turns.some(turn => turn.chatGptRecovery?.conversationId));
+export function hasRecoverableConversation(record: Pick<ArchivedDelegationTranscript, "session">): boolean {
+  return Boolean(record.session.conversationId || record.session.conversationUrl);
 }
 
 export function hasSteeringActivity(turn: DelegationTurn): boolean {
@@ -117,11 +117,13 @@ export function cumulativeConversationUsage(turns: readonly DelegationTurn[], pr
   };
 }
 
-export function conversationPolicy(session: DelegationSession, turns: readonly DelegationTurn[],
+export function conversationPolicy(session: DelegationSession<ArchivedWebProviderId>, turns: readonly DelegationTurn[],
   reused = false, idleDays = DEFAULT_CONVERSATION_IDLE_DAYS, now = Date.now(),
   budget?: { readonly bytes: number; readonly nextPromptBytes?: number }): WebConversationPolicyResult {
   const usage = session.usage ?? conversationUsage(turns);
   const base = { reused, usage, accountVerified: session.accountFingerprint !== undefined };
+  if (!isWebProviderId(session.providerId)) return { ...base, reopenable: false, state: "unavailable",
+    rotationRecommended: false, reason: "provider_retired", nextAction: "start_new_conversation" };
   const reopenable = session.kind !== "temporary" && !!(session.conversationId || session.conversationUrl) && session.status !== "closed";
   if (turns.some(unresolvedDelegationTurn)) return { ...base, reopenable, state: "active",
     rotationRecommended: false, reason: "unresolved_turn", nextAction: "recover_turn" };
@@ -186,26 +188,20 @@ export const REMOTE_CLEANUP_LIMIT = 5;
 export const REMOTE_CLEANUP_UNPROVEN_DEFER_MS = 1 * DAY_MS;
 export const REMOTE_CLEANUP_MAX_UNPROVEN_ATTEMPTS = 3;
 
-export function isRemoteCleanupSupportedProvider(providerId: WebProviderId): boolean {
-  return providerId === "chatgpt" || providerId === "gemini";
+export function isRemoteCleanupSupportedProvider(providerId: ArchivedWebProviderId): boolean {
+  return providerId === "gemini";
 }
 
 function validGeminiConversationId(value: string): boolean {
   return value.trim().length > 0 && value.length <= 512 && !/[\u0000-\u001f\u007f/]/.test(value);
 }
 
-function validCleanupSession(session: DelegationSession): boolean {
+function validCleanupSession(session: DelegationSession<ArchivedWebProviderId>): boolean {
   if (session.kind !== "saved" || session.ownership !== "created"
     || !session.accountFingerprint || !/^[0-9a-f]{64}$/.test(session.accountFingerprint)
     || !session.conversationId) return false;
-  if (session.providerId === "chatgpt") {
-    return session.mode === "chat"
-      && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(session.conversationId);
-  }
-  if (session.providerId === "gemini") {
-    return (session.mode === "chat" || session.mode === "task") && validGeminiConversationId(session.conversationId);
-  }
-  return false;
+  return isRemoteCleanupSupportedProvider(session.providerId)
+    && (session.mode === "chat" || session.mode === "task") && validGeminiConversationId(session.conversationId);
 }
 
 /** Archive evidence is only an admission filter. Remote mutations also need
@@ -278,7 +274,7 @@ export function activeRemoteCleanup(
 
 function eligibleRemoteCleanupRecords(
   records: readonly ArchivedDelegationTranscript[],
-  providerId: WebProviderId,
+  providerId: ArchivedWebProviderId,
   slot: number,
   now = Date.now(),
   options?: { readonly isProtected?: (record: ArchivedDelegationTranscript) => boolean },
@@ -295,8 +291,7 @@ function eligibleRemoteCleanupRecords(
     const url = session.conversationUrl;
     if (records.some(other => other.session.id !== session.id && other.session.providerId === providerId
       && (other.session.conversationId?.toLowerCase() === id
-        || (url !== undefined && other.session.conversationUrl === url)
-        || other.turns.some(turn => turn.chatGptRecovery?.conversationId?.toLowerCase() === id)))) return [];
+        || (url !== undefined && other.session.conversationUrl === url)))) return [];
     const lastActivityAt = session.lastActivityAt ?? session.updatedAt;
     return [{ record, reason, lastActivityAt }];
   });
@@ -304,7 +299,7 @@ function eligibleRemoteCleanupRecords(
 
 export function partitionRemoteCleanupCandidates(
   records: readonly ArchivedDelegationTranscript[],
-  providerId: WebProviderId,
+  providerId: ArchivedWebProviderId,
   slot: number,
   now = Date.now(),
   options?: { readonly isProtected?: (record: ArchivedDelegationTranscript) => boolean },
@@ -339,7 +334,7 @@ export function partitionRemoteCleanupCandidates(
 
 export function remoteCleanupCandidates(
   records: readonly ArchivedDelegationTranscript[],
-  providerId: WebProviderId,
+  providerId: ArchivedWebProviderId,
   slot: number,
   now = Date.now(),
   options?: { readonly isProtected?: (record: ArchivedDelegationTranscript) => boolean },
@@ -355,8 +350,7 @@ export function conversationBodyFingerprint(text: string): string {
   return createHash("sha256").update(text).digest("base64url");
 }
 
-/** Record submitted author fingerprints at submission time; fill answerFingerprint on completion.
- * ChatGPT additionally requires a proven empty first-send baseline and matching conversation ID. */
+/** Record submitted author fingerprints at submission time; fill answerFingerprint on completion. */
 export function conversationOwnershipReceipt(session: DelegationSession, turns: readonly DelegationTurn[],
   previous?: ConversationOwnershipReceipt): ConversationOwnershipReceipt | undefined {
   if (!validCleanupSession(session)) return;
@@ -369,33 +363,14 @@ export function conversationOwnershipReceipt(session: DelegationSession, turns: 
       ...(hasSteeringActivity(turn) ? { steered: true } : {}),
       ...(turn.status === "completed" && turn.answer !== undefined ? { answerFingerprint: conversationBodyFingerprint(turn.answer) } : {}),
     };
-    if (session.providerId === "chatgpt") {
-      const proof = turn.chatGptRecovery;
-      if (!proof?.baselineComplete || proof.conversationId !== session.conversationId) {
-        // An active turn may still be proving its route; keep earlier authors.
-        if (unresolvedDelegationTurn(turn)) continue;
-        return;
-      }
-      if (!authors.size && (proof.baselineUserKeys.length || proof.baselineLineageAnchors.length)) return;
-      authors.set(turn.id, {
-        turnId: turn.id, questionFingerprint: proof.questionFingerprint,
-        ...(proof.presentationFingerprint ? { presentationFingerprint: proof.presentationFingerprint } : {}),
-        ...(proof.spacedFingerprint ? { spacedFingerprint: proof.spacedFingerprint } : {}),
-        ...(proof.connectorBodyFingerprint ? { connectorBodyFingerprint: proof.connectorBodyFingerprint } : {}),
-        ...(proof.connectorNameLength !== undefined ? { connectorNameLength: proof.connectorNameLength } : {}),
-        ...(proof.connectorQuestionLength !== undefined ? { connectorQuestionLength: proof.connectorQuestionLength } : {}),
-        ...answer,
-      });
-    } else {
-      const connectorBodyFingerprint = turn.connectorBodyFingerprint ?? authors.get(turn.id)?.connectorBodyFingerprint;
-      authors.set(turn.id, {
-        turnId: turn.id,
-        questionFingerprint: conversationBodyFingerprint(turn.prompt),
-        spacedFingerprint: conversationBodyFingerprint(compactConversationText(turn.prompt)),
-        ...(connectorBodyFingerprint ? { connectorBodyFingerprint } : {}),
-        ...answer,
-      });
-    }
+    const connectorBodyFingerprint = turn.connectorBodyFingerprint ?? authors.get(turn.id)?.connectorBodyFingerprint;
+    authors.set(turn.id, {
+      turnId: turn.id,
+      questionFingerprint: conversationBodyFingerprint(turn.prompt),
+      spacedFingerprint: conversationBodyFingerprint(compactConversationText(turn.prompt)),
+      ...(connectorBodyFingerprint ? { connectorBodyFingerprint } : {}),
+      ...answer,
+    });
     if (authors.size > MAX_CONVERSATION_AUTHOR_RECEIPTS) return;
   }
   if (!authors.size) return;

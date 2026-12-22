@@ -165,16 +165,13 @@ export async function buildPackage(args: readonly string[], repository: string, 
     const electronBundle = chatOnly ? undefined : await electronDistribution(platform, arch, temporary);
     const executableExtension = platform === "win32" ? ".exe" : "";
     const launcher = join(temporary, `tela${executableExtension}`);
-    const profileSetup = join(temporary, "profile-setup.cjs");
     const webRuntime = join(temporary, "web-runtime-main.cjs");
-    // The legacy manifest entrypoint now serves Gemini and AI Studio setup.
+    // The manifest names this after Gemini; it serves AI Studio setup too.
     const googleWebSetup = join(temporary, "gemini-profile-setup.cjs");
     const menuBar = platform === "darwin" ? join(temporary, "tela-menu-bar") : undefined;
 
     compileExecutable(chatOnly ? "apps/packaged-launcher/src/entrypoint-chat.ts" : "apps/packaged-launcher/src/entrypoint.ts", launcher, platform, arch);
     if (!chatOnly) {
-      runBun(["build", "apps/profile-setup/src/main.ts", "--target=node", "--format=cjs", "--external", "electron",
-        `--outfile=${profileSetup}`]);
       runBun(["build", "apps/cli/src/web-runtime-main.ts", "--target=node", "--format=cjs", "--external", "electron",
         `--outfile=${webRuntime}`]);
       runBun(["build", "apps/gemini-profile-setup/src/main.ts", "--target=node", "--format=cjs", "--external", "electron",
@@ -207,7 +204,6 @@ export async function buildPackage(args: readonly string[], repository: string, 
       ...(electronBundle ? { profileRuntime: {
         electronBundleSourcePath: electronBundle,
         electronExecutableRelativePath: electronExecutableRelativePath(platform),
-        setupEntrypointSourcePath: profileSetup,
         webEntrypointSourcePath: webRuntime,
         geminiSetupEntrypointSourcePath: googleWebSetup,
       } } : {}),

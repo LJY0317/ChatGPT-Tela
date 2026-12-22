@@ -47,7 +47,7 @@ try {
       launcherSourcePath: join(inputs, "launcher"),
       services: { chat: { executableSourcePath: join(inputs, "launcher") }, gateway: { executableSourcePath: join(inputs, "launcher") } },
       profileRuntime: { electronBundleSourcePath: electron, electronExecutableRelativePath: "electron",
-        setupEntrypointSourcePath: join(inputs, "runtime.cjs") },});
+        geminiSetupEntrypointSourcePath: join(inputs, "runtime.cjs") },});
     return outputPath;
   };
   const source = payload("1.0.0"), target = payload("2.0.0"), runner = new Registrations(home);

@@ -49,6 +49,18 @@ Provider quota failures and local profile capacity are different.
 A configured fallback candidate is not an automatic provider switch.
 See [Web configuration](multi-provider-web-delegation.md#configuration-and-cli).
 
+## Delegation output and waiting
+
+Do small jobs directly; delegate independent, substantial units. Make one
+submission and at most one event-driven wait per meaningful result; never
+poll. Send only the assignment, scoped instructions and the exact IDs
+needed; the provider conversation already holds earlier history.
+`web ask` prints compact metadata for a clean completed turn. Pass
+`--answer` when the caller needs the answer in the original call, otherwise
+run the printed `retrieve` command once: it reads that one saved turn, not the
+whole conversation. An unsaved answer is always included. Uncertain, approval,
+failure and attention results are always printed in full.
+
 ## Bounded resources
 
 The common Web policy reports observed input/output bytes and turn counts.

@@ -228,7 +228,6 @@ test("explicit surface selection never falls back to a different live generation
   const b = await host.acquire({ taskId: "B", epochId: "1" });
   expect(host.listSurfaces().map(row => row.label)).toEqual(["A", "B"]);
   expect(host.selectedSurfaceLease(b.leaseId)).toBe(b);
-  expect(host.singleActiveCapability(preview).capability).toBeUndefined();
   expect(host.selectedCapability(b.leaseId, preview)?.value).toBe("B");
   await host.revealSurface(b.leaseId); expect(shown).toEqual(["B"]);
   await host.release(b.leaseId);

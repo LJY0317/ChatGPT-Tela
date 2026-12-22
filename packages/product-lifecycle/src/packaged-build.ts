@@ -30,7 +30,6 @@ export interface PackagedPayloadBuildServiceInput {
 export interface PackagedPayloadBuildProfileRuntimeInput {
   readonly electronBundleSourcePath: string;
   readonly electronExecutableRelativePath: string;
-  readonly setupEntrypointSourcePath?: string;
   readonly webEntrypointSourcePath?: string;
   readonly geminiSetupEntrypointSourcePath?: string;
 }
@@ -194,11 +193,6 @@ export function buildPackagedPayload(input: PackagedPayloadBuildInput): BuiltPac
     if (!existsSync(installedElectron) || !lstatSync(installedElectron).isFile() || lstatSync(installedElectron).isSymbolicLink()) {
       throw new Error("profile runtime Electron executable is missing after bundle staging");
     }
-    const setupEntrypoint = input.profileRuntime.setupEntrypointSourcePath ? "runtime/profile-setup.cjs" : undefined;
-    if (setupEntrypoint) {
-      copyFile(realRegularFile(input.profileRuntime.setupEntrypointSourcePath!, "profile setup entrypoint source"),
-        join(outputPath, ...setupEntrypoint.split("/")));
-    }
     const webEntrypoint = input.profileRuntime.webEntrypointSourcePath ? "runtime/web-runtime-main.cjs" : undefined;
     if (webEntrypoint) {
       copyFile(realRegularFile(input.profileRuntime.webEntrypointSourcePath!, "Web runtime entrypoint source"),
@@ -211,7 +205,6 @@ export function buildPackagedPayload(input: PackagedPayloadBuildInput): BuiltPac
     }
 
     profileRuntime = { executable: "electron/" + electronRelative,
-      ...(setupEntrypoint ? { setupEntrypoint } : {}),
       ...(webEntrypoint ? { webEntrypoint } : {}),
       ...(geminiSetupEntrypoint ? { geminiSetupEntrypoint } : {}) };
   }

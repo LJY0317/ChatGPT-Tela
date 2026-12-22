@@ -7,7 +7,6 @@
     "@tela/core": "workspace:*",
     "@tela/electron-host": "workspace:*",
     "@tela/provider-gemini-web": "workspace:*",
-    "@tela/provider-ai-studio-web": "workspace:*",
-    "@tela/provider-claude-web": "workspace:*"
+    "@tela/provider-ai-studio-web": "workspace:*"
   }
 }

@@ -13,8 +13,8 @@ import {
   ControlledBrowserHost,
   type BrowserPageAutomation,
 } from "@tela/browser-host";
-import { FileTranscriptArchive, type ArchivedDelegationTranscript } from "@tela/web-delegation-core";
-import { agentHistoryTitle, historyConversationFingerprint, mutateChatGptHistory, observeChatGptHistoryTitle, readAuthorPayload, prependFocusedHistoryTitle, settleHistoryAnimations } from "@tela/chatgpt";
+import { FileTranscriptArchive, type ArchivedDelegationTranscript, type WebProviderId } from "@tela/web-delegation-core";
+import { agentHistoryTitle, historyConversationFingerprint, prependFocusedHistoryTitle, settleHistoryAnimations } from "./history-title";
 import { withGeminiDom } from "./dom-fixture";
 import { observeGeminiPageSource } from "./chat";
 import { mutateGeminiHistory, observeGeminiHistoryPrefix, observeGeminiHistoryTitle, waitForGeminiHistoryTitle } from "./history-ui";
@@ -482,7 +482,7 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
 }
 
 function withRecord(
-  run: (record: ArchivedDelegationTranscript, archive: FileTranscriptArchive) => Promise<void>,
+  run: (record: ArchivedDelegationTranscript<WebProviderId>, archive: FileTranscriptArchive) => Promise<void>,
   mode: "chat" | "task" = "chat",
 ) {
   const root = mkdtempSync(join(tmpdir(), "tela-gemini-cleanup-"));
@@ -1008,111 +1008,6 @@ test("an answer behind an open dialog reads the same while the dialog hides the 
   }, CONV_URL);
 }, 20_000);
 
-test("a real ChatGPT-shaped sidebar is renamed although its menu closes once and editing replaces the link", async () => {
-  const id = "0123456789abcdef";
-  const original = "First line\n\n" + "Second word ".repeat(100).trim();
-  const renamed = "[Tela Agent] " + original.replace(/[\r\n]/g, "");
-  await withGeminiDom(`<nav><div role="list"><div role="listitem" data-row="history-${id}"><div><div><div><a style="display:block;max-width:300px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis" href="/c/${id}">${original}</a></div></div>
-      <button id="trigger" aria-haspopup="menu" aria-expanded="false" aria-controls="menu">...</button></div></div></div></nav>
-    <div id="menu" role="menu" hidden><div role="menuitem" id="rename">Rename</div></div>
-    <script>
-      const trigger = document.getElementById("trigger"), menu = document.getElementById("menu"), item = document.querySelector("[role=listitem]");
-      const show = open => { menu.hidden = !open; trigger.setAttribute("aria-expanded", String(open)); };
-      trigger.onclick = () => show(true);
-      document.getElementById("rename").onclick = () => {
-        show(false);
-        const before = item.innerHTML, old = item.querySelector("a").textContent;
-        item.innerHTML = '<input type="text">';
-        const input = item.firstChild; input.value = old; document.body.dataset.initialEditor = input.value; input.focus();
-        input.onkeydown = event => { if (event.key !== "Enter") return; item.innerHTML = before; item.querySelector("a").textContent = input.value; };
-      };
-    </script>`, async page => {
-    const live = new AbortController();
-    let closedOnce = false;
-    const interrupted: BrowserPageAutomation = { ...page, async pointerClick(point, signal, check) {
-      // Close the first open menu before revalidation, without racing renderer timers.
-      if (!closedOnce) closedOnce = await page.evaluate<null, boolean>(`() => {
-        const menu = document.getElementById("menu");
-        if (menu.hidden) return false;
-        menu.hidden = true;
-        document.getElementById("trigger").setAttribute("aria-expanded", "false");
-        return true;
-      }`, null, signal);
-      return page.pointerClick(point, signal, check);
-    } };
-    const surface = { capability: (cap: { key: symbol }) => cap.key === BROWSER_PAGE_AUTOMATION.key ? interrupted
-      : cap.key === BROWSER_DOCUMENT_LIFETIME.key ? { current: () => ({ generation: 1, signal: live.signal }) }
-      : cap.key === BROWSER_INPUT_OWNERSHIP.key ? { current: () => ({ revision: 0, available: true, signal: live.signal }) } : undefined } as never;
-    const events: StructuralDiagnosticEvent[] = [];
-    const stop = observeDiagnosticEvents(event => { events.push(event); });
-    try {
-      const title = await observeChatGptHistoryTitle(surface, id, live.signal);
-      expect(title).toBe(original.replace(/\s+/g, " "));
-      expect(await mutateChatGptHistory(surface, id, "rename", title!, async () => true, live.signal)).toBe(true);
-      expect(await page.evaluate<null, string>(`() => document.querySelector("nav a").textContent`, null)).toBe(renamed);
-      expect(await page.evaluate<null, string>(`() => document.body.dataset.initialEditor`, null)).toBe(original.replace(/[\r\n]/g, ""));
-      expect(closedOnce).toBe(true);
-      expect(events.filter(event => event.stage === "web_history_menu_closed")).toHaveLength(1);
-      const verified = events.filter(event => event.stage === "web_history_mutation_verified");
-      expect(verified).toHaveLength(1);
-      expect(verified[0]).toMatchObject({ action: "rename", verified: true });
-      expect(JSON.stringify(verified)).not.toContain("First line");
-      expect(JSON.stringify(verified)).not.toContain(id);
-    } finally { stop?.(); }
-  }, `https://chatgpt.com/c/${id}`);
-}, 20_000);
-
-test("real DOM readAuthorPayload preserves plain sent mentions and excludes only marked connector chips", async () => {
-  const prompt = "hello world\n";
-  const hash = (value: string) => createHash("sha256").update(value).digest("base64url");
-  const html = `
-    <div id="sent-app" data-user-message-bubble>
-      <div data-search-result-target><span app-mention-path="app://connector/devspace" app-mention-display-name="DevSpace" contenteditable="false"><span aria-hidden="true">@</span><span>DevSpace</span></span> hello world&#10;</div>
-    </div>
-    <div id="sent-plugin" data-user-message-bubble>
-      <div data-search-result-target><span data-id="plugin:devspace" data-keyword="DevSpace">DevSpace</span>\u00a0hello world&#10;</div>
-    </div>
-    <div id="literal-mention" data-user-message-bubble>
-      <div data-search-result-target>@DevSpace hello world&#10;</div>
-    </div>
-    <div id="edited-body" data-user-message-bubble>
-      <div data-search-result-target><span app-mention-path="app://connector/devspace" app-mention-display-name="DevSpace" contenteditable="false">DevSpace</span> edited world&#10;</div>
-    </div>
-    <div id="multiline" data-user-message-bubble>
-      <div data-search-result-target>first line&#10;second line&#10;third line</div>
-    </div>
-    <div id="unknown-chip" data-user-message-bubble>
-      <div data-search-result-target><div data-custom-chip="https://secret.example/123" id="secret-dom-id"><span aria-hidden="true"><svg data-icon="secret-icon"><path d="M0 0"></path></svg></span><span>DevSpace</span></div> hello world&#10;</div>
-    </div>
-  `;
-  await withGeminiDom(html, async page => {
-    const read = (selector: string) => page.evaluate<string, ReturnType<typeof readAuthorPayload>>(
-      `sel => (${readAuthorPayload.toString()})(document.querySelector(sel))`, selector);
-
-    const sentApp = await read("#sent-app");
-    expect(sentApp.value).toBe(prompt);
-    expect(hash(sentApp.value!)).toBe(hash(prompt));
-
-    const sentPlugin = await read("#sent-plugin");
-    expect(sentPlugin.value).toBe(prompt);
-    expect(hash(sentPlugin.value!)).toBe(hash(prompt));
-
-    const literal = await read("#literal-mention");
-    expect(literal.value).toBe("@DevSpace hello world\n");
-    expect(hash(literal.value!)).not.toBe(hash(prompt));
-
-    const edited = await read("#edited-body");
-    expect(edited.value).toBe("edited world\n");
-    expect(hash(edited.value!)).not.toBe(hash(prompt));
-
-    const multiline = await read("#multiline");
-    expect(multiline.value).toBe("first line\nsecond line\nthird line");
-
-    const unknown = await read("#unknown-chip");
-    expect(unknown.value).toBe("DevSpace hello world\n");
-  }, "https://chatgpt.com/c/00000000-1111-2222-3333-444444444444");
-}, 20_000);
-
 test("Gemini cleanup matches steering in order and protects human continuations", () => withRecord(async (record, archive) => {
   const { steeringProof } = await import("@tela/web-delegation-core");
   const saved = archive.save({ session: record.session, turns: [{ ...record.turns[0]!, steeringCount: 2, steeringInputBytes: 6,
@@ -1566,7 +1461,7 @@ test("Gemini rename diagnostics cover trigger/menu/readback/ownership failures, 
     const stop = observeDiagnosticEvents(event => events.push(event));
     const f = createFixture();
     try {
-      await f.provider.renameCreatedConversation({ ...record, session: { ...record.session, providerId: "chatgpt" } });
+      await f.provider.renameCreatedConversation({ ...record, session: { ...record.session, providerId: "ai-studio" } });
       await f.provider.renameCreatedConversation({ ...record, session: { ...record.session, kind: "temporary" } });
       await f.provider.renameCreatedConversation({ ...record, session: { ...record.session, ownership: "adopted" } });
       await f.provider.renameCreatedConversation({ ...record, turns: [{ ...record.turns[0]!, status: "running" }, record.turns[0]!] });
@@ -1658,7 +1553,7 @@ test("Gemini follow-up restores a missing prefix on eligible Tela-created conver
     readonly mode?: "chat" | "task";
     readonly initialTitle: string;
     readonly failReopenProbe?: boolean;
-    readonly mutateBeforeRename?: (f: ReturnType<typeof createFixture>, updated: ArchivedDelegationTranscript) => ArchivedDelegationTranscript | void;
+    readonly mutateBeforeRename?: (f: ReturnType<typeof createFixture>, updated: ArchivedDelegationTranscript<WebProviderId>) => ArchivedDelegationTranscript<WebProviderId> | void;
   }) => {
     let result!: {
       title: string;
@@ -1763,10 +1658,10 @@ test("Gemini follow-up restores a missing prefix on eligible Tela-created conver
 
   // (e) Nearest unsafe targets: never clicked or renamed.
   const unsafeCases = [
-    { name: "manual_ownership", mutate: (_f: ReturnType<typeof createFixture>, u: ArchivedDelegationTranscript) => ({ ...u, session: { ...u.session, ownership: "adopted" as const } }), stage: "web_history_rename_skipped", field: "skip_reason", value: "ownership_not_created" },
-    { name: "temporary_chat", mutate: (_f: ReturnType<typeof createFixture>, u: ArchivedDelegationTranscript) => ({ ...u, session: { ...u.session, kind: "temporary" as const } }), stage: "web_history_rename_skipped", field: "skip_reason", value: "temporary_chat" },
-    { name: "unresolved_turn", mutate: (_f: ReturnType<typeof createFixture>, u: ArchivedDelegationTranscript) => ({ ...u, turns: [{ ...u.turns[0]!, status: "waiting_approval" as const }, u.turns[1]!] }), stage: "web_history_rename_skipped", field: "skip_reason", value: "unresolved_turn" },
-    { name: "unproven_receipt", mutate: (_f: ReturnType<typeof createFixture>, u: ArchivedDelegationTranscript) => { const { ownershipReceipt: _r, ...rest } = u.session; return { ...u, session: rest }; }, stage: "web_history_rename_skipped", field: "skip_reason", value: "receipt_missing" },
+    { name: "manual_ownership", mutate: (_f: ReturnType<typeof createFixture>, u: ArchivedDelegationTranscript<WebProviderId>) => ({ ...u, session: { ...u.session, ownership: "adopted" as const } }), stage: "web_history_rename_skipped", field: "skip_reason", value: "ownership_not_created" },
+    { name: "temporary_chat", mutate: (_f: ReturnType<typeof createFixture>, u: ArchivedDelegationTranscript<WebProviderId>) => ({ ...u, session: { ...u.session, kind: "temporary" as const } }), stage: "web_history_rename_skipped", field: "skip_reason", value: "temporary_chat" },
+    { name: "unresolved_turn", mutate: (_f: ReturnType<typeof createFixture>, u: ArchivedDelegationTranscript<WebProviderId>) => ({ ...u, turns: [{ ...u.turns[0]!, status: "waiting_approval" as const }, u.turns[1]!] }), stage: "web_history_rename_skipped", field: "skip_reason", value: "unresolved_turn" },
+    { name: "unproven_receipt", mutate: (_f: ReturnType<typeof createFixture>, u: ArchivedDelegationTranscript<WebProviderId>) => { const { ownershipReceipt: _r, ...rest } = u.session; return { ...u, session: rest }; }, stage: "web_history_rename_skipped", field: "skip_reason", value: "receipt_missing" },
     { name: "active_generating", mutate: (f: ReturnType<typeof createFixture>) => { f.setGenerating(true); }, stage: "web_history_mutation_unproven", field: "reason_class", value: "ownership_unproven" },
     { name: "composer_draft", mutate: (f: ReturnType<typeof createFixture>) => { f.setComposerText("unsent human draft"); }, stage: "web_history_mutation_unproven", field: "reason_class", value: "ownership_unproven" },
     { name: "user_continued", mutate: (f: ReturnType<typeof createFixture>) => { f.setUserMessages(["question", "follow-up question", "human follow-up"]); f.setAnswers(["answer", "follow-up answer", "human answer"]); }, stage: "web_history_mutation_unproven", field: "ownership_reason", value: "user_continued" },

@@ -13,14 +13,11 @@ test("only the full edition dispatches the optional Web handler", async () => {
   const commands = [["--help"], ["tasks", "--slot", "2"], ["steer", "--session", "id"], ["cancel", "--session", "id"],
     ["config"], ["disable", "--provider", "gemini"], ["approval", "--set", "off"],
     ["ask", "--provider", "gemini", "--session", "id", "--follow-up"],
-    ["connect", "--provider", "chatgpt"],
     ["connect", "--provider", "gemini"],
     ["connect", "--provider", "ai-studio", "--slot", "2"],
     ["models", "--provider", "ai-studio", "--slot", "2"],
     ["ask", "--provider", "ai-studio", "--model", "gemini-pro"],
-    ["transcripts", "--provider", "ai-studio"], ["connect", "--provider", "claude", "--slot", "2"],
-    ["models", "--provider", "claude", "--slot", "2"], ["ask", "--provider", "claude", "--connector", "Tela Remote"],
-    ["transcripts", "--provider", "claude"], ["transcripts", "--full"]];
+    ["transcripts", "--provider", "ai-studio"], ["transcripts", "--full"]];
   for (const args of commands) {
     expect(await runSharedPackagedCommand(["web", ...args], "full", { web })).toBe(true);
     await expect(runSharedPackagedCommand(["web", ...args], "chat", { web })).rejects.toThrow("not included");
@@ -48,7 +45,7 @@ test("packaged Web controls forward parsed requests to the broker while help sta
   const output: string[] = [];
   const log = spyOn(console, "log").mockImplementation(value => { output.push(String(value)); });
   const enabledAll = parseWebDelegationConfig({ providers: {
-    chatgpt: { enabled: true }, gemini: { enabled: true }, "ai-studio": { enabled: true }, claude: { enabled: true },
+    gemini: { enabled: true }, "ai-studio": { enabled: true },
   } });
   const web = (args: readonly string[]) => runWebCli(args, { archive, config: enabledAll, readPrompt: async () => "exact prompt", broker: async (_scope, message) => { launched.push(message); return { ok: true }; } });
   try {
@@ -58,7 +55,7 @@ test("packaged Web controls forward parsed requests to the broker while help sta
     expect(output.join("\n")).toContain("web cancel --session ID");
     const commands = [["steer", "--session", "id", "--slot", "2"], ["cancel", "--session", "id"],
       ["ask", "--provider", "gemini"], ["models", "--provider", "ai-studio", "--slot", "2"],
-      ["ask", "--provider", "ai-studio", "--model", "gemini-pro"], ["models", "--provider", "claude", "--slot", "2"]];
+      ["ask", "--provider", "ai-studio", "--model", "gemini-pro"]];
     for (const args of commands) expect(await runSharedPackagedCommand(["web", ...args], "full", { web })).toBe(true);
     expect(launched).toEqual([
       { kind: "control", request: { command: "steer", sessionId: "id", profileSlot: 2, instruction: "exact prompt" } },
@@ -66,7 +63,6 @@ test("packaged Web controls forward parsed requests to the broker while help sta
       { kind: "ask", request: { providerId: "gemini", profileSlot: 1, mode: "task", prompt: "exact prompt" } },
       { kind: "models", request: { providerId: "ai-studio", profileSlot: 2, mode: "playground" } },
       { kind: "ask", request: { providerId: "ai-studio", profileSlot: 1, mode: "playground", model: "gemini-pro", prompt: "exact prompt" } },
-      { kind: "models", request: { providerId: "claude", profileSlot: 2, mode: "chat" } },
     ]);
   } finally {
     log.mockRestore();

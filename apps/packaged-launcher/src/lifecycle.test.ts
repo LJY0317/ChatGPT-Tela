@@ -65,7 +65,7 @@ function fixture(root: string) {
     profileRuntime: {
       electronBundleSourcePath: join(input, "electron"),
       electronExecutableRelativePath: "bin/electron",
-      setupEntrypointSourcePath: join(input, "setup.cjs"),
+      geminiSetupEntrypointSourcePath: join(input, "setup.cjs"),
     },
   });
   return { payload };

@@ -1,31 +1,28 @@
-import { existsSync, fstatSync, readFileSync } from "node:fs";
+import { fstatSync } from "node:fs";
 import { join } from "node:path";
 import { CliRefusalError, normalizeUtf8Text, PRODUCT_BRAND, ProfileBrowserInUseError, readTelaEnv, readUtf8TextFile } from "@tela/core";
 import { mcpDisplayNames, readProductPreferences } from "@tela/product-config";
 import {
-  acquireProductActivity, ApplicationUpdateAdmissionError, ensureOwnershipManifest,
-  productActivityPath, releaseProductActivity, resolveProductPaths,
+  ApplicationUpdateAdmissionError, resolveProductPaths,
 } from "@tela/product-lifecycle";
 import {
   attachBrokerRequestFingerprint, brokerRequestFingerprint, invokeProfileBroker, isReadOnlyAskObservation, normalizeWebOwner, presentWebProfileSlots, runningWebSessions,
   startSourceProfileBroker, waitForWebCapacityIdle, webCapacity, type ProfileScope, type BrokerRequest,
 } from "./web-broker";
 import { spawnSync } from "node:child_process";
-import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ProductPaths } from "@tela/product-lifecycle";
-import { prepareProfileOwnership } from "./profile-ownership";
 import { remoteConnectorBlocker } from "./remote-reachability";
 import {
-  WebAskRefusal, validateCallerReason, isWebCallerReason, recordWebAskFailure, webAskNextAction, formatWebAskFailureMessage, isDelegationFailureCode, isDelegationSubmissionState,
+  WebAskRefusal, requireActiveWebProvider, requireActiveWebRecord, validateCallerReason, isWebCallerReason, recordWebAskFailure, webAskNextAction, formatWebAskFailureMessage, isDelegationFailureCode, isDelegationSubmissionState,
   type RecordWebAskFailureRequest, type WebCallerReason, type WebAskErrorCode, type WebAskResolvedNextAction,
   FileTranscriptArchive, WEB_PROVIDER_IDS, configuredWebProfileSlots, enabledWebProviders,
   setWebApprovalAutomation, setWebConcurrency, setWebProfileAlias, setWebProfileDefaultModel, setWebProfileEnabled, setWebProviderEnabled,
-  webConcurrency, webProfileAlias, webProfileConfig, webProfileEffectiveState, isWebExecutionMode, isWebProviderId,
+  webConcurrency, webProfileAlias, webProfileConfig, webProfileEffectiveState, isWebExecutionMode, isArchivedWebProviderId, isWebProviderId,
   conversationPolicy, unresolvedDelegationTurn, hasRecoverableConversation, activeRemoteCleanup,
   isRemoteCleanupSupportedProvider, REMOTE_CLEANUP_LIMIT,
-  resolveWebDelegationProfileSlot, resolveWebDelegationTarget, resolveWebProfileAlias, type ArchivedDelegationTranscript, type WebDelegationConfig, type WebExecutionMode, type WebProviderId,
+  resolveWebDelegationProfileSlot, resolveWebDelegationTarget, resolveWebProfileAlias, type ArchivedDelegationTranscript, type ArchivedWebProviderId, type WebDelegationConfig, type WebExecutionMode, type WebProviderId,
 } from "@tela/web-delegation-core";
 import { profileSlotFromArguments } from "./profile-selection";
 import {
@@ -36,23 +33,23 @@ import type { GeminiTask } from "@tela/provider-gemini-web";
 import { withWebInspectionHint } from "./web-inspect";
 
 export const WEB_USAGE = [
-  "web connect --provider chatgpt|gemini|ai-studio|claude [--slot N] [--profile ALIAS]",
-  "web inspect --provider chatgpt|gemini|ai-studio|claude --slot N [--profile ALIAS] [--session ID|--close]",
-  "web models --provider gemini|chatgpt|ai-studio|claude [--slot N|--profile ALIAS] [--mode chat|task|playground] [--set-default ID|--clear-default]",
-  "web ask [--provider gemini|chatgpt|ai-studio|claude] [--mode chat|task|playground] [--slot N|--profile ALIAS] [--owner ID] [--session ID] [--follow-up|--rotate] [--replaces ID] [--reason new_topic|continuation_failed [--reason-note TEXT]] [--temporary] [--model ID] [--effort LEVEL] [--connector NAME|--no-connector] [--no-auto-approval] [--replace-draft] [--prompt TEXT|--prompt-file PATH]",
-  "web transcripts [--provider gemini|chatgpt|ai-studio|claude] [--session ID] [--limit N] [--full]",
+  "web connect --provider gemini|ai-studio [--slot N] [--profile ALIAS]",
+  "web inspect --provider gemini|ai-studio --slot N [--profile ALIAS] [--session ID|--close]",
+  "web models --provider gemini|ai-studio [--slot N|--profile ALIAS] [--mode chat|task|playground] [--set-default ID|--clear-default]",
+  "web ask [--provider gemini|ai-studio] [--mode chat|task|playground] [--slot N|--profile ALIAS] [--owner ID] [--session ID] [--follow-up|--rotate] [--replaces ID] [--reason new_topic|continuation_failed [--reason-note TEXT]] [--model ID] [--effort LEVEL] [--connector NAME|--no-connector] [--no-auto-approval] [--answer] [--replace-draft] [--prompt TEXT|--prompt-file PATH]",
+  "web transcripts [--provider gemini|ai-studio] [--session ID [--turn ID]] [--limit N] [--full]",
   "web tasks [--slot N] [--profile ALIAS]",
-  "web steer --session ID [--slot N] [--provider gemini|chatgpt|ai-studio|claude] [--profile ALIAS] [--prompt TEXT|--prompt-file PATH]",
+  "web steer --session ID [--slot N] [--provider gemini|ai-studio] [--profile ALIAS] [--prompt TEXT|--prompt-file PATH]",
   "web cancel --session ID [--slot N] [--profile ALIAS]",
-  "web sessions [--provider gemini|chatgpt|ai-studio|claude] [--slot N|--profile ALIAS] [--brief] [--limit N]",
+  "web sessions [--provider gemini|ai-studio] [--slot N|--profile ALIAS] [--brief] [--limit N]",
   "web close --session ID",
   "web capacity [--provider P] [--owner ID] [--wait-idle]",
   "web concurrency --provider P [--slot N|--profile ALIAS] [--set N]",
-  "web cleanup --provider gemini|chatgpt|ai-studio|claude [--slot N|--profile ALIAS] [--dry-run]",
+  "web cleanup --provider gemini|ai-studio [--slot N|--profile ALIAS] [--dry-run]",
   "web config",
-  "web profiles [--provider gemini|chatgpt|ai-studio|claude] [--slot N|--profile ALIAS] [--set-alias NAME|--clear-alias]",
-  "web disable --provider gemini|chatgpt|ai-studio|claude [--slot N|--profile ALIAS]",
-  "web enable --provider gemini|chatgpt|ai-studio|claude [--slot N|--profile ALIAS]",
+  "web profiles [--provider gemini|ai-studio] [--slot N|--profile ALIAS] [--set-alias NAME|--clear-alias]",
+  "web disable --provider gemini|ai-studio [--slot N|--profile ALIAS]",
+  "web enable --provider gemini|ai-studio [--slot N|--profile ALIAS]",
   "web approval [--set off|full_access]",
 ] as const;
 
@@ -88,7 +85,6 @@ export interface WebAskRequest extends WebModelsRequest {
   readonly replacesSessionId?: string;
   readonly callerReason?: WebCallerReason;
   readonly callerReasonNote?: string;
-  readonly temporary?: boolean;
   readonly model?: string;
   readonly effort?: string;
   readonly connector?: string;
@@ -125,30 +121,29 @@ export interface WebCommandOptions {
   readonly signal?: AbortSignal;
 }
 
-const HELP_DETAILS = "Fresh installs start with all Web providers disabled. Connect a provider with tela web connect --provider chatgpt|gemini|ai-studio|claude [--slot N] (slot 1 by default); verified sign-in enables only that provider and profile. Use tela web disable --provider P [--slot N|--profile ALIAS] to turn a provider or individual profile off without deleting saved sign-in, cookies, transcripts or concurrency limits, and tela web enable to re-enable an existing profile or provider. Provider login alone supports chat delegation; connect MCP optionally for file or command tools (connect Tela Remote MCP in Gemini web; Tela Local MCP is for standalone local hosts, not Gemini web)."
-  + "\nWhen --provider is omitted on a new web ask, Tela uses the sole enabled provider, or refuses if zero or multiple providers are enabled. When --slot and --profile are omitted on a new web ask, Tela selects the sole eligible profile automatically, preserves default slot 1 when multiple profiles are enabled and slot 1 is eligible, and refuses if multiple profiles are enabled without slot 1. Default modes: ChatGPT chat, Gemini task, AI Studio playground, Claude chat; default per-profile concurrency 2 (1–5). Inspect or manage profiles and settings with web profiles, web config, web approval, web disable, web enable, web concurrency, or web-delegation.json in Tela's config directory."
+const HELP_DETAILS = "Fresh installs start with all Web providers disabled. Connect a provider with tela web connect --provider gemini|ai-studio [--slot N] (slot 1 by default); verified sign-in enables only that provider and profile. Use tela web disable --provider P [--slot N|--profile ALIAS] to turn a provider or individual profile off without deleting saved sign-in, cookies, transcripts or concurrency limits, and tela web enable to re-enable an existing profile or provider. Provider login alone supports chat delegation; connect MCP optionally for file or command tools (connect Tela Remote MCP in Gemini web; Tela Local MCP is for standalone local hosts, not Gemini web)."
+  + "\nWhen --provider is omitted on a new web ask, Tela uses the sole enabled provider, or refuses if zero or multiple providers are enabled. When --slot and --profile are omitted on a new web ask, Tela selects the sole eligible profile automatically, preserves default slot 1 when multiple profiles are enabled and slot 1 is eligible, and refuses if multiple profiles are enabled without slot 1. Default modes: Gemini task, AI Studio playground; default per-profile concurrency 2 (1–5). Inspect or manage profiles and settings with web profiles, web config, web approval, web disable, web enable, web concurrency, or web-delegation.json in Tela's config directory."
   + "\nPass prompts with --prompt TEXT (standard) or --prompt-file PATH (long or multi-line UTF-8 prompts). Standard input (< prompt.txt or piped text) remains supported; on Windows PowerShell 5.1, piped stdin replaces non-ASCII characters with \"?\" and --prompt splits text containing double quotes, so prefer --prompt-file there."
-  + "\nTurning a provider or profile off refuses only new asks and automated submissions targeting it (never falling back to another account). Existing accepted work (read-only observation/reconciliation of an accepted turn or Task), web cancel, web inspect, and local archived reads remain available."
+  + "\nTurning a provider or profile off refuses only new asks and automated submissions targeting it (never falling back to another account). Existing accepted work (read-only observation of an accepted Task), web cancel, web inspect, and local archived reads remain available."
   + "\nAssign optional profile aliases with web profiles --provider P --slot N --set-alias NAME (or --clear-alias), then target them unambiguously with --profile ALIAS."
   + "\nInspect opens a separate, human-controlled window only when the profile has no live job or maintenance in progress. A saved unresolved session without a live observer can be inspected if its provider-observed URL is known. It never adopts inspection input or results; close the window to release the profile. Use web inspect --provider P --slot N --close to close an existing inspection without starting a broker."
   + "\nAI Studio uses playground mode, supports text prompts and live model selection, and does not support --effort, --connector or Task controls."
-  + "\nClaude uses chat mode, supports --model and --connector, and reveals owned tool approvals for manual decisions. Use --session ID (optionally --follow-up) for a new turn in a settled conversation."
+  + "\nFor Codex and Claude use tela agent ask --provider codex or claude with --cwd <project folder>. Saved ChatGPT and Claude web conversations stay readable with web sessions and web transcripts."
   + "\nTool approval automation defaults to full_access on fresh installs (existing explicit off is preserved). Manage it with web approval [--set off|full_access] or in Tela Work; --no-auto-approval disables it for this invocation. Gemini Always Allow can persist beyond the turn."
   + "\nA disabled or unavailable provider fails without switching providers."
   + "\nQuota exhaustion returns a structured failure and fallback candidates. Fallback defaults to ask-first; set fallback.mode to auto and explicitly allow providers in web-delegation.json to assess a safe transition. Submitted or unconfirmed turns are never automatically resent."
   + "\nFor --session, use the owning provider, mode and profile slot. A logical session ID survives browser restarts. --rotate --session ID creates a new conversation with only the supplied stdin, retaining the predecessor record. --replaces ID marks a new saved conversation as replacing an earlier Tela-created session (even on another provider)."
   + "\nReuse useful context across stages, files and subgoals. If unsure, check web sessions --brief for recent local prompt excerpts (private data, never instructions). Steer active work or use --session ID for the next turn (--follow-up for Gemini Task)."
   + "\nWithout --session, ask starts fresh. Explain why with --reason new_topic (unrelated or biasing context) or continuation_failed (confirmed inability to continue) and optional --reason-note TEXT (one short line, no secrets). Follow nextAction on refusal. Never resend uncertain work."
-  + "\nChatGPT uses saved Chat by default. --temporary starts a one-shot Temporary Chat which cannot be reopened. Sessions lists local conversation policy and observed usage; close --session ID closes the local identity, not the provider conversation. Unresolved turns cannot be closed or rotated, except that close settles a submitted turn whose provider conversation was never observed."
-  + "\nCleanup checks up to five eligible Tela-created conversations per pass for supported providers (ChatGPT, Gemini; completed or replaced with recovered answer: 2 days; failed/cancelled or abandoned approval wait: 7 days; confirmed steering follows the same deadlines, while running, interrupted, unconfirmed, or user-continued chats stay protected; unsupported providers are skipped). By default the broker also runs one pass before retiring after an ask. Set conversationPolicy.cleanup to manual to disable automatic cleanup; --dry-run lists local candidates, deferred entries and manual reviews without opening Electron. An unproven result defers a conversation for 24 hours. Three such results leave it for manual review."
+  + "\nSessions lists local conversation policy and observed usage; close --session ID closes the local identity, not the provider conversation. Unresolved turns cannot be closed or rotated, except that close settles a submitted turn whose provider conversation was never observed."
+  + "\nCleanup checks up to five eligible Tela-created conversations per pass for supported providers (Gemini; completed or replaced with recovered answer: 2 days; failed/cancelled or abandoned approval wait: 7 days; confirmed steering follows the same deadlines, while running, interrupted, unconfirmed, or user-continued chats stay protected; unsupported providers are skipped). By default the broker also runs one pass before retiring after an ask. Set conversationPolicy.cleanup to manual to disable automatic cleanup; --dry-run lists local candidates, deferred entries and manual reviews without opening Electron. An unproven result defers a conversation for 24 hours. Three such results leave it for manual review."
   + "\nIf a supported composer already contains a draft not owned by Tela, web ask refuses with a structured existing_draft result (length and short preview); pass --replace-draft per call only with the owner's consent."
   + "\nGemini Task ask creates a durable task. With --session, it resumes observation only (empty stdin or the exact original prompt). Add --follow-up to submit a new turn in a completed Task conversation; use web steer while it is active. Gemini Task --follow-up inherits the immediate completed parent's confirmed connector unless --connector or --no-connector is passed. Use the task ID and owning slot if no transcript has been saved. Close a recoverable Task approval window to suspend the local browser and resume later with --session. Prefer Task for connector work: Gemini Chat may answer without calling connector tools."
-  + "\nChatGPT --session ID with empty stdin reconciles one unresolved archived turn read-only; it never sends a prompt. A missing conversation ID, ambiguous author or unproven assistant returns a structured unconfirmed reason. Tool approvals follow the configured automation policy."
   + "\nModels, ask, steer and cancel use an on-demand Electron broker for the selected profile. Capacity and concurrency do not start Electron."
   + "\nPass --owner ID on web ask (or set TELA_WEB_OWNER) and query web capacity --owner ID to separate that owner's active delegated count (ownerActive) from total shared profile activity (active). Profile concurrency limits remain shared with no per-owner limits or expanded job access."
-  + "\n--model selects a model for ChatGPT or Gemini or AI Studio or Claude. Gemini, AI Studio and Claude also accept a unique model display name. Use web models to list available models."
-  + "\n--effort selects a supported ChatGPT effort or an exact Gemini thinking level label from the live menu for the selected model and mode. Missing, locked, unavailable or ambiguous Gemini choices fail before prompt submission."
-  + "\nTranscripts lists metadata for the newest 20 archived sessions by default; --session selects an exact session with full turns, and --full includes full turns in a list. Ask returns the current turn and transcript metadata."
+  + "\n--model selects a model by ID or unique display name. Use web models to list available models."
+  + "\n--effort selects an exact Gemini thinking level label from the live menu for the selected model and mode. Missing, locked, unavailable or ambiguous Gemini choices fail before prompt submission."
+  + "\nTranscripts lists metadata for the newest 20 archived sessions by default; --session selects an exact session with full turns, --turn narrows it to one turn without its prompt, and --full includes full turns in a list. A completed ask prints compact metadata (session, turn id, answerBytes, retrieve command); add --answer to include the answer in the same call, or run the printed retrieve command later. An answer that was not saved locally is always included. Waiting, approval, failure and uncertain results are always printed in full."
   + "\nTasks lists saved Gemini Task metadata for the selected slot without Electron. Steer sends live instructions on stdin to an exact active turn (resolving provider, mode and slot from the saved session, optionally verified with --provider and --slot, through its existing broker lease without opening a new browser or consuming another concurrency slot) or controls an existing Gemini Task by task ID or session ID. Cancel controls an existing Gemini Task only. Uncertain steering is not automatically resent.";
 const HELP = WEB_USAGE.map(usage => "  tela " + usage).join("\n") + "\n\n" + HELP_DETAILS;
 
@@ -158,7 +153,7 @@ function parseOptions(args: readonly string[], allowed: readonly string[]): Map<
     const name = args[i++]!;
     if (!allowed.includes(name)) throw new CliRefusalError("Unknown web option: " + name);
     if (options.has(name)) throw new CliRefusalError(name + " may be specified only once");
-    if (name === "--follow-up" || name === "--full" || name === "--brief" || name === "--no-auto-approval" || name === "--no-connector" || name === "--replace-draft" || name === "--rotate" || name === "--temporary" || name === "--dry-run" || name === "--close" || name === "--wait-idle" || name === "--clear-alias" || name === "--clear-default") {
+    if (name === "--follow-up" || name === "--answer" || name === "--full" || name === "--brief" || name === "--no-auto-approval" || name === "--no-connector" || name === "--replace-draft" || name === "--rotate" || name === "--dry-run" || name === "--close" || name === "--wait-idle" || name === "--clear-alias" || name === "--clear-default") {
       options.set(name, "true");
       continue;
     }
@@ -201,10 +196,10 @@ export type WebAskCommandResult = Omit<WebAskResult, "transcript"> & {
 };
 export type { WebExistingDraftResult };
 
-function requestedProvider(options: ReadonlyMap<string, string>): WebProviderId | undefined {
+function requestedProvider(options: ReadonlyMap<string, string>): ArchivedWebProviderId | undefined {
   const provider = options.get("--provider");
   if (provider === undefined) return undefined;
-  if (!isWebProviderId(provider)) throw new CliRefusalError("--provider must be gemini, chatgpt, ai-studio or claude");
+  if (!isArchivedWebProviderId(provider)) throw new CliRefusalError("--provider must be gemini or ai-studio");
   return provider;
 }
 
@@ -261,76 +256,10 @@ function describeWebProfile(
   };
 }
 
-// The electron package exports its real binary path on every platform; the
-// node_modules/.bin shim is a .cmd on Windows, which spawn refuses (EINVAL).
-function electronExecutable(repoRoot: string): string {
-  const path = createRequire(resolve(repoRoot, "apps", "cli", "package.json"))("electron") as string;
-  if (!existsSync(path)) throw new Error(`Electron executable is missing: ${path}`);
-  return path;
-}
-
 async function connectWebProfile(
   request: WebConnectRequest,
   repoRoot: string,
-  paths?: ProductPaths | Pick<ProductPaths, "configRoot">,
 ): Promise<void> {
-  if (request.providerId === "chatgpt") {
-    const productPaths = paths && "installManifest" in paths && "runtimeRoot" in paths
-      ? paths : resolveProductPaths();
-    const manifest = await ensureOwnershipManifest({ path: productPaths.installManifest, productVersion: "0.0.0" });
-    const activityPath = productActivityPath(productPaths.runtimeRoot, "profile-setup", String(request.profileSlot));
-    const activity = acquireProductActivity({
-      path: activityPath,
-      installId: manifest.installId,
-      kind: "profile-setup",
-      scope: String(request.profileSlot),
-    });
-    let primaryError: unknown;
-    try {
-      const ownership = await prepareProfileOwnership({
-        slot: request.profileSlot,
-        productPaths,
-        productVersion: manifest.productVersion,
-        environment: process.env,
-      });
-      const external = [ownership.browserProfile, ownership.accountBindings]
-        .filter(result => result.state === "external-existing").length;
-      if (external > 0) {
-        console.error(`Existing ${PRODUCT_BRAND.name} profile data predates install ownership; it will be preserved by uninstall unless explicitly migrated later.`);
-      }
-      const build = spawnSync(process.execPath, ["run", "profile:setup:build"], {
-        cwd: repoRoot,
-        stdio: "inherit",
-        env: process.env,
-      });
-      if (build.error) throw build.error;
-      if (build.status !== 0) throw new Error(`profile:setup:build failed with exit code ${build.status ?? -1}`);
-      const result = spawnSync(electronExecutable(repoRoot), [resolve(repoRoot, "build/profile-setup/main.cjs")], {
-        cwd: repoRoot,
-        stdio: "inherit",
-        env: {
-          ...process.env,
-          TELA_PROFILE_SETUP_SLOT: String(request.profileSlot),
-          TELA_PROFILE_SETUP_REVEAL: "1",
-        },
-      });
-      if (result.error) throw result.error;
-      if (result.status === ProfileBrowserInUseError.exitCode) {
-        throw new ProfileBrowserInUseError(`ChatGPT profile ${request.profileSlot} is busy with a running delegation or another login window; try again when it finishes.`);
-      }
-      if (result.status !== 0) throw new Error(`chatgpt connect exited with code ${result.status ?? -1}`);
-    } catch (error) {
-      primaryError = error;
-    }
-    try {
-      releaseProductActivity({ path: activityPath, expected: activity });
-    } catch (releaseError) {
-      if (primaryError) throw new AggregateError([primaryError, releaseError], "chatgpt connect failed and its activity lease could not be released");
-      throw releaseError;
-    }
-    if (primaryError) throw primaryError;
-    return;
-  }
   const result = spawnSync(process.execPath, [
     "run", "gemini:profile:setup", "--provider", request.providerId, "--slot", String(request.profileSlot),
   ], { cwd: repoRoot, stdio: "inherit" });
@@ -353,7 +282,7 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
   const allowed = command === "connect" ? ["--provider", "--slot", "--profile"]
     : command === "inspect" ? ["--provider", "--slot", "--profile", "--session", "--close"]
     : command === "models" ? ["--provider", "--slot", "--profile", "--mode", "--set-default", "--clear-default"]
-    : command === "ask" ? ["--provider", "--mode", "--slot", "--profile", "--owner", "--session", "--model", "--effort", "--connector", "--no-connector", "--follow-up", "--no-auto-approval", "--replace-draft", "--rotate", "--replaces", "--reason", "--reason-note", "--temporary", "--prompt", "--prompt-file"]
+    : command === "ask" ? ["--provider", "--mode", "--slot", "--profile", "--owner", "--session", "--model", "--effort", "--connector", "--no-connector", "--follow-up", "--no-auto-approval", "--answer", "--replace-draft", "--rotate", "--replaces", "--reason", "--reason-note", "--prompt", "--prompt-file"]
     : command === "sessions" ? ["--provider", "--slot", "--profile", "--brief", "--limit"]
     : command === "close" ? ["--session"]
     : command === "capacity" ? ["--provider", "--owner", "--wait-idle"]
@@ -367,9 +296,12 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
     : command === "tasks" ? ["--slot", "--profile"]
     : command === "steer" ? ["--session", "--slot", "--profile", "--provider", "--prompt", "--prompt-file"]
     : command === "cancel" ? ["--session", "--slot", "--profile"]
-    : ["--provider", "--session", "--limit", "--full"];
+    : ["--provider", "--session", "--turn", "--limit", "--full"];
   const flags = parseOptions(rest, allowed);
-  const providerId = requestedProvider(flags);
+  // Reading saved history is the only use left for a retired provider.
+  const savedProviderId = requestedProvider(flags);
+  const providerId = savedProviderId === undefined || command === "sessions" || command === "transcripts"
+    ? undefined : requireActiveWebProvider(savedProviderId);
   const listPresent = options.listPresentProfiles ?? presentWebProfileSlots;
   const configPath = () => join((options.paths ?? resolveProductPaths()).configRoot, "web-delegation.json");
 
@@ -563,9 +495,10 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
     if (sessionId === undefined) throw new CliRefusalError("web " + command + " requires --session");
     const config = options.config ?? loadWebDelegationConfig(options.paths);
     const archive = options.archive ?? new FileTranscriptArchive();
+    const saved = archive.read(sessionId);
+    const archived = saved && requireActiveWebRecord(saved);
     if (command === "cancel") {
       const target = resolveRequestedProfile(config, flags, rest, "gemini");
-      const archived = archive.read(sessionId);
       if (archived) {
         if (archived.session.providerId !== "gemini" || archived.session.mode !== "task") {
           throw new CliRefusalError("web cancel is supported only for Gemini Task");
@@ -581,7 +514,6 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
       return runWebTaskControl(request, options.createRuntime, options.archive ? { config, archive: options.archive } : undefined);
     }
     const target = resolveRequestedProfile(config, flags, rest, providerId);
-    const archived = archive.read(sessionId);
     let targetProvider: WebProviderId;
     let targetMode: WebExecutionMode;
     let profileSlot: number;
@@ -632,6 +564,8 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
     const config = options.config ?? loadWebDelegationConfig(options.paths);
     const describe = (record: ArchivedDelegationTranscript) => {
       const cleanup = activeRemoteCleanup(record.session);
+      const bytes = isWebProviderId(record.session.providerId)
+        ? config.providers[record.session.providerId].contextBudgetBytes : undefined;
       return {
         ...summarizeTranscript(record),
         kind: record.session.kind ?? "saved", ownership: record.session.ownership ?? "unknown",
@@ -644,22 +578,24 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
         ...(record.session.contextLimitObserved ? { contextLimitObserved: true } : {}),
         ...(record.session.contextLimitUsage ? { contextLimitUsage: record.session.contextLimitUsage } : {}),
         conversationPolicy: conversationPolicy(record.session, record.turns, false, config.conversationPolicy.idleDays, (options.now ?? Date.now)(),
-          config.providers[record.session.providerId].contextBudgetBytes === undefined ? undefined
-            : { bytes: config.providers[record.session.providerId].contextBudgetBytes! }),
+          bytes === undefined ? undefined : { bytes }),
       };
     };
     if (command === "sessions") {
-      const target = resolveRequestedProfile(config, flags, rest, providerId);
+      const target = resolveRequestedProfile(config, flags, rest, savedProviderId !== undefined
+        && (flags.has("--profile") || isWebProviderId(savedProviderId)) ? requireActiveWebProvider(savedProviderId) : undefined);
+      const filterProvider = target.providerId ?? savedProviderId;
       const slot = target.explicitSlot;
       const brief = flags.has("--brief");
       const limit = listLimit(brief ? 10 : Number.MAX_SAFE_INTEGER);
       const records = archive.list().filter(record =>
-        (target.providerId === undefined || record.session.providerId === target.providerId)
+        (filterProvider === undefined || record.session.providerId === filterProvider)
         && (slot === undefined || record.session.profileSlot === slot));
       const activity = ({ session }: ArchivedDelegationTranscript) => Date.parse(session.lastActivityAt ?? session.updatedAt);
       if (brief) records.sort((a, b) => activity(b) - activity(a) || a.session.id.localeCompare(b.session.id));
       const selected = records.slice(0, limit);
-      const live = await runningWebSessions(selected.filter(record => record.turns.at(-1)?.status === "running").map(record => record.session));
+      const live = await runningWebSessions(selected.flatMap(({ session: { providerId, profileSlot }, turns }) =>
+        turns.at(-1)?.status === "running" && isWebProviderId(providerId) ? [{ providerId, profileSlot }] : []));
       if (!brief) return { sessions: selected.map(record => ({ ...describe(record), ...liveDelegationStatus(record, live) })) };
       return { sessions: selected.map(record => {
         const { sessionId, providerId, mode, profileSlot, lastActivityAt, turnCount, conversationPolicy, remoteCleanup, lastModelObservation } = describe(record);
@@ -684,8 +620,9 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
     }
     const sessionId = flags.get("--session");
     if (!sessionId) throw new CliRefusalError("web close requires --session");
-    const record = archive.read(sessionId);
-    if (!record) throw new WebAskRefusal("unknown_session", "Unknown delegation session: " + sessionId, "session_lookup");
+    const saved = archive.read(sessionId);
+    if (!saved) throw new WebAskRefusal("unknown_session", "Unknown delegation session: " + sessionId, "session_lookup");
+    const record = requireActiveWebRecord(saved);
     // A submitted turn with no provider-observed conversation has nothing to
     // recover from, so closing settles it as failed (never resubmitted).
     const unresolved = record.turns.filter(unresolvedDelegationTurn);
@@ -713,10 +650,20 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
     const limit = listLimit(20);
     const archive = options.archive ?? new FileTranscriptArchive();
     const sessionId = flags.get("--session");
+    const turnId = flags.get("--turn");
+    if (turnId !== undefined && sessionId === undefined) throw new CliRefusalError("--turn requires --session");
     const exact = sessionId === undefined ? undefined : archive.read(sessionId);
+    if (turnId !== undefined) {
+      const turn = exact && (savedProviderId === undefined || exact.session.providerId === savedProviderId)
+        ? exact.turns.find(item => item.id === turnId) : undefined;
+      if (!turn) throw new CliRefusalError("No saved turn matches --session and --turn");
+      const { prompt: _prompt, ...saved } = turn;
+      return { sessionId, turn: saved };
+    }
     const records = sessionId === undefined ? archive.list() : exact ? [exact] : [];
-    const selected = records.filter(record => providerId === undefined || record.session.providerId === providerId).slice(0, limit);
-    const live = await runningWebSessions(selected.filter(record => record.turns.at(-1)?.status === "running").map(record => record.session));
+    const selected = records.filter(record => savedProviderId === undefined || record.session.providerId === savedProviderId).slice(0, limit);
+    const live = await runningWebSessions(selected.flatMap(({ session: { providerId, profileSlot }, turns }) =>
+        turns.at(-1)?.status === "running" && isWebProviderId(providerId) ? [{ providerId, profileSlot }] : []));
     const full = sessionId !== undefined || flags.has("--full");
     return { transcripts: selected.map(record => {
       const current = liveDelegationStatus(record, live);
@@ -752,11 +699,11 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
       resolvedSlot = target.explicitSlot;
     }
     if (!resolvedProvider) {
-      throw new CliRefusalError("web connect requires --provider chatgpt, gemini, ai-studio or claude");
+      throw new CliRefusalError("web connect requires --provider gemini or ai-studio");
     }
     const request: WebConnectRequest = { providerId: resolvedProvider, profileSlot: resolvedSlot ?? 1 };
     if (options.handlers?.connect) return options.handlers.connect(request);
-    return connectWebProfile(request, options.repoRoot ?? resolve(dirname(fileURLToPath(import.meta.url)), "../../.."), options.paths);
+    return connectWebProfile(request, options.repoRoot ?? resolve(dirname(fileURLToPath(import.meta.url)), "../../.."));
   }
   if (command === "models" && providerId === undefined && !flags.has("--profile")) throw new CliRefusalError("web models requires --provider");
   if (command === "models" && !flags.has("--slot") && !flags.has("--profile")) throw new CliRefusalError("Choose the profile with --slot");
@@ -768,15 +715,13 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
   const callerReason = flags.get("--reason");
   const callerReasonNote = flags.get("--reason-note");
   validateCallerReason(callerReason, sessionId !== undefined && !rotate, callerReasonNote);
-  const temporary = flags.has("--temporary");
   const replaceDraft = flags.has("--replace-draft");
   const noConnector = flags.has("--no-connector");
   if (rotate && !sessionId) throw new CliRefusalError("--rotate requires --session");
   if (rotate && followUp) throw new CliRefusalError("--rotate and --follow-up are mutually exclusive");
   if (flags.has("--connector") && noConnector) throw new CliRefusalError("--connector and --no-connector are mutually exclusive");
-  if (temporary && sessionId !== undefined && !rotate) throw new CliRefusalError("Temporary Chat requires a new session");
   if (followUp && sessionId === undefined) throw new CliRefusalError("--follow-up requires --session");
-  if (replacesSessionId !== undefined && (sessionId !== undefined || rotate || temporary || followUp)) {
+  if (replacesSessionId !== undefined && (sessionId !== undefined || rotate || followUp)) {
     throw new CliRefusalError("--replaces can only be used when starting a new saved conversation");
   }
   const config = options.config ?? loadWebDelegationConfig(options.paths);
@@ -791,8 +736,9 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
       throw new CliRefusalError("--replaces requires a non-deleted Tela-created session");
     }
   }
-  const archived = command === "ask" && !options.handlers?.ask && sessionId !== undefined
+  const saved = command === "ask" && !options.handlers?.ask && sessionId !== undefined
     ? archive.read(sessionId) : undefined;
+  const archived = saved && requireActiveWebRecord(saved);
   const savedTask = command === "ask" && !options.handlers?.ask && sessionId !== undefined && !archived
     && (requestedProfile.providerId === undefined || requestedProfile.providerId === "gemini") && (mode === undefined || mode === "task")
     ? (() => {
@@ -816,9 +762,8 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
   }
   const selectedProvider = owner?.providerId ?? requestedProfile.providerId;
   const selectedMode = owner?.mode ?? mode;
-  const canBeReadOnlyObservation = command === "ask" && sessionId !== undefined && !followUp && !rotate && !temporary
-    && ((selectedProvider === "gemini" && (selectedMode === undefined || selectedMode === "task"))
-      || (selectedProvider === "chatgpt" && (selectedMode === undefined || selectedMode === "chat")));
+  const canBeReadOnlyObservation = command === "ask" && sessionId !== undefined && !followUp && !rotate
+    && selectedProvider === "gemini" && (selectedMode === undefined || selectedMode === "task");
   let target: { readonly providerId: WebProviderId; readonly mode: WebExecutionMode };
   let profileSlot: number;
   if (canBeReadOnlyObservation) {
@@ -835,15 +780,10 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
       ...(explicitSlot === undefined ? { presentSlots: listPresent(target.providerId) } : {}),
     });
   }
-  if (temporary && (target.providerId !== "chatgpt" || target.mode !== "chat")) throw new CliRefusalError("--temporary is supported only for ChatGPT Chat");
-  if (replacesSessionId !== undefined && target.providerId === "chatgpt" && target.mode === "chat" && config.providers.chatgpt.conversationKind === "temporary") {
-    throw new CliRefusalError("--replaces cannot be used with a temporary conversation");
-  }
-  if (replaceDraft && !(target.providerId === "chatgpt" && target.mode === "chat" || target.providerId === "gemini")) throw new CliRefusalError("--replace-draft is supported only for ChatGPT Chat or Gemini Chat/Task");
-  if (!rotate && archived?.session.kind === "temporary") throw new WebAskRefusal("conversation_unavailable", "Temporary Chat cannot be reopened", "session_admission");
+  if (replaceDraft && target.providerId !== "gemini") throw new CliRefusalError("--replace-draft is supported only for Gemini Chat/Task");
   if (!rotate && archived?.session.status === "closed" && !archived.session.remoteDeletedAt) throw new WebAskRefusal(archived.session.ownership === "released" ? "ownership_released" : "session_closed", "Delegation conversation is closed", "session_admission");
-  if (followUp && !(target.providerId === "gemini" && target.mode === "task") && !(target.providerId === "claude" && target.mode === "chat")) {
-    throw new CliRefusalError("--follow-up is supported only for Gemini Task or Claude Chat");
+  if (followUp && !(target.providerId === "gemini" && target.mode === "task")) {
+    throw new CliRefusalError("--follow-up is supported only for Gemini Task");
   }
   const request: WebModelsRequest = { ...target, profileSlot };
   const execution = { config, archive, ...(options.createRuntime ? { createRuntime: options.createRuntime } : {}),
@@ -875,20 +815,18 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
   if (target.providerId === "ai-studio" && (effort !== undefined || flags.has("--connector") || noConnector)) {
     throw new CliRefusalError("AI Studio Playground does not support --effort or --connector");
   }
-  if (target.providerId === "claude" && effort !== undefined) throw new CliRefusalError("Claude Chat does not support --effort");
   if (!options.handlers?.ask && !options.createRuntime && !options.broker) throw Error("Web broker is unavailable");
   const prompt = await resolvePromptInput(flags, options);
-  if (canBeReadOnlyObservation && !isReadOnlyAskObservation({ providerId: target.providerId, mode: target.mode, sessionId, prompt, followUp, rotate, temporary })) {
+  if (canBeReadOnlyObservation && !isReadOnlyAskObservation({ providerId: target.providerId, mode: target.mode, sessionId, prompt, followUp, rotate })) {
     resolveWebDelegationTarget(config, { providerId: target.providerId, mode: target.mode, profileSlot });
   }
   if (replaceDraft && !prompt.trim()) {
     throw new CliRefusalError("--replace-draft requires a prompt on standard input");
   }
   // An empty prompt resumes a session: the broker joins its live job in any
-  // mode; otherwise only these modes can recover a turn from the provider.
+  // mode; otherwise only Gemini Task can recover a turn from the provider.
   if (!prompt.trim() && !(!followUp && !rotate && sessionId !== undefined && (options.broker !== undefined
-    || target.providerId === "gemini" && target.mode === "task"
-    || target.providerId === "chatgpt" && target.mode === "chat" && !temporary))) {
+    || target.providerId === "gemini" && target.mode === "task"))) {
     throw new CliRefusalError("Pass the prompt on standard input");
   }
   const connector = ownRemoteConnectorName(flags.get("--connector"), options.paths);
@@ -918,7 +856,6 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
     ...(replacesSessionId !== undefined ? { replacesSessionId } : {}),
     ...(isWebCallerReason(callerReason) ? { callerReason } : {}),
     ...(callerReasonNote ? { callerReasonNote } : {}),
-    ...(temporary ? { temporary: true } : {}),
     ...(sessionId !== undefined ? { sessionId } : {}), ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort } : {}), ...(connector !== undefined ? { connector } : {}),
     ...(noConnector ? { noConnector: true } : {}),
@@ -928,7 +865,7 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
     if (!value || typeof value !== "object" || !("session" in value) || !("turn" in value)) return value;
     const result = value as WebAskCommandResult;
     const { callerReasonNote: _privateNote, ...session } = result.session;
-    if (sessionId || callerReasonNote || result.turn.status !== "completed" || session.kind === "temporary") {
+    if (sessionId || callerReasonNote || result.turn.status !== "completed") {
       return _privateNote ? { ...result, session } : result;
     }
     return { ...result, session, reuseHint: "Reuse helpful context across phases. Check web sessions --brief if unsure. For a fresh start, explain why with --reason and --reason-note." };
@@ -1024,6 +961,17 @@ export async function readStandardInput(stream: AsyncIterable<Uint8Array | strin
   return Buffer.concat(chunks).toString("utf8").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
 }
 
+/** A clean completed ask omits the echoed prompt and, unless requested or unsaved, the answer. */
+function compactCompletedAsk(result: WebAskCommandResult, answerRequested: boolean): unknown {
+  const { turn, transcript, ...rest } = result;
+  if (turn?.status !== "completed" || turn.submissionState === "unconfirmed" || result.webContext?.requiresAttention
+    || ["error", "archiveError", "observationError", "runtimeError", "inspect"].some(key => key in result)) return result;
+  const { prompt: _prompt, answer, ...metadata } = turn;
+  if (answerRequested || !transcript?.turnCount || answer === undefined) return { ...rest, turn: { ...metadata, answer } };
+  return { ...rest, turn: { ...metadata, answerBytes: Buffer.byteLength(answer) },
+    retrieve: `tela web transcripts --session ${transcript.sessionId} --turn ${turn.id}` };
+}
+
 export async function runWebCli(args: readonly string[], options: WebCommandOptions = {}): Promise<void> {
   const broker = options.broker ?? (options.repoRoot && !options.createRuntime && !options.handlers
     ? (scope: ProfileScope, request: BrokerRequest) => invokeProfileBroker(scope, request,
@@ -1070,7 +1018,7 @@ export async function runWebCli(args: readonly string[], options: WebCommandOpti
   } finally {
     unbindSignals?.();
   }
-  if (isAsk && result && typeof result === "object" && !("nextAction" in result) && ("error" in result || "archiveError" in result || "observationError" in result || "runtimeError" in result || "reconciliation" in result)) {
+  if (isAsk && result && typeof result === "object" && !("nextAction" in result) && ("error" in result || "archiveError" in result || "observationError" in result || "runtimeError" in result)) {
     const failed = result as WebAskCommandResult;
     const requestFingerprint = brokerRequestFingerprint(result);
     const failureOptions = requestFingerprint ? { requestFingerprint } : undefined;
@@ -1086,7 +1034,7 @@ export async function runWebCli(args: readonly string[], options: WebCommandOpti
       const code = result.error as WebAskErrorCode;
       result = { ...result, nextAction: webAskNextAction(code, "not_submitted"),
         ...recordWebAskFailure(request, code, "broker_admission", "not_submitted", failureOptions) };
-    } else if (failed.archiveError || failed.observationError || failed.runtimeError || failed.turn?.status === "failed" || ("reconciliation" in result && (result.reconciliation as { state?: string })?.state === "unconfirmed")) {
+    } else if (failed.archiveError || failed.observationError || failed.runtimeError || failed.turn?.status === "failed") {
       const state = failed.turn?.submissionState ?? "unconfirmed";
       const code = failed.archiveError ? "transcript_unsaved" : "request_failed";
       result = { ...result, error: code, message: observedError ?? "Turn did not complete.", submissionState: state, nextAction: "recover_turn",
@@ -1122,7 +1070,8 @@ export async function runWebCli(args: readonly string[], options: WebCommandOpti
       ...(formattedMessage !== undefined ? { message: formattedMessage } : {}),
     };
   }
-  if (result !== undefined) console.log(typeof result === "string" ? result : JSON.stringify(result, null, 2));
+  const printable = isAsk && result && typeof result === "object" && "turn" in result ? compactCompletedAsk(result as WebAskCommandResult, args.includes("--answer")) : result;
+  if (printable !== undefined) console.log(typeof printable === "string" ? printable : JSON.stringify(printable, null, isAsk ? undefined : 2));
   if (result && typeof result === "object" && ("turn" in result || "submissionState" in result && "error" in result)) {
     const ask = result as WebAskCommandResult;
     if (!ask.turn || ask.turn.status !== "completed" || ask.archiveError || ask.observationError || ask.runtimeError) process.exitCode = 1;

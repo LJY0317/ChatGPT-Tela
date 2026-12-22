@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { BrowserPointerTargetChangedError, type BrowserPageAutomation } from "@tela/browser-host";
-import { decideChatGptApproval } from "@tela/chatgpt";
+import { decideApproval } from "./approval-policy";
 import { geminiDiagnostic } from "./diagnostics";
 
 export type GeminiApprovalPolicy = "off" | "always";
@@ -325,7 +325,7 @@ export async function approveGeminiToolCall(
     alwaysAllowCount: initial.alwaysAllowCount,
     unknownCount: initial.unknownCount,
   };
-  const decision = decideChatGptApproval("full_access", observed);
+  const decision = decideApproval(observed);
   const conversation = decision.action === "approve_conversation";
   const always = !conversation && initial.alwaysAllowCount === 1;
   if (!conversation && !always && decision.action === "none") {

@@ -1294,7 +1294,7 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
       approvalToggle.action = #selector(toggleWebApprovalAutomation(_:))
       approvalToggle.isEnabled = installedServiceControlsAvailable() && !operationInProgress && webConfig != nil
       row("Auto-approve tool requests",
-          subtitle: "Automatically approves recognized tool requests in ChatGPT and Gemini Web.",
+          subtitle: "Automatically approves recognized tool requests in Gemini Web.",
           control: approvalToggle, in: tools)
       stack.addArrangedSubview(actionButton(showWorkAdvanced ? "Hide advanced options" : "Show advanced options",
                                             action: #selector(toggleWorkAdvanced)))
@@ -1948,8 +1948,7 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
     guard !operationInProgress, installedServiceControlsAvailable(),
           let provider = sender.identifier?.rawValue,
           let launcher = ProductIdentity.readEnv(ProductIdentity.packagedLauncherExecutableEnv) else { return }
-    let displayNames = ["chatgpt": "ChatGPT", "gemini": "Gemini", "ai-studio": "AI Studio", "claude": "Claude"]
-    let name = displayNames[provider] ?? provider
+    let name = TelaWorkFirstPromptPresentation.name(of: provider)
     let alert = NSAlert()
     alert.messageText = String(format: telaText("Turn off %@?"), name)
     alert.informativeText = String(format: telaText("Tela will stop delegating to %@. Saved sign-in and transcripts are kept. Connect again later to turn it back on."), name)
@@ -1999,8 +1998,7 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
     let listedRow = webProfiles?.profiles.first(where: { $0.providerId == provider && $0.profileSlot == slot })
     let currentlyOff = (listedRow?.profileEnabled ?? webConfig?.profileConfig(provider, slot: slot)?.enabled) == false
     if !currentlyOff {
-      let displayNames = ["chatgpt": "ChatGPT", "gemini": "Gemini", "ai-studio": "AI Studio", "claude": "Claude"]
-      let name = displayNames[provider] ?? provider
+      let name = TelaWorkFirstPromptPresentation.name(of: provider)
       let alert = NSAlert()
       alert.messageText = String(format: telaText("Turn off %@ Profile %d?"), name, slot)
       alert.informativeText = telaText("New delegations to this profile will be refused. Saved sign-in, cookies, transcripts, and active work are kept.")

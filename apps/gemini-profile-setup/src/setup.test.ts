@@ -16,10 +16,8 @@ test("parses the Gemini provider and profile slot with or without a command sepa
     .toEqual({ provider: "gemini", slot: 2 });
   expect(parseGeminiProfileSetupArguments(["--provider", "ai-studio", "--slot", "3"]))
     .toEqual({ provider: "ai-studio", slot: 3 });
-  expect(parseGeminiProfileSetupArguments(["--provider", "claude", "--slot", "4"]))
-    .toEqual({ provider: "claude", slot: 4 });
-  expect(() => parseGeminiProfileSetupArguments(["--provider", "chatgpt"]))
-    .toThrow("only supports --provider gemini");
+  expect(() => parseGeminiProfileSetupArguments(["--provider", "claude"]))
+    .toThrow("only supports --provider gemini or ai-studio");
   expect(() => parseGeminiProfileSetupArguments(["--slot", "0"]))
     .toThrow("--slot must be an integer from 1 to 99");
 });
@@ -120,7 +118,7 @@ test("enables only the verified provider on signed_in and leaves it disabled on 
 
     const cancelled = createGeminiSetupCompletion({
       inspectLogin: async () => "signed_in",
-      saveSetup: async () => { await setWebProviderEnabled(configPath, "claude", true); },
+      saveSetup: async () => { await setWebProviderEnabled(configPath, "ai-studio", true); },
       close: async () => {},
       exit: code => exits.push(code),
       needsLogin: async () => {},
@@ -139,9 +137,7 @@ test("enables only the verified provider on signed_in and leaves it disabled on 
     expect(savedState?.connectorStatus).toBeUndefined();
     const rawState = JSON.parse(readFileSync(profile.statePath, "utf8")) as Record<string, unknown>;
     expect("connectorStatus" in rawState).toBe(false);
-    expect(config.providers.chatgpt.enabled).toBe(false);
     expect(config.providers["ai-studio"].enabled).toBe(false);
-    expect(config.providers.claude.enabled).toBe(false);
     expect(exits).toEqual([2, 0]);
   } finally {
     rmSync(root, { recursive: true, force: true });

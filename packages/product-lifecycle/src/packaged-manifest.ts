@@ -19,6 +19,7 @@ export interface PackagedProductManifestLauncher {
 export interface PackagedProductManifestProfileRuntime {
   readonly executable: string;
   readonly entrypoint?: string;
+  /** Present only in packages built before ChatGPT web delegation was removed. */
   readonly setupEntrypoint?: string;
   readonly webEntrypoint?: string;
   readonly geminiSetupEntrypoint?: string;
