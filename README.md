@@ -97,7 +97,8 @@ Check the returned answer. If delivery is uncertain, inspect
 `web sessions` and `web transcripts` before taking further action.
 
 Conversations saved by the removed ChatGPT and Claude web delegation stay
-readable with `web sessions` and `web transcripts`.
+readable with `web sessions` and `web transcripts` until they expire, at most
+60 days after their last activity.
 
 Use [Web delegation](docs/multi-provider-web-delegation.md) for setup, model selection, mid-response steering, follow-up, Task recovery, inspection, concurrency
 and conversation cleanup. Never resend an uncertain submission simply because
