@@ -16,7 +16,7 @@ import {
   type AgentCommandResult,
   type AgentCommandSpec,
 } from "./agent-command";
-import { readAgentConversations } from "./agent-cleanup";
+import { recordAgentConversation, readAgentConversations } from "./agent-cleanup";
 import { CLI_VERSION_CHECK_INTERVAL_MS, needsNewerCli, newestCodexModel, type CliVersionReader } from "./agent-models";
 import {
   openCodexAppServer,
@@ -41,6 +41,7 @@ function createFakeCodexFactory(options: {
   readonly threadId?: string;
   readonly response?: string;
   readonly existingName?: string | null;
+  readonly preview?: string;
   readonly usage?: unknown;
   readonly hangTurn?: boolean;
   readonly titleError?: boolean;
@@ -95,7 +96,7 @@ function createFakeCodexFactory(options: {
         if (method === "turn/interrupt") return {} as T;
         if (method === "thread/read") {
           if (options.titleError) throw new Error("read failed");
-          return { thread: { id: String(params?.threadId ?? threadId), name: options.existingName ?? null } } as T;
+          return { thread: { id: String(params?.threadId ?? threadId), name: options.existingName ?? null, preview: options.preview ?? "" } } as T;
         }
         if (method === "thread/name/set") {
           if (options.titleError) throw new Error("name set failed");
@@ -579,13 +580,13 @@ test("ask --effort forwards verified flags for Codex and Claude (fresh/resume), 
     expect(freshCalls[1]).toMatchObject({ method: "turn/start", params: { effort: "low", approvalPolicy: "never" } });
     expect(JSON.parse(codexFresh.stdout)).toMatchObject({ ok: true, effort: "low", sessionId: "thr_effort_1" });
 
-    // Resume uses thread/resume and MUST NOT rename.
+    // A continued conversation that already has its prefix is not renamed.
     const resumeCalls: FakeCodexRpcCall[] = [];
     const codexResume = await captureCli(
       ["ask", "--provider", "codex", "--cwd", repoDir, "--effort", "medium", "--session", "thr_effort_1"],
-      { configPath, prompt: "next", codexAppServer: createFakeCodexFactory({ threadId: "thr_effort_1", calls: resumeCalls }) },
+      { configPath, prompt: "next", codexAppServer: createFakeCodexFactory({ threadId: "thr_effort_1", existingName: "[Tela Agent] hi", calls: resumeCalls }) },
     );
-    expect(resumeCalls.map(c => c.method)).toEqual(["thread/resume", "turn/start"]);
+    expect(resumeCalls.map(c => c.method)).toEqual(["thread/resume", "turn/start", "thread/read"]);
     expect(resumeCalls[0]?.params).toMatchObject({
       threadId: "thr_effort_1",
       approvalPolicy: "never",
@@ -598,9 +599,9 @@ test("ask --effort forwards verified flags for Codex and Claude (fresh/resume), 
     const archivedCalls: FakeCodexRpcCall[] = [];
     const codexArchived = await captureCli(
       ["ask", "--provider", "codex", "--cwd", repoDir, "--session", "thr_effort_1"],
-      { configPath, prompt: "next", codexAppServer: createFakeCodexFactory({ threadId: "thr_effort_1", calls: archivedCalls, archived: true }) },
+      { configPath, prompt: "next", codexAppServer: createFakeCodexFactory({ threadId: "thr_effort_1", existingName: "[Tela Agent] hi", calls: archivedCalls, archived: true }) },
     );
-    expect(archivedCalls.map(c => c.method)).toEqual(["thread/resume", "thread/unarchive", "thread/resume", "turn/start"]);
+    expect(archivedCalls.map(c => c.method)).toEqual(["thread/resume", "thread/unarchive", "thread/resume", "turn/start", "thread/read"]);
     expect(JSON.parse(codexArchived.stdout)).toMatchObject({ ok: true, sessionId: "thr_effort_1" });
 
     const omittedCalls: FakeCodexRpcCall[] = [];
@@ -1051,6 +1052,28 @@ test("an interrupted Claude conversation stays known, is protected while it work
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("Codex gets a missing title prefix after a later turn, but a conversation the user made is neither renamed nor cleaned", async () => {
+  const root = makeTempDir("tela-agent-title-");
+  const configPath = join(root, "profiles-v1.json");
+  const conversationsPath = join(root, "conversations-v1.json");
+  try {
+    await captureCli(["profile", "set", "--provider", "codex", "--profile", "default", "--enabled", "true"], { configPath });
+    recordAgentConversation(conversationsPath, { provider: "codex", profile: "default", conversationId: "thr_cut", cwd: root,
+      status: "running", ownerPid: 2 ** 30, request: { prompt: "First request" } });
+    const later = Date.now() + 30 * 24 * 60 * 60_000;
+    for (const [id, name] of [["thr_cut", "[Tela Agent] First request"], ["thr_user", undefined]] as const) {
+      const calls: FakeCodexRpcCall[] = [];
+      for (let turn = 0; turn < 2; turn++) {
+        await captureCli(["ask", "--provider", "codex", "--cwd", root, "--session", id], { configPath, prompt: "go on",
+          codexAppServer: createFakeCodexFactory({ threadId: id, preview: "First request", calls }) });
+      }
+      expect(calls.find(c => c.method === "thread/name/set")?.params?.name).toBe(name);
+    }
+    const plan = JSON.parse((await captureCli(["cleanup", "--provider", "codex", "--dry-run"], { configPath, now: () => later })).stdout);
+    expect(plan.candidates.map((item: { conversationId: string }) => item.conversationId)).toEqual(["thr_cut"]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("an ask without a choice lists this project's recent conversations and sends nothing", async () => {
   const root = makeTempDir("tela-agent-choice-");
   const configPath = join(root, "profiles-v1.json");
@@ -1112,8 +1135,8 @@ test("profile family and effort defaults apply to new conversations only and the
 
     const resumed: FakeCodexRpcCall[] = [];
     await captureCli(["ask", "--provider", "codex", "--cwd", root, "--session", "thr_fake_1"],
-      { configPath, prompt: "next", codexAppServer: createFakeCodexFactory({ calls: resumed, models }) });
-    expect(resumed.map(c => c.method)).toEqual(["thread/resume", "turn/start"]);
+      { configPath, prompt: "next", codexAppServer: createFakeCodexFactory({ existingName: "[Tela Agent] from file", calls: resumed, models }) });
+    expect(resumed.map(c => c.method)).toEqual(["thread/resume", "turn/start", "thread/read"]);
     expect(resumed.some(c => c.params && ("model" in c.params || "effort" in c.params))).toBe(false);
 
     const missing: FakeCodexRpcCall[] = [];

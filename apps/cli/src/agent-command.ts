@@ -1382,7 +1382,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
       emit({ ...payload, ...(cliUpdate ? { cliUpdate } : {}) }, exitCode);
     };
 
-    const sent = { request: { prompt, newReason } };
+    const sent = { request: { prompt, newReason, continued: Boolean(sessionId) } };
     let liveId: string | undefined;
     let touchedAt = 0;
     const quiet = watchQuiet((ms, last) => writeProgress(quietNotice(ms, last,
@@ -1499,8 +1499,11 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
             }), turnResult.ok ? 0 : 1);
             emitted = true;
 
-            if (!sessionId && turnResult.ok && turnResult.threadId) {
-              await setCodexThreadTitleViaClient(client, turnResult.threadId, prompt).catch(() => {});
+            // A conversation whose first turn was interrupted gets its prefix after a later one.
+            const adopted = !recordedSessionId || readAgentConversations(conversationsFile).some(record => record.provider === provider
+              && record.profile === profile.id && record.conversationId === recordedSessionId && record.adopted);
+            if (turnResult.ok && recordedSessionId && !adopted) {
+              await setCodexThreadTitleViaClient(client, recordedSessionId, prompt).catch(() => {});
             }
           },
           deps.codexAppServer,

@@ -38,6 +38,8 @@ export interface CodexTurn {
 export interface CodexThread {
   readonly id: string;
   readonly name?: string | null;
+  /** The first message, which official apps show while there is no name. */
+  readonly preview?: string;
   readonly createdAt?: number;
   readonly updatedAt?: number;
   readonly turns?: readonly CodexTurn[];
@@ -639,9 +641,8 @@ export async function runCodexAppServerTurn(
 export type CodexTitleSetOutcome = "set" | "already_named" | "failed";
 
 /**
- * Prefixes a newly created Codex thread title with "[Tela Agent] " via the existing
- * app-server session. Reads thread.name immediately without waiting for auto-naming:
- * if non-empty, prefixes the existing name idempotently; otherwise uses the prompt's first line.
+ * Prefixes the title of a Codex thread Tela created with "[Tela Agent] " after a finished turn.
+ * An existing name is kept behind the prefix; without one the first message is the title.
  */
 export async function setCodexThreadTitleViaClient(
   client: CodexAppServerClient,
@@ -658,7 +659,7 @@ export async function setCodexThreadTitleViaClient(
     const existingName = typeof read?.thread?.name === "string" ? read.thread.name.trim() : "";
     const desiredName = existingName
       ? (formatDelegationConversationTitle(existingName, { fallbackToPrefixOnly: true }) ?? DEFAULT_DELEGATION_TITLE)
-      : (formatDelegationConversationTitle(prompt, {
+      : (formatDelegationConversationTitle(read?.thread?.preview?.trim() || prompt, {
           firstLineOnly: true,
           maxLength: DELEGATION_TITLE_PREFIX.length + 40,
           ellipsis: true,

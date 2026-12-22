@@ -70,6 +70,8 @@ export interface AgentConversationRecord {
   readonly submissionUncertain?: boolean;
   readonly desktopOpened?: boolean;
   readonly userContinuedAt?: string;
+  /** Tela only continued it. It belongs to the user, so Tela neither renames nor removes it. */
+  readonly adopted?: true;
   readonly archivedAt?: string;
   readonly deletedAt?: string;
   readonly lastGuidedAt?: string;
@@ -200,6 +202,7 @@ function readAgentConversationStore(filePath: string): {
         ...(entry.submissionUncertain === true ? { submissionUncertain: true } : {}),
         ...(entry.desktopOpened === true ? { desktopOpened: true } : {}),
         ...(typeof entry.userContinuedAt === "string" ? { userContinuedAt: entry.userContinuedAt } : {}),
+        ...(entry.adopted === true ? { adopted: true } : {}),
         ...(typeof entry.archivedAt === "string" ? { archivedAt: entry.archivedAt } : {}),
         ...(typeof entry.deletedAt === "string" ? { deletedAt: entry.deletedAt } : {}),
         ...(typeof entry.lastGuidedAt === "string" ? { lastGuidedAt: entry.lastGuidedAt } : {}),
@@ -309,7 +312,7 @@ export function recordAgentConversation(
     readonly submissionUncertain?: boolean;
     readonly desktopOpened?: boolean;
     /** Set when a request is sent; later updates of the same turn omit it. */
-    readonly request?: { readonly prompt: string; readonly newReason?: string | undefined };
+    readonly request?: { readonly prompt: string; readonly newReason?: string | undefined; readonly continued?: boolean };
     readonly contextPercent?: number | undefined;
     readonly ownerPid?: number | undefined;
     readonly now?: number;
@@ -343,6 +346,7 @@ export function recordAgentConversation(
       ...(entry.submissionUncertain === true ? { submissionUncertain: true } : {}),
       ...(previous?.desktopOpened || entry.desktopOpened ? { desktopOpened: true } : {}),
       ...(previous?.lastGuidedAt ? { lastGuidedAt: previous.lastGuidedAt } : {}),
+      ...(previous ? previous.adopted ? { adopted: true } : {} : entry.request?.continued ? { adopted: true } : {}),
     };
     const updated = store.conversations.filter(item => item.id !== id);
     updated.push(next);
@@ -382,6 +386,7 @@ function toCleanupTarget(record: AgentConversationRecord) {
   const blocked = record.status === "running"
     || record.submissionUncertain === true
     || record.userContinuedAt !== undefined
+    || record.adopted === true
     || (record.provider === "claude" && record.desktopOpened === true);
   return {
     id: record.id,
@@ -458,7 +463,7 @@ function listDeletedInClaudeApp(
   records: readonly AgentConversationRecord[],
   options: Pick<AgentCleanupOptions, "claudeHome" | "claudeAppSessions">,
 ): { readonly record: AgentConversationRecord; readonly files: readonly string[] }[] {
-  const open = records.filter(record => record.provider === "claude" && !record.deletedAt && record.status !== "running");
+  const open = records.filter(record => record.provider === "claude" && !record.adopted && !record.deletedAt && record.status !== "running");
   if (open.length === 0) return [];
   const deletions = readClaudeAppDeletions(options.claudeAppSessions);
   const claudeHome = options.claudeHome ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
@@ -808,7 +813,7 @@ export function collectClaudeDesktopCleanupGuidance(
     const eligible = store.conversations
       .filter(record => {
         if (record.provider !== "claude" || record.desktopOpened !== true) return false;
-        if (record.deletedAt || record.userContinuedAt || record.status === "running" || record.submissionUncertain) return false;
+        if (record.deletedAt || record.userContinuedAt || record.adopted || record.status === "running" || record.submissionUncertain) return false;
         if (record.lastGuidedAt) {
           const guidedMs = Date.parse(record.lastGuidedAt);
           if (Number.isFinite(guidedMs) && nowMs - guidedMs < DESKTOP_CLEANUP_CONVERSATION_COOLDOWN_DAYS * DAY_MS) {
