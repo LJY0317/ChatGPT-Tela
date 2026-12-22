@@ -31,6 +31,8 @@ import {
   withCodexAppServer,
   type CodexAppServerClientFactory,
 } from "./codex-app-server";
+import { checkCliUpdate, claudeUsedModels, isModelFamily, needsNewerCli, resolveCodexModel, type CliVersionReader } from "./agent-models";
+import { isStandardInputRegularFile, resolvePromptInput } from "./web-command";
 import { loadWebDelegationConfig } from "./web-runtime";
 
 export type AgentProviderId = "codex" | "antigravity" | "claude";
@@ -45,11 +47,11 @@ export const AGENT_USAGE: readonly string[] = Object.freeze([
   "agent auth --provider <codex|antigravity|claude> [--profile <name|alias>]",
   "agent models --provider <codex|antigravity|claude> [--profile <name|alias>]",
   "agent usage --provider <codex|antigravity|claude> [--profile <name|alias>]",
-  `agent ask --provider <codex|antigravity|claude> --cwd <dir> [--profile <name|alias>] [--model <id>] [--effort <level>] [--session <id>] [--prompt <text>] [--timeout-ms <ms>] [--desktop-open | --no-desktop-open] (timeout defaults to ${DEFAULT_TIMEOUT_MS} ms, maximum ${MAX_ASK_TIMEOUT_MS} ms)`,
+  `agent ask --provider <codex|antigravity|claude> --cwd <dir> [--profile <name|alias>] [--model <id|family>] [--effort <level>] [--session <id>] [--prompt <text> | --prompt-file <path>] [--timeout-ms <ms>] [--desktop-open | --no-desktop-open] (timeout defaults to ${DEFAULT_TIMEOUT_MS} ms, maximum ${MAX_ASK_TIMEOUT_MS} ms)`,
   "agent open --provider <codex|claude> --session <id> [--cwd <dir>] [--profile <name|alias>] [--timeout-ms <ms>]",
   "agent cleanup --provider <codex|antigravity|claude> [--profile <name|alias>] [--dry-run] [--timeout-ms <ms>]",
   "agent profiles [--provider <codex|antigravity|claude>]",
-  "agent profile set --provider <codex|antigravity|claude> --profile <name> [--enabled <true|false>] [--codex-home <dir>] [--default-model <id>] [--alias <alias>] [--desktop-open <true|false>] [--make-default]",
+  "agent profile set --provider <codex|antigravity|claude> --profile <name> [--enabled <true|false>] [--codex-home <dir>] [--default-model <id|family>] [--default-effort <level>] [--alias <alias>] [--desktop-open <true|false>] [--make-default]",
   "agent profile remove --provider <codex|antigravity|claude> --profile <name>",
 ]);
 
@@ -70,7 +72,9 @@ const FORBIDDEN_CONFIG_KEYS = new Set([
 export interface AgentProfileConfig {
   enabled?: boolean;
   alias?: string;
+  /** An exact model ID, or a family name such as "sol" or "opus" for its newest model. */
   defaultModel?: string;
+  defaultEffort?: string;
   /** Codex only: isolated CODEX_HOME directory path. */
   codexHome?: string;
   /** Claude only: auto-open successful ask sessions in Claude Desktop (default true). */
@@ -90,6 +94,7 @@ export interface ResolvedAgentProfile {
   enabled: boolean;
   alias?: string;
   defaultModel?: string;
+  defaultEffort?: string;
   codexHome?: string;
   desktopOpen?: boolean;
   isDefault: boolean;
@@ -153,6 +158,8 @@ export interface AgentDeps {
   trashFile?: (filePath: string) => void;
   env?: Readonly<Record<string, string | undefined>>;
   codexAppServer?: CodexAppServerClientFactory;
+  /** Absent: never look for newer CLI versions. */
+  cliVersions?: CliVersionReader;
 }
 
 export function agentConfigPath(paths: ProductPaths): string {
@@ -308,7 +315,7 @@ export function parseAgentConfig(raw: unknown): AgentConfig {
         }
         assertNoForbiddenKeys(entryRaw, `profiles.${provider}.${profileName}`);
         for (const field of Object.keys(entryRaw)) {
-          if (field !== "enabled" && field !== "alias" && field !== "defaultModel" && field !== "codexHome" && field !== "desktopOpen") {
+          if (field !== "enabled" && field !== "alias" && field !== "defaultModel" && field !== "defaultEffort" && field !== "codexHome" && field !== "desktopOpen") {
             throw new CliRefusalError(
               `unknown field "${field}" in profiles.${provider}.${profileName}`,
             );
@@ -332,6 +339,13 @@ export function parseAgentConfig(raw: unknown): AgentConfig {
             throw new CliRefusalError(`profiles.${provider}.${profileName}.defaultModel must be a non-empty string`);
           }
           entry.defaultModel = entryRaw.defaultModel.trim();
+        }
+        if (entryRaw.defaultEffort !== undefined) {
+          if (provider === "antigravity") throw new CliRefusalError("Antigravity effort is part of its model ID; set defaultModel instead");
+          if (typeof entryRaw.defaultEffort !== "string") {
+            throw new CliRefusalError(`profiles.${provider}.${profileName}.defaultEffort must be a string`);
+          }
+          entry.defaultEffort = validateEffort(entryRaw.defaultEffort);
         }
         if (entryRaw.codexHome !== undefined) {
           if (provider !== "codex") {
@@ -427,6 +441,7 @@ export function listProviderProfiles(config: AgentConfig, provider: AgentProvide
     };
     if (entry?.alias !== undefined) profile.alias = entry.alias;
     if (entry?.defaultModel !== undefined) profile.defaultModel = entry.defaultModel;
+    if (entry?.defaultEffort !== undefined) profile.defaultEffort = entry.defaultEffort;
     if (entry?.codexHome !== undefined) profile.codexHome = entry.codexHome;
     if (provider === "claude") profile.desktopOpen = entry?.desktopOpen ?? true;
     results.push(profile);
@@ -613,7 +628,7 @@ export function parseAgyJson(stdout: string): {
   return result;
 }
 
-function parseClaudeResult(stdout: string): ReturnType<typeof parseAgyJson> {
+function parseClaudeResult(stdout: string): ReturnType<typeof parseAgyJson> & { usedModels: readonly string[] } {
   const value: unknown = JSON.parse(stdout);
   if (!isPlainRecord(value) || value.type !== "result") throw new Error("Claude Code returned no terminal result");
   const response = typeof value.result === "string" ? value.result : undefined;
@@ -622,6 +637,7 @@ function parseClaudeResult(stdout: string): ReturnType<typeof parseAgyJson> {
     status: success ? "SUCCESS" : "ERROR",
     ...(response === undefined ? {} : { response }),
     ...(typeof value.session_id === "string" ? { conversationId: value.session_id } : {}),
+    usedModels: claudeUsedModels(value.modelUsage),
     ...(!success ? { errorMessage: "Claude Code did not complete successfully" } : {}),
   };
 }
@@ -907,7 +923,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
     if (action === "set") {
       const { values, bools } = parseFlags(
         args.slice(2),
-        new Set(["--provider", "--profile", "--enabled", "--codex-home", "--default-model", "--alias", "--desktop-open"]),
+        new Set(["--provider", "--profile", "--enabled", "--codex-home", "--default-model", "--default-effort", "--alias", "--desktop-open"]),
         new Set(["--make-default"]),
       );
       const providerRaw = values.get("--provider");
@@ -941,6 +957,8 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
       }
       const defaultModel = values.get("--default-model");
       if (defaultModel !== undefined) existing.defaultModel = defaultModel.trim();
+      const defaultEffort = values.get("--default-effort");
+      if (defaultEffort !== undefined) existing.defaultEffort = validateEffort(defaultEffort);
       const alias = values.get("--alias");
       if (alias !== undefined) existing.alias = alias.trim();
       const desktopOpen = values.get("--desktop-open");
@@ -1161,7 +1179,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
   if (subcommand === "ask") {
     const { values, bools } = parseFlags(
       args.slice(1),
-      new Set(["--provider", "--cwd", "--profile", "--model", "--effort", "--session", "--prompt", "--timeout-ms"]),
+      new Set(["--provider", "--cwd", "--profile", "--model", "--effort", "--session", "--prompt", "--prompt-file", "--timeout-ms"]),
       new Set(["--desktop-open", "--no-desktop-open"]),
     );
     const providerRaw = values.get("--provider");
@@ -1181,8 +1199,11 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
     if (!profile.enabled) {
       throw new CliRefusalError(`Enable ${provider} profile "${profile.id}" with tela agent profile set --provider ${provider} --profile ${profile.id} --enabled true`);
     }
-    const model = values.get("--model")?.trim() || profile.defaultModel;
-    const effort = values.has("--effort") ? validateEffort(values.get("--effort")!) : undefined;
+    // A continued Codex or Claude conversation keeps the model and effort it started with.
+    const fresh = provider === "antigravity" || !values.has("--session");
+    const model = values.get("--model")?.trim()
+      || (fresh ? profile.defaultModel ?? (provider === "claude" ? "opus" : undefined) : undefined);
+    const effort = values.has("--effort") ? validateEffort(values.get("--effort")!) : fresh ? profile.defaultEffort : undefined;
     if (effort !== undefined && provider === "antigravity") {
       throw new CliRefusalError(
         'Tela currently selects Antigravity effort through the model ID; choose an exact ID via "tela agent models --provider antigravity"',
@@ -1207,14 +1228,31 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
       };
     };
 
-    const prompt = values.has("--prompt") ? values.get("--prompt")! : await readPrompt();
+    const prompt = await resolvePromptInput(values, { readPrompt, platform,
+      stdinIsFile: deps.readPrompt ? false : isStandardInputRegularFile() });
     if (!prompt.trim()) {
-      throw new CliRefusalError("agent ask requires a non-empty prompt via stdin or --prompt");
+      throw new CliRefusalError("agent ask requires a non-empty prompt via stdin, --prompt or --prompt-file");
     }
+
+    const checkUpdate = (force: boolean) => deps.cliVersions
+      ? checkCliUpdate({ provider, statePath: join(dirname(conversationsFile), "cli-versions-v1.json"), now: now(),
+        runner, cwd, read: deps.cliVersions, force })
+      : Promise.resolve(undefined);
+    // Runs beside the ask, which normally outlasts it.
+    const update = checkUpdate(false);
+    const modelFields = (used: string | undefined) => ({
+      ...(used ?? model ? { model: used ?? model } : {}),
+      ...(used && model && model !== used ? { requestedModel: model } : {}),
+    });
+    const emitAsk = async (payload: { readonly error?: string } & Record<string, unknown>, exitCode: number) => {
+      const cliUpdate = await update ?? (needsNewerCli(payload.error) ? await checkUpdate(true) : undefined);
+      emit({ ...payload, ...(cliUpdate ? { cliUpdate } : {}) }, exitCode);
+    };
 
     if (provider === "codex") {
       let emitted = false;
       let startedThreadId: string | undefined = sessionId;
+      let usedModel: string | undefined;
       try {
         await withCodexAppServer(
           {
@@ -1223,10 +1261,11 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
             timeoutMs,
           },
           async (client) => {
+            const exactModel = model ? await resolveCodexModel(client, model, timeoutMs) : undefined;
             const turnResult = await runCodexAppServerTurn(client, {
               prompt,
               cwd,
-              ...(model ? { model } : {}),
+              ...(exactModel ? { model: exactModel } : {}),
               ...(effort ? { effort } : {}),
               ...(sessionId ? { sessionId } : {}),
               timeoutMs,
@@ -1245,6 +1284,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
               },
             });
 
+            usedModel = turnResult.model ?? exactModel;
             const recordedSessionId = turnResult.threadId ?? startedThreadId;
             if (recordedSessionId) {
               try {
@@ -1261,12 +1301,12 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
             }
 
             if (turnResult.timedOut) {
-              emit({
+              await emitAsk({
                 ok: false,
                 provider,
                 profile: profile.id,
                 cwd,
-                ...(model ? { model } : {}),
+                ...modelFields(usedModel),
                 ...(effort ? { effort } : {}),
                 ...timeoutContinuation(recordedSessionId),
                 response: turnResult.response,
@@ -1279,12 +1319,12 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
               return;
             }
 
-            emit(attachClaudeDesktopCleanupGuidance({
+            await emitAsk(attachClaudeDesktopCleanupGuidance({
               ok: turnResult.ok,
               provider,
               profile: profile.id,
               cwd,
-              ...(model ? { model } : {}),
+              ...modelFields(usedModel),
               ...(effort ? { effort } : {}),
               ...(recordedSessionId ? { sessionId: recordedSessionId } : {}),
               response: turnResult.response,
@@ -1326,12 +1366,12 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
               });
             } catch { /* ignore metadata store errors */ }
           }
-          emit({
+          await emitAsk({
             ok: false,
             provider,
             profile: profile.id,
             cwd,
-            ...(model ? { model } : {}),
+            ...modelFields(usedModel),
             ...(effort ? { effort } : {}),
             ...(startedThreadId ? { sessionId: startedThreadId } : {}),
             exitCode: null,
@@ -1376,12 +1416,12 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
           });
         } catch { /* ignore metadata store errors */ }
       }
-      emit({
+      await emitAsk({
         ok: false,
         provider,
         profile: profile.id,
         cwd,
-        ...(model ? { model } : {}),
+        ...modelFields(undefined),
         ...(effort ? { effort } : {}),
         exitCode: result.exitCode,
         timedOut: result.timedOut,
@@ -1391,8 +1431,12 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
       return;
     }
     try {
-      const parsed = provider === "claude" ? parseClaudeResult(result.stdout) : parseAgyJson(result.stdout);
+      const claudeResult = provider === "claude" ? parseClaudeResult(result.stdout) : undefined;
+      const parsed = claudeResult ?? parseAgyJson(result.stdout);
       const ok = parsed.status === "SUCCESS" && !parsed.errorMessage;
+      const usedModels = claudeResult?.usedModels ?? [];
+      const usedModel = usedModels.find(id => model !== undefined && isModelFamily(model) && id.includes(`-${model.toLowerCase()}-`))
+        ?? usedModels.find(id => id === model) ?? usedModels[0];
       let desktopOpen: {
         attempted: boolean;
         opened: boolean;
@@ -1440,13 +1484,14 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
           });
         } catch { /* ignore metadata store errors */ }
       }
-      emit(attachClaudeDesktopCleanupGuidance({
+      await emitAsk(attachClaudeDesktopCleanupGuidance({
         ok,
         provider,
         profile: profile.id,
         cwd,
-        ...(model ? { model } : {}),
+        ...modelFields(usedModel),
         ...(effort ? { effort } : {}),
+        ...(usedModels.length > 1 ? { usedModels } : {}),
         status: parsed.status,
         ...(parsed.conversationId ? { sessionId: parsed.conversationId } : {}),
         ...(parsed.response !== undefined ? { response: parsed.response } : {}),
@@ -1463,12 +1508,12 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
       }), ok ? 0 : 1);
       await runPostAskCleanup(config, provider, profile);
     } catch (error) {
-      emit({
+      await emitAsk({
         ok: false,
         provider,
         profile: profile.id,
         cwd,
-        ...(model ? { model } : {}),
+        ...modelFields(undefined),
         ...(effort ? { effort } : {}),
         exitCode: result.exitCode,
         error: error instanceof Error ? error.message : String(error),

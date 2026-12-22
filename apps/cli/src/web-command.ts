@@ -1015,7 +1015,7 @@ export function looksLikePowerShellAsciiLoss(text: string): boolean {
   return false;
 }
 
-function isStandardInputRegularFile(): boolean {
+export function isStandardInputRegularFile(): boolean {
   try {
     return fstatSync(0).isFile();
   } catch {
@@ -1023,7 +1023,7 @@ function isStandardInputRegularFile(): boolean {
   }
 }
 
-async function resolvePromptInput(
+export async function resolvePromptInput(
   flags: ReadonlyMap<string, string>,
   options: Pick<WebCommandOptions, "readPrompt" | "stdinIsFile" | "platform">,
 ): Promise<string> {

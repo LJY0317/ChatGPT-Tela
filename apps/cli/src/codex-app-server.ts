@@ -409,6 +409,8 @@ export interface CodexTurnRunInput {
 export interface CodexTurnRunResult {
   readonly ok: boolean;
   readonly threadId?: string;
+  /** The model Codex reports for this thread, after any reroute. */
+  readonly model?: string;
   readonly response: string;
   readonly turnCompleted: boolean;
   readonly usage?: unknown;
@@ -429,13 +431,14 @@ export async function runCodexAppServerTurn(
   let activeTurnId: string | undefined;
   let turnSubmitted = false;
   let usage: unknown;
+  let usedModel: string | undefined;
   const completedMessages: string[] = [];
   const seenItemIds = new Set<string>();
 
   try {
     if (input.sessionId) {
       const sessionId = input.sessionId;
-      const resume = () => client.request<{ thread?: CodexThread }>("thread/resume", {
+      const resume = () => client.request<{ thread?: CodexThread; model?: string }>("thread/resume", {
         threadId: sessionId,
         cwd: input.cwd,
         approvalPolicy: "never",
@@ -448,14 +451,16 @@ export async function runCodexAppServerTurn(
         return resume();
       });
       threadId = resumed?.thread?.id ?? input.sessionId;
+      usedModel = input.model ?? resumed?.model;
     } else {
-      const started = await client.request<{ thread?: CodexThread }>("thread/start", {
+      const started = await client.request<{ thread?: CodexThread; model?: string }>("thread/start", {
         cwd: input.cwd,
         approvalPolicy: "never",
         sandbox: "danger-full-access",
         ...(input.model ? { model: input.model } : {}),
       }, remainingMs());
       threadId = started?.thread?.id;
+      usedModel = started?.model ?? input.model;
       if (!threadId) {
         return {
           ok: false,
@@ -519,6 +524,11 @@ export async function runCodexAppServerTurn(
           completedMessages.push(item.text);
         }
       }
+      return;
+    }
+
+    if (notification.method === "model/rerouted" && typeof params.toModel === "string") {
+      usedModel = params.toModel;
       return;
     }
 
@@ -600,6 +610,7 @@ export async function runCodexAppServerTurn(
       threadId,
       response,
       turnCompleted: outcome.turnCompleted,
+      ...(usedModel ? { model: usedModel } : {}),
       ...(usage !== undefined ? { usage } : {}),
       ...(outcome.errorMessage ? { errorMessage: outcome.errorMessage } : {}),
       timedOut: outcome.timedOut,
@@ -612,6 +623,7 @@ export async function runCodexAppServerTurn(
       threadId,
       response: completedMessages.join("\n"),
       turnCompleted: false,
+      ...(usedModel ? { model: usedModel } : {}),
       ...(usage !== undefined ? { usage } : {}),
       errorMessage: error instanceof Error ? error.message : String(error),
       timedOut: error instanceof CodexAppServerRequestTimeoutError,

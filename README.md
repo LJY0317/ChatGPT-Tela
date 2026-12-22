@@ -113,10 +113,22 @@ profile starts with delegation off.
 ```sh
 tela agent auth --provider codex
 tela agent profile set --provider codex --profile default --enabled true
-tela agent ask --provider codex --cwd /absolute/project < prompt.txt
+tela agent profile set --provider codex --profile default --default-model sol --default-effort medium
+tela agent ask --provider codex --cwd /absolute/project --prompt-file prompt.txt
 tela agent models --provider antigravity
 tela agent usage --provider antigravity
 ```
+
+A model can be an exact ID or a family name. A family name such as `sol` or
+`opus` uses the newest version your installed CLI offers. Defaults apply to new
+Codex and Claude Code conversations; a continued one keeps its model. Without a
+default, Claude Code uses `opus` and Codex uses your own Codex settings. The
+result reports the `model` that was used.
+
+New models can need a newer CLI. At most once a week, `tela agent ask` compares
+your Codex or Claude Code version with the public npm registry and adds
+`cliUpdate` to the result when it is behind. Tela never updates these CLIs
+itself; run `codex update` or `claude update`.
 
 `tela agent ask` defaults to 120,000 ms (2 minutes). Set `--timeout-ms` to
 allow up to 86,400,000 ms (24 hours). If a timed-out request has a known
@@ -133,8 +145,9 @@ official desktop app, use
 `tela agent open --provider <codex|claude> --session <id> [--cwd <dir>]`
 (`codex://threads/<id>` for Codex, `claude --desktop --resume <id>` for
 Claude Code in an interactive TTY). For Codex, OS URL handlers do not forward
-`CODEX_HOME`, so the link opens the desktop app's active account. `tela agent
-ask` never launches a desktop app automatically. Turn
+`CODEX_HOME`, so the link opens the desktop app's active account. A completed
+Claude Code request opens in the Claude desktop app by default; use
+`--no-desktop-open` to prevent it. Turn
 delegation off again with `--enabled false`. Tela runs each CLI with full local access and
 no approval prompts (Codex `--dangerously-bypass-approvals-and-sandbox`,
 Claude Code and Antigravity `--dangerously-skip-permissions`), so only enable

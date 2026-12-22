@@ -1,4 +1,5 @@
 import { AGENT_USAGE, runAgentCli } from "./agent-command";
+import { readCliVersions } from "./agent-models";
 import { BUG_USAGE, runBugCli } from "./bug-command";
 import { runWebCli, WEB_USAGE } from "./web-command";
 import { DIAGNOSTIC_LIMITS, diagnosticLogPaths, diagnosticCenter, diagnosticSourcePaths, PRODUCT_BRAND, reportCliError } from "@tela/core";
@@ -468,7 +469,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "agent") {
-    await runAgentCli(process.argv.slice(3), { paths: productPaths });
+    await runAgentCli(process.argv.slice(3), { paths: productPaths, cliVersions: readCliVersions });
     return;
   }
   if (command === "uninstall") {

@@ -24,6 +24,7 @@ import { runSharedPackagedCommand } from "./shared-cli";
 import { runPackagedWebCommand } from "./web";
 import { WEB_USAGE } from "../../cli/src/web-command";
 import { AGENT_USAGE, runAgentCli } from "../../cli/src/agent-command";
+import { readCliVersions } from "../../cli/src/agent-models";
 import { BUG_USAGE } from "../../cli/src/bug-command";
 
 const USAGE = `${PRODUCT_BRAND.name} packaged runtime
@@ -189,7 +190,7 @@ async function main(): Promise<void> {
   }
   if (await runSharedPackagedCommand(args, "full", { maintenance: runWorkMaintenanceCommand,
     web: webArgs => runPackagedWebCommand(webArgs, launcherRoot),
-    agent: agentArgs => runAgentCli(agentArgs, { paths: resolveProductPaths() }) })) return;
+    agent: agentArgs => runAgentCli(agentArgs, { paths: resolveProductPaths(), cliVersions: readCliVersions }) })) return;
   if (args[0] === "maintenance-open") {
     process.stdout.write(`${JSON.stringify(await openMaintenanceWindow(payloadRootForLauncherExecutable(), process.execPath, args.slice(1)))}\n`);
     return;

@@ -17,6 +17,7 @@ import {
   type AgentCommandSpec,
 } from "./agent-command";
 import { readAgentConversations } from "./agent-cleanup";
+import { CLI_VERSION_CHECK_INTERVAL_MS, needsNewerCli, newestCodexModel, type CliVersionReader } from "./agent-models";
 import {
   openCodexAppServer,
   runCodexAppServerTurn,
@@ -44,6 +45,7 @@ function createFakeCodexFactory(options: {
   readonly hangTurn?: boolean;
   readonly titleError?: boolean;
   readonly archived?: boolean;
+  readonly models?: readonly { readonly model: string; readonly hidden?: boolean }[];
   readonly onLaunch?: (launch: CodexAppServerLaunchOptions) => void;
   readonly calls?: FakeCodexRpcCall[];
 } = {}): CodexAppServerClientFactory {
@@ -56,8 +58,13 @@ function createFakeCodexFactory(options: {
     const client: CodexAppServerClient = {
       async request<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>): Promise<T> {
         options.calls?.push({ method, ...(params ? { params } : {}) });
+        if (method === "model/list") {
+          // Two pages: the newest match may be on the second.
+          const all = options.models ?? [];
+          return (params?.cursor ? { data: all.slice(2), nextCursor: null } : { data: all.slice(0, 2), nextCursor: all.length > 2 ? "2" : null }) as T;
+        }
         if (method === "thread/start") {
-          return { thread: { id: threadId, name: options.existingName ?? null } } as T;
+          return { thread: { id: threadId, name: options.existingName ?? null }, ...(params?.model ? { model: params.model } : {}) } as T;
         }
         if (method === "thread/unarchive") {
           if (!archived) throw new Error(`no archived rollout found for thread id ${threadId}`);
@@ -113,6 +120,8 @@ async function captureCli(
     runner?: (spec: AgentCommandSpec) => Promise<AgentCommandResult>;
     interactiveRunner?: (spec: AgentCommandSpec) => Promise<AgentCommandResult>;
     codexAppServer?: CodexAppServerClientFactory;
+    cliVersions?: CliVersionReader;
+    now?: () => number;
   },
 ): Promise<{ stdout: string; exitCode: number | undefined; calls: AgentCommandSpec[]; interactiveCalls: AgentCommandSpec[] }> {
   const calls: AgentCommandSpec[] = [];
@@ -129,6 +138,8 @@ async function captureCli(
       ...(options.platform ? { platform: options.platform } : {}),
       ...(options.isInteractive !== undefined ? { isInteractive: options.isInteractive } : {}),
       ...(options.codexAppServer ? { codexAppServer: options.codexAppServer } : {}),
+      ...(options.cliVersions ? { cliVersions: options.cliVersions } : {}),
+      ...(options.now ? { now: options.now } : {}),
       runner: async spec => {
         calls.push(spec);
         if (options.runner) return options.runner(spec);
@@ -194,7 +205,7 @@ test("Claude Code uses native auth and a plan-mode terminal result", async () =>
       runner: async () => ({ exitCode: 0, stdout: '{"type":"result","subtype":"success","is_error":false,"result":"answer","session_id":"session"}', stderr: "", timedOut: false }),
     });
     expect(ask.calls[0]).toMatchObject({
-      executable: "claude", args: ["-p", "--output-format", "json", "--dangerously-skip-permissions", "--name", "[Tela Agent] answer"], stdin: "answer",
+      executable: "claude", args: ["-p", "--output-format", "json", "--dangerously-skip-permissions", "--model", "opus", "--name", "[Tela Agent] answer"], stdin: "answer",
     });
     expect(JSON.parse(ask.stdout)).toMatchObject({ ok: true, sessionId: "session", response: "answer" });
   } finally {
@@ -599,7 +610,7 @@ test("ask --effort forwards verified flags for Codex and Claude (fresh/resume), 
       { configPath, prompt: "hi", runner: async () => claudeOk() },
     );
     expect(claudeFresh.calls[0]?.args).toEqual([
-      "-p", "--output-format", "json", "--dangerously-skip-permissions", "--name", "[Tela Agent] hi", "--effort", "low",
+      "-p", "--output-format", "json", "--dangerously-skip-permissions", "--model", "opus", "--name", "[Tela Agent] hi", "--effort", "low",
     ]);
     expect(JSON.parse(claudeFresh.stdout)).toMatchObject({ ok: true, effort: "low", sessionId: "sess_effort_1" });
 
@@ -1014,4 +1025,72 @@ test("agent ask accepts a 24-hour timeout and returns the same session after a t
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("a model family resolves to its newest listed version", () => {
+  const ids = ["gpt-6.9-astra", "gpt-6.2-sol", "gpt-6.10-sol", "gpt-6-sol", "gpt-solar"];
+  expect(newestCodexModel(ids, "sol")).toBe("gpt-6.10-sol");
+  expect(newestCodexModel(ids, "Astra")).toBe("gpt-6.9-astra");
+  expect(newestCodexModel(ids, "luna")).toBeUndefined();
+});
+
+test("profile family and effort defaults apply to new conversations only and the used model is reported", async () => {
+  const root = makeTempDir("tela-agent-family-");
+  const configPath = join(root, "profiles-v1.json");
+  const promptFile = join(root, "prompt.md");
+  writeFileSync(promptFile, "from file");
+  const models = [{ model: "gpt-6.3-astra" }, { model: "gpt-6.2-sol" }, { model: "gpt-6.4-sol", hidden: true }, { model: "gpt-6.3-sol" }];
+  try {
+    await captureCli(["profile", "set", "--provider", "codex", "--profile", "default", "--enabled", "true",
+      "--default-model", "sol", "--default-effort", "medium"], { configPath });
+    await captureCli(["profile", "set", "--provider", "claude", "--profile", "default", "--enabled", "true"], { configPath });
+
+    const fresh: FakeCodexRpcCall[] = [];
+    const first = await captureCli(["ask", "--provider", "codex", "--cwd", root, "--prompt-file", promptFile],
+      { configPath, codexAppServer: createFakeCodexFactory({ calls: fresh, models }) });
+    expect(fresh.find(c => c.method === "thread/start")?.params).toMatchObject({ model: "gpt-6.3-sol" });
+    expect(fresh.find(c => c.method === "turn/start")?.params).toMatchObject({ model: "gpt-6.3-sol", effort: "medium", input: [{ text: "from file" }] });
+    expect(JSON.parse(first.stdout)).toMatchObject({ ok: true, model: "gpt-6.3-sol", requestedModel: "sol", effort: "medium" });
+
+    const resumed: FakeCodexRpcCall[] = [];
+    await captureCli(["ask", "--provider", "codex", "--cwd", root, "--session", "thr_fake_1"],
+      { configPath, prompt: "next", codexAppServer: createFakeCodexFactory({ calls: resumed, models }) });
+    expect(resumed.map(c => c.method)).toEqual(["thread/resume", "turn/start"]);
+    expect(resumed.some(c => c.params && ("model" in c.params || "effort" in c.params))).toBe(false);
+
+    const missing: FakeCodexRpcCall[] = [];
+    const refused = await captureCli(["ask", "--provider", "codex", "--cwd", root, "--model", "luna"],
+      { configPath, prompt: "hi", codexAppServer: createFakeCodexFactory({ calls: missing, models }) });
+    expect(JSON.parse(refused.stdout)).toMatchObject({ ok: false, error: expect.stringContaining("Nothing was sent") });
+    expect(missing.some(c => c.method === "thread/start")).toBe(false);
+
+    const claude = await captureCli(["ask", "--provider", "claude", "--cwd", root], { configPath, prompt: "hi",
+      runner: async () => ({ exitCode: 0, stderr: "", timedOut: false, stdout: JSON.stringify({ type: "result", subtype: "success", is_error: false,
+        result: "ok", session_id: "s", modelUsage: { "claude-haiku-5-5": { outputTokens: 90 }, "claude-opus-5-6": { outputTokens: 4 } } }) }) });
+    expect(JSON.parse(claude.stdout)).toMatchObject({ model: "claude-opus-5-6", requestedModel: "opus", usedModels: ["claude-haiku-5-5", "claude-opus-5-6"] });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("an outdated CLI is mentioned at most once a week, immediately when it blocks the model, and never fails the ask", async () => {
+  const root = makeTempDir("tela-agent-version-");
+  const configPath = join(root, "profiles-v1.json");
+  let now = Date.parse("2026-12-22T00:00:00.000Z"), reads = 0;
+  const versions: CliVersionReader = async () => { reads += 1; return { installed: "0.172.0", latest: "0.179.0" }; };
+  const ask = async (cliVersions: CliVersionReader, factory = createFakeCodexFactory()) => JSON.parse((await captureCli(
+    ["ask", "--provider", "codex", "--cwd", root], { configPath, prompt: "hi", now: () => now, cliVersions, codexAppServer: factory })).stdout);
+  try {
+    await captureCli(["profile", "set", "--provider", "codex", "--profile", "default", "--enabled", "true"], { configPath });
+    const offline = await ask(async () => { throw new Error("offline"); });
+    expect(offline.ok).toBe(true);
+    expect("cliUpdate" in offline).toBe(false);
+    expect(await ask(versions)).toMatchObject({ ok: true, cliUpdate: { installed: "0.172.0", latest: "0.179.0", command: "codex update" } });
+    now += CLI_VERSION_CHECK_INTERVAL_MS - 1;
+    expect("cliUpdate" in await ask(versions)).toBe(false);
+    expect(reads).toBe(1);
+    expect(await ask(versions, async () => { throw new Error("The 'gpt-7-sol' model requires a newer version of Codex. Please upgrade."); }))
+      .toMatchObject({ ok: false, cliUpdate: { latest: "0.179.0" } });
+    now += CLI_VERSION_CHECK_INTERVAL_MS;
+    expect("cliUpdate" in await ask(async () => ({ installed: "0.180.0", latest: "0.179.0" }))).toBe(false);
+    expect(needsNewerCli("model is not supported when using Codex with a ChatGPT account")).toBe(false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
