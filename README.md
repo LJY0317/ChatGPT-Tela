@@ -1,15 +1,14 @@
 # Tela
 
-Tela is a device-local MCP and independent Web delegation runtime. It lets
-authorized AI clients use files and commands on the computer that owns the
-installation, and lets a coordinating agent delegate work to browser-based AI
-providers. Official ChatGPT Desktop and Native Codex remain independent.
+Tela lets AI apps you authorize use files and commands on your computer, and lets one
+AI agent hand work to others: Gemini and AI Studio in a browser, or Codex, Claude Code
+and Antigravity through their own command-line tools. Official ChatGPT Desktop and
+Native Codex keep working independently.
 
-The default branch contains the current development preview and can be built
-from source. [Releases](https://github.com/LJY0317/ChatGPT-Tela/releases) lists
-the macOS Apple silicon package for manual installation. This preview is
-ad-hoc signed and has no automatic update. Later signed releases can install
-updates by themselves when no work is running.
+This is a development preview. The default branch can be built from source, and
+[Releases](https://github.com/LJY0317/ChatGPT-Tela/releases) has a macOS Apple silicon
+package for manual installation. It is ad-hoc signed and does not update itself; later
+signed releases can.
 
 ## Choose an edition
 
@@ -17,166 +16,98 @@ updates by themselves when no work is running.
 | --- | --- | --- |
 | Local MCP (stdio) | Yes | Yes |
 | Optional Remote MCP (HTTPS/OAuth) | Yes | Yes |
-| Independent Web delegation and Electron profiles | No | Yes |
+| Delegation to Web and CLI agents | No | Yes |
 | macOS UI | On-demand Control Center | Menu bar, Control Center, Sparkle updates |
 
-Both editions share the same local execution engine and ownership lifecycle.
-Remote access is optional and off for new configuration. Local use does not
-require an AI account, VPN, Electron or public listener.
+Local use needs no AI account, VPN or public address. Remote access is off until you turn
+it on.
 
 ## Install and connect
 
-Use a matching package from a trusted source. See the
-[installation guide](docs/consumer-installation.md) for platform paths,
-installation, folder approval, host registration, updates and removal.
-For a source build, see [development and release](docs/agent-workflow.md).
+Follow the [installation guide](docs/consumer-installation.md). It covers each platform,
+folder approval, connecting an app, updates and removal, and an agent can carry it out
+with you. To build from source, see [development and release](docs/agent-workflow.md).
 
-For an agent-assisted install, follow the [CLI procedure](docs/consumer-installation.md#install).
-Use the extracted launcher for installation and removal. Use the installed
-launcher for setup and diagnostics. Keep the matching archive for repair.
-The CLI does not modify PATH. Check the release version and edition before
-proceeding. Older three-service previews require their own removal procedure.
+In short: install, approve a folder, run `local-mcp doctor`, `local-mcp probe` and
+`local-mcp config`, and paste the result into your AI app. Permissions are `full`,
+`files` or `read-only`. With `full`, commands run with your user account's permissions and
+are not confined to the folder. For cloud or web apps, set up
+[Remote MCP with OAuth](docs/remote-mcp-access.md).
 
-After applying folder access, run the installed launcher's `local-mcp doctor`,
-`local-mcp probe` and `local-mcp config` in that order. Paste the generated
-MCP registration into your supported host. Complete its
-authorization and verify a harmless read. Local permissions are `full`,
-`files` or `read-only`; full shell commands run with your OS user's
-permissions, not in a workspace sandbox. For public HTTPS, follow
-[Remote MCP and OAuth](docs/remote-mcp-access.md), not anonymous access.
+## Web delegation
 
-## Independent Web work
-
-The combined Tela distribution includes the Web CLI for Gemini and AI Studio.
-For Codex and Claude, use [local CLI delegation](#local-cli-delegation-preview)
-(`tela agent ask`). Fresh installs start with both Web providers disabled.
-Connect a provider with one command (`gemini` or `ai-studio`; slot 1 by
-default, add `--slot N` only when using another profile).
-Verified sign-in enables only that provider. Login alone is enough for chat
-delegation; connecting MCP is optional when you also want to delegate file or
-command tasks. In Gemini web, connect **Tela Remote MCP** — **Tela Local MCP**
-is for standalone local hosts and is not the same as Gemini web's connection.
+Both providers start disabled. Sign in once and ask:
 
 ```sh
 tela web connect --provider gemini
 tela web ask --answer --prompt 'Reply with only TELA_OK'
-# Long or multi-line prompts:
-tela web ask --prompt-file prompt.txt
 ```
 
-A completed ask prints compact metadata without the prompt or answer; `--answer`
-includes the answer in that call, otherwise run the printed `retrieve` command.
-When only one provider is connected, `tela web ask` uses it automatically.
-Pass `--provider <name>` when more than one provider is connected. Manage
-settings with `tela web config`, `tela web approval --set off|full_access`, or
-`tela web disable --provider <name>`.
+This creates a conversation in your Gemini account. In PowerShell write `& $tela` instead
+of `tela`. For file or command tasks, also connect **Tela Remote MCP** in Gemini web.
 
-In Windows PowerShell, use the installed launcher from the installation
-guide with `--prompt` (or `--prompt-file` for long/multi-line prompts). Standard
-input (`< prompt.txt`) remains supported, though Windows PowerShell 5.1 pipes
-replace non-ASCII characters with `?` and split a `--prompt` value that contains
-double quotes; there, prefer `--prompt-file`. Have the user finish sign-in before
-sending anything. This example creates a provider conversation.
-
-~~~powershell
-& $tela web connect --provider gemini
-& $tela web ask --answer --prompt 'Reply with only TELA_OK'
-~~~
-
-Use `tela web capacity --wait-idle` before an update to wait
-for Web jobs, inspection windows and automatic cleanup to finish.
-
-For later work, reuse a conversation when its background or decisions help.
-Use `tela web sessions --brief` to see recent request excerpts locally.
-Send only the change with `--session ID` for a chat or `--session ID --follow-up`
-for a completed Gemini Task. A Gemini Task follow-up reuses the connector
-confirmed on the immediately preceding task. Pass `--no-connector` to skip it
-or `--connector NAME` to select another app. Without a session ID, ask lists
-this project's recent conversations and sends nothing; start a new one with
-`--new "<reason>"`. If there are none, it simply starts.
-
-Check the returned answer. If delivery is uncertain, inspect
-`web sessions` and `web transcripts` before taking further action.
-
-Conversations saved by the removed ChatGPT and Claude web delegation stay
-readable with `web sessions` and `web transcripts` until they expire, at most
-60 days after their last activity.
-
-Use [Web delegation](docs/multi-provider-web-delegation.md) for setup, model selection, mid-response steering, follow-up, Task recovery, inspection, concurrency
-and conversation cleanup. Never resend an uncertain submission simply because
-the local observer lost its answer.
+[Web delegation](docs/multi-provider-web-delegation.md) explains long prompts, follow-ups,
+steering, recovery, models, profiles and cleanup. If delivery is uncertain, check
+`tela web sessions` and `tela web transcripts` instead of sending again.
 
 ## Local CLI delegation preview
 
-The combined installation can run Codex, Antigravity CLI and Claude Code on the same
-computer. Install and sign in to each vendor's CLI first. Each Tela CLI
-profile starts with delegation off.
+Install and sign in to Codex, Claude Code or Antigravity CLI first. Every profile starts
+turned off.
 
 ```sh
 tela agent auth --provider codex
 tela agent profile set --provider codex --profile default --enabled true
-tela agent profile set --provider codex --profile default --default-model sol --default-effort medium
 tela agent ask --provider codex --cwd /absolute/project --prompt-file prompt.txt
-tela agent models --provider antigravity
-tela agent usage --provider antigravity
 ```
 
-A model can be an exact ID or a family name. A family name such as `sol` or
-`opus` uses the newest version your installed CLI offers. Defaults apply to new
-Codex and Claude Code conversations; a continued one keeps its model. Without a
-default, Claude Code uses `opus` and Codex uses your own Codex settings. The
-result reports the `model` that was used.
+**Access.** Tela runs each CLI with full access and no approval prompts (Codex
+`--dangerously-bypass-approvals-and-sandbox`, Claude Code and Antigravity
+`--dangerously-skip-permissions`). Enable only profiles you would let act on this computer
+unattended; `--enabled false` turns one off.
 
-New models can need a newer CLI. At most once a week, `tela agent ask` compares
-your Codex or Claude Code version with the public npm registry and adds
-`cliUpdate` to the result when it is behind. Tela never updates these CLIs
-itself; run `codex update` or `claude update`.
+**Model.** `--model` takes an exact ID or a family such as `sol` or `opus`, which uses the
+newest version your CLI offers. Save defaults for new Codex and Claude Code conversations
+with `tela agent profile set ... --default-model sol --default-effort medium`. Without one,
+Claude Code uses `opus` and Codex your own settings. `--effort` sets it per request; for
+Antigravity choose an exact ID from `tela agent models --provider antigravity`. The result
+reports the `model` used.
 
-`tela agent ask` has no time limit, so run long work in the background. If
-nothing has happened for 15 minutes, Tela says so on stderr and names the last
-activity it saw; it never stops the work. Antigravity reports no activity, so
-it gets no notice. `tela agent sessions` lists this project's
-conversations, with the first line of the prompt that started each one. If a request is interrupted, its
-result or `agent sessions` gives the `--session ID` to continue with.
+**Conversations.** `tela agent sessions` lists this project's conversations. Continue one
+with `--session ID` or start with `--new "<reason>"`. With neither, and a conversation used
+in the last two days, Tela sends nothing and lists the recent ones
+(`conversation_choice_required`). Worktrees of one repository are one project. An
+interrupted request can be continued with its session ID. See
+[titles and cleanup](docs/multi-provider-web-delegation.md#codex-and-claude-code-conversations).
 
-When you give neither `--session ID` nor `--new "<reason>"` and this project
-used a conversation in the last two days, Tela sends nothing and lists the
-recent ones (`conversation_choice_required`). Choose one, or start fresh with
-`--new`. Worktrees of one repository count as the same project. `tela web ask`
-works the same way.
+**Time.** There is no limit, so run long work in the background. After 15 minutes without
+activity Tela says so on stderr and never stops the work. Antigravity reports no activity.
 
-Use `tela agent profiles` to see available profiles. A second Codex login needs
-its own Codex home directory, which you can select with `--codex-home`. The
-Antigravity and Claude Code adapters use their native CLI logins. Antigravity's usage command returns the
-provider's model groups and each group's quota windows. For per-request effort,
-`tela agent ask --effort <level>` passes Codex's `model_reasoning_effort`
-override and Claude Code's `--effort`; for Antigravity, choose an exact model
-ID from `tela agent models`. To open a saved vendor session manually in its
-official desktop app, use
-`tela agent open --provider <codex|claude> --session <id> [--cwd <dir>]`
-(`codex://threads/<id>` for Codex, `claude --desktop --resume <id>` for
-Claude Code in an interactive TTY). For Codex, OS URL handlers do not forward
-`CODEX_HOME`, so the link opens the desktop app's active account. A completed
-Claude Code request opens in the Claude desktop app by default; use
-`--no-desktop-open` to prevent it. That app may keep showing older answers when
-the conversation is continued; reload it from the View menu. The ChatGPT app
-holds each conversation you open until it quits, and Codex refuses follow-ups to
-it meanwhile. Turn
-delegation off again with `--enabled false`. Tela runs each CLI with full local access and
-no approval prompts (Codex `--dangerously-bypass-approvals-and-sandbox`,
-Claude Code and Antigravity `--dangerously-skip-permissions`), so only enable
-profiles you would let act on this computer unattended.
+**Updates.** At most once a week Tela compares your Codex or Claude Code version with the
+public npm registry and adds `cliUpdate` to the result if it is behind. Run `codex update`
+or `claude update` yourself.
+
+**Desktop apps.** `tela agent open --provider codex|claude --session ID` opens a
+conversation in the official app. Codex links open in that app's active account. Finished
+Claude Code requests open in the Claude app by themselves unless you pass
+`--no-desktop-open`; reload from its View menu if it shows older answers. The ChatGPT app
+holds each opened conversation until it quits, and Codex refuses follow-ups meanwhile.
+
+`tela agent profiles` lists profiles; a second Codex login needs its own `--codex-home`.
+`tela agent usage --provider antigravity` shows that provider's quota windows.
 
 ## Documentation
 
 - [Installation and local MCP](docs/consumer-installation.md)
 - [Remote MCP and OAuth](docs/remote-mcp-access.md)
 - [Web delegation](docs/multi-provider-web-delegation.md)
-- [Architecture](docs/architecture.md) and [Desktop independence](docs/official-desktop-provider.md)
-- [Lifecycle ownership](docs/product-lifecycle.md) and [upgrade recovery](docs/upgrade-recovery.md)
-- [Diagnostics](docs/diagnostics.md)
-- [Development and release](docs/agent-workflow.md), [review guardrails](docs/refactoring-guardrails.md)
-- [Remaining work](docs/roadmap.md)
+- [Chat tools](docs/chat-capability-discovery.md)
+- [Diagnostics](docs/diagnostics.md) and [upgrade recovery](docs/upgrade-recovery.md)
+- For developers: [contributing](CONTRIBUTING.md), [architecture](docs/architecture.md),
+  [development and release](docs/agent-workflow.md), [lifecycle](docs/product-lifecycle.md),
+  [Desktop independence](docs/official-desktop-provider.md),
+  [guardrails](docs/refactoring-guardrails.md), [efficiency](docs/token-efficiency.md)
+  and [remaining work](docs/roadmap.md)
 
 ## License
 

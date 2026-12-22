@@ -36,8 +36,8 @@ Before changing lifecycle or cleanup behavior, read the [product lifecycle](docs
 ## Local-only files and sensitive state
 
 Do not commit credentials, browser/profile data, Tailscale configuration, MCP secrets, raw diagnostic
-captures, or machine-specific paths. Root-level `AGENTS.md`, `STATE.md`, and `MILESTONES.md` are
-maintainer working files and are intentionally ignored.
+captures, or machine-specific paths. Root-level `AGENTS.md` and `STATE.md` are maintainer working
+files and are intentionally ignored.
 
 Use obvious fixture values in tests. Never copy a real credential into a test, example, issue, or commit.
 

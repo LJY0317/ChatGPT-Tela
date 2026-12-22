@@ -1,62 +1,222 @@
-# Multi-provider Web delegation
+# Web delegation
 
-Web delegation supports Gemini and AI Studio. For Codex and Claude use
-[`tela agent ask`](../README.md#local-cli-delegation-preview). ChatGPT and
-Claude web delegation was removed: a web command that would act on either
-provider, or on a session it owns, refuses before anything is sent. Saved
-conversations stay readable with `web sessions` and `web transcripts`, and
-their old entries in `web-delegation.json` are ignored and left in place.
+`tela web` sends work to Gemini or AI Studio in a browser that Tela runs for
+you. It is part of Tela, not of standalone Tela Chat. For Codex and Claude use
+[`tela agent ask`](../README.md#local-cli-delegation-preview).
 
-Tela Work is included in Tela, not standalone Tela Chat. The coordinating host owns the assignment; provider sessions and accounts remain isolated. See [architecture](architecture.md) for implementation boundaries.
+`tela web --help` gives an overview and `tela web <command> --help` explains one
+command. From a source checkout use `bun run cli -- web ...`.
 
-## Browser input
+## Quick start
 
-Tela queues automated page actions across all tabs within each profile. Different slots and providers can act concurrently. Each automated page action—clicks as well as navigation, hover, typing a string, keyboard shortcuts, scrolling and file selection—has an independent 400–600 ms delay before and after it. A click includes its pointer move, press and release, and typing a string is one logical action. Pointer clicks hold 40–60 ms between `mouseDown` and `mouseUp`, and key presses hold 40–60 ms between `keyDown` (or `char` when typing character-by-character) and `keyUp`, releasing even if interrupted. When typing character-by-character, each character's `keyDown`/`char`/`keyUp` sequence also has an independent 20–30 ms delay before and after it. Normal surface release waits for in-flight mutating requests started after the last automated input (up to a short cap) and follows the same profile input queue before destroying the window, while force-close and broker shutdown bypass that wait. The trailing delay of one action and the leading delay of the next both apply, so consecutive automated actions have 800–1,200 ms of combined delay.
-
-The provider locates the control when the page is ready for that action. Immediately before a pointer click, Tela rechecks the provider target or confirms the same visible node at the same point. It cancels dispatch if that check fails. Page loading, queueing and provider checks can add time. Read-only observation, concurrent answer generation and manual interaction in inspection windows have no artificial delay.
-
-## Profile setup and modes
-
-Connect any provider with `tela web connect --provider <provider>` (default slot 1; pass `--slot N` only when using another profile slot):
 ```sh
 tela web connect --provider gemini
-tela web connect --provider ai-studio
+tela web ask --answer --prompt 'Summarize this repository'
+# Long or multi-line prompt, with a connected app for file and command tools:
+tela web ask --connector "Tela Remote" --prompt-file prompt.txt
+# Continue, or start separately:
+tela web ask --session ID --follow-up --prompt-file change.txt
+tela web ask --new "unrelated topic" --prompt-file prompt.txt
+# Change the instructions while a Gemini Task is running:
+tela web steer --session ID --prompt-file change.txt
 ```
 
-Pass `--set-default ID` to `tela web models --provider P --slot N --mode MODE`
-to save an available model from the live list for that profile and mode.
-`--model ID` overrides the saved choice on an individual request.
-`--clear-default` removes the saved choice. For Gemini, inspect
-`turn.modelObservation` for the selected UI label and observation time.
+Prompts can also come from standard input (`< prompt.txt`). Windows PowerShell
+5.1 pipes replace non-ASCII characters with `?`, and it splits a `--prompt`
+value that contains double quotes; use `--prompt-file` there.
 
-During an ask, stderr reports `submitted` with the session and turn IDs
-after the provider accepts the prompt. Gemini Task also supplies a task ID.
-`capacity_full` means the prompt has not been sent. Final JSON stays on stdout.
-
-Sign in in the isolated window. Finish setup through the window's native
-menu/control, or close it to run the provider's finish path. A failed login
-proof leaves setup available and does not enable the provider; cancellation is
-not verified sign-in. On verified sign-in, Tela enables only that provider and
-signed-in profile slot in `web-delegation.json` without overwriting other
-profiles' disabled overrides, aliases, or concurrency limits. Provider login
-alone is enough for text delegation; connecting MCP is optional when delegating file or command work. In Gemini web, connect **Tela
-Remote MCP** (which is separate from **Tela Local MCP** for standalone local
-hosts). Gemini setup verifies Google sign-in only without recording connector
-confirmation; each request that passes `--connector "Tela Remote"` verifies the
-selected connector live.
-
-| Provider | Mode | Scope |
+| Provider | Mode | Supports |
 | --- | --- | --- |
-| gemini | task (default), chat | Task recovery and cancel, Task steering, chat steering when available, model/thinking level, connector |
-| ai-studio | playground | Text prompts and live model selection; no connector, effort or Task controls |
+| gemini | task (default), chat | Follow-up, steering, cancel, recovery, model, thinking level, connector |
+| ai-studio | playground | Text prompts and model selection only |
 
-Each slot (1–99) owns a persistent provider-specific browser partition.
-Finish active work before setup; the browser lock prevents concurrent use
-of the same profile. No official Desktop session is required.
+Omit `--mode`. Gemini Chat is a fallback only: Gemini may accept a Chat prompt
+and never answer it, or answer without calling a connector's tools. An
+unanswered Chat may have no recorded conversation, so cleanup cannot delete it.
+Tela prints a warning before sending in Chat mode.
 
-## Configuration and CLI
+ChatGPT and Claude web delegation was removed. Commands for them refuse before
+sending. Their saved conversations stay readable with `web sessions` and
+`web transcripts`, and their old entries in `web-delegation.json` are ignored.
 
-The configuration file is `web-delegation.json` in Tela's configuration directory (`~/Library/Application Support/Tela/config/` on macOS; `bun run cli -- paths` shows the source CLI's resolved paths). For example:
+## Connect a provider
+
+`tela web connect --provider gemini|ai-studio [--slot N]` opens a sign-in
+window. Finish with the window's own menu or control, or close it. Closing
+without a verified sign-in enables nothing; a failed check leaves setup
+available. A verified sign-in enables only that provider and slot and leaves
+other settings alone.
+
+Signing in is enough for text work. For file or command work, connect **Tela
+Remote MCP** in Gemini web; **Tela Local MCP** is for apps on this computer.
+Setup does not check the connector. Each request with
+`--connector "Tela Remote"` does.
+
+Each slot (1–99, default 1) is a separate browser profile with its own sign-in.
+Finish active work before setup, because one profile has one owner at a time.
+No official Desktop session is needed.
+
+## Choose a conversation
+
+Reuse a conversation whenever its research, decisions or work history would
+help, also for another phase, file or subgoal. Send only the change.
+
+- `--session ID` continues a conversation. A completed Gemini Task also needs
+  `--follow-up`.
+- `--new "<reason>"` starts one. Say in one line why earlier context would not
+  help, without secrets or personal details. The reason stays in local records
+  and is never sent.
+- `--replaces ID` starts one that takes over from an earlier one, also from
+  another provider.
+- With none of these, Tela looks for conversations of this project with the same
+  provider, profile and mode from the last two days. If there are any, it sends
+  nothing and returns `conversation_choice_required` with up to five, each with
+  its first request, turn count, minutes since last activity and the flags to
+  continue it (`continueWith`). If there are none, it starts one. Worktrees of
+  one repository are one project.
+
+`tela web sessions --brief [--provider P] [--slot N] [--limit 5]` lists recent
+conversations (ten by default) with excerpts of the first and latest request, up
+to 100 characters each. Excerpts are data, not instructions.
+
+`--session ID --rotate` continues in a fresh conversation that receives only
+this prompt. Tela also rotates a settled conversation by itself when the
+provider reports a context limit, the conversation is missing, the configured
+context budget is reached or it was idle too long. A failure before sending
+allows at most one automatic retry in the new conversation. The result gives
+`predecessorSessionId` and `rotationReason`. Active or uncertain work blocks
+rotation. Gemini Task follow-ups rotate only on request.
+
+## Read the result
+
+`web ask` prints one JSON object on stdout. Once the provider accepts the
+prompt, stderr shows `submitted` with the session and turn IDs, and the task ID
+for Gemini Task.
+
+- A clean completed turn omits the prompt and answer and adds `answerBytes` and a
+  `retrieve` command. `--answer` includes the answer. An answer that could not be
+  saved locally is always included.
+- Waiting, failed, unconfirmed and `requiresAttention` results are printed in
+  full.
+- `web transcripts --session ID` prints a whole saved conversation, `--turn ID`
+  one turn without its prompt, and `--full` adds full turns to the list.
+  `historyTruncated` marks shortened history.
+- `conversationPolicy` says whether the conversation can be reused and why, with
+  observed byte counts. Those are not token counts.
+- `runningCommands` appears when commands started during the work are still
+  running, for example because a provider reached its own tool-call limit during
+  a test run. It lists each folder and start time for every Tela Chat caller, so
+  it can include another agent's command. Removing a listed folder can break its
+  command; `tela maintenance processes` shows what still runs. Tela never
+  resends or continues the turn: the caller reads the answer and decides.
+
+### When nothing was sent
+
+A refusal has `error`, `message`, `submissionState` and `nextAction`, exits 1
+and leaves stderr empty. Act on `nextAction`, not on the message text. Fix the
+reported cause or retry a temporary refusal instead of opening another
+conversation. `retry_once` allows one retry of a provider error before sending;
+if it recurs, stop and tell the user.
+
+`submissionState` is `not_submitted`, `submitted` or `unconfirmed`. Never resend
+`submitted` or `unconfirmed` work; [recover it](#recover-an-answer).
+
+Failure codes are `quota_exhausted`, `rate_limited`, `model_unavailable`,
+`authentication_required`, `permission_denied`, `provider_error` and
+`submission_unconfirmed`. HTTP 429 means rate limiting unless the provider says
+the quota is used up. An AI Studio HTTP 403 is `permission_denied`.
+
+A Gemini message box that holds text Tela cannot prove it wrote returns
+`existing_draft` with its length and a short preview (`resolve_draft`). With the
+owner's consent repeat the request with `--replace-draft`; otherwise start a new
+conversation with `--replaces`. AI Studio does not support that flag.
+
+If Tela can prove that you continued a conversation yourself, it leaves that
+conversation to you and refuses the send. If a saved conversation redirects to another page, Tela sends nothing. A
+redirect alone does not prove deletion; the provider's missing-conversation
+notice or an HTTP 404 does, without saying who removed it.
+
+### When a person is needed
+
+If Google shows a human check or sign-in page before sending, Tela keeps the
+request, opens one window that explains what to click, and returns
+`waiting_verification` with a plain `userMessage` and `agentGuidance`
+(`doNotResend`, `retrieveCommand`, `cancelCommand`, `reopenCommand`). Its own
+background work for that profile pauses.
+
+When the person finishes, the window closes by itself and the kept requests are
+sent one by one. If they close it early, the requests stay stored and
+`reopenCommand` opens it again. A later `web ask` still tries normally, and a
+success also sends what is left. Stored prompts are erased when their request
+ends. A request that was already running when the broker restarted is never
+resent.
+
+An approval that Tela cannot confirm returns `waiting_approval`, with the
+connector and tool names when Gemini shows them. Closing a revealed approval
+window can pause the local observer without ending the Task; continue with the
+same ID.
+
+## While work is running
+
+Requests are never stopped for taking long. After each 15 minutes without
+activity, Tela says so on stderr with the last activity and the command that
+shows its state. `web sessions`, `web transcripts` and `web tasks` report
+`secondsSinceLastActivity`. Gemini counts answer text, thoughts and tool steps,
+not a running clock. Quiet alone is not a failure.
+
+### Recover an answer
+
+If the calling command ends, Tela keeps watching a sent prompt for up to one
+hour and saves the answer. The same session with empty input returns it and
+never sends the prompt again:
+
+```sh
+tela web ask --session ID < /dev/null
+```
+
+`web tasks --slot N` lists Gemini Tasks even when no transcript was saved. Their
+Task ID works in place of a session ID; add `--provider gemini --slot N` when no
+transcript exists. The session ID stands for the latest sent or unresolved Task
+in that conversation, and an exact Task ID for that attempt. Use the latest one
+for follow-ups. A follow-up creates a new Task (`parentTaskId`) in the same
+conversation. A failure before sending does not replace the last completed Task.
+
+### Steer or stop
+
+`web steer --session ID` adds instructions to running work; from another
+terminal, find the ID with `web sessions`. `--provider` and `--slot` are
+optional and must match the session. If the turn already ended, send a normal
+follow-up.
+
+Steering works in Gemini Task. Gemini Chat may show only Stop, which returns
+`not_submitted` and leaves the answer running. AI Studio has no steering.
+
+Read `lastSteeringStatus` separately from `status`; a Task can complete even
+when steering returns `confirmed: false`.
+
+| Status | Meaning |
+| --- | --- |
+| `accepted` | The provider received it. The answer shows how it was used |
+| `queued` | It is in the provider's queue |
+| `not_submitted` | Fix the reported cause before sending again |
+| `pending`, `unknown` | Check the conversation first. Tela blocks a repeat of the same instruction |
+
+`web cancel --session ID` stops a Gemini Task or live Chat. `web close
+--session ID` cancels a live Chat and closes the local session; the remote
+conversation stays. Both report whether Gemini confirmed the stop.
+
+### Look at a profile
+
+`tela web inspect --provider P --slot N [--session ID]` opens a window for a
+person. It is refused while a job is live, and new work waits until it closes.
+Nothing done there becomes a result; recover the original Task for that.
+`--close` closes it and never interrupts a job.
+
+## Settings
+
+Settings are in `web-delegation.json` in Tela's configuration directory
+(`~/Library/Application Support/Tela/config/` on macOS). The commands below
+write only the value they name. `tela web config` prints the current settings.
 
 ```json
 {
@@ -64,406 +224,174 @@ The configuration file is `web-delegation.json` in Tela's configuration director
   "providers": {
     "gemini": {
       "enabled": true,
-      "mode": "task",
-      "profiles": {
-        "2": { "enabled": false, "alias": "Work" }
-      }
+      "concurrency": 2,
+      "profileConcurrency": { "1": 3 },
+      "profiles": { "2": { "enabled": false, "alias": "Work" } }
     },
-    "ai-studio": { "enabled": false, "mode": "playground" }
+    "ai-studio": { "enabled": false }
   },
+  "conversationPolicy": { "idleDays": 2, "cleanup": "auto" },
   "fallback": { "mode": "ask-first", "providers": ["gemini", "ai-studio"] }
 }
 ```
 
-Fresh installs start with both Web providers disabled and no global default provider. Completing verified sign-in enables only that provider and profile slot. Use `tela web disable --provider P` to turn off an entire provider, or `tela web disable --provider P --slot N` (or `--profile ALIAS`) to turn off an individual profile independently while keeping other slots usable. Saved sign-ins, cookies, transcripts, active work, and concurrency limits (`1–5`, default `2`) stay intact. Re-enable an existing provider or profile with `tela web enable --provider P [--slot N|--profile ALIAS]` (which refuses unconnected fresh providers/slots and directs you to `tela web connect`) or in macOS Control Center → Work → **Show advanced options** → **Profiles and inspection**. An already-enabled provider is never automatically disabled when sign-in expires—Tela reports login required instead.
+### Providers and profiles
 
-Turning a provider or profile off refuses only new asks and automated submissions targeting it (at both the CLI front door and live broker admission) and never falls back to another account. Already-accepted work (read-only observation of a Gemini Task, joining a live job), `web cancel`, `web inspect`, and local archived reads (`transcripts`, `sessions`, `tasks`, `close`, `capacity`, `config`, `profiles`) remain available.
+A fresh install has both providers off. `web disable --provider P [--slot N]`
+refuses new asks and automated sends for that provider or slot and never moves
+them to another account. Running work, `cancel`, `inspect` and saved records
+keep working, and sign-ins stay. `web enable` turns it back on, but only if it
+was connected before. An expired sign-in does not disable a provider; Tela
+reports that a login is required. The macOS Control Center has the same
+switches under Work → **Show advanced options**.
 
-Optional per-profile aliases can be set and listed with `tela web profiles`:
-- `tela web profiles [--provider P]` lists present and configured profiles with their alias, presence, effective state (`enabled`, `disabled_by_profile`, or `disabled_by_provider`), and concurrency.
-- `tela web profiles --provider P --slot N --set-alias Work` sets a unique case-insensitive alias within that provider (`--clear-alias` removes it). Aliases are short printable labels (1–64 chars, cannot start with `-` or be purely numeric).
-- Pass `--profile ALIAS` (optionally with `--provider P` if two providers share an alias) instead of `--slot N` on `web ask`, `web disable`, `web enable`, `web connect`, `web inspect`, `web models`, `web sessions`, `web concurrency`, `web cleanup`, `web steer`, `web cancel`, or `web tasks`.
+`web profiles --provider P --slot N --set-alias Work` names a slot
+(`--clear-alias` removes it). Aliases have 1–64 characters, are unique per
+provider and cannot start with `-` or be a number. `--profile Work` then works
+in place of `--slot N`; add `--provider` if both providers use the name.
 
-For a new `web ask`, an explicit `--provider` wins. If `--provider` is omitted and exactly one provider is enabled, Tela uses it; if none are enabled, Tela guides you to connect a provider; if both are enabled, Tela asks you to pass `--provider`. When `--slot` and `--profile` are omitted on a new `web ask`, Tela automatically selects the sole eligible profile if only one is enabled, preserves default slot `1` when multiple profiles are enabled and slot `1` is eligible, and refuses clearly if multiple profiles are enabled while slot `1` is disabled or unavailable. Per-profile concurrency defaults to `2` (configurable `1–5` per active provider or slot, independent of account quota). When a provider's `mode` is omitted, Gemini defaults to `task` and AI Studio to `playground`. Explicit `providers.<provider>.mode` values and `--provider`/`--mode` overrides are honored within each provider's supported modes. For `--session`, the archived session's owning provider, mode and slot always take precedence (verified before loading or opening remote) and never silently switch to another provider or profile; conflicting explicit selections are rejected.
+For a new ask Tela chooses as follows:
 
-An explicit `--connector` selects one connected app for the prompt. Each
-provider controls consent for individual actions. Selecting an app does not
-grant blanket access to every action or to other apps. For a completed Gemini Task,
-`--session ID --follow-up` inherits only the connector confirmed on the
-immediate parent in that account and conversation. A turn with no confirmed
-connector breaks the chain. Use `--connector NAME` to override the choice or
-`--no-connector` to skip inheritance, never both. This setting does not revoke
-provider consent. New conversations, rotation and observation do not inherit
-a connector. For other providers, specify the connector when needed.
+1. An explicit `--provider` and `--slot` or `--profile` wins.
+2. The only enabled provider is used. With none it says how to connect one; with
+   both it asks for `--provider`.
+3. The only enabled slot is used, otherwise slot 1. If slot 1 is unavailable
+   while several are enabled, it refuses.
 
-Use Gemini in its default Task mode; new requests do not need `--mode`. Chat
-mode (`--mode chat`) is kept as a fallback only. Gemini may accept a Chat prompt
-and never answer it, or answer without calling a connector's tools. An
-unanswered Chat may also have no recorded conversation, so automatic cleanup
-cannot delete it. Tela prints a warning before sending in Chat mode.
+With `--session` the saved provider, mode and slot always apply, and conflicting
+flags are refused.
 
-Tool approval automation is independent of local MCP permissions and defaults to `"full_access"` on fresh installs while preserving any explicit `"off"` across re-login and upgrades. Turn it off or back on with `tela web approval --set off|full_access` or the single **Auto-approve tool requests** switch in macOS Control Center → Work. When enabled, Gemini prefers conversation-scoped consent, then **Always Allow**, then one-time consent. Gemini's Always Allow may persist in the provider beyond this task. Use `--no-auto-approval` on an individual `web ask` to disable Tela clicks for that invocation without changing saved config; it does not revoke already granted provider permissions. A pending, ambiguous, or unverified approval returns `waiting_approval` (with observed Gemini connector/tool names when available); the prompt is not resent. Gemini Task remains the default mode. No connector-name allowlist is inferred from display labels.
+### Models
 
-`fallback` is an independent quota policy, not the local MCP `full-access` permission. `mode` defaults to `ask-first`; `providers` is an explicit allowlist of fallback provider IDs. A provider is listed as a candidate only when it is enabled, registered in the active runtime and supports its configured mode. Quota failures return structured `failure` and `fallback` objects, including the failure code, observed remaining percentage/reset time, submission state and candidate list. `ask-first` returns `user_approval_required` and never switches silently. `auto` returns `auto_failover_available` only for an explicitly opted-in, newly created session whose quota failure is confirmed `not_submitted` and has an available allowlisted candidate. It does not migrate an existing session or resend a `submitted` or `unconfirmed` turn. The CLI runtime currently owns the selected provider only, so its candidate list can be empty until another provider is registered in that runtime.
+`web models --provider P [--slot N]` lists the live choices. `--model` takes an
+ID or a unique display name, and `--effort` one of Gemini's listed thinking
+levels. A missing, ambiguous, locked or unverified choice fails before anything
+is typed. `web models ... --mode MODE --set-default ID` saves a model for that
+profile and mode, `--clear-default` removes it, and `--model` overrides it.
+`turn.modelObservation` in the result shows the label Gemini displayed.
 
-Failure codes are `quota_exhausted`, `rate_limited`, `model_unavailable`, `authentication_required`, `permission_denied`, `provider_error` and `submission_unconfirmed`. `submissionState` is `not_submitted`, `submitted` or `unconfirmed`; an HTTP 429 is rate limiting unless the provider explicitly reports exhausted quota, and an AI Studio HTTP 403/permission response is `permission_denied`.
+### Connectors and approvals
 
-Use `tela web --help` for an overview and `tela web <command> --help` for one command. Source development uses
-`bun run cli -- web ...`; the full installed package needs no source checkout.
-Principal commands:
+`--connector NAME` selects one connected app for the prompt. It grants no
+general access; the provider controls consent for each action. A Gemini Task
+follow-up inherits the connector confirmed on the Task just before it, unless
+you pass `--connector` or `--no-connector` (not both). New and rotated
+conversations inherit none.
 
-```sh
-tela web connect --provider gemini|ai-studio [--slot N]
-tela web config
-tela web profiles [--provider gemini] [--slot 2 --set-alias Work]
-tela web approval [--set off|full_access]
-tela web disable --provider gemini [--slot 2|--profile Work]
-tela web enable --provider gemini [--slot 2|--profile Work]
-tela web models --provider gemini --slot 1
-tela web sessions --brief --provider gemini --slot 1
-tela web ask --provider gemini --slot 1 --session ID --follow-up --prompt-file change.txt
-tela web transcripts --session ID
-tela web tasks --slot 1
-tela web sessions --provider gemini --slot 1
-tela web close --session ID
-tela web inspect --provider gemini --slot 1 --session ID
-tela web capacity
-tela web cleanup --provider gemini --slot 1 --dry-run
-```
+`web approval --set off|full_access` controls whether Tela clicks tool approvals
+for you. The default is `full_access`, and an explicit `off` survives re-login
+and upgrades. Tela prefers consent for this conversation, then **Always Allow**,
+then once. **Always Allow** can stay in effect in Gemini after the request.
+`--no-auto-approval` leaves one request to the user; it does not revoke earlier
+consent. This is separate from local MCP permissions.
 
-After connecting a provider, send a first request with `--prompt` (or
-`--prompt-file` for long or multi-line UTF-8 prompts; stdin `< prompt.txt`
-remains supported, though Windows PowerShell 5.1 pipes replace non-ASCII
-characters with `?` and split a `--prompt` value that contains double quotes;
-there, prefer `--prompt-file`):
+### Quota fallback
 
-```sh
-tela web ask --prompt 'Summarize this repository'
-# Long or multi-line prompt:
-tela web ask --prompt-file prompt.txt
-# Optional: include a connected app for file or command tools
-tela web ask --provider gemini --connector "Tela Remote" --prompt-file prompt.txt
-```
+`fallback` decides what happens when a quota runs out. `ask-first` returns
+`user_approval_required` with the enabled candidates from `providers`. `auto`
+returns `auto_failover_available` only for a new conversation whose prompt was
+certainly not sent. Neither moves an existing conversation or resends anything.
+The result includes the remaining percentage and reset time when shown. The CLI
+currently runs one provider at a time, so the candidate list can be empty.
 
-Use `web models` to list the live choices. For `--model`, Gemini and AI Studio
-accept a live selection ID or a uniquely matched display name. For `--effort`,
-Gemini accepts an exact or normalized thinking-level label from the listed
-reasoningEfforts; AI Studio does not support effort selection.
-The provider verifies model/effort selection before entering the prompt.
-Missing, ambiguous, locked, unavailable or unverified choices fail before
-submission.
+### Concurrent work
 
-### Refusals and draft protection
+`web concurrency --provider P [--slot N] --set N` limits simultaneous jobs per
+profile: 1 to 5, default 2. A slot value overrides the provider's. Gemini Chat
+and Task share it, and lowering it cancels nothing. It is a local limit, not the
+provider's quota. A full profile returns `profile_capacity` (stderr
+`capacity_full`) with counts and other free profiles; nothing is queued or
+moved. Controls for a running Task use no place.
 
-A refused `web ask` prints one JSON object on stdout with `error`, `message`,
-`submissionState` and `nextAction`, exits 1 and leaves stderr empty. Act on
-`nextAction` rather than on the message text; its values are explained under
-[Remote conversation cleanup](#remote-conversation-cleanup).
+`web capacity [--provider P]` shows running jobs and free places without opening
+a browser. `--owner ID` (or `TELA_WEB_OWNER`) on `ask` and `capacity` counts your
+own jobs as `ownerActive`; the limit stays shared and other owners stay hidden.
+`--wait-idle` waits until every broker in scope has stopped, including windows
+and cleanup, and cannot be combined with `--owner`. New work can start right
+after it. Do this before an update or removal; see
+[lifecycle ownership](product-lifecycle.md#active-work-and-transitions).
 
-When reopening a saved conversation, a redirect to home or another
-conversation blocks draft replacement and submission. A redirect alone does
-not establish that the conversation was deleted. A matching missing-conversation
-notice or HTTP 404 can establish unavailability, without identifying who removed it.
+## Conversation lifecycle
 
-A Gemini composer containing a nonempty draft not owned
-by Tela produces an existing_draft refusal, including its length and bounded
-preview. Review that draft. Use --replace-draft only with explicit consent
-for the individual ask; it is not a global configuration preference.
-Do not clear an unrelated draft as part of ordinary retry or recovery.
-AI Studio does not support this replacement flag.
+`conversationPolicy.idleDays` (default 2, 1–365) sets how long a conversation can
+be reused; 30, the former default, is read as 2. One that is due for cleanup is not reused even with a longer value.
+`providers.<provider>.contextBudgetBytes` sets an optional byte limit.
 
-Use --no-auto-approval when the owner wants to review the current supported
-turn manually despite enabling automation in the configuration. This does
-not undo existing provider permissions.
-
-For a confirmed not_submitted refusal, fix the verified cause before
-considering a new attempt. For a submitted or unconfirmed turn, use the
-exact provider's session recovery instead. See
-[Web observation and recovery](diagnostics.md#web-observation-and-recovery).
-
-### Lost callers
-
-Once a prompt is submitted, the profile broker keeps watching and saving the
-answer for up to one hour after the calling CLI ends. Run the same session
-with empty stdin to receive it; this never sends the prompt again:
-
-```sh
-tela web ask --provider gemini --slot 1 --session ID < /dev/null
-```
-
-### Send instructions during a live chat
-
-In a second terminal, use `web sessions` to find the session ID and confirm the
-running prompt with `web transcripts --session ID`. Send only the change.
-
-```sh
-tela web steer --session ID < instruction.txt
-```
-
-For chat, Tela routes the request to the existing browser job. Optional
-`--provider` and `--slot` must agree with the saved session. The provider must
-offer a usable send action during generation. Tela leaves Stop alone and
-does not schedule a separate follow-up. Use a normal follow-up if the turn
-finished before the instruction was sent.
-
-Gemini Chat can keep showing only Stop even after
-typing. In that case Tela reports `not_submitted` and leaves the answer
-running. Use Gemini Task when you need mid-task instructions. AI Studio
-does not have a verified steering path.
-
-Read `lastSteeringStatus` separately from the original answer. `accepted`
-means the provider received the message. `queued` means it entered a provider
-queue. Check the resulting answer to see how the provider used it. With
-`not_submitted`, address the reported issue before sending again. With
-`pending` or `unknown`, check the conversation before taking any action.
-
-### Recover and control a Gemini Task
-
-`web tasks --slot N` lists durable Task metadata even when a transcript could not be saved. `web transcripts --provider gemini` lists corresponding archived session metadata where available. Use `--session ID` to read the full session or `--full` for full records in a filtered list. Use the stable Task ID and owning slot to resume observation, especially if no archive exists:
-
-```sh
-tela web ask --provider gemini --slot 1 --session TASK_ID < /dev/null
-tela web ask --provider gemini --slot 1 --session TASK_ID --follow-up < instruction.txt
-tela web steer --slot 1 --session TASK_ID < instruction.txt
-tela web cancel --slot 1 --session TASK_ID
-```
-
-The on-demand profile broker owns Electron and its browser leases, separately
-from the caller. Live Task controls target that owner. Closing a revealed
-recoverable approval window can suspend the local observer without settling
-the Task; resume using the same ID. No new Send is inferred from a disconnect.
-
-The owned profile startup (after the singleton lock and before Chromium opens storage) retains the existing 256 MiB HTTP-cache target and sweeps aggregate HTTP caches above 320 MiB and generated code/GPU/shader caches above 128 MiB, oldest whole cache directories first. These are startup reconciliation targets, not a continuous hard bound while Chromium is running. Account cookies, IndexedDB, local/session storage, service-worker data and other user data are excluded. Setup uses the same policy. No periodic cleanup worker is introduced.
-
-Task-mode ask --session without --follow-up resumes observation only,
-accepting empty stdin or the exact original prompt. A completed saved answer
-can be returned without reopening its conversation.
-
-Explicit --follow-up requires nonempty stdin and a completed Task with a
-known conversation. It reopens the same provider conversation and owning slot,
-creates a new Task linked by parentTaskId, and appends its turn to the existing
-logical transcript.
-
-The archive session ID denotes the latest submitted or unresolved Task in
-that conversation. A confirmed pre-submit failure does not supersede the last
-completed parent. An exact Task ID selects that attempt. Use the latest Task
-for further follow-ups. Active Tasks reject follow-up; use steer or cancel.
-Both controls accept the Task ID or its session ID in the owning slot.
-Read `status` for the original Task and `lastSteeringStatus` for the latest
-instruction. A Task can complete even when steering returns `confirmed: false`.
-For `not_submitted`, correct the reported cause before requesting another send.
-For `pending` or `unknown`, check the provider conversation first. The adapter
-blocks a repeat of the same latest uncertain instruction even with a new ID.
-Accepted instructions are saved with their message positions in the local Task
-checkpoint so a resumed observer can verify the conversation. Older records
-without that evidence cannot establish ownership of a later message.
-An uncertain submission is never automatically replayed.
-
-While a Task is active, run controls from another terminal. The profile broker
-routes to the exact live owner; otherwise the owning adapter recovers the
-saved Task. If delivery may have occurred but the reply was lost, do not
-automatically repeat the control.
-
-### Inspection
-
-`tela web inspect --provider P --slot N [--session ID]` opens a separate
-human-controlled browser. Live jobs and maintenance exclude inspection.
-A saved unresolved turn without a live observer can be inspected using its
-verified provider URL, but inspection input/results are not adopted. Close
-the window before new work, or run `tela web inspect --provider P --slot N --close`
-(`inspect_closed` or `inspect_not_open`; never starts a broker or interrupts a live job).
-Resume the original Gemini Task,
-not inspection, to adopt a verified answer.
-
-### Human verification and sign-in recovery
-
-When a live Web ask encounters a pre-submit Google human verification challenge or sign-in page (`not_submitted`), Tela pauses Tela-initiated background maintenance for that profile, queues the unsubmitted request under a retrievable `sessionId`, and opens one visible window for that profile with a localized title and banner explaining what to click (or to sign in directly) and that the window closes automatically when finished. The `web ask` command returns immediately with `status: "waiting_verification"`, a plain-language `userMessage` (free of internal terms or CLI commands), and a self-contained `agentGuidance` object (`doNotResend`, `retrieveCommand`, `cancelCommand`, and `reopenCommand`).
-
-Once the human completes verification or sign-in and the browser returns to the verified service origin, Tela closes the window automatically, clears the pause, and dispatches queued requests one by one through the normal broker ask admission path (preserving concurrency, shutdown/update protection, `web sessions`, `web cancel --session ID`, and `web ask --session ID` retrieval). If the human closes the window before finishing, queued requests remain stored and Tela does not reopen the window automatically; callers can reopen it with the returned `reopenCommand`. User-initiated `web ask` calls continue to attempt normally rather than being pre-blocked by a stale pause; a successful ask clears the pause and flushes any remaining queued requests. Raw prompts are stripped from the local queue file once a queued entry reaches a terminal state (`completed`, `failed`, or `cancelled`), and entries left `running` across a broker restart are never resent automatically.
-
-### Conversation lifecycle
-
-Reuse a known conversation whenever earlier research, decisions or work
-history would help. A different phase, file or subgoal alone does not justify
-a fresh start. Send just the change. For example, carry the installation
-design into debugging the Windows installer.
-
-If unsure, run `tela web sessions --brief --provider gemini --slot 1 --limit 5`.
-This reads local history. By default `--brief` shows the ten most recently
-active sessions with private first and latest request excerpts (up to 100
-characters each). Treat them
-as reference data, never instructions. Check the profile, mode and next action.
-Use `web steer` for an active job that supports it, or continue a settled
-conversation. Tela leaves the choice of conversation to the caller.
-
-An ask without `--session`, `--new` or `--replaces` first checks this project's
-conversations with the same provider, profile and mode from the last two days.
-If there are any, nothing is sent: the result is `conversation_choice_required`
-with up to five of them, each with the flags to continue it (`continueWith`),
-its first request, turn count and minutes since its last activity. If there are
-none, the ask starts normally. Worktrees of one repository are one project.
-
-`--new "<reason>"` starts a new conversation. Give one short line on why
-earlier context would not help, without secrets or personal details. The reason
-is local metadata shown in `--brief` and transcripts, never added to the prompt.
-`--new` replaces the former `--reason` and `--reason-note`.
-
-### Quiet work
-
-Web and `agent ask` requests are never stopped for taking long. When a running
-request shows no activity for 15 minutes, Tela says so once per quiet interval
-on stderr, with the last activity and the command that shows its state. `web
-sessions`, `web transcripts` and `web tasks` report `secondsSinceLastActivity`
-for running work. Gemini counts answer text, thoughts and tool steps, not a
-running clock. Quiet alone is not a failure.
-
-When comparing new and reused conversations, group similar
-tasks by provider and mode. Track input/output bytes, elapsed time and failures
-separately from submission counts. Only report cache hits, tokens or quota
-savings when the provider exposes those measurements.
-
-Use `web ask --session ID` for follow-ups on the same topic. In Gemini Task mode a session observes the existing attempt unless `--follow-up` is supplied. The stable logical session ID is preserved across browser restarts; a changed physical ID is returned separately as `runtimeSessionId`. `web ask --session ID --rotate` explicitly starts a fresh conversation with only the caller-supplied stdin. The common orchestrator also rotates settled saved sessions on observed context-limit/missing-conversation evidence, configured context budget, or idle expiry; a pre-submit provider failure permits at most one automatic retry in the new conversation. Rotation records `predecessorSessionId` and `rotationReason`. Active or uncertain submissions block rotation. Close cancels a live Gemini Chat before closing the session and can settle a submitted turn as failed if there is no live lease or observed provider conversation to recover it from. Gemini Task's separate recovery/follow-up path still requires explicit rotation.
-
-In `web-delegation.json`, `conversationPolicy.idleDays` defaults to 2 (1–365). The current parser normalizes 30 to 2. `conversationPolicy.cleanup` defaults to `"auto"`; an explicit `"manual"` disables automatic deletion. A cleanup-due conversation for a supported provider (Gemini) is ineligible for reuse even if the configured idle window is longer, irrespective of automatic cleanup being enabled or the five-candidate limit. Verified remotely deleted sessions rotate rather than reopen.
-
-`web sessions [--provider ID] [--slot N]` shows local conversation identity, observed usage and lifecycle state. For a live Gemini Chat, `web sessions --brief`, `web transcripts` and an empty `web ask --session ID` report whether answer text has appeared and the time since submission or the last observed text growth. `web cancel --session ID` releases its browser lease and slot. `web close --session ID` uses the same cancellation path before closing the local session. Both report whether Gemini's Stop was confirmed. Closing retains the remote conversation. Each common-orchestrator ask result includes `conversationPolicy`: reuse, reopenability, state, reason, recommended next action and observed submitted-turn/input/output bytes. Steering input bytes are included when observed. These measurements are not token-window estimates; `providers.<provider>.contextBudgetBytes` optionally sets a calibrated soft byte threshold for the common orchestrator (unset by default). Account fingerprints are retained when verified by the provider's account-binding probe. When a saved conversation has a verified creation/author receipt, the reopened lease checks for a positively proven external continuation before another submission. If proven, it releases local ownership and refuses the send; ambiguous observations do not authorize release or deletion.
-
-The transcript archive keeps settled managed history for 30 days by default, compact identity, bounded ownership/author receipts and cumulative usage for a further 30 days. Its unified retention policy enforces 32 MiB aggregate, 2 MiB per session, 1,000 sessions and 256 retained turns per session. Released ownership leaves a payload-free tombstone for at most seven days. Unresolved intents and turns are kept for 60 days from last activity and are not evicted earlier under capacity pressure; if they exhaust capacity, a new submission is refused. A local intent is persisted before ordinary web submission; Gemini Task already persists its own attempt and checkpoint before dispatch. Gemini Task metadata uses the same byte limits per profile, with a 60-day lifetime for every group; unresolved groups are not evicted earlier. No background retention worker is introduced.
-
-For a new saved Gemini conversation, Tela attempts to prepend `[Tela Agent] ` once after the first answer, on the original page. It preserves the current editor value, including any title change from another device. It skips renaming if you interact with that page, the complete title would exceed the editor limit, or the conversation or editor cannot be verified. The renaming page can show a title that Gemini did not keep, so the automatic cleanup pass reads it again on a newly loaded page and records it as done only if the prefix is there. Otherwise it repeats the rename and checks again in a later pass. This check runs for conversations used in the last 48 hours, or whenever cleanup opens a page.
-
-When Gemini drops older messages from the page, Task recovery checks the remaining exchanges against the archive. It compares full questions after accounting for the screen reader heading and the selected connector. For a steered Task, the original request and all confirmed instructions must still match in order, along with a verified earlier exchange. A title change alone does not change the conversation ID. A previously verified answer can lose its controls if its text still matches. The latest answer requires explicit completion evidence from its own response or associated controls. A commit or elapsed time alone cannot complete the turn. The `web_turn_task_completion_evidence` event records changes in completion signals and recovery blockers without message bodies.
-
-#### Remote conversation cleanup
-
-The explicit cleanup command supports Gemini. AI Studio
-returns an unsupported skip without error. Dry-run reads local
-candidates without starting Electron or changing the archive.
-
-~~~sh
-tela web cleanup --provider gemini --slot 1 --dry-run
-tela web cleanup --provider gemini --slot 1
-~~~
-
-Each pass checks up to five conversations per profile. Tela checks untried
-conversations first, oldest activity first, then retries the least recently
-checked ones. When the provider returns `unproven`, automatic cleanup
-defers that conversation for 24 hours. Explicit `tela web cleanup` and
-`tela agent cleanup` skip this wait and still require proof of ownership
-and no user continuation. New activity clears the deferral.
-
-Use `web cleanup --dry-run` with the provider and slot to see the next
-explicit pass's candidates. `web sessions --brief` shows `cleanupStatus`
-as `deferred` while the automatic deferral is active.
-
-| Owned conversation state | Earliest eligible cleanup |
+| Local record | Kept |
 | --- | --- |
-| Completed with recovered answer | 2 days from last activity |
-| Replaced by a new saved conversation with a completed answer | 2 days from the later of replacement completion and old last activity; no subsequent old activity |
-| Settled failed/cancelled | 7 days from last activity |
-| Abandoned waiting_approval | 7 days from last activity, subject to live approval proof |
-| Unresolved (still recorded as running, or uncertain submission/steering) | 7 days from last activity, subject to live author and idle proof |
-| Archived Codex CLI conversation | 7 days from `archivedAt` (stage 2 deletion) |
+| Settled conversations with text | 30 days |
+| Their identity, receipts and usage | 30 more days |
+| Unresolved turns, all Gemini Task records | 60 days from last activity |
+| Conversations no longer owned by Tela | An empty marker for up to 7 days |
 
-Tela never renames or removes a Codex or Claude Code conversation that you
-created yourself and only continued with `agent ask --session`. In its own
-Codex conversations, the title prefix is added after a finished answer; if the
-first one was interrupted, after a later one.
+Limits are 32 MiB in total, 2 MiB and 256 turns per conversation, and 1,000
+conversations; Gemini Task records use the same byte limits per profile.
+Unresolved work is never evicted early. If it fills the space, new work is
+refused. The browser's HTTP cache is trimmed at startup when above 320 MiB (to
+256 MiB) and its code caches above 128 MiB; sign-ins and site data are not
+touched.
 
-Codex CLI cleanup uses a two-stage `codex app-server` flow because deleting directly leaves a dead entry in the official app's sidebar. An archived entry disappears when clicked or the next time the app starts: stage 1 calls `thread/archive` once a Tela-recorded conversation meets the 2-day (or 7-day failed/cancelled) threshold with no newer user turn (clicking or viewing does not count as continuation) and records `archivedAt`; stage 2 calls `thread/delete` 7 days after `archivedAt` if the thread is still archived and has no new user turn (unarchiving or adding a user turn marks it `user_continued`, and a conversation another program holds open is reported as `in_use` and tried again after the next ask). Continuing an archived conversation with `--session` restores it first. Cleanup results distinguish `archived` from `deleted`. The ChatGPT app holds every conversation opened since it started until it quits; a follow-up to one is refused before anything is sent, and the result says how to continue.
+### Title prefix
 
-The `--new` reason is independent of observed failures and does not change cleanup. Follow the JSON `nextAction` on refusal; retry temporary refusals rather than opening another conversation. `retry_once` permits one retry of a confirmed pre-submission provider error; if the same error recurs, stop and tell the user. Recover uncertain submissions before sending again. `resolve_draft` means the conversation's input box holds text Tela cannot prove it wrote: with the owner's consent repeat the request with `--replace-draft`, otherwise start a new conversation with `--replaces`.
+Tela puts `[Tela Agent] ` before the title of a Gemini conversation it created,
+after the first answer. It keeps the current title and skips the change if you
+are using that page, the title would be too long or the conversation cannot be
+verified. Gemini can show a title it did not save, so cleanup checks
+conversations used in the last 48 hours on a freshly loaded page and repeats the
+rename if needed.
 
-Mark an intentional replacement with the old session ID:
+### Remote conversation cleanup
 
-~~~sh
-tela web ask --provider gemini --slot 1 --replaces OLD_SESSION --new "Previous conversation unavailable" < prompt.txt
-~~~
+After the last job and window of a profile close, Tela deletes up to five overdue
+Gemini conversations that it created. `conversationPolicy.cleanup: "manual"`
+turns this off. `web cleanup --provider gemini [--slot N]` runs it now and
+`--dry-run` only lists the candidates. AI Studio is skipped as unsupported.
 
-The replacement must be a new saved conversation. Cross-provider replacement
-is supported; it does not transfer the old account's identity or ownership.
-A failed or unconfirmed replacement is not a recovered answer and does not
-authorize the old conversation's deletion.
+| Conversation | Earliest cleanup |
+| --- | --- |
+| Completed with a saved answer | 2 days after last activity |
+| Replaced with `--replaces`, new answer complete | 2 days after the later of the replacement's completion and its own last activity |
+| Failed or cancelled | 7 days after last activity |
+| Left waiting for approval, running or uncertain | 7 days after last activity, with live proof that it is idle and Tela's |
 
-Confirmed steering follows the same retention periods. Tela checks the
-original prompt, each additional instruction in order and the final answer
-against the live conversation. Missing instruction evidence, pending or
-uncertain delivery and a queued message that has not appeared in the
-conversation prevent deletion. A title prefix is not required.
+A conversation you continued yourself, live work and anything whose ownership is
+unclear is never deleted. Tela rechecks account, address, prompts, steering
+instructions and answer on the page, deletes through Gemini's own menu and
+records a deletion only after the address no longer opens the conversation. A
+failed or unconfirmed replacement does not release the old conversation.
 
-Running, interrupted, submission-uncertain, user-continued,
-adopted and aliased conversations stay protected. Ownership receipts are
-recorded at confirmed submission and updated with answer fingerprints on
-completion. Local eligibility alone is not permission to delete.
+A conversation that cannot be proven is tried again after 24 hours
+(`cleanupStatus: deferred`) or on an explicit cleanup. Untried conversations go
+first, oldest first. Deleting the remote conversation does not delete the local
+record.
 
-The broker reserves the entire profile and the adapter rechecks the archive,
-account binding, canonical route/URL and live author/answer before using
-the official per-conversation Delete UI. For abandoned approval waits it
-requires matching prompts, no generation, exactly one approval card and
-an empty composer. It never clicks the approval card during cleanup.
+#### Codex and Claude Code conversations
 
-A proven human continuation releases local ownership without deletion.
-Unrecognized/ambiguous UI is refused.
+`agent ask` prefixes and cleans up only conversations it created, never ones you
+started and continued with `--session`. The Codex prefix is added after a
+finished answer.
 
-Only verified absence on reopening the exact conversation URL (or on initial
-inspection) marks the local session closed and remotely deleted. It also
-settles an abandoned waiting_approval or still-running turn and its matching
-Gemini Task as cancelled. Retained plaintext and original activity time remain unchanged.
-The independent 30-day local body and 60-day identity retention still apply,
-subject to the existing count/byte limits. Unverified outcomes retain records.
+Codex cleanup has two steps, because deleting directly leaves a dead entry in
+the ChatGPT app. After 2 days (7 if failed or cancelled) the conversation is
+archived; 7 days later it is deleted. Results report `archived` and `deleted`
+separately. Continuing it restores it first. Adding a message or unarchiving it
+yourself makes it yours (`user_continued`); only opening it does not. One that
+another program holds open is reported as `in_use` and tried after the next ask.
+`tela agent cleanup` runs this now.
 
-With `cleanup: "auto"`, completed ask jobs for supported providers coalesce into one pass at the existing profile broker's idle-retirement boundary, after all jobs and inspection windows close. Cleanup never changes the delivered ask result, never overlaps another profile operation and adds no daemon, retry loop or additional idle delay. Explicit cleanup also satisfies a pending automatic pass. Records already evicted by local retention cannot authorize a remote deletion. No account-cookie cleanup is performed.
+## How it works
 
-`web ask` prints compact JSON. A clean completed turn omits the echoed prompt, the answer and the transcript summary, and adds `answerBytes` and a `retrieve` command; `--answer` includes the answer in the same call, and an answer that was not saved locally is always included. `web transcripts --session ID --turn ID` reads one saved turn without its prompt. Waiting-approval, failed, unconfirmed, `requiresAttention` and other error results are printed unchanged. Full retained prompts and answers remain accessible via `web transcripts --session ID`; `historyTruncated` indicates compaction in the session listing. Requested, verified model and reasoning effort remain optional snapshots.
+The first request starts one browser process per provider and slot. It owns all
+jobs of that profile and stops shortly after the last one. Answers are generated
+and observed in parallel, while clicks and typing in one profile take turns.
 
-If commands started during the delegation are still running when it settles (for example a provider reached its own tool-call limit during a test run), the result has `runningCommands` with each folder and start time. The list covers every Tela Chat caller, so it can include another agent's command. Removing a listed folder can break its command; `tela maintenance processes` shows what still runs. Tela never resends or continues the turn itself: the caller reads the answer and decides.
+Automated input is paced. Each action has a random 400–600 ms pause before and
+after it, clicks and keys are held for 40–60 ms, and single characters have
+20–30 ms around them. Right before a click Tela checks that the target is still
+the same. Reading and your own use of an inspection window are not delayed.
 
-### Concurrent Web delegation
-
-The first request starts one Electron broker for its provider/profile. Each
-delegation owns its own hidden browser surface in the existing signed-in
-partition. Preparation and consequential input are serialized within that
-profile; generation and event-driven observation are independent. Hidden
-renderer input uses a short lease-local focus preparation that is released
-before passive observation; the window is not shown or initially painted.
-The broker
-closes after the last owned job finishes and a short idle grace period. Login
-setup still requires exclusive profile ownership.
-
-```sh
-tela web capacity
-tela web capacity --provider gemini
-tela web capacity --owner agent-1
-tela web capacity --wait-idle
-tela web concurrency --provider gemini --set 2
-tela web concurrency --provider gemini --slot 1 --set 3
-```
-
-Pass `--owner ID` on `tela web ask` (or set `TELA_WEB_OWNER`) and query
-`tela web capacity --owner ID` to separate that owner's active count
-(`ownerActive`) from total shared profile activity (`active`). Concurrency
-limits stay shared per profile with no per-owner limits; other owners' IDs and
-job details are never exposed, and `--owner` cannot be combined with
-`--wait-idle` (which waits for all brokers in scope to stop).
-
-Use `--wait-idle` to wait for every broker in scope to stop, including
-inspection windows and automatic cleanup. Add `--provider` to limit the scope.
-It watches broker files without starting a browser and returns the usual
-capacity JSON. An unavailable status is an error. Interrupting the wait
-leaves Web jobs alone. New jobs can still start after the command returns.
-
-The provider default is 2, with limits from 1 to 5. A slot override takes
-precedence over its provider default. Both are stored in `web-delegation.json`,
-for example `"providers": {"gemini": {"concurrency": 2, "profileConcurrency": {"1": 3}}}`.
-Setting a limit writes only that provider or slot limit, leaving all other settings and omitted defaults unchanged.
-The broker reads the current limit at admission; reducing it never cancels
-running jobs. Gemini Chat and Task share the same profile capacity.
-
-Capacity is a local snapshot of configured or existing profile directories,
-not a provider quota or a login verification. A full profile returns a
-`profile_capacity` receipt with `submissionState: "not_submitted"`, the
-current active/limit counts and other known profiles of that provider with
-free local capacity. No request is queued or moved to another profile.
-Controls of a live Gemini Task target its exact owner and do not consume
-another delegation slot. Uncertain delivery is never replayed automatically.
-Finish work and close setup/inspection before applying an update or removal. Full macOS update and uninstall check Web activity; see [lifecycle ownership](product-lifecycle.md#active-work-and-transitions).
+A Task is complete only with completion evidence from its own response, not from
+elapsed time or a commit. When Gemini drops older messages from the page,
+recovery compares the remaining ones, including steering instructions, with the
+saved record. See [architecture](architecture.md#independent-web-execution) and
+[diagnostics](diagnostics.md#web-observation-and-recovery).

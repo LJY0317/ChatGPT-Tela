@@ -1,117 +1,80 @@
-# Chat capability discovery
+# Chat tools
 
-Tela Chat publishes only capabilities available in its current runtime. Each catalog entry keeps its
-existing name, description and input schema, and adds optional `semantics` version 1. The public Local and Remote
-MCP connections expose the same 11 unprefixed tool names, subject to authorization and readiness.
+Local and Remote MCP offer the same 11 tools with the same schemas and
+descriptions, filtered by permission and readiness. Hosts call standard
+`tools/list`. The service checks workspace, resource and ownership on every
+call, so a listed tool is neither permission nor proof of success.
 
-The descriptor records effect, resource scope, replay policy, verification route, the owning
-sandbox declaration, retry policy and verification metadata. The service still checks
-workspace, resource identity and ownership for each invocation. Unknown descriptor versions or invalid
-values are rejected rather than interpreted as permission; unknown fields are discarded.
-
-| Replay policy | Required behavior |
+| Tool | Notes |
 | --- | --- |
-| `observe_again` | A new observation may differ; it does not replay a mutation. |
-| `inspect_before_repeat` | Inspect the affected resource/result before deciding whether a new action is needed. An uncertain accepted action must not be blindly repeated. |
-| `same_operation_id` | For `exec_command`, supply and retain `operation_id` before the first call. Reconcile with `process_status` after delivery loss. Omitting the ID generates a fresh operation and cannot deduplicate a later request. |
+| `open_workspace` | Opens an approved folder and returns its instructions; creates private review state |
+| `list_directory`, `search_text` | Bounded; report partial coverage |
+| `read`, `read_many` | Exact relative files and ranges; `max_total_lines` bounds a batch. `read` returns the text as `fileText` |
+| `apply_patch` | Applies file changes as one transaction; inspect before repeating |
+| `exec_command` | Runs with the OS user's permissions under an operation ID |
+| `write_stdin` | Input to a live process, or its new output when `chars` is omitted; may consume output |
+| `list_processes`, `process_status` | Status without consuming output |
+| `show_changes` | Diff against a private baseline, which it may advance; never commits |
 
-With full permission and installed ownership, `open_workspace` accepts `mode=worktree` on an
-approved Git repository root. This creates a detached worktree from `base_ref` (default `HEAD`).
-Uncommitted source edits stay in the original checkout. Reuse the returned `workspace_id` or
-reopen its path without specifying a mode. Repeating the creation request creates another worktree.
+## Commands
 
-Tela removes a worktree it created after 30 days without use, checked at most once a day when a
-workspace is opened. It keeps any worktree with uncommitted or untracked changes, or with commits
-that no branch or tag holds. Files ignored by Git, such as build output, are removed with it.
+- `interactive=true` keeps standard input open and `tty=true` gives a terminal;
+  set `columns` and `rows` at launch or through `write_stdin`.
+- A call returns after at most 45 seconds and the command keeps running. Continue
+  with `process_status` (`wait_ms` 0–45,000) or `write_stdin` without `chars`.
+  Aborting a wait never stops the command.
+- `ioAvailable=false` means only that standard input is closed, which is normal.
+- After the end, `process_status` with `include_output=true` returns the verified
+  tail of the output.
+- `max_output_tokens` returns only the tail (about four bytes per token). Check
+  `outputTruncated` before relying on completeness.
 
-Use `read_many.max_total_lines` to bound a batch. For shell input, `interactive=true` keeps a pipe
-open and `tty=true` provides a terminal. Set `columns` and `rows` at launch or resize through
-`write_stdin`. Both command tools accept `max_output_tokens` to return just the output tail
-(approximately four UTF-8 bytes per token). Check `outputTruncated` before relying on completeness.
+The folder selects where a command starts; it is not a file or network sandbox.
+See [local command recovery](diagnostics.md#local-command-recovery) for lost
+replies, retention and limits.
 
-Shell commands use the user's local execution permissions: workspace scope selects an approved cwd,
-not a filesystem or network sandbox. Commands and nonempty process input therefore advertise
-`arbitrary_execution`. A command exit is not proof the requested task succeeded; validate its effects.
-Longer commands yield after up to 45s while continuing in the background. `ioAvailable=false` means
-standard input is closed (normal for noninteractive commands), not that output cannot be read:
-`write_stdin` with `chars` omitted waits and collects incremental output (which may consume buffered
-output), while `process_status` provides non-consuming reconciliation with optional `wait_ms` (0–45,000,
-observer-only; aborting the call never stops execution) and `include_output=true` (optional
-`max_output_tokens`) to read the HMAC-verified retained merged stdout/stderr tail once finished.
-Default `process_status` omits output to stay lightweight.
-`show_changes` creates review state and may advance a baseline, so it also requires inspection before
-repetition.
+## Repeating a call
 
-Verification labels identify the kind of evidence to collect, not a finished acceptance check:
-workspace diffs/content, exact process status, review checkpoint, bounded read result
-or user confirmation. Keep unavailable, advertised, source-tested, installed and
-model-verified states separate.
+Each tool declares its effect, scope and one of these replay policies. Unknown
+versions or invalid values are rejected.
 
-Source tests cover descriptor validation, runtime availability filtering
-and service/protocol/Gateway delivery. They do not establish real-model
-success or cost superiority. See [remaining work](roadmap.md).
-
-The private capability catalog supplies the public schemas. Its metadata adds
-serialized bytes, not a model inference or execution call. Public discovery uses
-standard MCP `tools/list` directly rather than a capability-discovery tool.
-
-## Read result projection and discovery diagnostics
-
-An empty public tool list can indicate that Chat is unavailable or that approved
-folders have not been applied. Check the service and folder policy with the
-documented Local or Remote probes. Discovery is not evidence of authorization
-or successful execution.
-
-For model-facing MCP calls, public single-file `read` projects
-the file contents as `fileText` alongside the existing line/path metadata,
-rather than a top-level `content` string. The private Chat HTTP result and read_many array retain their existing
-content fields. A missing host result is not evidence of an empty file
-or an unavailable service.
-
-`open_workspace` returns an `instructionRevision` for its global and project-root instruction set.
-Supply it as `known_instruction_revision` only when that exact prior set remains in the caller's context.
-A matching workspace-scoped revision returns `instructionsUnchanged: true` and an empty `instructions`
-array; this means reuse the retained set, not that no instructions apply. New chats or lost context omit
-the argument to receive full bodies. Changed sources return a new revision and the full current set,
-which supersedes the old set. Nested files remain explicit reads advertised by `availableInstructionFiles`;
-this revision does not attest their contents. No server-side delivery history, cache or model call is added.
-
-## Tool selection and recovery
-
-Use the host's runtime discovery (including loading deferred MCP tools before falling back to an
-isolated host sandbox shell) rather than assuming every named tool is available. When both Local
-and Remote connections target the same machine, prefer Local; use Remote for another machine or
-cloud/web hosts. The [installation guide](consumer-installation.md#local-clients) lists the public
-names and permission modes. If one endpoint fails or is absent (for example `auto_start_not_enabled`
-on Local or a host `not-found` error on Remote), do not treat both as unavailable until you verify
-whether the other endpoint targets the same machine and approved workspace for read-only checks.
-Never replay an uncertain mutation across connectors.
-
-| Operation | Ownership / observation |
+| Policy | Required behavior |
 | --- | --- |
-| open_workspace | Approved root, instruction set and private review state |
-| list_directory / search_text | Bounded scoped exploration; report partial coverage |
-| read / read_many | Exact relative file/range; independent bounded reads |
-| apply_patch | Transactional workspace-relative file effects; inspect changes before repeat |
-| exec_command | OS-user command with reserved operation identity |
-| write_stdin | Exact live process input or incremental output (omit `chars` even when `ioAvailable=false`); may consume output |
-| list_processes / process_status | Scoped operation inventory or exact status without replay (optional `wait_ms`, `include_output=true` verified final tail) |
-| show_changes | Private review checkpoint; no Git commit authority |
+| `observe_again` | A new observation may differ; nothing is changed twice |
+| `inspect_before_repeat` | Inspect the result first; never blindly repeat an uncertain action |
+| `same_operation_id` | For `exec_command`, choose and keep `operation_id` before the first call and check it with `process_status`. Without one, a later request is a new operation |
 
-If a tool fails technically before an effect, an available authorized
-alternative can complete the user's goal. For uncertain accepted effects
-inspect the original operation/resource first. No tool result authorizes
-cross-account, cross-workspace or unapproved access.
+If a tool fails before any effect, another authorized tool may finish the job.
+Never repeat an uncertain change through the other connection.
 
-A public catalog is not a static permission grant. Changes to approved
-folders, service availability or Remote admission can affect subsequent
-calls. A ready server with an empty applied folder policy may legitimately
-offer no tools. Use the exact permission in doctor/probe and distinguish
-host registration from local health. Full-mode Local and Remote expose
-the exact same tool names, input schemas, descriptions and annotations
-from the shared catalog; because `listChanged` is `false`, hosts cache
-`tools/list` independently per connector registration until refreshed or
-reconnected after an upgrade.
+## Instructions
 
-See [local command recovery](diagnostics.md#local-command-recovery) for
-receipt lifetimes, capacity and output limits.
+`open_workspace` returns the global and project-root instructions with an
+`instructionRevision`. Pass it back as `known_instruction_revision` only while
+that exact set is still in context. If it matches, the reply has
+`instructionsUnchanged: true` and an empty list, which means keep using the set,
+not that there is none. A changed set returns in full and replaces the old one.
+Files in `availableInstructionFiles` must be read separately; the revision does
+not cover them.
+
+## Worktrees
+
+With full permission, `open_workspace` with `mode=worktree` on an approved Git
+root creates a detached worktree from `base_ref` (default `HEAD`). Uncommitted
+edits stay in the original. Reuse the returned `workspace_id` or open its path
+without a mode; repeating the request creates another one.
+
+Tela removes a worktree it created after 30 days without use, checked at most
+once a day when a workspace is opened. It keeps any with uncommitted or untracked
+changes, or with commits that no branch or tag holds. Ignored files such as build
+output are removed with it.
+
+## Finding the tools
+
+An empty list means that Chat is not ready or no approved folder is applied. Use
+the [Local or Remote probes](diagnostics.md#local-mcp-and-remote-triage). Load
+tools that the host defers before falling back to its own sandbox shell. When
+Local and Remote reach the same computer, prefer Local; if one is missing, check
+whether the other reaches the same computer and folder. Hosts cache the list for
+each connection, so reconnect after an upgrade. Permission modes are in the
+[installation guide](consumer-installation.md#permissions).

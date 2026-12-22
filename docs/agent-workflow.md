@@ -1,240 +1,107 @@
 # Development and release
 
-Use a clean checkout or an isolated worktree. Keep one writer per checkout.
-Follow the repository and workspace instructions before changing files.
-Never use a user's live installation or account as a disposable test fixture.
+Use a clean checkout or isolated worktree with one writer. Never use a live
+installation or account as a test fixture.
 
-## Development setup
+## Setup and tests
 
-Use Bun 1.4.4 (the version in package.json), Git and the locked dependencies.
-On macOS, building the menu and package also requires the Swift toolchain.
+You need Bun 1.4.4, Git and, for the macOS app, the Swift toolchain.
 
 ~~~sh
 bun install --frozen-lockfile
-bun run typecheck
-bun run verify
-~~~
-
-The verify script runs typecheck and tests under apps and packages.
-For a targeted change, start with the owning package's tests:
-
-~~~sh
-bun test path/to/affected.test.ts
+bun run verify                    # typecheck and all tests
+bun test path/to/affected.test.ts # one area
 git diff --check
-~~~
-
-Use the source CLI from the checkout as needed:
-
-~~~sh
-bun run cli -- paths
-bun run cli -- web --help
-~~~
-
-Source commands that start browser profiles or change service registrations
-are real operations, not tests. Inspect their data paths and obtain consent
-before invoking them against an existing installation.
-
-### macOS UI
-
-~~~sh
-bun run menu-bar:build
+bun run menu-bar:build            # macOS UI
 bun run menu-bar:test
+bun run package:smoke             # isolated package, not an installation
 ~~~
 
-Build does not install the product. Tests should exercise UI presentation
-without assuming access to an actual provider login.
-Do not launch the built menu against the user's installed service simply
-to check compilation.
-
-### Package verification
-
-~~~sh
-bun run package:smoke
-~~~
-
-The smoke runner builds an isolated package fixture and validates the
-packaged behavior. It is not an install/upgrade of the running product.
-When testing OS registration behavior, use isolated identities and a
-disposable environment. Ordinary package and source tests should not
-stop a user's services, change external account data or require real
-credentials.
-
-The physical filesystem proof (`bun run package:physical-fs`) is separate from the ordinary package smoke.
-Review the script and its platform prerequisites before invoking it.
+`bun run cli -- ...` runs the source CLI. Commands that start browser profiles or
+change service registrations are real operations. Check `bun run cli -- paths` and get
+consent before using them against an existing installation. Read the script before
+`bun run package:physical-fs`. Tests of OS registration need their own identities and
+a disposable environment.
 
 ## Build packages
 
-Package assembly takes an explicit version. A new build must not overwrite
-an existing output directory. Use the same checked-out source and
-dependencies for the candidate you verify and publish.
-
-### Tela Chat
+A build needs an explicit version and never overwrites an output folder. Publish the
+package you verified, from the same source and dependencies.
 
 ~~~sh
+# Tela Chat
 bun run package:build --edition chat --version 0.1.0-preview.1
-~~~
-
-Chat-only contains the shared local MCP implementation and optional
-Gateway, without Web execution or Electron. On macOS it is a directory
-package rather than the full application bundle.
-
-### Full Tela on Windows or Linux
-
-~~~sh
+# Full Tela for Windows or Linux
 bun run package:build --edition full --version 0.1.0-preview.1 --target-platform linux --target-arch x64
-~~~
-
-Targets are linux, win32 and darwin, with x64 or arm64.
-The default target is the build host's platform and architecture.
-Cross-platform Windows/Linux builds use Bun's target compiler and the
-pinned official Electron distribution for the requested target.
-A cross-compiled executable is not evidence of successful installation
-on its target OS.
-
-### Full Tela on macOS
-
-Build on a matching macOS architecture. The full application requires a
-numeric build number, update feed URL and update verification public key.
-Supply the actual release values from the authorized release configuration.
-
-~~~sh
+# Full Tela for macOS, on a Mac with the same architecture
 bun run package:build --edition full --version 0.1.0-preview.1 \
   --build-number 100 --update-feed-url "$FEED_URL" \
   --update-public-key "$UPDATE_PUBLIC_KEY"
 ~~~
 
-For a distributed release use the appropriate signing identity through
---mac-codesign-identity. The default is ad-hoc signing, not Developer ID
-distribution. Sign, notarize and verify release artifacts before publishing
-where required by the distribution channel. Keep signing private keys
-and credentials out of the repository and diagnostic reports.
-
-The optional bundled-agent mode is selected at build time with
---mac-bundled-agents; it is not a general-purpose install switch.
-Do not claim its acceptance from testing a different registration mode.
-
-### Build outputs and retention
-
-Outputs are under build/packages/<version>/<edition>-<platform>-<arch>/.
-The directory contains the assembled payload, not a new installation.
-Inspect the builder's returned output path rather than assuming the
-archive filename or copying from a previous build.
-
-The builder uses a staging area and refuses an existing final output.
-It retains the new version, installed version and preceding available
-version (or the new and most recent other build when there is no installed
-version), pruning older generated versions. Do not keep irreplaceable
-work, diagnostic evidence or manually chosen rollback artifacts in that
-generated build tree.
-
-See [installation](consumer-installation.md) for the actual package
-operations and [upgrade recovery](upgrade-recovery.md) for rollback
-and interruption rules.
+- Targets are `linux`, `win32` and `darwin` with `x64` or `arm64`; the default is this
+  computer. A cross-compiled package is no proof that it installs on its target.
+- macOS signing is ad-hoc by default. Use `--mac-codesign-identity` for a release, and
+  notarize where the channel needs it. Keep private keys out of the repository.
+- `--mac-bundled-agents` selects another macOS registration mode at build time; test
+  that mode itself.
+- Output goes to `build/packages/<version>/<edition>-<platform>-<arch>/`; use the path
+  the builder prints. Older builds there are removed automatically except the new, the
+  installed and the previous one, so keep nothing else in that folder.
 
 ## Verification matrix
 
-Select tests from the actual affected paths. Fixture acceptance and
-real installed acceptance are distinct.
+Choose tests by the affected paths.
 
-| Change | Minimum affected boundaries |
+| Change | Check at least |
 | --- | --- |
-| MCP schemas or permissions | Discovery, actual dispatch, forbidden operations, scoped roots, host registration |
-| Local process owner | Start, duplicate operation ID, live status, exit, disconnect, terminal receipt retention |
-| Remote Gateway | OAuth/admission, local independence, accepted-call drain, route ownership and reachability |
-| Web provider | Model selection, prompt readback, single send, exact turn, completion, failure and recovery |
-| Profile broker | Scope/slot isolation, capacity, IPC loss, inspection and active-work exclusion |
-| Conversation policy | Replacement, expiry, user continuation, deletion proof and local retention |
-| Packaging | Both editions, actual contents/manifest, isolated installation and removal |
-| Lifecycle | Exact prior source, maintenance admission, interruption/recovery and ownership drift |
-| macOS UI | Actual control dispatch, state presentation, focus, language and build |
+| MCP schemas or permissions | Discovery, dispatch, forbidden operations, folder scope, host registration |
+| Command owner | Start, repeated operation ID, status, exit, disconnect, receipt retention |
+| Remote Gateway | OAuth, admission, Local unaffected, draining, route ownership, reachability |
+| Web provider | Model selection, prompt readback, single send, exact turn, completion, failure, recovery |
+| Profile broker | Scope isolation, capacity, lost replies, inspection, active work |
+| Conversation policy | Replacement, expiry, user continuation, deletion proof, local retention |
+| Packaging | Both editions, contents, isolated install and removal |
+| Lifecycle | Prior source, admission, interruption, recovery, changed ownership |
+| macOS UI | Controls, states, focus, language, build |
 
-Tests should distinguish the successful operation from an accepted
-operation whose delivery is lost, and from a conflicting or unowned
-operation. Do not use a mock that simply bypasses the authority
-boundary under review.
-
-Do not modify tests merely to hide a failing contract. If a previously
-documented command is no longer present, report the mismatch; do not
-invent a compatibility implementation.
+Test success, a lost reply after acceptance and a conflicting operation. Do not mock
+away the boundary under review or change a test to hide a failure. Keep these levels
+apart when reporting: source tests, packaged archive, isolated OS installation, real
+host or provider, and a user's own installation (only with consent). A result on one
+OS, connection, provider or account does not carry over to another.
 
 ## Release procedure
 
-1. Identify the intended commit, package edition and target platforms.
-   Confirm the working tree and approved scope.
-2. Run the repository verification and affected package/UI checks.
-   Record actual results and environment, including unavailable checks.
-3. Assemble versioned artifacts with matching release parameters.
-   Verify package identity, contents and platform signatures.
-4. Extract and test the actual archive in a disposable environment;
-   a source build alone does not validate the distributed archive.
-5. Run the required installed and host/provider acceptance for the
-   advertised features. Keep official Desktop independence a release gate.
-6. Publish only reviewed artifacts, checksums and release notes for that
-   exact candidate. Do not publish credentials, browser data or logs.
+1. Fix the commit, edition and target platforms. Confirm a clean tree.
+2. Run all checks and record results, including what could not be checked.
+3. Build with the real release parameters. Verify identity, contents and signatures.
+4. Extract the actual archive and test it in a disposable environment.
+5. Check installation and advertised host and provider features. Official Desktop must
+   work without Tela.
+6. Publish only those artifacts, with checksums and release notes.
 
-The GitHub Actions workflows provide separate preview builds:
+The first release of the two-service lifecycle must not go through the existing
+update feed.
 
-- [Tela Chat preview packages](../.github/workflows/tela-chat-packages.yml):
-  manual macOS/Linux/Windows build, archive, checksum and extracted
-  package test; CI artifacts are retained for seven days.
-- [Desktop packages](../.github/workflows/desktop-packages.yml):
-  Windows/Linux package and platform lifecycle tests.
-- [CI](../.github/workflows/ci.yml): source verification across OSes.
-  Confirm that all invoked scripts still exist before relying on the
-  complete workflow.
-
-A workflow definition is not a successful workflow run. A preview artifact
-is not a published signed consumer release. Production update feeds,
-notarization and real external host authorization require separate proof.
-
-### Acceptance evidence
-
-Report the tested commit/version, edition, OS, architecture, install and
-registration identity class, verification scope and result. Distinguish:
-
-- source typecheck and fixture tests;
-- packaged archive and signature checks;
-- real isolated OS install/update/remove;
-- real authorized AI host and provider work;
-- acceptance on a user's installed configuration, only with consent.
-
-Never extrapolate results from one OS, transport, provider or account to
-another. No private identifying path or account information is needed in
-public release evidence.
+CI workflows: [Tela Chat previews](../.github/workflows/tela-chat-packages.yml)
+(manual, artifacts kept seven days),
+[desktop packages](../.github/workflows/desktop-packages.yml) (Windows and Linux) and
+[CI](../.github/workflows/ci.yml) (source checks). A workflow file is not a successful
+run, and a preview artifact is not a signed release.
 
 ## Work and recovery
 
-For an incident, start from the existing [diagnostic evidence](diagnostics.md).
-Find the exact operation and first abnormal boundary. Reuse the current
-receipts rather than issuing a new command or opening a fresh conversation
-to reconstruct a missing outcome.
-
-Retain the workspace ID and operation ID for unfinished local commands,
-and the provider slot/session/Task ID for Web jobs. Use those identities
-when resuming the work. A stopped observer does not prove that a task
-or command stopped.
-
-Keep an explicit handoff for long coding tasks: objective, acceptance
-criteria, verified changes, current worktree state, outstanding operations
-and next action. Do not commit private handoffs or runtime artifacts.
-
-Review [refactoring guardrails](refactoring-guardrails.md) and
-[efficiency](token-efficiency.md) when changing runtime behavior.
-A documentation change should be checked against source and all affected
-relative links, including inbound links from README and contributing docs.
+For an incident start from [diagnostics](diagnostics.md) and the existing receipts,
+not from a new command or conversation. Keep workspace, operation, session and Task
+IDs of unfinished work. For long tasks keep a private handoff with the goal, verified
+changes, open operations and next step. When behavior changes, also read
+[refactoring guardrails](refactoring-guardrails.md) and [efficiency](token-efficiency.md).
 
 ## Git and publication
 
-The private working mirror and public origin are separate purposes.
-Review the complete outgoing commit set before publishing to the public
-repository. If the private history includes local-only material, promote
-only the reviewed dependency-complete changes on an appropriate release
-branch rather than pushing the private history wholesale.
-
-Commit only the approved files; keep unrelated work intact. Do not push,
-rewrite history or reconfigure remotes without the requested authority.
-A missing optional generated report does not justify replaying a settled
-operation.
-
-Exclude real credentials, browser data, machine-specific paths, raw
-diagnostics and private account/workspace identifiers from Git.
+The private mirror and the public `origin` are separate. Review every outgoing commit.
+If private history holds local-only material, put only the reviewed changes on a
+release branch from `origin/main`. Never force-push, and commit only approved files.
+Credentials, browser data, personal paths, raw diagnostics and account identifiers
+stay out of Git.
