@@ -41,8 +41,9 @@ async function main(): Promise<void> {
     const resource = ownedPackagedBinaryResource(ownership);
     if (!resource) throw Error("the Chat owner-worker package is not installed");
     const manifest = readPackagedProductManifest(resource.path);
-    const executable = realpathSync(join(resource.path, manifest.services.chat.executable));
-    if (realpathSync(process.execPath) !== executable) {
+    // Only the native resolver expands Windows 8.3 names (RUNNER~1).
+    const executable = realpathSync.native(join(resource.path, manifest.services.chat.executable));
+    if (realpathSync.native(process.execPath) !== executable) {
       throw new Error("the running Chat executable does not match the installed owner-worker package");
     }
     return { executable, workspaceStorePath: join(paths.serviceState("chat"), "workspaces-v1.json"),
