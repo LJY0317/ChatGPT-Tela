@@ -1524,6 +1524,7 @@ test("the canonical Tela Remote name selects this device's own Remote connector 
   expect(ownRemoteConnectorName("Tela Remote (Other)", { configRoot })).toBe("Tela Remote (Other)");
   expect(ownRemoteConnectorName("DevSpace", { configRoot })).toBe("DevSpace");
   expect(ownRemoteConnectorName(undefined, { configRoot })).toBeUndefined();
+  rmSync(configRoot, { recursive: true, force: true });
 });
 
 test("--replaces rejects invalid flag combinations or ineligible sessions and preserves replacesSessionId through Gemini Task", async () => {
