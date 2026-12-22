@@ -1,5 +1,5 @@
 import { ApplicationUpdateAdmissionError } from "@tela/product-lifecycle";
-import { CliRefusalError, ProfileBrowserInUseError, diagnosticFingerprint, emitDiagnosticEvent, readDiagnosticIncident, readDiagnosticTail } from "@tela/core";
+import { CliRefusalError, ProfileBrowserInUseError, diagnosticFingerprint, projectIdentity, emitDiagnosticEvent, readDiagnosticIncident, readDiagnosticTail } from "@tela/core";
 import { expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
@@ -205,7 +205,7 @@ test("AI Studio commands preserve Playground scope and reject Task-only options"
   expect(calls).toEqual([
     { providerId: "ai-studio", profileSlot: 2 },
     { providerId: "ai-studio", mode: "playground", profileSlot: 2 },
-    { providerId: "ai-studio", mode: "playground", profileSlot: 2, model: "gemini-pro", prompt: "question" },
+    { providerId: "ai-studio", mode: "playground", profileSlot: 2, model: "gemini-pro", prompt: "question", project: projectIdentity(process.cwd()) },
   ]);
   await expect(runWebCommand(["ask", "--mode", "task"], options)).rejects.toThrow("does not support");
   await expect(runWebCommand(["ask", "--effort", "high"], options)).rejects.toThrow("does not support");
@@ -257,8 +257,8 @@ test("web ask resolves 0, 1, or multiple enabled providers and forwards explicit
     await runWebCommand(["ask", "--provider", "gemini", "--mode", "chat", "--slot", "3", "--session", "session-1",
       "--model", "model-1", "--effort", "high", "--connector", "DevSpace"], options);
     expect(requests).toEqual([
-      { providerId: "ai-studio", mode: "playground", profileSlot: 1, prompt },
-      { providerId: "gemini", mode: "task", profileSlot: 1, prompt },
+      { providerId: "ai-studio", mode: "playground", profileSlot: 1, prompt, project: projectIdentity(process.cwd()) },
+      { providerId: "gemini", mode: "task", profileSlot: 1, prompt, project: projectIdentity(process.cwd()) },
       { providerId: "gemini", mode: "chat", profileSlot: 3, prompt, sessionId: "session-1",
         model: "model-1", effort: "high", connector: "DevSpace" },
     ]);
@@ -487,7 +487,15 @@ test("Gemini --model and --effort reach the production Electron composition befo
     expect(result.transcript).toMatchObject({ model: { selectionId: model }, reasoningEffort: effort });
     expect(result.taskId).toBeDefined();
     events.length = 0;
-    const rejected = await runWebCommand(["ask", "--provider", "gemini", "--effort", "Ultra"], options) as WebAskCommandResult;
+    // The finished conversation belongs to this project, so an unspecified request must choose first.
+    const requested = requests.length;
+    expect(await runWebCommand(["ask", "--provider", "gemini"], options)).toMatchObject({
+      error: "conversation_choice_required", submissionState: "not_submitted",
+      conversations: [{ continueWith: `--session ${result.session.id} --follow-up`, subject: "q", turnCount: 1 }],
+    });
+    expect(requests).toHaveLength(requested);
+    expect(result.session).not.toHaveProperty("project");
+    const rejected = await runWebCommand(["ask", "--provider", "gemini", "--effort", "Ultra", "--new", "Other effort"], options) as WebAskCommandResult;
     expect(requests.at(-1)).toEqual({ providerId: "gemini", mode: "task", profileSlot: 1, effort: "Ultra", approvalAutomation: "full_access" });
     expect(rejected.turn.status).toBe("failed");
     expect(rejected.turn.error).toContain("Gemini thinking level is locked or unavailable");
@@ -912,9 +920,7 @@ test("CLI persists Gemini Task and transcript together, resumes the exact approv
 
     writeFileSync(join(root, "web-delegation.json"), JSON.stringify({ providers: { "ai-studio": { enabled: true }, gemini: { enabled: true, mode: "task" } } }));
     prompt = "  follow-up\n";
-    expect(first.reuseHint).toContain("web sessions --brief");
     const followUp = await runWebCommand(["ask", "--session", first.session.id], options) as WebAskCommandResult;
-    expect(followUp.reuseHint).toBeUndefined();
     expect(await runWebCommand(["sessions", "--brief", "--slot", "2"], options)).toMatchObject({
       sessions: [{ firstPromptPreview: "Studio 원문 next line", latestPromptPreview: "follow-up", nextAction: "continue" }],
     });
@@ -1566,21 +1572,16 @@ test("--replaces rejects invalid flag combinations or ineligible sessions and pr
     };
     const taskAdapter = new GeminiTaskAdapter({ provider, profileSlot: 1, storageDirectory: join(root, "gemini-tasks", "Profile1") });
     const createRuntime: WebRuntimeFactory = async () => ({ provider, geminiTasks: taskAdapter, close: () => taskAdapter.close() });
-    const result = await runWebCommand(["ask", "--provider", "gemini", "--replaces", oldCreated.session.id, "--reason", "continuation_failed", "--reason-note", "Old chat unavailable"], { ...options, createRuntime }) as WebAskCommandResult;
+    const result = await runWebCommand(["ask", "--provider", "gemini", "--replaces", oldCreated.session.id, "--new", "Old chat unavailable"], { ...options, createRuntime }) as WebAskCommandResult;
     expect(result.session.replacesSessionId).toBe(oldCreated.session.id);
     expect(archive.read(result.session.id)?.session.replacesSessionId).toBe(oldCreated.session.id);
     expect(taskAdapter.listTasks()[0]?.replacesSessionId).toBe(oldCreated.session.id);
-    expect(result.session.callerReason).toBe("continuation_failed");
     expect(JSON.stringify(result)).not.toContain("Old chat unavailable");
     expect(archive.read(result.session.id)?.session.callerReasonNote).toBe("Old chat unavailable");
     expect(JSON.stringify(await runWebCommand(["sessions", "--brief"], options))).toContain("Old chat unavailable");
     expect(JSON.stringify(await runWebCommand(["sessions"], options))).not.toContain("Old chat unavailable");
-    await expect(runWebCommand(["ask", "--reason-note", "why"], options)).rejects.toThrow("--reason-note");
-    await expect(runWebCommand(["ask", "--reason", "new_topic", "--reason-note", "two\nlines"], options)).rejects.toThrow("--reason-note");
-    expect(archive.read(result.session.id)?.session.callerReason).toBe("continuation_failed");
-    expect(taskAdapter.listTasks()[0]?.callerReason).toBe("continuation_failed");
-    expect(await runWebCommand(["sessions"], options)).toMatchObject({ sessions: expect.arrayContaining([expect.objectContaining({ callerReason: "continuation_failed" })]) });
-    expect(await runWebCommand(["transcripts"], options)).toMatchObject({ transcripts: expect.arrayContaining([expect.objectContaining({ callerReason: "continuation_failed" })]) });
+    await expect(runWebCommand(["ask", "--reason-note", "why"], options)).rejects.toThrow("replaced by --new");
+    await expect(runWebCommand(["ask", "--new", "two\nlines"], options)).rejects.toThrow("--new requires");
     expect(archive.read(oldCreated.session.id)).toEqual(oldCreated);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -1648,8 +1649,7 @@ test("ask refusal JSON preserves the session and records only structural continu
     expect(archive.read(original.session.id)).toEqual(original);
     await runWebCli(["ask", "--session", "missing"], options);
     expect(JSON.parse(printed.at(-1)!)).toMatchObject({ error: "unknown_session", submissionState: "not_submitted", nextAction: "select_session" });
-    await expect(runWebCommand(["ask", "--session", original.session.id, "--reason", "new_topic"], options)).rejects.toThrow("--reason requires a new conversation");
-    await expect(runWebCommand(["ask", "--reason", "invalid"], options)).rejects.toThrow("--reason must be");
+    await expect(runWebCommand(["ask", "--session", original.session.id, "--new", "Other topic"], options)).rejects.toThrow("cannot be combined with --session");
     process.env.TELA_DIAGNOSTIC_FILE = "invalid-relative-path";
     await runWebCli(["ask", "--session", original.session.id], options);
     expect(JSON.parse(printed.at(-1)!)).not.toHaveProperty("diagnosticRef");
@@ -1897,12 +1897,12 @@ test("Gemini Task --follow-up inherits only the immediate confirmed parent conne
 
     // Brand-new request (no --session) does not inherit connector.
     prompt = "fresh prompt";
-    await runWebCommand(["ask", "--provider", "gemini", "--slot", "1"], options);
+    await runWebCommand(["ask", "--provider", "gemini", "--slot", "1", "--new", "Fresh"], options);
     expect(runtimeConnectors.at(-1)).toBeUndefined();
 
     // Replacement retry (--replaces) does not inherit connector.
     prompt = "replacement prompt";
-    await runWebCommand(["ask", "--provider", "gemini", "--slot", "1", "--replaces", anchored.session.id, "--reason", "continuation_failed"], options);
+    await runWebCommand(["ask", "--provider", "gemini", "--slot", "1", "--replaces", anchored.session.id], options);
     expect(runtimeConnectors.at(-1)).toBeUndefined();
 
     // Read-only observation (empty stdin) does not inherit connector or send.
@@ -1915,7 +1915,7 @@ test("Gemini Task --follow-up inherits only the immediate confirmed parent conne
     // Failed task (submitted failure) cannot be followed up and does not inherit connector.
     activeStatus = "failed";
     prompt = "will fail";
-    const failedTask = await runWebCommand(["ask", "--provider", "gemini", "--slot", "1", "--connector", "Tela Remote (Desk)"], options) as WebAskCommandResult;
+    const failedTask = await runWebCommand(["ask", "--provider", "gemini", "--slot", "1", "--new", "Fails", "--connector", "Tela Remote (Desk)"], options) as WebAskCommandResult;
     expect(failedTask.turn.status).toBe("failed");
     activeStatus = "completed";
     const sendsBeforeFailedFollow = sends;

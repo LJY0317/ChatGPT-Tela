@@ -4,12 +4,13 @@ import { refreshInstalledLocalPluginOwned } from "./local-plugin";
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { setTimeout } from "node:timers/promises";
 import {
   assertNoActivePackagedTransition, createPackagedInstallBlueprint, convergeMacBundleRegistrations, FilesystemOwnershipObserver, installPackagedMenuBarRegistration,
   macApplicationUpdatePath, mutateOwnershipManifest, packagedInstallSpecFromPayload, packagedPayloadFingerprint,
   PackagedPlatformServiceController, PackagedServiceShutdownNotStartedError, readMacApplicationUpdate,
   readOwnershipManifest, readPackagedPayloadReceipt, readPackagedProductManifest, recordInstalledApplicationPayload, resolveProductPaths, ServiceRegistrationInstaller,
-  retireRemovedPackagedResources, webBrokerActivityBlockers, withPackagedTransitionOwner, type MacApplicationUpdate, type TelaServiceId,
+  hasActiveWebBroker, retireRemovedPackagedResources, webBrokerActivityBlockers, withPackagedTransitionOwner, type MacApplicationUpdate, type TelaServiceId,
 } from "@tela/product-lifecycle";
 import { ownedServiceShutdown } from "./service-shutdown";
 import { settleOwnedUpdateWork } from "./update-work";
@@ -147,6 +148,8 @@ export async function runApplicationUpdate(action: "wait" | "prepare" | "finish"
   readBuild?: (path: string) => string;
   waitForShutdownService?: (service: TelaServiceId, signal?: AbortSignal) => Promise<void>;
   waitSignal?: AbortSignal;
+  hasActiveAgent?: () => boolean;
+  delegationPollMs?: number;
   readBootSession?: () => string | undefined;
 }) {
   const options = input.options ?? {}, paths = resolveProductPaths(options);
@@ -189,6 +192,12 @@ export async function runApplicationUpdate(action: "wait" | "prepare" | "finish"
       if (await step("service_inspect", () => controller.inspect(service), service) !== "running") continue;
       await step("work_completion", () => (input.waitForShutdownService ?? shutdown.wait)(service, input.waitSignal), service);
     }
+    // The processes that run delegations belong to the app being replaced.
+    const delegating = () => hasActiveWebBroker(paths, owner.installId) || input.hasActiveAgent?.() === true;
+    if (delegating()) await step("delegation_completion", async () => {
+      do await setTimeout(input.delegationPollMs ?? 10_000, undefined, input.waitSignal ? { signal: input.waitSignal } : {});
+      while (delegating());
+    });
     return { ready: true };
   }
   const verifySignature = input.verifySignature ?? verifyApplicationSignature;

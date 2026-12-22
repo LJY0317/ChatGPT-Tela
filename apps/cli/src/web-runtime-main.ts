@@ -51,11 +51,11 @@ async function main() {
     const archive = new FileTranscriptArchive();
     const broker = await serveProfileBroker({
       scope, ...(installId && version ? { installation: { installId, version } } : {}), config: () => loadWebDelegationConfig(paths), archive,
-      runtime: (signal, progress) => async request => input.run(async () => {
+      runtime: (signal, progress, onActivity) => async request => input.run(async () => {
         const owner = createComposerDraftOwner();
         try {
           const runtime = serializeWebPreparation(await owner.run(() =>
-            createElectronWebRuntime(request, { host: physical, input, signal, progress, archive })), input);
+            createElectronWebRuntime(request, { host: physical, input, signal, progress, archive, ...(onActivity ? { onActivity } : {}) })), input);
           return { ...runtime, async close() { try { await runtime.close(); } finally { owner.release(); } } };
         } catch (error) { owner.release(); throw error; }
       }),

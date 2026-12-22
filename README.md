@@ -8,7 +8,8 @@ providers. Official ChatGPT Desktop and Native Codex remain independent.
 The default branch contains the current development preview and can be built
 from source. [Releases](https://github.com/LJY0317/ChatGPT-Tela/releases) lists
 the macOS Apple silicon package for manual installation. This preview is
-ad-hoc signed and has no automatic update.
+ad-hoc signed and has no automatic update. Later signed releases can install
+updates by themselves when no work is running.
 
 ## Choose an edition
 
@@ -90,8 +91,9 @@ Use `tela web sessions --brief` to see recent request excerpts locally.
 Send only the change with `--session ID` for a chat or `--session ID --follow-up`
 for a completed Gemini Task. A Gemini Task follow-up reuses the connector
 confirmed on the immediately preceding task. Pass `--no-connector` to skip it
-or `--connector NAME` to select another app. Without a session ID, ask starts
-a new conversation.
+or `--connector NAME` to select another app. Without a session ID, ask lists
+this project's recent conversations and sends nothing; start a new one with
+`--new "<reason>"`. If there are none, it simply starts.
 
 Check the returned answer. If delivery is uncertain, inspect
 `web sessions` and `web transcripts` before taking further action.
@@ -130,9 +132,18 @@ your Codex or Claude Code version with the public npm registry and adds
 `cliUpdate` to the result when it is behind. Tela never updates these CLIs
 itself; run `codex update` or `claude update`.
 
-`tela agent ask` defaults to 120,000 ms (2 minutes). Set `--timeout-ms` to
-allow up to 86,400,000 ms (24 hours). If a timed-out request has a known
-session, its `nextAction` gives the command for continuing that session.
+`tela agent ask` has no time limit, so run long work in the background. If
+nothing has happened for 15 minutes, Tela says so on stderr and names the last
+activity it saw; it never stops the work. Antigravity reports no activity, so
+it gets no notice. `tela agent sessions` lists this project's
+conversations, with the first line of the prompt that started each one. If a request is interrupted, its
+result or `agent sessions` gives the `--session ID` to continue with.
+
+When you give neither `--session ID` nor `--new "<reason>"` and this project
+used a conversation in the last two days, Tela sends nothing and lists the
+recent ones (`conversation_choice_required`). Choose one, or start fresh with
+`--new`. Worktrees of one repository count as the same project. `tela web ask`
+works the same way.
 
 Use `tela agent profiles` to see available profiles. A second Codex login needs
 its own Codex home directory, which you can select with `--codex-home`. The

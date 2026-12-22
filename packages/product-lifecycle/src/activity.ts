@@ -134,18 +134,27 @@ export function releaseProductActivity(input: {
   rmSync(input.path, { force: true });
 }
 
-/** An updater must not replace the executable or its resources while a Web
- * profile owns them. Observe only the existing owned activity directory. */
-export function webBrokerActivityBlockers(paths: { runtimeRoot: string }, installId: string): readonly string[] {
+function webBrokerActivities(paths: { runtimeRoot: string }, installId: string) {
   const directory = join(paths.runtimeRoot, "activities");
   if (!existsSync(directory)) return [];
   // Brokers of retired providers can still be running when an older version is updated.
   return readdirSync(directory).filter(name => /^web-broker-(chatgpt|gemini|claude|ai-studio)-[0-9]+\.json$/.test(name))
-    .flatMap(name => {
+    .map(name => {
       const scope = name.slice("web-broker-".length, -5);
-      try {
-        const state = observeProductActivity({ path: join(directory, name), installId, kind: "web-broker", scope });
-        return state === "active" || state === "drift" ? ["Web broker " + scope + " is active or its ownership is unresolved"] : [];
-      } catch { return ["Web broker " + scope + " activity cannot be verified"]; }
+      try { return { scope, state: observeProductActivity({ path: join(directory, name), installId, kind: "web-broker", scope }) }; }
+      catch { return { scope, state: undefined }; }
     });
+}
+
+/** An updater must not replace the executable or its resources while a Web
+ * profile owns them. Observe only the existing owned activity directory. */
+export function webBrokerActivityBlockers(paths: { runtimeRoot: string }, installId: string): readonly string[] {
+  return webBrokerActivities(paths, installId).flatMap(({ scope, state }) =>
+    state === undefined ? ["Web broker " + scope + " activity cannot be verified"]
+      : state === "active" || state === "drift" ? ["Web broker " + scope + " is active or its ownership is unresolved"] : []);
+}
+
+/** Only brokers that will end by themselves. Unresolved ownership never settles by waiting. */
+export function hasActiveWebBroker(paths: { runtimeRoot: string }, installId: string): boolean {
+  return webBrokerActivities(paths, installId).some(({ state }) => state === "active");
 }

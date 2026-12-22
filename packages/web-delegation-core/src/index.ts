@@ -92,8 +92,12 @@ export interface DelegationSession<P extends ArchivedWebProviderId = WebProvider
   readonly predecessorSessionId?: string;
   readonly rotationReason?: string;
   readonly replacesSessionId?: string;
+  /** Only in records from before a new conversation carried a free-form reason. */
   readonly callerReason?: WebCallerReason;
+  /** Why the caller chose a new conversation. */
   readonly callerReasonNote?: string;
+  /** Local repository or folder of the caller. Never leaves this computer. */
+  readonly project?: string;
   readonly lastActivityAt?: string;
   readonly usage?: WebConversationUsage;
   readonly contextLimitObserved?: boolean;

@@ -13,6 +13,7 @@ import {
   type DelegationCleanupStatus,
   type RemoteCleanupState,
 } from "@tela/web-delegation-core";
+import { projectIdentity } from "@tela/core";
 import type { ProductPaths } from "@tela/product-lifecycle";
 import {
   existsSync,
@@ -53,6 +54,16 @@ export interface AgentConversationRecord {
   readonly conversationId: string;
   readonly cwd: string;
   readonly title?: string;
+  /** Shared by a repository and its worktrees, so related work can be found again. */
+  readonly project?: string;
+  /** First line of the first request. */
+  readonly subject?: string;
+  readonly turnCount?: number;
+  readonly contextPercent?: number;
+  /** Why the caller chose a new conversation. */
+  readonly newReason?: string;
+  /** The process doing the running turn, or the Tela process waiting for it. */
+  readonly ownerPid?: number;
   readonly createdAt: string;
   readonly lastActivityAt: string;
   readonly status: "completed" | "failed" | "running";
@@ -146,6 +157,11 @@ function parseCleanupState(raw: unknown): RemoteCleanupState | undefined {
   };
 }
 
+function processAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
+}
+
 function readAgentConversationStore(filePath: string): {
   readonly conversations: AgentConversationRecord[];
   readonly lastDesktopGuidanceAt?: string;
@@ -160,8 +176,10 @@ function readAgentConversationStore(filePath: string): {
       if (entry.provider !== "codex" && entry.provider !== "claude" && entry.provider !== "antigravity") continue;
       if (typeof entry.id !== "string" || typeof entry.profile !== "string" || typeof entry.conversationId !== "string"
         || typeof entry.cwd !== "string" || typeof entry.createdAt !== "string" || typeof entry.lastActivityAt !== "string") continue;
-      const status = entry.status === "completed" || entry.status === "failed" || entry.status === "running"
-        ? entry.status : "completed";
+      const running = entry.status === "running";
+      const owned = running && typeof entry.ownerPid === "number" && processAlive(entry.ownerPid);
+      // Tela records the end of every turn it waits for, so a running turn without its owner was interrupted.
+      const status = running ? owned ? "running" : "failed" : entry.status === "failed" ? "failed" : "completed";
       const cleanup = parseCleanupState(entry.cleanup);
       results.push({
         id: entry.id,
@@ -170,6 +188,12 @@ function readAgentConversationStore(filePath: string): {
         conversationId: entry.conversationId,
         cwd: entry.cwd,
         ...(typeof entry.title === "string" && entry.title.trim() ? { title: entry.title } : {}),
+        ...(typeof entry.project === "string" ? { project: entry.project } : {}),
+        ...(typeof entry.subject === "string" ? { subject: entry.subject } : {}),
+        ...(typeof entry.turnCount === "number" ? { turnCount: entry.turnCount } : {}),
+        ...(typeof entry.contextPercent === "number" ? { contextPercent: entry.contextPercent } : {}),
+        ...(typeof entry.newReason === "string" ? { newReason: entry.newReason } : {}),
+        ...(owned ? { ownerPid: entry.ownerPid as number } : {}),
         createdAt: entry.createdAt,
         lastActivityAt: entry.lastActivityAt,
         status,
@@ -244,6 +268,35 @@ export function writeAgentConversations(filePath: string, records: readonly Agen
   updateAgentConversationStore(filePath, existing => ({ conversations: records, lastDesktopGuidanceAt: existing.lastDesktopGuidanceAt, result: undefined }));
 }
 
+const SUBJECT_MAX = 120;
+
+function promptSubject(prompt: string | undefined): string | undefined {
+  const line = prompt?.split(/\r?\n/).map(value => value.replace(/\s+/g, " ").trim()).find(Boolean);
+  const characters = line ? [...line] : [];
+  return characters.length > SUBJECT_MAX ? characters.slice(0, SUBJECT_MAX - 1).join("") + "…" : line;
+}
+
+/** Updates only the time, so a status check can tell working from quiet. */
+export function touchAgentConversation(filePath: string, provider: AgentProviderId, profile: string, conversationId: string, at: number): void {
+  const id = conversationRecordId(provider, profile, conversationId);
+  updateAgentConversationStore(filePath, store => ({
+    conversations: store.conversations.map(item => item.id === id && item.status === "running"
+      ? { ...item, lastActivityAt: new Date(at).toISOString() } : item),
+    lastDesktopGuidanceAt: store.lastDesktopGuidanceAt, result: undefined,
+  }));
+}
+
+/** Recent conversations of the same project that a new request could continue, newest first. */
+export function continuableAgentConversations(records: readonly AgentConversationRecord[], target: {
+  readonly provider: AgentProviderId; readonly profile: string; readonly project: string; readonly now: number;
+}): AgentConversationRecord[] {
+  return records.filter(record => record.provider === target.provider && record.profile === target.profile
+    && record.project === target.project && record.status !== "running"
+    && !record.deletedAt && !record.archivedAt && !record.userContinuedAt
+    && target.now - Date.parse(record.lastActivityAt) < REMOTE_CLEANUP_COMPLETED_DAYS * DAY_MS)
+    .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+}
+
 export function recordAgentConversation(
   filePath: string,
   entry: {
@@ -255,6 +308,10 @@ export function recordAgentConversation(
     readonly status: "completed" | "failed" | "running";
     readonly submissionUncertain?: boolean;
     readonly desktopOpened?: boolean;
+    /** Set when a request is sent; later updates of the same turn omit it. */
+    readonly request?: { readonly prompt: string; readonly newReason?: string | undefined };
+    readonly contextPercent?: number | undefined;
+    readonly ownerPid?: number | undefined;
     readonly now?: number;
   },
 ): AgentConversationRecord {
@@ -263,6 +320,10 @@ export function recordAgentConversation(
   return updateAgentConversationStore(filePath, store => {
     const previous = store.conversations.find(item => item.id === id);
     const title = entry.title ?? previous?.title;
+    const subject = previous?.subject ?? (previous ? undefined : promptSubject(entry.request?.prompt));
+    const newReason = previous?.newReason ?? entry.request?.newReason;
+    const turnCount = entry.request ? (previous ? previous.turnCount === undefined ? undefined : previous.turnCount + 1 : 1) : previous?.turnCount;
+    const contextPercent = entry.contextPercent ?? previous?.contextPercent;
     const next: AgentConversationRecord = {
       id,
       provider: entry.provider,
@@ -270,6 +331,12 @@ export function recordAgentConversation(
       conversationId: entry.conversationId,
       cwd: entry.cwd,
       ...(title ? { title } : {}),
+      project: projectIdentity(entry.cwd),
+      ...(subject ? { subject } : {}),
+      ...(turnCount !== undefined ? { turnCount } : {}),
+      ...(contextPercent !== undefined ? { contextPercent } : {}),
+      ...(newReason ? { newReason } : {}),
+      ...(entry.status === "running" ? { ownerPid: entry.ownerPid ?? process.pid } : {}),
       createdAt: previous?.createdAt ?? nowIso,
       lastActivityAt: nowIso,
       status: entry.status,

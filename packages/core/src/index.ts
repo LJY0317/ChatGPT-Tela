@@ -15,3 +15,5 @@ export * from "./windows-powershell";
 export * from "./product-identity";
 export * from "./text-input";
 export * from "./bug-report-store";
+export * from "./quiet-watch";
+export * from "./project-identity";

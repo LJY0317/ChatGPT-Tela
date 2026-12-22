@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
@@ -124,6 +124,8 @@ async function captureCli(
     codexAppServer?: CodexAppServerClientFactory;
     cliVersions?: CliVersionReader;
     now?: () => number;
+    quietNoticeMs?: number;
+    writeProgress?: (text: string) => void;
   },
 ): Promise<{ stdout: string; exitCode: number | undefined; calls: AgentCommandSpec[]; interactiveCalls: AgentCommandSpec[] }> {
   const calls: AgentCommandSpec[] = [];
@@ -142,6 +144,8 @@ async function captureCli(
       ...(options.codexAppServer ? { codexAppServer: options.codexAppServer } : {}),
       ...(options.cliVersions ? { cliVersions: options.cliVersions } : {}),
       ...(options.now ? { now: options.now } : {}),
+      ...(options.quietNoticeMs ? { quietNoticeMs: options.quietNoticeMs } : {}),
+      ...(options.writeProgress ? { writeProgress: options.writeProgress } : {}),
       runner: async spec => {
         calls.push(spec);
         if (options.runner) return options.runner(spec);
@@ -207,7 +211,7 @@ test("Claude Code uses native auth and a plan-mode terminal result", async () =>
       runner: async () => ({ exitCode: 0, stdout: '{"type":"result","subtype":"success","is_error":false,"result":"answer","session_id":"session"}', stderr: "", timedOut: false }),
     });
     expect(ask.calls[0]).toMatchObject({
-      executable: "claude", args: ["-p", "--output-format", "json", "--dangerously-skip-permissions", "--model", "opus", "--name", "[Tela Agent] answer"], stdin: "answer",
+      executable: "claude", args: ["-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions", "--model", "opus", "--name", "[Tela Agent] answer", "--session-id", expect.stringMatching(/^[0-9a-f-]{36}$/)], stdin: "answer",
     });
     expect(JSON.parse(ask.stdout)).toMatchObject({ ok: true, sessionId: "session", response: "answer" });
   } finally {
@@ -601,7 +605,7 @@ test("ask --effort forwards verified flags for Codex and Claude (fresh/resume), 
 
     const omittedCalls: FakeCodexRpcCall[] = [];
     const codexOmitted = await captureCli(
-      ["ask", "--provider", "codex", "--cwd", repoDir],
+      ["ask", "--provider", "codex", "--cwd", repoDir, "--new", "defaults"],
       { configPath, prompt: "hi", codexAppServer: createFakeCodexFactory({ threadId: "thr_effort_1", calls: omittedCalls }) },
     );
     expect("effort" in (omittedCalls[1]?.params ?? {})).toBe(false);
@@ -612,7 +616,8 @@ test("ask --effort forwards verified flags for Codex and Claude (fresh/resume), 
       { configPath, prompt: "hi", runner: async () => claudeOk() },
     );
     expect(claudeFresh.calls[0]?.args).toEqual([
-      "-p", "--output-format", "json", "--dangerously-skip-permissions", "--model", "opus", "--name", "[Tela Agent] hi", "--effort", "low",
+      "-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions", "--model", "opus", "--name", "[Tela Agent] hi", "--effort", "low",
+      "--session-id", expect.any(String),
     ]);
     expect(JSON.parse(claudeFresh.stdout)).toMatchObject({ ok: true, effort: "low", sessionId: "sess_effort_1" });
 
@@ -621,12 +626,12 @@ test("ask --effort forwards verified flags for Codex and Claude (fresh/resume), 
       { configPath, prompt: "next", runner: async () => claudeOk() },
     );
     expect(claudeResume.calls[0]?.args).toEqual([
-      "-p", "--output-format", "json", "--dangerously-skip-permissions", "--effort", "low", "--resume", "sess_effort_1",
+      "-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions", "--effort", "low", "--resume", "sess_effort_1",
     ]);
     expect(JSON.parse(claudeResume.stdout)).toMatchObject({ ok: true, effort: "low", sessionId: "sess_effort_1" });
 
     const claudeOmitted = await captureCli(
-      ["ask", "--provider", "claude", "--cwd", repoDir],
+      ["ask", "--provider", "claude", "--cwd", repoDir, "--new", "defaults"],
       { configPath, prompt: "hi", runner: async () => claudeOk() },
     );
     expect(claudeOmitted.calls[0]?.args).not.toContain("--effort");
@@ -847,7 +852,7 @@ test("Claude ask opens Claude Desktop by default, respects config/CLI toggles, a
     await captureCli(["profile", "set", "--provider", "claude", "--profile", "default", "--enabled", "true"], { configPath });
 
     // Default: auto-opens in Claude Desktop via PTY runner.
-    const defaultAsk = await captureCli(["ask", "--provider", "claude", "--cwd", root], {
+    const defaultAsk = await captureCli(["ask", "--provider", "claude", "--cwd", root, "--new", "desktop check"], {
       configPath, prompt: "hello", runner: async () => claudeOk(),
     });
     expect(defaultAsk.exitCode).toBe(0);
@@ -862,7 +867,7 @@ test("Claude ask opens Claude Desktop by default, respects config/CLI toggles, a
     });
 
     // Desktop open failure keeps ask ok=true and provides manual command guidance.
-    const failedOpen = await captureCli(["ask", "--provider", "claude", "--cwd", root], {
+    const failedOpen = await captureCli(["ask", "--provider", "claude", "--cwd", root, "--new", "desktop check"], {
       configPath, prompt: "hello", runner: async () => claudeOk(),
       interactiveRunner: async () => ({ exitCode: 1, stdout: "", stderr: "app unavailable", timedOut: false }),
     });
@@ -883,7 +888,7 @@ test("Claude ask opens Claude Desktop by default, respects config/CLI toggles, a
     expect("error" in alreadyOpenResult.desktopOpen).toBe(false);
 
     // --no-desktop-open disables per-call.
-    const flagDisabled = await captureCli(["ask", "--provider", "claude", "--cwd", root, "--no-desktop-open"], {
+    const flagDisabled = await captureCli(["ask", "--provider", "claude", "--cwd", root, "--new", "desktop check", "--no-desktop-open"], {
       configPath, prompt: "hello", runner: async () => claudeOk(),
     });
     expect(flagDisabled.interactiveCalls).toHaveLength(0);
@@ -894,11 +899,11 @@ test("Claude ask opens Claude Desktop by default, respects config/CLI toggles, a
 
     // Config toggle disables by default, and --desktop-open re-enables per-call.
     await captureCli(["profile", "set", "--provider", "claude", "--profile", "default", "--desktop-open", "false"], { configPath });
-    const cfgDisabled = await captureCli(["ask", "--provider", "claude", "--cwd", root], {
+    const cfgDisabled = await captureCli(["ask", "--provider", "claude", "--cwd", root, "--new", "desktop check"], {
       configPath, prompt: "hello", runner: async () => claudeOk(),
     });
     expect(cfgDisabled.interactiveCalls).toHaveLength(0);
-    const flagEnabled = await captureCli(["ask", "--provider", "claude", "--cwd", root, "--desktop-open"], {
+    const flagEnabled = await captureCli(["ask", "--provider", "claude", "--cwd", root, "--new", "desktop check", "--desktop-open"], {
       configPath, prompt: "hello", runner: async () => claudeOk(),
     });
     expect(flagEnabled.interactiveCalls).toHaveLength(1);
@@ -956,7 +961,7 @@ function checkFinish() {
       const turn = await runCodexAppServerTurn(client, {
         prompt: "Test prompt",
         cwd: root,
-        timeoutMs: 10_000,
+        requestTimeoutMs: 10_000,
       });
       expect(turn).toMatchObject({
         ok: true,
@@ -981,61 +986,103 @@ function checkFinish() {
   }
 });
 
-test("codex app-server timeout sends turn/interrupt, records submissionUncertain, and does not resend", async () => {
-  const root = makeTempDir("tela-codex-timeout-");
+test("an ask has no time limit and says when the work has gone quiet", async () => {
+  const root = makeTempDir("tela-agent-quiet-");
   const configPath = join(root, "profiles-v1.json");
-  const conversationsPath = join(root, "conversations-v1.json");
-  const repoDir = join(root, "repo");
-  mkdirSync(repoDir, { recursive: true });
-  const priorExitCode = process.exitCode;
   try {
-    await captureCli(["profile", "set", "--provider", "codex", "--profile", "default", "--enabled", "true"], { configPath });
-    const rpcCalls: FakeCodexRpcCall[] = [];
-    let stdout = "";
-    await runAgentCli(["ask", "--provider", "codex", "--cwd", repoDir, "--timeout-ms", "1000"], {
-      configPath,
-      conversationsPath,
-      readPrompt: async () => "slow prompt",
-      writeStdout: t => { stdout += t; },
-      codexAppServer: createFakeCodexFactory({ threadId: "thr_timeout_1", hangTurn: true, calls: rpcCalls }),
-    });
-    const parsed = JSON.parse(stdout);
-    expect(parsed).toMatchObject({
-      ok: false, timedOut: true, sessionId: "thr_timeout_1", turnCompleted: false,
-      nextAction: { command: expect.stringContaining("--session 'thr_timeout_1'") },
-    });
-    expect(rpcCalls.map(c => c.method)).toEqual(["thread/start", "turn/start", "turn/interrupt"]);
-    const saved = readAgentConversations(conversationsPath).find(r => r.conversationId === "thr_timeout_1");
-    expect(saved).toMatchObject({ status: "failed", submissionUncertain: true });
-  } finally {
-    process.exitCode = priorExitCode ?? 0;
-    rmSync(root, { recursive: true, force: true });
-  }
+    for (const provider of ["codex", "claude"]) {
+      await captureCli(["profile", "set", "--provider", provider, "--profile", "default", "--enabled", "true"], { configPath });
+      await expect(captureCli(["ask", "--provider", provider, "--cwd", root, "--timeout-ms", "1000"], { configPath, prompt: "hi" }))
+        .rejects.toThrow("no time limit");
+    }
+    const progress: string[] = [];
+    const quiet = Promise.withResolvers<void>();
+    const event = JSON.stringify({ type: "assistant", session_id: "s", message: { content: [{ type: "tool_use" }] } });
+    const ask = await captureCli(["ask", "--provider", "claude", "--cwd", root], { configPath, prompt: "long work", quietNoticeMs: 20,
+      writeProgress: line => { progress.push(line); quiet.resolve(); },
+      runner: async spec => {
+        spec.onLine?.(event);
+        await quiet.promise;
+        return claudeDone("done", spec);
+      } });
+    expect(ask.calls[0]).not.toHaveProperty("timeoutMs");
+    expect(progress[0]).toContain("last: a tool call");
+    expect(progress[0]).toContain("has not stopped the work");
+    expect(JSON.parse(ask.stdout)).toMatchObject({ ok: true, response: "done" });
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("agent ask accepts a 24-hour timeout and returns the same session after a timeout", async () => {
-  const root = makeTempDir("tela-agent-long-timeout-");
+function claudeDone(result: string, spec: AgentCommandSpec): AgentCommandResult {
+  const id = spec.args[spec.args.indexOf(spec.args.includes("--resume") ? "--resume" : "--session-id") + 1];
+  return { exitCode: 0, stderr: "", timedOut: false, stdout: JSON.stringify({ type: "result", subtype: "success", is_error: false, result, session_id: id }) };
+}
+
+test("an interrupted Claude conversation stays known, is protected while it works, and can be continued", async () => {
+  const root = makeTempDir("tela-agent-interrupted-");
   const configPath = join(root, "profiles-v1.json");
+  const conversationsPath = join(root, "conversations-v1.json");
   try {
     await captureCli(["profile", "set", "--provider", "claude", "--profile", "default", "--enabled", "true"], { configPath });
-    const args = ["ask", "--provider", "claude", "--cwd", root, "--session", "saved-session", "--prompt", "Follow up"];
-    const result = await captureCli([...args, "--timeout-ms", "86400000"], {
-      configPath,
-      platform: "darwin",
-      runner: async () => ({ timedOut: true, exitCode: null, stdout: "", stderr: "" }),
-    });
-    expect(result.calls[0]?.timeoutMs).toBe(86_400_000);
-    expect(JSON.parse(result.stdout)).toMatchObject({
-      timedOut: true,
-      sessionId: "saved-session",
-      nextAction: { command: expect.stringContaining("--session 'saved-session' --timeout-ms 86400000") },
-    });
-    await expect(captureCli([...args, "--timeout-ms", "86400001"], { configPath })).rejects.toThrow("86400000");
-    const help = await captureCli(["ask", "--help"], { configPath });
-    expect(help.stdout).toContain("timeout defaults to 120000 ms, maximum 86400000 ms");
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+    let during: ReturnType<typeof readAgentConversations> = [];
+    let busy: Record<string, unknown> = {};
+    const stopped = await captureCli(["ask", "--provider", "claude", "--cwd", root], { configPath, prompt: "Plan the change\nprivate body",
+      runner: async spec => {
+        const id = spec.args[spec.args.indexOf("--session-id") + 1]!;
+        spec.onStart?.(process.pid);
+        spec.onLine?.(JSON.stringify({ type: "system", session_id: id }));
+        during = readAgentConversations(conversationsPath);
+        busy = JSON.parse((await captureCli(["ask", "--provider", "claude", "--cwd", root, "--session", id], { configPath, prompt: "more" })).stdout);
+        return { exitCode: 143, stdout: "", stderr: "stopped", timedOut: false };
+      } });
+    expect(during).toMatchObject([{ status: "running", subject: "Plan the change", turnCount: 1, ownerPid: process.pid }]);
+    expect(busy).toMatchObject({ ok: false, error: "session_busy", submissionState: "not_submitted" });
+    const id = during[0]!.conversationId;
+    expect(JSON.parse(stopped.stdout)).toMatchObject({ ok: false, sessionId: id, nextAction: { command: expect.stringContaining(`--session '${id}'`) } });
+
+    // Its Tela process may also vanish without recording the end.
+    const store = JSON.parse(readFileSync(conversationsPath, "utf8"));
+    Object.assign(store.conversations[0], { status: "running", ownerPid: 2 ** 30 });
+    writeFileSync(conversationsPath, JSON.stringify(store));
+    expect(readAgentConversations(conversationsPath)).toMatchObject([{ conversationId: id, status: "failed" }]);
+    const continued = await captureCli(["ask", "--provider", "claude", "--cwd", root, "--session", id], { configPath, prompt: "go on",
+      runner: async spec => { spec.onLine?.(JSON.stringify({ type: "system", session_id: id })); return claudeDone("ok", spec); } });
+    expect(continued.calls[0]?.args).toContain("--resume");
+    expect(readAgentConversations(conversationsPath)).toMatchObject([{ status: "completed", turnCount: 2, subject: "Plan the change" }]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("an ask without a choice lists this project's recent conversations and sends nothing", async () => {
+  const root = makeTempDir("tela-agent-choice-");
+  const configPath = join(root, "profiles-v1.json");
+  const [repo, other, worktree] = ["repo", "other", "worktree"].map(name => join(root, name)) as [string, string, string];
+  mkdirSync(join(repo, ".git", "worktrees", "w"), { recursive: true });
+  mkdirSync(join(repo, "src"));
+  mkdirSync(other);
+  mkdirSync(worktree);
+  writeFileSync(join(repo, ".git", "worktrees", "w", "commondir"), "../..\n");
+  writeFileSync(join(worktree, ".git"), `gitdir: ${join(repo, ".git", "worktrees", "w")}\n`);
+  let at = Date.parse("2026-12-22T00:00:00.000Z");
+  let started = 0;
+  const ask = async (cwd: string, ...extra: string[]) => JSON.parse((await captureCli(["ask", "--provider", "codex", "--cwd", cwd, ...extra],
+    { configPath, prompt: "Build it", now: () => at, codexAppServer: createFakeCodexFactory({ threadId: `thr_${++started}` }) })).stdout);
+  try {
+    await captureCli(["profile", "set", "--provider", "codex", "--profile", "default", "--enabled", "true"], { configPath });
+    expect(await ask(repo)).toMatchObject({ ok: true, sessionId: "thr_1" });
+    at += 60 * 60_000;
+    for (const cwd of [join(repo, "src"), worktree]) {
+      expect(await ask(cwd)).toMatchObject({ ok: false, error: "conversation_choice_required", submissionState: "not_submitted",
+        conversations: [{ continueWith: "--session thr_1", subject: "Build it", turnCount: 1, minutesSinceLastActivity: 60 }] });
+    }
+    expect(await ask(other)).toMatchObject({ ok: true });
+    expect(await ask(repo, "--new", "Independent review")).toMatchObject({ ok: true, sessionId: "thr_5" });
+    const sessions = JSON.parse((await captureCli(["sessions", "--cwd", repo], { configPath, now: () => at })).stdout).sessions;
+    expect(sessions.map((item: { sessionId: string }) => item.sessionId)).toEqual(["thr_5", "thr_1"]);
+    expect(sessions[0]).toMatchObject({ newReason: "Independent review", state: "completed" });
+    await expect(ask(repo, "--new", "x", "--session", "thr_1")).rejects.toThrow("mutually exclusive");
+    await expect(ask(repo, "--new", "two\nlines")).rejects.toThrow("--new requires");
+    at += 3 * 24 * 60 * 60_000;
+    expect(await ask(repo)).toMatchObject({ ok: true });
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test("a model family resolves to its newest listed version", () => {
@@ -1070,7 +1117,7 @@ test("profile family and effort defaults apply to new conversations only and the
     expect(resumed.some(c => c.params && ("model" in c.params || "effort" in c.params))).toBe(false);
 
     const missing: FakeCodexRpcCall[] = [];
-    const refused = await captureCli(["ask", "--provider", "codex", "--cwd", root, "--model", "luna"],
+    const refused = await captureCli(["ask", "--provider", "codex", "--cwd", root, "--model", "luna", "--new", "other model"],
       { configPath, prompt: "hi", codexAppServer: createFakeCodexFactory({ calls: missing, models }) });
     expect(JSON.parse(refused.stdout)).toMatchObject({ ok: false, error: expect.stringContaining("Nothing was sent") });
     expect(missing.some(c => c.method === "thread/start")).toBe(false);
@@ -1088,7 +1135,7 @@ test("an outdated CLI is mentioned at most once a week, immediately when it bloc
   let now = Date.parse("2026-12-22T00:00:00.000Z"), reads = 0;
   const versions: CliVersionReader = async () => { reads += 1; return { installed: "0.172.0", latest: "0.179.0" }; };
   const ask = async (cliVersions: CliVersionReader, factory = createFakeCodexFactory()) => JSON.parse((await captureCli(
-    ["ask", "--provider", "codex", "--cwd", root], { configPath, prompt: "hi", now: () => now, cliVersions, codexAppServer: factory })).stdout);
+    ["ask", "--provider", "codex", "--cwd", root, "--new", "version check"], { configPath, prompt: "hi", now: () => now, cliVersions, codexAppServer: factory })).stdout);
   try {
     await captureCli(["profile", "set", "--provider", "codex", "--profile", "default", "--enabled", "true"], { configPath });
     const offline = await ask(async () => { throw new Error("offline"); });

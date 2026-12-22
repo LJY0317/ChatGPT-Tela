@@ -24,6 +24,7 @@ import { runSharedPackagedCommand } from "./shared-cli";
 import { runPackagedWebCommand } from "./web";
 import { WEB_USAGE } from "../../cli/src/web-command";
 import { AGENT_USAGE, runAgentCli } from "../../cli/src/agent-command";
+import { agentConversationsPath, readAgentConversations } from "../../cli/src/agent-cleanup";
 import { readCliVersions } from "../../cli/src/agent-models";
 import { BUG_USAGE } from "../../cli/src/bug-command";
 
@@ -120,7 +121,9 @@ async function main(): Promise<void> {
       const result = await runApplicationUpdate(action, { payloadRoot: args[payloadIndex + 1]!,
         ...(workAction ? { workAction } : {}),
         ...(targetIndex >= 0 ? { targetBuild: args[targetIndex + 1]! } : {}),
-        ...(observation ? { waitSignal: observation.signal } : {}) });
+        ...(observation ? { waitSignal: observation.signal, hasActiveAgent: () => {
+          return readAgentConversations(agentConversationsPath(resolveProductPaths())).some(item => item.status === "running");
+        } } : {}) });
       process.stdout.write(JSON.stringify(result) + "\n");
     } catch (error) {
       if (observation?.signal.aborted) return; // UI departed; no update action or fatal diagnostic.

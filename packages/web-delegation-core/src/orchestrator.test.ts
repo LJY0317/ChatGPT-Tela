@@ -415,13 +415,11 @@ test("rotation uses only the supplied prompt, creates a new identity and links i
   const aiStudio = provider("ai-studio");
   const orchestrator = new WebDelegationOrchestrator({ manager: new WebDelegationManager([aiStudio.adapter]), archive, config: enabledConfig(["ai-studio"]) });
   const first = await orchestrator.ask({ prompt: "original" });
-  const second = await orchestrator.ask({ sessionId: first.session.id, rotate: true, callerReason: "new_topic", callerReasonNote: "Independent check", prompt: "new context" });
+  const second = await orchestrator.ask({ sessionId: first.session.id, rotate: true, callerReasonNote: "Independent check", prompt: "new context" });
   expect(second.session.id).not.toBe(first.session.id);
   expect(second.session.predecessorSessionId).toBe(first.session.id);
   expect(second.session.rotationReason).toBe("caller_requested");
-  expect(second.session.callerReason).toBe("new_topic");
   expect(archive.read(second.session.id)?.session.callerReasonNote).toBe("Independent check");
-  expect(archive.read(second.session.id)?.session.callerReason).toBe("new_topic");
   expect(second.session.replacesSessionId).toBeUndefined();
   expect(second.conversationPolicy?.reused).toBe(false);
   expect(aiStudio.prompts).toEqual(["original", "new context"]);

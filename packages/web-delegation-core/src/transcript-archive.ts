@@ -187,7 +187,8 @@ function validateTranscript(value: unknown): ArchivedDelegationTranscript {
     || (session.predecessorSessionId !== undefined && (typeof session.predecessorSessionId !== "string" || !session.predecessorSessionId.trim() || session.predecessorSessionId === session.id))
     || (session.rotationReason !== undefined && typeof session.rotationReason !== "string")
     || (session.callerReason !== undefined && !isWebCallerReason(session.callerReason))
-    || (session.callerReasonNote !== undefined && (!session.callerReason || !isWebCallerReasonNote(session.callerReasonNote)))
+    || (session.callerReasonNote !== undefined && !isWebCallerReasonNote(session.callerReasonNote))
+    || (session.project !== undefined && typeof session.project !== "string")
     || (session.replacesSessionId !== undefined && (typeof session.replacesSessionId !== "string" || !session.replacesSessionId.trim() || session.replacesSessionId === session.id))
     || (session.lastActivityAt !== undefined && !validDate(session.lastActivityAt))
     || (session.contextLimitObserved !== undefined && typeof session.contextLimitObserved !== "boolean")
@@ -569,7 +570,7 @@ export class FileTranscriptArchive {
     if (record.session.kind === undefined || !record.turns.length || record.turns.some(unresolvedDelegationTurn)) return undefined;
     const last = record.turns.at(-1)?.status;
     const outcome = last === "completed" || last === "failed" || last === "cancelled" ? last : record.session.lastSettledOutcome;
-    const { callerReasonNote: _note, ...session } = record.session;
+    const { callerReasonNote: _note, project: _project, ...session } = record.session;
     return { ...record, session: { ...session, historyTruncated: true,
       ...(record.session.ownershipReceipt && outcome ? { lastSettledOutcome: outcome } : {}),
       usage: record.session.usage ?? conversationUsage(record.turns) }, turns: [] };

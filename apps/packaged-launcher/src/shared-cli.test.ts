@@ -1,3 +1,4 @@
+import { projectIdentity } from "@tela/core";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -60,9 +61,9 @@ test("packaged Web controls forward parsed requests to the broker while help sta
     expect(launched).toEqual([
       { kind: "control", request: { command: "steer", sessionId: "id", profileSlot: 2, instruction: "exact prompt" } },
       { kind: "control", request: { command: "cancel", sessionId: "id", profileSlot: 1 } },
-      { kind: "ask", request: { providerId: "gemini", profileSlot: 1, mode: "task", prompt: "exact prompt" } },
+      { kind: "ask", request: { providerId: "gemini", profileSlot: 1, mode: "task", prompt: "exact prompt", project: projectIdentity(process.cwd()) } },
       { kind: "models", request: { providerId: "ai-studio", profileSlot: 2, mode: "playground" } },
-      { kind: "ask", request: { providerId: "ai-studio", profileSlot: 1, mode: "playground", model: "gemini-pro", prompt: "exact prompt" } },
+      { kind: "ask", request: { providerId: "ai-studio", profileSlot: 1, mode: "playground", model: "gemini-pro", prompt: "exact prompt", project: projectIdentity(process.cwd()) } },
     ]);
   } finally {
     log.mockRestore();

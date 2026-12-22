@@ -12,7 +12,7 @@ import {
 import { AiStudioWebProvider, ensureAiStudioUserDataDirectory, resolveAiStudioWebProfile } from "@tela/provider-ai-studio-web";
 import { resolveProductPaths, type ProductPaths } from "@tela/product-lifecycle";
 import {
-  DelegationProviderFailureError, WebAskRefusal, requireActiveWebRecord, validateCallerReason, type WebAskNextAction, FileTranscriptArchive, readWebDelegationConfig, WebDelegationManager, WebDelegationOrchestrator,
+  DelegationProviderFailureError, WebAskRefusal, requireActiveWebRecord, validateNewReason, type WebAskNextAction, FileTranscriptArchive, readWebDelegationConfig, WebDelegationManager, WebDelegationOrchestrator,
   isExistingDraftError, type ExistingDraftSummary,
   conversationPolicy, cumulativeConversationUsage, unresolvedDelegationTurn, isRemoteCleanupSupportedProvider, remoteCleanupCandidates, REMOTE_CLEANUP_LIMIT,
   type WebDelegationAskResult, type WebDelegationConfig, type WebDelegationProvider, type WebDelegationOrchestratorOptions,
@@ -448,7 +448,7 @@ export async function createProfileWebHost(providerId: WebProviderId, slot: numb
 /** Explicit main-process composition; no automatic provider or executable fallback. */
 export async function createElectronWebRuntime(
   request: WebRuntimeRequest,
-  shared: { host: RevealableHost; input: ProfileInputGate; progress?: (message: string) => void; signal?: AbortSignal;
+  shared: { host: RevealableHost; input: ProfileInputGate; progress?: (message: string) => void; onActivity?: () => void; signal?: AbortSignal;
     archive?: Pick<WebCommandArchive, "list"> },
 ): Promise<WebRuntime> {
   requireWebElectronMain(request.providerId);
@@ -462,6 +462,7 @@ export async function createElectronWebRuntime(
     ensureAiStudioUserDataDirectory(profile);
     try {
       const provider = new AiStudioWebProvider({ browserHost: host, profileSlot: profile.slot, profileUserDataDir: profile.userDataDir,
+        ...(shared.onActivity ? { onActivity: shared.onActivity } : {}),
         ...(request.model !== undefined ? { model: request.model } : {}) });
       return { provider, close: () => host.close() };
     } catch (error) { await host.close(); throw error; }
@@ -473,6 +474,7 @@ export async function createElectronWebRuntime(
     const runtime = createGeminiWebRuntime({
       profile, browserHost: host,
       ...(shared.archive ? { listTranscripts: () => shared.archive!.list({ readOnly: true }) } : {}),
+      ...(shared.onActivity ? { onActivity: shared.onActivity } : {}),
       wrapProvider: (provider: GeminiWebChatProvider) => serializeProviderPreparation(provider, shared.input),
       approvalPolicy: request.approvalAutomation === "full_access" ? "always" : "off",
       ...(request.connector !== undefined ? { connectorName: request.connector } : {}),
@@ -881,7 +883,7 @@ async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskR
       ...(parent ? { parentTaskId: parent.taskId } : {}),
       ...(predecessor ? { predecessorSessionId: predecessor.id, rotationReason: rotationReason ?? "caller_requested" } : {}),
       ...(request.replacesSessionId !== undefined ? { replacesSessionId: request.replacesSessionId } : {}),
-      ...(request.callerReason !== undefined ? { callerReason: request.callerReason } : {}),
+      ...(request.project !== undefined ? { project: request.project } : {}),
       ...(request.callerReasonNote !== undefined ? { callerReasonNote: request.callerReasonNote } : {}),
       ...(request.model !== undefined ? { model: request.model } : {}),
       ...(request.effort !== undefined ? { effort: request.effort } : {}) }); }
@@ -906,6 +908,7 @@ async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskR
       ...(task.rotationReason !== undefined ? { rotationReason: task.rotationReason } : {}),
       ...(task.replacesSessionId !== undefined ? { replacesSessionId: task.replacesSessionId } : {}),
       ...(task.callerReason !== undefined ? { callerReason: task.callerReason } : {}),
+      ...(task.project !== undefined ? { project: task.project } : {}),
       ...(task.callerReasonNote !== undefined ? { callerReasonNote: task.callerReasonNote } : {}),
       ...(task.conversationId !== undefined ? { conversationId: task.conversationId } : {}),
       ...(task.conversationUrl !== undefined ? { conversationUrl: task.conversationUrl } : {}),
@@ -1047,7 +1050,7 @@ async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskR
 }
 
 export async function runWebAsk(request: WebAskRequest, options: WebExecutionOptions): Promise<WebAskResult | WebExistingDraftResult> {
-  validateCallerReason(request.callerReason, request.sessionId !== undefined && !request.rotate, request.callerReasonNote);
+  validateNewReason(request.callerReasonNote, request.sessionId !== undefined && !request.rotate);
   if (request.connector !== undefined && !request.connector.trim()) {
     throw new WebAskRefusal("invalid_request", "--connector requires a value", "request_validation");
   }
@@ -1057,7 +1060,7 @@ export async function runWebAsk(request: WebAskRequest, options: WebExecutionOpt
   if (request.followUp && !request.prompt.trim()) {
     throw new WebAskRefusal("invalid_request", "Pass the prompt on standard input", "request_validation");
   }
-  const { prompt, owner: _owner, sessionId, noAutoApproval, noConnector, callerReason: _callerReason, callerReasonNote: _note, ...selection } = request;
+  const { prompt, owner: _owner, sessionId, noAutoApproval, noConnector, callerReasonNote: _note, project: _project, ...selection } = request;
   const approvalAutomation = noAutoApproval ? "off" : options.config.approvalAutomation;
   if (!options.createRuntime) throw Error("Web broker runtime is required");
   const inheritedConnector = selection.providerId === "gemini"
@@ -1121,7 +1124,7 @@ export async function runWebAsk(request: WebAskRequest, options: WebExecutionOpt
         prompt, ...(options.signal ? { signal: options.signal } : {}), ...(sessionId !== undefined ? { sessionId } : {}),
         ...(request.replaceDraft === true ? { replaceDraft: true } : {}),
         ...(request.rotate ? { rotate: true } : {}), ...(request.replacesSessionId !== undefined ? { replacesSessionId: request.replacesSessionId } : {}),
-        ...(request.callerReason !== undefined ? { callerReason: request.callerReason } : {}),
+        ...(request.project !== undefined ? { project: request.project } : {}),
         ...(request.callerReasonNote !== undefined ? { callerReasonNote: request.callerReasonNote } : {}) });
       const pending = result;
       resume = signal => execution.waitForTurn(pending.session.id, pending.turn.id, signal);

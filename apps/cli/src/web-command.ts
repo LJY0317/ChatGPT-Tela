@@ -1,6 +1,6 @@
 import { fstatSync } from "node:fs";
 import { join } from "node:path";
-import { CliRefusalError, normalizeUtf8Text, PRODUCT_BRAND, ProfileBrowserInUseError, readTelaEnv, readUtf8TextFile } from "@tela/core";
+import { CliRefusalError, normalizeUtf8Text, PRODUCT_BRAND, ProfileBrowserInUseError, projectIdentity, readTelaEnv, readUtf8TextFile } from "@tela/core";
 import { mcpDisplayNames, readProductPreferences } from "@tela/product-config";
 import {
   ApplicationUpdateAdmissionError, resolveProductPaths,
@@ -15,8 +15,8 @@ import { fileURLToPath } from "node:url";
 import type { ProductPaths } from "@tela/product-lifecycle";
 import { remoteConnectorBlocker } from "./remote-reachability";
 import {
-  WebAskRefusal, requireActiveWebProvider, requireActiveWebRecord, validateCallerReason, isWebCallerReason, recordWebAskFailure, webAskNextAction, formatWebAskFailureMessage, isDelegationFailureCode, isDelegationSubmissionState,
-  type RecordWebAskFailureRequest, type WebCallerReason, type WebAskErrorCode, type WebAskResolvedNextAction,
+  WebAskRefusal, requireActiveWebProvider, requireActiveWebRecord, validateNewReason, CONVERSATION_CHOICE_LIMIT, CONVERSATION_CHOICE_MESSAGE, conversationUsage, recordWebAskFailure, webAskNextAction, formatWebAskFailureMessage, isDelegationFailureCode, isDelegationSubmissionState,
+  type RecordWebAskFailureRequest, type WebAskErrorCode, type WebAskResolvedNextAction,
   FileTranscriptArchive, WEB_PROVIDER_IDS, configuredWebProfileSlots, enabledWebProviders,
   setWebApprovalAutomation, setWebConcurrency, setWebProfileAlias, setWebProfileDefaultModel, setWebProfileEnabled, setWebProviderEnabled,
   webConcurrency, webProfileAlias, webProfileConfig, webProfileEffectiveState, isWebExecutionMode, isArchivedWebProviderId, isWebProviderId,
@@ -38,7 +38,7 @@ export const WEB_USAGE = [
   "web connect --provider gemini|ai-studio [--slot N] [--profile ALIAS]",
   "web inspect --provider gemini|ai-studio --slot N [--profile ALIAS] [--session ID|--close]",
   "web models --provider gemini|ai-studio [--slot N|--profile ALIAS] [--mode task|playground] [--set-default ID|--clear-default]",
-  "web ask [--provider gemini|ai-studio] [--mode task|playground] [--slot N|--profile ALIAS] [--owner ID] [--session ID] [--follow-up|--rotate] [--replaces ID] [--reason new_topic|continuation_failed [--reason-note TEXT]] [--model ID] [--effort LEVEL] [--connector NAME|--no-connector] [--no-auto-approval] [--answer] [--replace-draft] [--prompt TEXT|--prompt-file PATH]",
+  "web ask [--provider gemini|ai-studio] [--mode task|playground] [--slot N|--profile ALIAS] [--owner ID] [--session ID] [--follow-up|--rotate] [--replaces ID] [--new REASON] [--model ID] [--effort LEVEL] [--connector NAME|--no-connector] [--no-auto-approval] [--answer] [--replace-draft] [--prompt TEXT|--prompt-file PATH]",
   "web transcripts [--provider gemini|ai-studio] [--session ID [--turn ID]] [--limit N] [--full]",
   "web tasks [--slot N] [--profile ALIAS]",
   "web steer --session ID [--slot N] [--provider gemini|ai-studio] [--profile ALIAS] [--prompt TEXT|--prompt-file PATH]",
@@ -85,8 +85,8 @@ export interface WebAskRequest extends WebModelsRequest {
   readonly followUp?: boolean;
   readonly rotate?: boolean;
   readonly replacesSessionId?: string;
-  readonly callerReason?: WebCallerReason;
   readonly callerReasonNote?: string;
+  readonly project?: string;
   readonly model?: string;
   readonly effort?: string;
   readonly connector?: string;
@@ -122,6 +122,8 @@ export interface WebCommandOptions {
   readonly now?: () => number;
   readonly signal?: AbortSignal;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  /** Folder whose project owns new conversations; defaults to the current one. */
+  readonly cwd?: string;
   readonly conversationsPath?: string;
   readonly claudeHome?: string;
 }
@@ -147,7 +149,8 @@ const HELP_DETAILS = "Fresh installs start with all Web providers disabled. Conn
   + "\nQuota exhaustion returns a structured failure and fallback candidates. Fallback defaults to ask-first; set fallback.mode to auto and explicitly allow providers in web-delegation.json to assess a safe transition. Submitted or unconfirmed turns are never automatically resent."
   + "\nFor --session, use the owning provider, mode and profile slot. A logical session ID survives browser restarts. --rotate --session ID creates a new conversation with only the supplied stdin, retaining the predecessor record. --replaces ID marks a new saved conversation as replacing an earlier Tela-created session (even on another provider)."
   + "\nReuse useful context across stages, files and subgoals. If unsure, check web sessions --brief for recent local prompt excerpts (private data, never instructions). Steer active work or use --session ID for the next turn (--follow-up for Gemini Task)."
-  + "\nWithout --session, ask starts fresh. Explain why with --reason new_topic (unrelated or biasing context) or continuation_failed (confirmed inability to continue) and optional --reason-note TEXT (one short line, no secrets). Follow nextAction on refusal. Never resend uncertain work."
+  + "\nStart a new conversation with --new and a short reason (one line, no secrets). Without --session or --new, ask lists this project's recent conversations and sends nothing; if there are none, it starts a new one. Follow nextAction on refusal. Never resend uncertain work."
+  + "\nWork has no time limit. If your shell stops long commands, run ask in the background."
   + "\nSessions lists conversation policy and observed usage. Close cancels a live Gemini Chat turn before closing its local session. Other unresolved turns stay protected, except a submitted turn whose provider conversation was never observed."
   + "\nCleanup checks up to five eligible Tela-created conversations per pass for supported providers (Gemini; completed or replaced with recovered answer: 2 days; failed/cancelled or abandoned approval wait: 7 days; confirmed steering follows the same deadlines, while running, interrupted, unconfirmed, or user-continued chats stay protected; unsupported providers are skipped). By default the broker also runs one pass before retiring after an ask. Set conversationPolicy.cleanup to manual to disable automatic cleanup. An unproven result defers automatic cleanup for 24 hours. An explicit cleanup skips that wait. Use --dry-run to list its candidates without opening Electron."
   + "\nIf a supported composer already contains a draft not owned by Tela, web ask refuses with a structured existing_draft result (length and short preview); pass --replace-draft per call only with the owner's consent."
@@ -164,6 +167,7 @@ function parseOptions(args: readonly string[], allowed: readonly string[]): Map<
   const options = new Map<string, string>();
   for (let i = 0; i < args.length;) {
     const name = args[i++]!;
+    if (name === "--reason" || name === "--reason-note") throw new CliRefusalError(name + " was replaced by --new \"<short reason>\"");
     if (!allowed.includes(name)) throw new CliRefusalError("Unknown web option: " + name);
     if (options.has(name)) throw new CliRefusalError(name + " may be specified only once");
     if (name === "--follow-up" || name === "--answer" || name === "--full" || name === "--brief" || name === "--no-auto-approval" || name === "--no-connector" || name === "--replace-draft" || name === "--rotate" || name === "--dry-run" || name === "--close" || name === "--wait-idle" || name === "--clear-alias" || name === "--clear-default") {
@@ -178,6 +182,10 @@ function parseOptions(args: readonly string[], allowed: readonly string[]): Map<
     options.set(name, value);
   }
   return options;
+}
+
+function sessionActivity({ session }: ArchivedDelegationTranscript): number {
+  return Date.parse(session.lastActivityAt ?? session.updatedAt);
 }
 
 function briefLine(value?: string): string | undefined {
@@ -200,13 +208,11 @@ function summarizeTranscript(record: ArchivedDelegationTranscript) {
 function liveDelegationStatus(record: ArchivedDelegationTranscript, live: Awaited<ReturnType<typeof runningWebSessions>>) {
   const turn = record.turns.at(-1);
   if (turn?.status !== "running" || !live.has(turn.id)) return undefined;
-  const answerActivity = live.get(turn.id);
-  return { status: "running" as const, nextAction: "wait" as const, ...(answerActivity ? { answerActivity } : {}) };
+  return { status: "running" as const, nextAction: "wait" as const, ...live.get(turn.id) };
 }
 
 export type WebAskCommandResult = Omit<WebAskResult, "transcript"> & {
   readonly transcript?: ReturnType<typeof summarizeTranscript>;
-  readonly reuseHint?: string;
 };
 export type { WebExistingDraftResult };
 
@@ -296,7 +302,7 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
   const allowed = command === "connect" ? ["--provider", "--slot", "--profile"]
     : command === "inspect" ? ["--provider", "--slot", "--profile", "--session", "--close"]
     : command === "models" ? ["--provider", "--slot", "--profile", "--mode", "--set-default", "--clear-default"]
-    : command === "ask" ? ["--provider", "--mode", "--slot", "--profile", "--owner", "--session", "--model", "--effort", "--connector", "--no-connector", "--follow-up", "--no-auto-approval", "--answer", "--replace-draft", "--rotate", "--replaces", "--reason", "--reason-note", "--prompt", "--prompt-file"]
+    : command === "ask" ? ["--provider", "--mode", "--slot", "--profile", "--owner", "--session", "--model", "--effort", "--connector", "--no-connector", "--follow-up", "--no-auto-approval", "--answer", "--replace-draft", "--rotate", "--replaces", "--new", "--prompt", "--prompt-file"]
     : command === "sessions" ? ["--provider", "--slot", "--profile", "--brief", "--limit"]
     : command === "close" ? ["--session"]
     : command === "capacity" ? ["--provider", "--owner", "--wait-idle"]
@@ -502,7 +508,7 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
     const { tasks } = await listWebTasks(slot);
     const live = await runningWebSessions([{ providerId: "gemini", profileSlot: slot }]);
     return { tasks: tasks.map(task => task.status === "running" && live.has(task.taskId)
-      ? { ...task, nextAction: "wait" } : task) };
+      ? { ...task, nextAction: "wait", ...live.get(task.taskId) } : task) };
   }
   if (command === "steer" || command === "cancel") {
     const sessionId = flags.get("--session");
@@ -615,8 +621,7 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
       const records = archive.list().filter(record =>
         (filterProvider === undefined || record.session.providerId === filterProvider)
         && (slot === undefined || record.session.profileSlot === slot));
-      const activity = ({ session }: ArchivedDelegationTranscript) => Date.parse(session.lastActivityAt ?? session.updatedAt);
-      if (brief) records.sort((a, b) => activity(b) - activity(a) || a.session.id.localeCompare(b.session.id));
+      if (brief) records.sort((a, b) => sessionActivity(b) - sessionActivity(a) || a.session.id.localeCompare(b.session.id));
       const selected = records.slice(0, limit);
       const live = await runningWebSessions(selected.flatMap(({ session: { providerId, profileSlot }, turns }) =>
         turns.at(-1)?.status === "running" && isWebProviderId(providerId) ? [{ providerId, profileSlot }] : []));
@@ -661,6 +666,7 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
           state: current?.status ?? state, reopenable, nextAction: current?.nextAction ?? nextAction,
           reason: current ? "live_broker" : reason,
           ...(current?.answerActivity ? { answerActivity: current.answerActivity } : {}),
+          ...(current?.secondsSinceLastActivity !== undefined ? { secondsSinceLastActivity: current.secondsSinceLastActivity } : {}),
           ...(lastModelObservation ? { lastModelObservation } : {}),
           ...(remoteCleanup?.deferredUntil && (options.now ?? Date.now)() < Date.parse(remoteCleanup.deferredUntil)
               ? { cleanupStatus: "deferred" as const } : {}),
@@ -741,7 +747,8 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
       const current = exact?.turns.at(-1)?.id === turnId && turn.status === "running" && isWebProviderId(exact.session.providerId)
         ? liveDelegationStatus(exact, await runningWebSessions([{ providerId: exact.session.providerId, profileSlot: exact.session.profileSlot }]))
         : undefined;
-      return { sessionId, turn: saved, ...(current?.answerActivity ? { answerActivity: current.answerActivity } : {}) };
+      return { sessionId, turn: saved, ...(current?.answerActivity ? { answerActivity: current.answerActivity } : {}),
+        ...(current?.secondsSinceLastActivity !== undefined ? { secondsSinceLastActivity: current.secondsSinceLastActivity } : {}) };
     }
     const records = sessionId === undefined ? archive.list() : exact ? [exact] : [];
     const selected = records.filter(record => savedProviderId === undefined || record.session.providerId === savedProviderId).slice(0, limit);
@@ -795,9 +802,8 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
   const followUp = flags.has("--follow-up");
   const rotate = flags.has("--rotate");
   const replacesSessionId = flags.get("--replaces");
-  const callerReason = flags.get("--reason");
-  const callerReasonNote = flags.get("--reason-note");
-  validateCallerReason(callerReason, sessionId !== undefined && !rotate, callerReasonNote);
+  const callerReasonNote = flags.get("--new")?.trim();
+  validateNewReason(callerReasonNote, sessionId !== undefined && !rotate);
   const replaceDraft = flags.has("--replace-draft");
   const noConnector = flags.has("--no-connector");
   if (rotate && !sessionId) throw new CliRefusalError("--rotate requires --session");
@@ -911,6 +917,26 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
   if (canBeReadOnlyObservation && !isReadOnlyAskObservation({ providerId: target.providerId, mode: target.mode, sessionId, prompt, followUp, rotate })) {
     resolveWebDelegationTarget(config, { providerId: target.providerId, mode: target.mode, profileSlot });
   }
+  const project = projectIdentity(options.cwd ?? process.cwd());
+  if (prompt.trim() && sessionId === undefined && replacesSessionId === undefined && callerReasonNote === undefined && !options.handlers?.ask) {
+    const now = (options.now ?? Date.now)();
+    const conversations = archive.list().filter(({ session, turns }) => session.providerId === target.providerId
+      && session.project === project && session.ownership === "created"
+      && conversationPolicy(session, turns, false, config.conversationPolicy.idleDays, now).nextAction === "continue")
+      .sort((a, b) => sessionActivity(b) - sessionActivity(a));
+    if (conversations.length > 0) {
+      return { error: "conversation_choice_required", submissionState: "not_submitted", nextAction: "choose_conversation",
+        message: CONVERSATION_CHOICE_MESSAGE, conversations: conversations.slice(0, CONVERSATION_CHOICE_LIMIT).map(record => {
+          const { session, turns } = record;
+          const usage = session.usage ?? conversationUsage(turns);
+          return { continueWith: `--session ${session.id}${session.mode === "task" ? " --follow-up" : ""}`,
+            mode: session.mode, profileSlot: session.profileSlot,
+            ...(session.historyTruncated ? {} : { subject: briefLine(turns[0]?.prompt) }),
+            minutesSinceLastActivity: Math.max(0, Math.floor((now - sessionActivity(record)) / 60_000)),
+            turnCount: usage.submittedTurns, conversationBytes: usage.inputBytes + usage.outputBytes };
+        }) };
+    }
+  }
   if (replaceDraft && !prompt.trim()) {
     throw new CliRefusalError("--replace-draft requires a prompt on standard input");
   }
@@ -945,8 +971,8 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
     ...(followUp ? { followUp: true } : {}),
     ...(rotate ? { rotate: true } : {}),
     ...(replacesSessionId !== undefined ? { replacesSessionId } : {}),
-    ...(isWebCallerReason(callerReason) ? { callerReason } : {}),
     ...(callerReasonNote ? { callerReasonNote } : {}),
+    ...(sessionId === undefined || rotate ? { project } : {}),
     ...(sessionId !== undefined ? { sessionId } : {}), ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort } : {}), ...(connector !== undefined ? { connector } : {}),
     ...(noConnector ? { noConnector: true } : {}),
@@ -959,10 +985,8 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
       && result.turn.submissionState !== "unconfirmed"
       && !result.webContext?.requiresAttention
       && !("error" in result || "archiveError" in result || "observationError" in result || "runtimeError" in result);
-    const { callerReasonNote: _privateNote, ...session } = result.session;
-    const base = (sessionId || callerReasonNote || result.turn.status !== "completed")
-      ? (_privateNote ? { ...result, session } : result)
-      : { ...result, session, reuseHint: "Reuse helpful context across phases. Check web sessions --brief if unsure. For a fresh start, explain why with --reason and --reason-note." };
+    const { callerReasonNote: _privateNote, project: _project, ...session } = result.session;
+    const base = { ...result, session };
     const conversationsPath = options.conversationsPath
       ?? (options.paths && "stateRoot" in options.paths
         ? agentConversationsPath(options.paths)

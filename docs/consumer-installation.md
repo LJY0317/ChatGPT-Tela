@@ -281,8 +281,12 @@ windows settled first. Use a trusted external matching package for repair.
 ./tela repair --apply
 ```
 
-On full macOS, use Check for Updates in the menu or Settings and Sparkle's
-Install and Relaunch. The CLI whole-payload upgrade path is not supported
+On full macOS, a release published in the update feed is downloaded and
+installed by itself once no command, Web job or agent request is running and
+no Tela window is open; the menu bar app then reopens. Turn this off with
+**Install updates automatically when no work is running** in Settings. To
+update by hand, use Check for Updates and Install and Relaunch. Current
+previews are not in the feed and are installed manually. The CLI whole-payload upgrade path is not supported
 for this signed app. On Windows/Linux or the standalone Chat edition use a
 matching new package (same edition):
 

@@ -7,7 +7,7 @@ import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
-import { CliRefusalError, diagnosticFailureClass, diagnosticFingerprint, emitDiagnosticEvent, isCliRefusalError, ProfileBrowserInUseError, withDiagnosticContext } from "@tela/core";
+import { CliRefusalError, diagnosticFailureClass, diagnosticFingerprint, emitDiagnosticEvent, isCliRefusalError, ProfileBrowserInUseError, quietNotice, watchQuiet, withDiagnosticContext, type QuietWatch } from "@tela/core";
 import {
   isRemoteCleanupSupportedProvider, isWebProfileEnabled, REMOTE_CLEANUP_LIMIT, resolveWebDelegationTarget, WEB_PROVIDER_IDS,
   webConcurrency, type WebDelegationConfig, type WebProviderId,
@@ -103,6 +103,7 @@ type AskJob = {
   result?: Promise<unknown>;
   detachedTimer?: ReturnType<typeof setTimeout>;
   silentTimer?: ReturnType<typeof setTimeout>;
+  quiet?: QuietWatch;
 };
 
 const FINGERPRINT = /^[a-f0-9]{24}$/;
@@ -141,6 +142,7 @@ function chatAnswerActivity(ask: AskJob) {
 }
 
 type AnswerActivity = NonNullable<ReturnType<typeof chatAnswerActivity>>;
+export type RunningActivity = { readonly answerActivity?: AnswerActivity; readonly secondsSinceLastActivity?: number };
 
 function chatProgressLine(ask: AskJob): string | undefined {
   const activity = chatAnswerActivity(ask);
@@ -278,7 +280,7 @@ function emitBrokerAskThrownOutcome(
 }
 
 /** Observe existing brokers only. An unavailable broker never proves that a turn is live. */
-export async function runningWebSessions(scopes: readonly ProfileScope[]): Promise<ReadonlyMap<string, AnswerActivity | undefined>> {
+export async function runningWebSessions(scopes: readonly ProfileScope[]): Promise<ReadonlyMap<string, RunningActivity>> {
   const unique = new Map(scopes.map(scope => [`${scope.providerId}:${scope.profileSlot}`, scope]));
   const observations = await Promise.allSettled([...unique.values()].map(async scope => {
     const descriptor = readDescriptor(scope);
@@ -286,8 +288,10 @@ export async function runningWebSessions(scopes: readonly ProfileScope[]): Promi
     if (!result || typeof result !== "object" || !("submittedSessions" in result)
       || !Array.isArray(result.submittedSessions)) return [];
     const activities = "answerActivity" in result ? result.answerActivity as Record<string, AnswerActivity> : undefined;
+    const seconds = "secondsSinceLastActivity" in result ? result.secondsSinceLastActivity as Record<string, number> : undefined;
     return result.submittedSessions.filter((id): id is string => typeof id === "string")
-      .map(id => [id, activities?.[id]] as const);
+      .map(id => [id, { ...(activities?.[id] ? { answerActivity: activities[id] } : {}),
+        ...(seconds?.[id] !== undefined ? { secondsSinceLastActivity: seconds[id] } : {}) }] as const);
   }));
   return new Map(observations.flatMap(item => item.status === "fulfilled" ? item.value : []));
 }
@@ -604,7 +608,7 @@ export interface ProfileBrokerOptions {
   installation?: Installation;
   config: () => WebDelegationConfig;
   archive: WebExecutionOptions["archive"];
-  runtime: (signal: AbortSignal, progress: (line: string) => void) => NonNullable<WebExecutionOptions["createRuntime"]>;
+  runtime: (signal: AbortSignal, progress: (line: string) => void, onActivity?: () => void) => NonNullable<WebExecutionOptions["createRuntime"]>;
   /** A separate, human-only visible window; not a BrowserHost delegation lease. */
   inspect?: (url: string, options?: WebInspectionOpenOptions) => Pick<WebInspectionWindow, "ready" | "closed" | "close" | "lastUrl">;
   close: () => Promise<void>;
@@ -613,6 +617,7 @@ export interface ProfileBrokerOptions {
   detachedObservationMilliseconds?: number;
   /** In-process test clock override; not a user configuration setting. */
   silentAnswerMilliseconds?: number;
+  quietNoticeMilliseconds?: number;
 }
 
 /** Called only by the owner of the existing Electron profile singleton lock. */
@@ -927,9 +932,14 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
       config, archive, eventDriven: true, signal: controller.signal,
       createRuntime: options.runtime(controller.signal, line => {
         for (const listener of ask.listeners) listener(line);
-      }),
+      }, () => ask.quiet?.active()),
       onSubmittedTurn(result) {
         if (ask.receipt?.turnId === result.turn.id) return;
+        ask.quiet?.stop();
+        ask.quiet = watchQuiet((ms, last) => {
+          const line = quietNotice(ms, last, `Keep waiting, look at it with: tela web inspect --provider ${scope.providerId} --slot ${scope.profileSlot} --session ${result.session.id}, or stop it with: tela web cancel --session ${result.session.id}`);
+          for (const listener of ask.listeners) listener(line);
+        }, options.quietNoticeMilliseconds);
         ask.receipt = {
           sessionId: result.session.id, turnId: result.turn.id, status: result.turn.status, submittedAt: result.turn.updatedAt,
           ...(result.runtimeSessionId ? { runtimeSessionId: result.runtimeSessionId } : {}),
@@ -1050,6 +1060,7 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
       return { result: await resultPromise, requestFingerprint };
     } finally {
       clearDetachedTimer(ask);
+      ask.quiet?.stop();
       ask.listeners.clear();
       jobs.delete(jobId);
       liveOwners.delete(jobId);
@@ -1106,6 +1117,11 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
           ...(message.includeSubmittedSessions ? { submittedSessions: [...jobs.values()].flatMap(({ ask }) =>
             !ask || ask.controller.signal.aborted || !ask.receipt
               ? [] : [ask.receipt.turnId, ...(ask.receipt.taskId ? [ask.receipt.taskId] : [])]),
+            secondsSinceLastActivity: Object.fromEntries([...jobs.values()].flatMap(({ ask }) => {
+              if (!ask?.receipt || !ask.quiet) return [];
+              const seconds = Math.max(0, Math.floor((Date.now() - ask.quiet.lastActivityAt) / 1_000));
+              return [ask.receipt.turnId, ...(ask.receipt.taskId ? [ask.receipt.taskId] : [])].map(id => [id, seconds]);
+            })),
             answerActivity: Object.fromEntries([...turnControls.values()].flatMap(({ identity, ask }) => {
               const activity = chatAnswerActivity(ask);
               return activity ? [[identity.turnId, activity]] : [];

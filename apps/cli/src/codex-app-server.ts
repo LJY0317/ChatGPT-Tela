@@ -195,7 +195,7 @@ export async function openCodexAppServer(options: CodexAppServerLaunchOptions = 
   const pending = new Map<number, {
     resolve: (value: unknown) => void;
     reject: (error: Error) => void;
-    timer: ReturnType<typeof setTimeout>;
+    timer: ReturnType<typeof setTimeout> | undefined;
   }>();
   const notificationListeners = new Set<(notification: CodexAppServerNotification) => void>();
   const closeListeners = new Set<(info: { readonly exitCode: number | null; readonly stderr: string }) => void>();
@@ -323,10 +323,11 @@ export async function openCodexAppServer(options: CodexAppServerLaunchOptions = 
       }
       const id = nextId++;
       return new Promise<T>((resolve, reject) => {
-        const timer = setTimeout(() => {
+        // A turn has no deadline; the app-server exiting still rejects it.
+        const timer = Number.isFinite(timeoutMs) ? setTimeout(() => {
           pending.delete(id);
           reject(new CodexAppServerRequestTimeoutError(method, timeoutMs));
-        }, timeoutMs);
+        }, timeoutMs) : undefined;
         pending.set(id, {
           resolve: resolve as (value: unknown) => void,
           reject,
@@ -407,8 +408,11 @@ export interface CodexTurnRunInput {
   readonly model?: string;
   readonly effort?: string;
   readonly sessionId?: string;
-  readonly timeoutMs: number;
+  /** Bounds each request that prepares the conversation, never the turn itself. */
+  readonly requestTimeoutMs: number;
   readonly onThreadStarted?: (threadId: string) => void;
+  readonly onActivity?: (activity?: string) => void;
+  readonly onRetry?: (message: string) => void;
 }
 
 export interface CodexTurnRunResult {
@@ -425,15 +429,21 @@ export interface CodexTurnRunResult {
   readonly exitCode: number | null;
 }
 
+const CODEX_ACTIVITY: Readonly<Record<string, string>> = {
+  commandExecution: "a command", fileChange: "a file change", mcpToolCall: "a tool call",
+  webSearch: "a web search", reasoning: "thinking", agentMessage: "a message",
+};
+
+function codexActivity({ method, params }: CodexAppServerNotification): string | undefined {
+  const item = method.startsWith("item/") && isPlainRecord(params?.item) ? params.item : undefined;
+  return item && typeof item.type === "string" ? CODEX_ACTIVITY[item.type] : undefined;
+}
+
 export async function runCodexAppServerTurn(
   client: CodexAppServerClient,
   input: CodexTurnRunInput,
 ): Promise<CodexTurnRunResult> {
-  const deadline = Date.now() + input.timeoutMs;
-  const remainingMs = () => Math.max(100, deadline - Date.now());
-
   let threadId: string | undefined = input.sessionId;
-  let activeTurnId: string | undefined;
   let turnSubmitted = false;
   let usage: unknown;
   let usedModel: string | undefined;
@@ -449,10 +459,10 @@ export async function runCodexAppServerTurn(
         approvalPolicy: "never",
         sandbox: "danger-full-access",
         ...(input.model ? { model: input.model } : {}),
-      }, remainingMs());
+      }, input.requestTimeoutMs);
       const resumed = await resume().catch(async (error: unknown) => {
         // Cleanup may have archived it; nothing was submitted yet. If it was not archived, report the original failure.
-        await client.request("thread/unarchive", { threadId: sessionId }, remainingMs()).catch(() => { throw error; });
+        await client.request("thread/unarchive", { threadId: sessionId }, input.requestTimeoutMs).catch(() => { throw error; });
         return resume();
       });
       threadId = resumed?.thread?.id ?? input.sessionId;
@@ -463,7 +473,7 @@ export async function runCodexAppServerTurn(
         approvalPolicy: "never",
         sandbox: "danger-full-access",
         ...(input.model ? { model: input.model } : {}),
-      }, remainingMs());
+      }, input.requestTimeoutMs);
       threadId = started?.thread?.id;
       usedModel = started?.model ?? input.model;
       if (!threadId) {
@@ -510,13 +520,16 @@ export async function runCodexAppServerTurn(
   });
 
   const offNotify = client.onNotification(notification => {
+    // Any event counts, including those of the agents this thread started.
+    input.onActivity?.(codexActivity(notification));
     const params = notification.params;
     if (!params) return;
     const notifThreadId = typeof params.threadId === "string" ? params.threadId : undefined;
     if (notifThreadId && notifThreadId !== threadId) return;
 
-    if (notification.method === "turn/started" && isPlainRecord(params.turn) && typeof params.turn.id === "string") {
-      activeTurnId = params.turn.id;
+    if (notification.method === "error" && params.willRetry === true && isPlainRecord(params.error)
+      && typeof params.error.message === "string") {
+      input.onRetry?.(params.error.message);
       return;
     }
 
@@ -571,34 +584,16 @@ export async function runCodexAppServerTurn(
     });
   });
 
-  const timer = setTimeout(() => {
-    if (settled) return;
-    void (async () => {
-      if (threadId && activeTurnId) {
-        await client.request("turn/interrupt", { threadId, turnId: activeTurnId }, 300).catch(() => {});
-      }
-      finish({
-        turnCompleted: false,
-        errorMessage: "command timed out",
-        timedOut: true,
-        exitCode: null,
-      });
-    })();
-  }, remainingMs());
-
   try {
     turnSubmitted = true;
-    const turnStartResult = await client.request<{ turn?: CodexTurn }>("turn/start", {
+    await client.request<{ turn?: CodexTurn }>("turn/start", {
       threadId,
       input: [{ type: "text", text: input.prompt, text_elements: [] }],
       cwd: input.cwd,
       approvalPolicy: "never",
       ...(input.model ? { model: input.model } : {}),
       ...(input.effort ? { effort: input.effort } : {}),
-    }, remainingMs());
-    if (turnStartResult?.turn?.id) {
-      activeTurnId = turnStartResult.turn.id;
-    }
+    }, Infinity);
     const outcome = await turnPromise;
     if (completedMessages.length === 0 && outcome.turnItems) {
       for (const item of outcome.turnItems) {
@@ -636,7 +631,6 @@ export async function runCodexAppServerTurn(
       exitCode: 1,
     };
   } finally {
-    clearTimeout(timer);
     offNotify();
     offClose();
   }

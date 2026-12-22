@@ -950,7 +950,14 @@ test("application update prepare and finish postpone replacement while an owned 
       expect(f.runner.calls).toHaveLength(before);
       expect(readMacApplicationUpdate(f.paths)).toBeUndefined();
     }
+    // Waiting covers the Web broker first and then a running agent.
+    let agentChecks = 0;
+    const waiting = runApplicationUpdate("wait", { ...f.input, async waitForShutdownService() {}, delegationPollMs: 5, hasActiveAgent: () => ++agentChecks < 3 });
+    expect(await Promise.race([waiting.then(() => "ready"), Bun.sleep(30).then(() => "waiting")])).toBe("waiting");
+    expect(agentChecks).toBe(0);
     releaseProductActivity({ path, expected: activity });
+    expect(await waiting).toEqual({ ready: true });
+    expect(agentChecks).toBe(3);
     expect(await runApplicationUpdate("prepare", { ...f.input, targetBuild: "2" })).toMatchObject({ prepared: true });
     await runApplicationUpdate("cancel", f.input);
   } finally { rmSync(root, { recursive: true, force: true }); }

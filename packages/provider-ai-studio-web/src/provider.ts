@@ -29,6 +29,7 @@ export interface AiStudioWebProviderOptions {
   readonly profileSlot: number;
   readonly profileUserDataDir?: string;
   readonly model?: string;
+  readonly onActivity?: () => void;
 }
 
 function conversationUrl(id?: string): string {
@@ -187,6 +188,7 @@ export class AiStudioWebProvider implements WebDelegationProvider {
     const state = this.requireSession(session);
     const owner = signal ? AbortSignal.any([signal, state.controller.signal]) : state.controller.signal;
     await state.page.waitForDomMutation(revision, owner);
+    this.options.onActivity?.();
   }
 
   async observeTurn(session: DelegationSession, turnId: string): Promise<DelegationTurn | undefined> {

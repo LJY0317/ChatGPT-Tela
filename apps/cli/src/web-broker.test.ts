@@ -791,7 +791,7 @@ test.each(["cancel", "close"] as const)("Gemini Chat %s releases the exact live 
   let lastGrowthAt: string | undefined;
   const progress: string[] = [];
   const sessionId = "live-chat", turnId = "first-turn";
-  const broker = await serveProfileBroker({ scope, config, archive, idleMilliseconds: 1000, silentAnswerMilliseconds: 0,
+  const broker = await serveProfileBroker({ scope, config, archive, idleMilliseconds: 1000, silentAnswerMilliseconds: 0, quietNoticeMilliseconds: 30,
     runtime: () => async () => {
       const turn: DelegationTurn = { id: turnId, sessionId, prompt: "work", status: "running",
         submissionState: "submitted", answerProgress: {}, createdAt, updatedAt: createdAt };
@@ -836,8 +836,11 @@ test.each(["cancel", "close"] as const)("Gemini Chat %s releases the exact live 
     });
     expect(progress.some(line => line.includes("No answer text observed yet."))).toBe(true);
     expect(await cli(["sessions", "--brief"])).toMatchObject({
-      sessions: [{ sessionId, state: "running", answerActivity: { answerStarted: false } }],
+      sessions: [{ sessionId, state: "running", answerActivity: { answerStarted: false }, secondsSinceLastActivity: expect.any(Number) }],
     });
+    await Bun.sleep(50);
+    expect(progress.some(line => line.startsWith("No activity for") && line.includes(`web cancel --session ${sessionId}`))).toBe(true);
+    expect(cancellations).toBe(0);
     expect(progress.some(line => line.includes("has not started answering") && line.includes(`web cancel --session ${sessionId}`))).toBe(true);
     lastGrowthAt = new Date(Date.now() - 2_000).toISOString();
     revision++;

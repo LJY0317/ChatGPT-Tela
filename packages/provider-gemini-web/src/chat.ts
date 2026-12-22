@@ -103,6 +103,7 @@ interface GeminiPageSnapshot {
   readonly assistantMessages: readonly GeminiMessage[];
   /** Observed one-to-one author/response order, independent of saved offsets. */
   readonly historyPaired?: boolean;
+  readonly activityKey?: string;
   readonly approval: GeminiApprovalSnapshot;
   readonly generating: boolean;
   readonly stopControlCount: number;
@@ -172,6 +173,7 @@ interface GeminiTurnState {
   responseMismatchReported?: boolean;
   taskCompletionEvidence?: string;
   answerProgress?: { chars: number; lastGrowthAt?: string };
+  activityKey?: string;
 }
 
 export interface GeminiTurnCheckpoint {
@@ -219,6 +221,8 @@ export interface GeminiWebChatProviderOptions {
   readonly effort?: string;
   readonly entrypoint?: string;
   readonly listTranscripts?: () => readonly ArchivedDelegationTranscript[];
+  /** The conversation visibly moved on: new text, a tool step or an approval card. */
+  readonly onActivity?: () => void;
 }
 
 export interface GeminiSubmitTurnInput extends SubmitDelegationTurnInput {
@@ -681,6 +685,10 @@ function observeGeminiPage(expectedMode: WebExecutionMode | undefined, inspectAp
       collapsed, hiddenContents, approvalChoice: isChoiceMessage(texts), textLengths: texts.slice(0, 8).map(text => text.length),
     })),
     assistantMessages: assistants,
+    // Includes thoughts and tool steps. Digits are left out so a running clock is not progress.
+    activityKey: [userElements.length, assistantElements.length, excludedCards.length,
+      (assistantElements.at(-1)?.textContent ?? "").replace(/[\d\s]+/g, "").split("")
+        .reduce((hash, char) => (hash * 31 + char.charCodeAt(0)) | 0, 7)].join(":"),
     historyPaired,
     approval,
     generating,
@@ -2005,6 +2013,10 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       return this.observeTurn(session, turnId, readOnly, recoveryRecord);
     }
     if (beforeSteering !== turnState.steering) return this.observeTurn(session, turnId, readOnly, recoveryRecord);
+    if (snapshot.activityKey !== turnState.activityKey) {
+      if (snapshot.activityKey !== undefined) turnState.activityKey = snapshot.activityKey;
+      this.options.onActivity?.();
+    }
     const previousUnconfirmed = turnState.unconfirmed;
     delete turnState.unconfirmed;
     const now = new Date().toISOString();

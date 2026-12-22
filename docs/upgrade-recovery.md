@@ -117,7 +117,8 @@ signature alone is not publisher trust.
 Use the normal updater UI. The launcher coordinates authenticated
 shutdown/readiness and its transition owner:
 
-- `wait` observes readiness without claiming mutation authority.
+- `wait` observes readiness without claiming mutation authority. It ends once
+  the services are settled and no Web job or `agent ask` is running.
   Leaving that observation does not cancel existing work.
 - `prepare --target-build N` verifies the newer build and source,
   checks current Web activity, saves the previous running service
@@ -131,6 +132,11 @@ shutdown/readiness and its transition owner:
 - `cancel` settles a prepared handoff only while the original signed
   source is still present. A refused preparation or cancelled installer
   does not authorize replacement later on an unrelated process exit.
+
+An update that Sparkle downloaded by itself uses the same steps without
+windows. If work starts before `prepare`, the update stays staged and is tried
+again 15 minutes after that attempt. Quitting the app while an update is staged
+prepares it too, and is refused while work is running.
 
 Do not quit or reopen the original ChatGPT Desktop as a condition for
 updating Tela. The official host remains independent. If a user chooses

@@ -29,11 +29,13 @@ import { spawnSync } from "node:child_process";
     writeFileSync(join(mac, "tela"), `#!/bin/sh
 case "$2" in
 wait) printf entered > "$TELA_IDLE_FIXTURE/wait-entered"
+  if [ "$TELA_IDLE_FIXTURE_AUTOMATIC" = 1 ]; then printf '{"ready":true}'; exit 0; fi
   if [ "$TELA_IDLE_FIXTURE_UI_EXIT" = 1 ]; then
     IFS= read -r release; printf closed > "$TELA_IDLE_FIXTURE/wait-settled"
   else IFS= read -r release < "$TELA_IDLE_FIXTURE/release.fifo"; fi
   printf '{"ready":true}\\n' ;;
-prepare) printf prepared > "$TELA_IDLE_FIXTURE/prepared"; printf '{"prepared":true}\\n' ;;
+prepare) if [ -f "$TELA_IDLE_FIXTURE/busy" ]; then rm "$TELA_IDLE_FIXTURE/busy"; exit 4; fi
+  printf prepared > "$TELA_IDLE_FIXTURE/prepared"; printf '{"prepared":true}\\n' ;;
 cancel) printf cancelled > "$TELA_IDLE_FIXTURE/cancelled"; printf '{"ready":true,"restored":true}\\n' ;;
 finish) if [ "$TELA_STARTUP_RECOVERY" = pending ]; then
   printf '{"ready":false,"prepared":true}'
@@ -75,6 +77,24 @@ import Sparkle
     if ProcessInfo.processInfo.environment["TELA_IDLE_FIXTURE_ABORT_PREPARE"] == "1" {
       tela.updater(source.updater, willInstallUpdate: item)
       DispatchQueue.main.async { NSApp.terminate(nil) }
+      return
+    }
+    if ProcessInfo.processInfo.environment["TELA_IDLE_FIXTURE_AUTOMATIC"] == "1" {
+      // The first attempt meets new work. It must stay quiet and keep the update for a later quit.
+      precondition(tela.updater(source.updater, willInstallUpdateOnQuit: item) { [self] in
+        precondition(!tela.updater(source.updater, shouldPostponeRelaunchForUpdate: item) {})
+        precondition(NSApp.windows.allSatisfy { !$0.isVisible })
+        precondition(tela.applicationShouldTerminate(NSApp) == .terminateLater)
+        precondition(tela.preparationStatus == "Preparing update…" && NSApp.windows.allSatisfy { !$0.isVisible })
+        Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { timer in
+          MainActor.assumeIsolated {
+            guard self.tela.preparationStatus != "Preparing update…" else { return }
+            timer.invalidate()
+            precondition(self.tela.preparationStatus == "Waiting to update…" && self.tela.problem == nil && !self.tela.canCheck)
+            NSApp.terminate(nil)
+          }
+        }
+      })
       return
     }
     precondition(tela.updater(source.updater, shouldPostponeRelaunchForUpdate: item) {
@@ -156,6 +176,14 @@ import Sparkle
       const stderr = new Response(probe.stderr).text();
       expect(await Promise.race([child.exited, timeout]), await stderr).toBe(0);
     }
+
+    writeFileSync(join(root, "busy"), "");
+    const automatic = Bun.spawn([join(mac, "probe")], { env: { ...env, TELA_IDLE_FIXTURE_AUTOMATIC: "1" }, stdout: "ignore", stderr: "pipe" });
+    child = automatic;
+    const automaticError = new Response(automatic.stderr).text();
+    expect(await Promise.race([child.exited, timeout]), await automaticError).toBe(0);
+    expect(existsSync(join(root, "busy"))).toBe(false);
+    expect(existsSync(join(root, "prepared"))).toBe(true);
 
     rmSync(join(root, "prepared"), { force: true });
     const cancelled = whenCreated("cancelled");

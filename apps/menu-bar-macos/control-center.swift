@@ -1427,6 +1427,10 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
       let automatic = NSButton(checkboxWithTitle: telaText("Automatically check for updates"), target: self, action: #selector(setAutomaticUpdateChecks(_:)))
       automatic.state = updater?.automaticallyChecksForUpdates == true ? .on : .off
       updates.addArrangedSubview(automatic)
+      let install = NSButton(checkboxWithTitle: telaText("Install updates automatically when no work is running"), target: self, action: #selector(setAutomaticUpdateInstalls(_:)))
+      install.state = updater?.automaticallyInstallsUpdates == true ? .on : .off
+      install.isEnabled = updater?.automaticallyChecksForUpdates == true
+      updates.addArrangedSubview(install)
       planned("Update channel", in: updates)
       }
       let maintain = actionButton("Manage…", action: #selector(openMaintenance))
@@ -1654,7 +1658,8 @@ final class TelaControlCenterController: NSObject, NSWindowDelegate, NSTextField
     }
   }
   @objc private func checkForUpdates() { updater?.checkForUpdates(nil) }
-  @objc private func setAutomaticUpdateChecks(_ sender: NSButton) { updater?.automaticallyChecksForUpdates = sender.state == .on }
+  @objc private func setAutomaticUpdateChecks(_ sender: NSButton) { updater?.automaticallyChecksForUpdates = sender.state == .on; updatePresentationChanged() }
+  @objc private func setAutomaticUpdateInstalls(_ sender: NSButton) { updater?.automaticallyInstallsUpdates = sender.state == .on }
 
   @objc private func openDiagnosticLogs() {
     let logs = home.appendingPathComponent(ProductIdentity.logsPath, isDirectory: true)

@@ -8,7 +8,7 @@ import type { ArchivedWebProviderId, WebProviderId } from "./provider";
 import { steeringProof, conversationPolicy, cumulativeConversationUsage, measuredRotationReason, unresolvedDelegationTurn,
   type MeasuredRotationReason, type WebConversationPolicyResult } from "./conversation-policy";
 import { classifyDelegationFailure, DelegationProviderFailureError, type DelegationFailure, type DelegationFallback } from "./failure";
-import { WebAskRefusal, recordWebAskFailure, requireActiveWebRecord, validateCallerReason } from "./ask-refusal";
+import { WebAskRefusal, recordWebAskFailure, requireActiveWebRecord, validateNewReason } from "./ask-refusal";
 import { isExistingDraftError } from "./existing-draft";
 
 export interface WebDelegationScope {
@@ -24,8 +24,8 @@ export interface WebDelegationAskInput extends WebDelegationScope {
   readonly conversationId?: string;
   readonly rotate?: boolean;
   readonly replacesSessionId?: string;
-  readonly callerReason?: WebCallerReason;
   readonly callerReasonNote?: string;
+  readonly project?: string;
   /** Cancels waiting only, never resends or stops an accepted provider turn. */
   readonly signal?: AbortSignal;
 }
@@ -269,7 +269,7 @@ export class WebDelegationOrchestrator {
   }
 
   async ask(input: WebDelegationAskInput): Promise<WebDelegationAskResult> {
-    validateCallerReason(input.callerReason, (input.sessionId !== undefined || input.conversationId !== undefined) && !input.rotate, input.callerReasonNote);
+    validateNewReason(input.callerReasonNote, (input.sessionId !== undefined || input.conversationId !== undefined) && !input.rotate);
     return this.askInternal(input);
   }
 
@@ -419,8 +419,8 @@ export class WebDelegationOrchestrator {
         ...(predecessor ? { predecessorSessionId: predecessor.id,
           rotationReason: rotationReason ?? "caller_requested" } : {}),
         ...(input.replacesSessionId !== undefined ? { replacesSessionId: input.replacesSessionId } : {}),
-        ...(input.callerReason !== undefined ? { callerReason: input.callerReason } : {}),
         ...(input.callerReasonNote !== undefined ? { callerReasonNote: input.callerReasonNote } : {}),
+        ...(input.project !== undefined ? { project: input.project } : {}),
       });
       progress.reused = !input.rotate && (owner !== undefined || conversationId !== undefined || conversationUrl !== undefined);
       if ([...progress.turns.values()].some(unresolvedDelegationTurn)) throw new WebAskRefusal("unresolved_turn", "Session has an unresolved turn; observe that turn instead of submitting again", "session_admission");
@@ -723,7 +723,7 @@ export class WebDelegationOrchestrator {
   }
 
   private sessionProgress(session: DelegationSession, previous?: ArchivedDelegationTranscript<WebProviderId>,
-    options: Pick<DelegationSession, "kind" | "ownership" | "predecessorSessionId" | "rotationReason" | "replacesSessionId" | "callerReason" | "callerReasonNote"> = {}): SessionProgress {
+    options: Pick<DelegationSession, "kind" | "ownership" | "predecessorSessionId" | "rotationReason" | "replacesSessionId" | "callerReasonNote" | "project"> = {}): SessionProgress {
     let progress = this.progress.get(session.id);
     if (!progress) {
       const saved = previous ?? this.archive.read(session.id);

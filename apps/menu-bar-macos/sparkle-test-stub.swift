@@ -5,6 +5,7 @@ import Foundation
   public private(set) static weak var latestUserDriver: SPUStandardUserDriver?
   public private(set) static var startCount = 0
   public var automaticallyChecksForUpdates = false
+  public var automaticallyDownloadsUpdates = false
   public var canCheckForUpdates = true
   public var sessionInProgress = false
   public init() {}

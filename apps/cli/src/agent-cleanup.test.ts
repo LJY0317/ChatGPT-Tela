@@ -433,7 +433,7 @@ test("agent ask runs post-ask auto cleanup without failing ask, respects manual 
       claudeHome,
       now: () => BASE_NOW,
       cleanupMode: "auto",
-      readPrompt: async () => "SECRET_PROMPT_TEXT",
+      readPrompt: async () => "Review the plan\nSECRET_PROMPT_TEXT",
       writeStdout: text => { stdout += text; },
       runner: async () => ({
         exitCode: 0,
@@ -446,6 +446,7 @@ test("agent ask runs post-ask auto cleanup without failing ask, respects manual 
     });
     expect(JSON.parse(stdout)).toMatchObject({ ok: true, sessionId: "sess-new" });
     const rawStore = readFileSync(conversationsPath, "utf8");
+    expect(rawStore).toContain("Review the plan");
     expect(rawStore).not.toContain("SECRET_PROMPT_TEXT");
     expect(rawStore).not.toContain("SECRET_ANSWER_TEXT");
     expect(readAgentConversations(conversationsPath).some(r => r.conversationId === "sess-new")).toBe(true);

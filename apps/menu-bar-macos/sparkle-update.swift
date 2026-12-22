@@ -16,6 +16,7 @@ protocol TelaUpdateController: AnyObject {
   var canCheck: Bool { get }
   var preparationStatus: String? { get }
   var automaticallyChecksForUpdates: Bool { get set }
+  var automaticallyInstallsUpdates: Bool { get set }
   var changed: (() -> Void)? { get set }
   var recoveryCompleted: (() -> Void)? { get set }
   func start() async -> Bool
@@ -113,6 +114,10 @@ final class TelaSparkleUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDri
   private var preparedBuild: String?
   private var preparingTermination = false
   private var idleObservation: UpdateIdleObservation?
+  /// Sparkle's handler for an update it already downloaded and verified on its own.
+  private var automaticInstall: (() -> Void)?
+  private var automaticAttempt = false
+  private var automaticRetry: Task<Void, Never>?
   private var preparationWindow: NSPanel?
   private var sparkle: SPUUpdater!
   private var userDriver: TelaSparkleUserDriver!
@@ -131,12 +136,18 @@ final class TelaSparkleUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDri
     set { sparkle.automaticallyChecksForUpdates = newValue }
   }
 
+  /// Sparkle keeps this preference and turns it off together with automatic checks.
+  var automaticallyInstallsUpdates: Bool {
+    get { sparkle.automaticallyDownloadsUpdates }
+    set { sparkle.automaticallyDownloadsUpdates = newValue }
+  }
+
   var preparationStatus: String? {
     if finishingStartup && needsUpdateRecovery { return telaText("Recovering Tela…") }
-    return idleObservation != nil ? telaText("Waiting to update…") : preparingTermination ? telaText("Preparing update…") : nil
+    return preparingTermination ? telaText("Preparing update…") : idleObservation != nil || automaticInstall != nil ? telaText("Waiting to update…") : nil
   }
   var canResumeRecovery: Bool { needsUpdateRecovery && !finishingStartup }
-  var canCheck: Bool { !finishingStartup && !startupRecoveryFailed && !preparingTermination && idleObservation == nil && (sparkle.canCheckForUpdates || sparkle.sessionInProgress) }
+  var canCheck: Bool { !finishingStartup && !startupRecoveryFailed && !preparingTermination && idleObservation == nil && automaticInstall == nil && (sparkle.canCheckForUpdates || sparkle.sessionInProgress) }
   func checkForUpdates(_ sender: Any?) { if canCheck { sparkle.checkForUpdates() } }
 
   private static func makePreparationWindow(waiting: Bool = false) -> NSPanel {
@@ -230,23 +241,29 @@ final class TelaSparkleUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDri
 
   /// This is the ordinary AppKit termination veto; optional relaunch callbacks are not the work guard.
   func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {
+    let automatic = automaticAttempt
+    automaticAttempt = false
+    // Quitting also installs an update that Sparkle staged automatically.
+    if automaticInstall != nil { idleObservation?.cancel(); idleObservation = nil; automaticRetry?.cancel() }
     guard idleObservation == nil else { return .terminateCancel }
     guard let build = pendingBuild else { return .terminateNow }
     guard !preparingTermination else { return .terminateLater }
     preparingTermination = true
     problem = nil
-    preparationWindow = Self.makePreparationWindow()
-    preparationWindow?.center()
-    preparationWindow?.makeKeyAndOrderFront(nil)
-    NSApp.activate(ignoringOtherApps: true)
+    if !automatic {
+      preparationWindow = Self.makePreparationWindow()
+      preparationWindow?.center()
+      preparationWindow?.makeKeyAndOrderFront(nil)
+      NSApp.activate(ignoringOtherApps: true)
+    }
     changed?()
     let started = ProcessInfo.processInfo.systemUptime
     NSLog("\(ProductBrand.name) update preparation started for build %@", build)
-    prepareTermination(["prepare", "--target-build", build], build: build, app: app, started: started)
+    prepareTermination(["prepare", "--target-build", build], build: build, app: app, started: started, automatic: automatic)
     return .terminateLater
   }
 
-  private func prepareTermination(_ arguments: [String], build: String, app: NSApplication, started: TimeInterval) {
+  private func prepareTermination(_ arguments: [String], build: String, app: NSApplication, started: TimeInterval, automatic: Bool) {
     // terminateLater runs a modal loop; Swift's main-actor task queue is not
     // serviced there. Run IPC off-main and return through that exact run loop.
     Task.detached {
@@ -270,10 +287,13 @@ final class TelaSparkleUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDri
           self.preparationWindow = nil
           NSLog("\(ProductBrand.name) update preparation ended after %.3f seconds", ProcessInfo.processInfo.systemUptime - started)
           self.preparingTermination = failure == nil
-          self.problem = failure is CancellationError ? nil : failure?.localizedDescription
+          self.problem = failure is CancellationError || automatic ? nil : failure?.localizedDescription
           if failure == nil {
             self.preparedBuild = build
             self.recoveredPendingUpdate = false
+          } else if self.automaticInstall != nil {
+            // Work started after the last check. The staged update stays for the next quiet moment.
+            self.retryAutomaticInstall()
           } else {
             self.pendingBuild = nil
             // AppKit's veto leaves the Sparkle installer staged for a later
@@ -282,7 +302,7 @@ final class TelaSparkleUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDri
           }
           app.reply(toApplicationShouldTerminate: failure == nil)
           self.changed?()
-          if let error = failure, !(error is CancellationError) {
+          if let error = failure, !(error is CancellationError), !automatic {
             let alert = NSAlert()
             alert.messageText = telaText("Update postponed")
             alert.informativeText = error.localizedDescription
@@ -351,9 +371,49 @@ final class TelaSparkleUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDri
     }
   }
 
+  /// Sparkle downloaded and verified this update by itself. Install it once nothing is running.
+  func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem,
+               immediateInstallationBlock immediateInstallHandler: @escaping () -> Void) -> Bool {
+    availableVersion = item.displayVersionString
+    pendingBuild = item.versionString
+    automaticInstall = immediateInstallHandler
+    installAutomaticallyWhenIdle()
+    return true
+  }
+
+  private func installAutomaticallyWhenIdle() {
+    guard let install = automaticInstall, idleObservation == nil, !preparingTermination else { return }
+    let observation = UpdateIdleObservation()
+    idleObservation = observation
+    changed?()
+    Task {
+      let ready = (try? await lifecycle(["wait"], observation: observation)) != nil
+      guard idleObservation === observation else { return }
+      idleObservation = nil
+      changed?()
+      // Reopening the app would close a window someone is using.
+      guard ready, !NSApp.windows.contains(where: { $0.isVisible && $0.styleMask.contains(.titled) }) else {
+        retryAutomaticInstall()
+        return
+      }
+      NSLog("\(ProductBrand.name) is idle; installing the downloaded update")
+      automaticAttempt = true
+      install()
+    }
+  }
+
+  private func retryAutomaticInstall() {
+    automaticRetry?.cancel()
+    automaticRetry = Task { [weak self] in
+      guard (try? await Task.sleep(nanoseconds: 15 * 60 * 1_000_000_000)) != nil else { return }
+      self?.installAutomaticallyWhenIdle()
+    }
+  }
+
   /// Defer through Sparkle before it asks AppKit to terminate or launches replacement.
   func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem,
                untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
+    if automaticAttempt { return false } // Already waited, without a window.
     let observation = UpdateIdleObservation()
     idleObservation = observation
     pendingBuild = item.versionString
@@ -387,6 +447,9 @@ final class TelaSparkleUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDri
     preparedBuild = nil
     idleObservation?.cancel()
     idleObservation = nil
+    automaticInstall = nil
+    automaticAttempt = false
+    automaticRetry?.cancel()
     pendingBuild = nil
     if abortedBuild != nil { preparingTermination = false }
     preparationWindow?.close()

@@ -1045,6 +1045,19 @@ test("an answer behind an open dialog reads the same while the dialog hides the 
   }, CONV_URL);
 }, 20_000);
 
+test("a tool step or thought counts as activity while a running clock does not", async () => {
+  await withGeminiDom(`<main><user-query>question</user-query><model-response aria-busy="true"><thinking-overlay>Working <span id="clock">12s</span><p id="step"></p></thinking-overlay></model-response></main>`, async page => {
+    const key = async (id: string, text: string) => {
+      await page.evaluate<string[], void>(`([id, text]) => { document.getElementById(id).textContent = text; }`, [id, text]);
+      return (await page.evaluate<undefined, { activityKey?: string }>(observeGeminiPageSource, undefined)).activityKey;
+    };
+    const first = await key("clock", "12s");
+    expect(first).toBeDefined();
+    expect(await key("clock", "13s")).toBe(first);
+    expect(await key("step", "Running bun test")).not.toBe(first);
+  }, CONV_URL);
+}, 20_000);
+
 test("Gemini cleanup matches steering in order and protects human continuations", () => withRecord(async (record, archive) => {
   const { steeringProof } = await import("@tela/web-delegation-core");
   const saved = archive.save({ session: record.session, turns: [{ ...record.turns[0]!, steeringCount: 2, steeringInputBytes: 6,

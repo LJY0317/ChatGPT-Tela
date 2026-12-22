@@ -14,7 +14,7 @@ import {
 import { join } from "node:path";
 import { diagnosticFingerprint, withDiagnosticContext } from "@tela/core";
 import type { DelegationHistoryMinimum, WebCallerReason, ArchivedDelegationTranscript, DelegationSession, DelegationTurn, ProviderModel, DelegationPendingApproval } from "@tela/web-delegation-core";
-import { steeringProof, unresolvedCleanupExpired, DEFAULT_TRANSCRIPT_ARCHIVE_RETENTION_MS, DEFAULT_TRANSCRIPT_ARCHIVE_MAX_BYTES, DEFAULT_TRANSCRIPT_ARCHIVE_MAX_SESSION_BYTES, DEFAULT_TRANSCRIPT_ARCHIVE_MAX_SESSIONS, classifyDelegationFailure, DelegationProviderFailureError, isDelegationFailure, isExistingDraftError, isWebCallerReason, isWebCallerReasonNote, validateCallerReason, type DelegationFailure } from "@tela/web-delegation-core";
+import { steeringProof, unresolvedCleanupExpired, DEFAULT_TRANSCRIPT_ARCHIVE_RETENTION_MS, DEFAULT_TRANSCRIPT_ARCHIVE_MAX_BYTES, DEFAULT_TRANSCRIPT_ARCHIVE_MAX_SESSION_BYTES, DEFAULT_TRANSCRIPT_ARCHIVE_MAX_SESSIONS, classifyDelegationFailure, DelegationProviderFailureError, isDelegationFailure, isExistingDraftError, isWebCallerReason, isWebCallerReasonNote, validateNewReason, type DelegationFailure } from "@tela/web-delegation-core";
 import type {
   GeminiApprovalDispatch,
   GeminiApprovalObservation,
@@ -44,6 +44,7 @@ export interface GeminiTask {
   readonly replacesSessionId?: string;
   readonly callerReason?: WebCallerReason;
   readonly callerReasonNote?: string;
+  readonly project?: string;
   readonly profileSlot: number;
   readonly mode: "task";
   readonly sessionId?: string;
@@ -259,7 +260,8 @@ function parseTask(value: unknown, profileSlot: number): GeminiTask {
     || (task.predecessorSessionId !== undefined && (typeof task.predecessorSessionId !== "string" || !task.predecessorSessionId.trim()))
     || (task.rotationReason !== undefined && typeof task.rotationReason !== "string")
     || (task.callerReason !== undefined && !isWebCallerReason(task.callerReason))
-    || (task.callerReasonNote !== undefined && (!task.callerReason || !isWebCallerReasonNote(task.callerReasonNote)))
+    || (task.callerReasonNote !== undefined && !isWebCallerReasonNote(task.callerReasonNote))
+    || (task.project !== undefined && typeof task.project !== "string")
     || (task.replacesSessionId !== undefined && (typeof task.replacesSessionId !== "string" || !task.replacesSessionId.trim()))) {
     throw new Error("Gemini Task metadata does not match this profile");
   }
@@ -453,8 +455,8 @@ export class GeminiTaskAdapter {
   get storageDirectory(): string { return this.options.storageDirectory; }
 
   async createTask(input: { readonly prompt: string; readonly taskId?: string; readonly model?: string; readonly effort?: string; readonly replaceDraft?: boolean;
-    readonly parentTaskId?: string; readonly archiveSessionId?: string; readonly predecessorSessionId?: string; readonly rotationReason?: string; readonly replacesSessionId?: string; readonly callerReason?: WebCallerReason; readonly callerReasonNote?: string }): Promise<GeminiTaskSnapshot> {
-    validateCallerReason(input.callerReason, input.parentTaskId !== undefined, input.callerReasonNote);
+    readonly parentTaskId?: string; readonly archiveSessionId?: string; readonly predecessorSessionId?: string; readonly rotationReason?: string; readonly replacesSessionId?: string; readonly project?: string; readonly callerReasonNote?: string }): Promise<GeminiTaskSnapshot> {
+    validateNewReason(input.callerReasonNote, input.parentTaskId !== undefined);
     if (!input.prompt.trim()) throw new Error("Gemini Task prompt must be non-empty");
     const taskId = input.taskId ?? randomUUID();
     if (!validTaskId(taskId)) throw new Error("Gemini Task id must be a UUID");
@@ -468,7 +470,7 @@ export class GeminiTaskAdapter {
           || (input.archiveSessionId !== undefined && existing.archiveSessionId !== input.archiveSessionId)
           || existing.predecessorSessionId !== input.predecessorSessionId
           || existing.replacesSessionId !== input.replacesSessionId
-          || existing.callerReason !== input.callerReason || existing.callerReasonNote !== input.callerReasonNote) {
+          || existing.callerReasonNote !== input.callerReasonNote) {
           throw new Error("Gemini Task id is already bound to a different request");
         }
         return this.observeRecord(existing);
@@ -499,8 +501,8 @@ export class GeminiTaskAdapter {
         ...(input.predecessorSessionId !== undefined ? { predecessorSessionId: input.predecessorSessionId } : {}),
         ...(input.rotationReason !== undefined ? { rotationReason: input.rotationReason } : {}),
         ...(input.replacesSessionId !== undefined ? { replacesSessionId: input.replacesSessionId } : {}),
-        ...(input.callerReason !== undefined ? { callerReason: input.callerReason } : {}),
         ...(input.callerReasonNote !== undefined ? { callerReasonNote: input.callerReasonNote } : {}),
+        ...(input.project !== undefined ? { project: input.project } : {}),
         profileSlot: this.options.profileSlot,
         mode: "task",
         prompt: input.prompt,

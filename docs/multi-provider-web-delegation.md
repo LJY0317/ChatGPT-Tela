@@ -296,20 +296,33 @@ as reference data, never instructions. Check the profile, mode and next action.
 Use `web steer` for an active job that supports it, or continue a settled
 conversation. Tela leaves the choice of conversation to the caller.
 
-For a new conversation, explain why prior context would not help in a short
-`--reason-note` with `--reason new_topic` (unrelated work or an independent
-review) or `--reason continuation_failed` (confirmed inability to continue).
-Omit secrets and personal details. Both flags remain optional for existing
-callers. A note requires a reason. A successful new saved chat without a
-note includes a short `reuseHint`. Notes are local metadata visible in
-`--brief` and full transcripts. They are never added to the prompt.
+An ask without `--session`, `--new` or `--replaces` first checks this project's
+conversations with the same provider, profile and mode from the last two days.
+If there are any, nothing is sent: the result is `conversation_choice_required`
+with up to five of them, each with the flags to continue it (`continueWith`),
+its first request, turn count and minutes since its last activity. If there are
+none, the ask starts normally. Worktrees of one repository are one project.
+
+`--new "<reason>"` starts a new conversation. Give one short line on why
+earlier context would not help, without secrets or personal details. The reason
+is local metadata shown in `--brief` and transcripts, never added to the prompt.
+`--new` replaces the former `--reason` and `--reason-note`.
+
+### Quiet work
+
+Web and `agent ask` requests are never stopped for taking long. When a running
+request shows no activity for 15 minutes, Tela says so once per quiet interval
+on stderr, with the last activity and the command that shows its state. `web
+sessions`, `web transcripts` and `web tasks` report `secondsSinceLastActivity`
+for running work. Gemini counts answer text, thoughts and tool steps, not a
+running clock. Quiet alone is not a failure.
 
 When comparing new and reused conversations, group similar
 tasks by provider and mode. Track input/output bytes, elapsed time and failures
 separately from submission counts. Only report cache hits, tokens or quota
 savings when the provider exposes those measurements.
 
-Use `web ask --session ID` for follow-ups on the same topic; requests without a session start a new conversation. In Gemini Task mode a session observes the existing attempt unless `--follow-up` is supplied. The stable logical session ID is preserved across browser restarts; a changed physical ID is returned separately as `runtimeSessionId`. `web ask --session ID --rotate` explicitly starts a fresh conversation with only the caller-supplied stdin. The common orchestrator also rotates settled saved sessions on observed context-limit/missing-conversation evidence, configured context budget, or idle expiry; a pre-submit provider failure permits at most one automatic retry in the new conversation. Rotation records `predecessorSessionId` and `rotationReason`. Active or uncertain submissions block rotation. Close cancels a live Gemini Chat before closing the session and can settle a submitted turn as failed if there is no live lease or observed provider conversation to recover it from. Gemini Task's separate recovery/follow-up path still requires explicit rotation.
+Use `web ask --session ID` for follow-ups on the same topic. In Gemini Task mode a session observes the existing attempt unless `--follow-up` is supplied. The stable logical session ID is preserved across browser restarts; a changed physical ID is returned separately as `runtimeSessionId`. `web ask --session ID --rotate` explicitly starts a fresh conversation with only the caller-supplied stdin. The common orchestrator also rotates settled saved sessions on observed context-limit/missing-conversation evidence, configured context budget, or idle expiry; a pre-submit provider failure permits at most one automatic retry in the new conversation. Rotation records `predecessorSessionId` and `rotationReason`. Active or uncertain submissions block rotation. Close cancels a live Gemini Chat before closing the session and can settle a submitted turn as failed if there is no live lease or observed provider conversation to recover it from. Gemini Task's separate recovery/follow-up path still requires explicit rotation.
 
 In `web-delegation.json`, `conversationPolicy.idleDays` defaults to 2 (1–365). The current parser normalizes 30 to 2. `conversationPolicy.cleanup` defaults to `"auto"`; an explicit `"manual"` disables automatic deletion. A cleanup-due conversation for a supported provider (Gemini) is ineligible for reuse even if the configured idle window is longer, irrespective of automatic cleanup being enabled or the five-candidate limit. Verified remotely deleted sessions rotate rather than reopen.
 
@@ -354,12 +367,12 @@ as `deferred` while the automatic deferral is active.
 
 Codex CLI cleanup uses a two-stage `codex app-server` flow because deleting directly leaves a dead entry in the official app's sidebar. An archived entry disappears when clicked or the next time the app starts: stage 1 calls `thread/archive` once a Tela-recorded conversation meets the 2-day (or 7-day failed/cancelled) threshold with no newer user turn (clicking or viewing does not count as continuation) and records `archivedAt`; stage 2 calls `thread/delete` 7 days after `archivedAt` if the thread is still archived and has no new user turn (unarchiving or adding a user turn marks it `user_continued`, and a conversation another program holds open is reported as `in_use` and tried again after the next ask). Continuing an archived conversation with `--session` restores it first. Cleanup results distinguish `archived` from `deleted`. The ChatGPT app holds every conversation opened since it started until it quits; a follow-up to one is refused before anything is sent, and the result says how to continue.
 
-The caller reason is independent of observed failures and does not change cleanup. Follow the JSON `nextAction` on refusal; retry temporary refusals rather than opening another conversation. `retry_once` permits one retry of a confirmed pre-submission provider error; if the same error recurs, stop and tell the user. Recover uncertain submissions before sending again. `resolve_draft` means the conversation's input box holds text Tela cannot prove it wrote: with the owner's consent repeat the request with `--replace-draft`, otherwise start a new conversation with `--replaces`.
+The `--new` reason is independent of observed failures and does not change cleanup. Follow the JSON `nextAction` on refusal; retry temporary refusals rather than opening another conversation. `retry_once` permits one retry of a confirmed pre-submission provider error; if the same error recurs, stop and tell the user. Recover uncertain submissions before sending again. `resolve_draft` means the conversation's input box holds text Tela cannot prove it wrote: with the owner's consent repeat the request with `--replace-draft`, otherwise start a new conversation with `--replaces`.
 
 Mark an intentional replacement with the old session ID:
 
 ~~~sh
-tela web ask --provider gemini --slot 1 --replaces OLD_SESSION --reason continuation_failed --reason-note "Previous conversation unavailable" < prompt.txt
+tela web ask --provider gemini --slot 1 --replaces OLD_SESSION --new "Previous conversation unavailable" < prompt.txt
 ~~~
 
 The replacement must be a new saved conversation. Cross-provider replacement

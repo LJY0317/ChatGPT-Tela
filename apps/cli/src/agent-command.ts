@@ -1,12 +1,16 @@
-import { CliRefusalError } from "@tela/core";
+import { CliRefusalError, projectIdentity, quietNotice, watchQuiet } from "@tela/core";
 import { resolveProductPaths, type ProductPaths } from "@tela/product-lifecycle";
 import {
+  CONVERSATION_CHOICE_LIMIT,
+  CONVERSATION_CHOICE_MESSAGE,
   DEFAULT_DELEGATION_TITLE,
   DELEGATION_TITLE_PREFIX,
   formatDelegationConversationTitle,
   isDelegationCleanupSupportedProvider,
+  isWebCallerReasonNote,
   type DelegationCleanupMode,
 } from "@tela/web-delegation-core";
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -20,10 +24,14 @@ import { stripVTControlCharacters } from "node:util";
 import {
   agentConversationsPath,
   attachClaudeDesktopCleanupGuidance,
+  continuableAgentConversations,
   markAgentConversationDesktopOpened,
   planAgentCleanup,
+  readAgentConversations,
   recordAgentConversation,
   runAgentCleanup,
+  touchAgentConversation,
+  type AgentConversationRecord,
 } from "./agent-cleanup";
 import {
   runCodexAppServerTurn,
@@ -43,13 +51,16 @@ export const AGENT_PROVIDERS: readonly AgentProviderId[] = Object.freeze(["codex
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 900_000;
-const MAX_ASK_TIMEOUT_MS = 24 * 60 * 60 * 1000;
+/** Bounds the steps around a request, such as opening the conversation. The work itself has no limit. */
+const PREPARE_TIMEOUT_MS = 120_000;
+const TOUCH_INTERVAL_MS = 60_000;
 
 export const AGENT_USAGE: readonly string[] = Object.freeze([
   "agent auth --provider <codex|antigravity|claude> [--profile <name|alias>]",
   "agent models --provider <codex|antigravity|claude> [--profile <name|alias>]",
   "agent usage --provider <codex|antigravity|claude> [--profile <name|alias>]",
-  `agent ask --provider <codex|antigravity|claude> --cwd <dir> [--profile <name|alias>] [--model <id|family>] [--effort <level>] [--session <id>] [--prompt <text> | --prompt-file <path>] [--timeout-ms <ms>] [--desktop-open | --no-desktop-open] (timeout defaults to ${DEFAULT_TIMEOUT_MS} ms, maximum ${MAX_ASK_TIMEOUT_MS} ms)`,
+  `agent ask --provider <codex|antigravity|claude> --cwd <dir> [--profile <name|alias>] [--model <id|family>] [--effort <level>] [--session <id> | --new "<reason>"] [--prompt <text> | --prompt-file <path>] [--desktop-open | --no-desktop-open]`,
+  "agent sessions [--provider <codex|antigravity|claude>] [--cwd <dir>] [--limit <n>]",
   "agent open --provider <codex|claude> --session <id> [--cwd <dir>] [--profile <name|alias>] [--timeout-ms <ms>]",
   "agent cleanup --provider <codex|antigravity|claude> [--profile <name|alias>] [--dry-run] [--timeout-ms <ms>]",
   "agent profiles [--provider <codex|antigravity|claude>]",
@@ -110,7 +121,11 @@ export interface AgentCommandSpec {
   cwd: string;
   env?: Readonly<Record<string, string>>;
   stdin?: string;
-  timeoutMs: number;
+  /** Absent: wait until the command ends. */
+  timeoutMs?: number;
+  onStart?: (pid: number) => void;
+  /** Receives each stdout line; only lines it returns true for are kept in the result. */
+  onLine?: (line: string) => boolean;
 }
 
 export interface AgentCommandResult {
@@ -160,6 +175,8 @@ export interface AgentDeps {
   trashFile?: (filePath: string) => void;
   env?: Readonly<Record<string, string | undefined>>;
   codexAppServer?: CodexAppServerClientFactory;
+  writeProgress?: (text: string) => void;
+  quietNoticeMs?: number;
   /** Absent: never look for newer CLI versions. */
   cliVersions?: CliVersionReader;
 }
@@ -630,18 +647,64 @@ export function parseAgyJson(stdout: string): {
   return result;
 }
 
-function parseClaudeResult(stdout: string): ReturnType<typeof parseAgyJson> & { usedModels: readonly string[] } {
+function parseClaudeResult(stdout: string): ReturnType<typeof parseAgyJson> & { usedModels: readonly string[]; contextWindow?: number } {
   const value: unknown = JSON.parse(stdout);
   if (!isPlainRecord(value) || value.type !== "result") throw new Error("Claude Code returned no terminal result");
   const response = typeof value.result === "string" ? value.result : undefined;
   const success = value.subtype === "success" && value.is_error === false && Boolean(response);
+  const usedModels = claudeUsedModels(value.modelUsage);
+  const main = isPlainRecord(value.modelUsage) && usedModels[0] ? value.modelUsage[usedModels[0]] : undefined;
   return {
     status: success ? "SUCCESS" : "ERROR",
     ...(response === undefined ? {} : { response }),
     ...(typeof value.session_id === "string" ? { conversationId: value.session_id } : {}),
-    usedModels: claudeUsedModels(value.modelUsage),
-    ...(!success ? { errorMessage: "Claude Code did not complete successfully" } : {}),
+    usedModels,
+    ...(isPlainRecord(main) && typeof main.contextWindow === "number" ? { contextWindow: main.contextWindow } : {}),
+    ...(!success ? { errorMessage: response?.trim() || "Claude Code did not complete successfully" } : {}),
   };
+}
+
+async function readKeptLines(stream: ReadableStream<Uint8Array>, keep: (line: string) => boolean): Promise<string> {
+  const decoder = new TextDecoder();
+  let pending: string[] = [];
+  let kept = "";
+  const take = (line: string) => { if (line.trim() && keep(line)) kept += line + "\n"; };
+  for await (const chunk of stream as unknown as AsyncIterable<Uint8Array>) {
+    const parts = decoder.decode(chunk, { stream: true }).split("\n");
+    pending.push(parts[0]!);
+    for (const part of parts.slice(1)) {
+      take(pending.join(""));
+      pending = [part];
+    }
+  }
+  take(pending.join("") + decoder.decode());
+  return kept;
+}
+
+const CLAUDE_ACTIVITY: Readonly<Record<string, string>> = { tool_use: "a tool call", thinking: "thinking", text: "a message" };
+
+/** Reads one stream-json event: which session, what happened, and how full its context is. */
+function readClaudeEvent(line: string): { type?: string; sessionId?: string; activity?: string; contextTokens?: number } {
+  let value: unknown;
+  try { value = JSON.parse(line); } catch { return {}; }
+  if (!isPlainRecord(value)) return {};
+  const message = isPlainRecord(value.message) ? value.message : undefined;
+  const block = value.type === "assistant" && Array.isArray(message?.content) ? message.content.at(-1) : undefined;
+  const usage = value.type === "assistant" && !value.parent_tool_use_id && isPlainRecord(message?.usage) ? message.usage : undefined;
+  const activity = isPlainRecord(block) && typeof block.type === "string" ? CLAUDE_ACTIVITY[block.type] : undefined;
+  const contextTokens = usage ? ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"]
+    .reduce((sum, key) => sum + (Number(usage[key]) || 0), 0) : 0;
+  return {
+    ...(typeof value.type === "string" ? { type: value.type } : {}),
+    ...(typeof value.session_id === "string" ? { sessionId: value.session_id } : {}),
+    ...(activity ? { activity } : {}),
+    ...(contextTokens > 0 ? { contextTokens } : {}),
+  };
+}
+
+function contextPercent(used: unknown, size: unknown): number | undefined {
+  return typeof used === "number" && typeof size === "number" && used > 0 && size > 0
+    ? Math.min(100, Math.round(used / size * 100)) : undefined;
 }
 
 export async function runSystemAgentCommand(
@@ -681,7 +744,7 @@ export async function runSystemAgentCommand(
   }
 
   let timedOut = false;
-  const timer = setTimeout(() => {
+  const timer = spec.timeoutMs === undefined ? undefined : setTimeout(() => {
     timedOut = true;
     try {
       proc.kill();
@@ -689,10 +752,11 @@ export async function runSystemAgentCommand(
       // ignore already-exited process
     }
   }, spec.timeoutMs);
+  spec.onStart?.(proc.pid);
 
   try {
     const [stdout, stderr, exitCode] = await Promise.all([
-      inheritStdio ? "" : new Response(proc.stdout).text(),
+      inheritStdio ? "" : spec.onLine ? readKeptLines(proc.stdout as ReadableStream<Uint8Array>, spec.onLine) : new Response(proc.stdout).text(),
       inheritStdio ? "" : new Response(proc.stderr).text(),
       proc.exited,
     ]);
@@ -742,7 +806,7 @@ export async function runSystemPtyAgentCommand(
       },
     });
     let timedOut = false;
-    const timer = setTimeout(() => {
+    const timer = spec.timeoutMs === undefined ? undefined : setTimeout(() => {
       timedOut = true;
       try { proc.kill(); } catch { /* ignore */ }
     }, spec.timeoutMs);
@@ -852,6 +916,27 @@ function failureSummary(result: AgentCommandResult): string {
   return `exited with code ${String(result.exitCode)}`;
 }
 
+function codexContextPercent(usage: unknown): number | undefined {
+  if (!isPlainRecord(usage) || !isPlainRecord(usage.last)) return undefined;
+  return contextPercent(usage.last.totalTokens, usage.modelContextWindow);
+}
+
+function describeAgentConversation(record: AgentConversationRecord, at: number) {
+  return {
+    sessionId: record.conversationId,
+    ...(record.subject ?? record.title ? { subject: record.subject ?? record.title } : {}),
+    cwd: record.cwd,
+    state: record.status === "failed" ? "stopped_or_failed" : record.status,
+    lastActivityAt: record.lastActivityAt,
+    minutesSinceLastActivity: Math.max(0, Math.floor((at - Date.parse(record.lastActivityAt)) / 60_000)),
+    ...(record.turnCount !== undefined ? { turnCount: record.turnCount } : {}),
+    ...(record.contextPercent !== undefined ? { contextPercent: record.contextPercent } : {}),
+    ...(record.newReason ? { newReason: record.newReason } : {}),
+    ...(record.userContinuedAt ? { userContinued: true } : {}),
+    ...(record.archivedAt ? { archived: true } : {}),
+  };
+}
+
 export async function runAgentCli(args: readonly string[], deps: AgentDeps = {}): Promise<void> {
   const paths = deps.paths ?? resolveProductPaths();
   const configFile = deps.configPath ?? agentConfigPath(paths);
@@ -865,6 +950,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
     ? ((spec) => runSystemAgentCommand(spec, true))
     : ((spec) => runSystemPtyAgentCommand(spec, platform)));
   const writeStdout = deps.writeStdout ?? ((text: string) => { process.stdout.write(text); });
+  const writeProgress = deps.writeProgress ?? ((text: string) => { process.stderr.write(`${text}\n`); });
   const readPrompt = deps.readPrompt ?? readStdinText;
   const cwdFallback = deps.cwdFallback ?? (() => process.cwd());
 
@@ -1178,10 +1264,29 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
     return;
   }
 
+  if (subcommand === "sessions") {
+    const { values } = parseFlags(args.slice(1), new Set(["--provider", "--cwd", "--limit"]), new Set());
+    const provider = values.has("--provider") ? resolveProviderId(values.get("--provider")!) : undefined;
+    const project = values.has("--cwd") ? projectIdentity(assertDirectoryPath(values.get("--cwd")!, "--cwd")) : undefined;
+    const limit = Number(values.get("--limit") ?? 10);
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new CliRefusalError("--limit must be a positive integer");
+    emit({
+      sessions: readAgentConversations(conversationsFile)
+        .filter(record => !record.deletedAt && (!provider || record.provider === provider) && (!project || record.project === project))
+        .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt))
+        .slice(0, limit)
+        .map(record => ({ provider: record.provider, profile: record.profile, ...describeAgentConversation(record, now()) })),
+    });
+    return;
+  }
+
   if (subcommand === "ask") {
+    if (args.includes("--timeout-ms")) {
+      throw new CliRefusalError("agent ask has no time limit; remove --timeout-ms. Tela waits until the work ends and reports when it goes quiet.");
+    }
     const { values, bools } = parseFlags(
       args.slice(1),
-      new Set(["--provider", "--cwd", "--profile", "--model", "--effort", "--session", "--prompt", "--prompt-file", "--timeout-ms"]),
+      new Set(["--provider", "--cwd", "--profile", "--model", "--effort", "--session", "--new", "--prompt", "--prompt-file"]),
       new Set(["--desktop-open", "--no-desktop-open"]),
     );
     const providerRaw = values.get("--provider");
@@ -1215,7 +1320,11 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
     if (values.has("--session") && !sessionId) {
       throw new CliRefusalError("--session must be a non-empty provider session ID");
     }
-    const timeoutMs = parseTimeoutMs(values.get("--timeout-ms"), MAX_ASK_TIMEOUT_MS);
+    const newReason = values.get("--new")?.trim();
+    if (values.has("--new")) {
+      if (sessionId) throw new CliRefusalError("--new and --session are mutually exclusive");
+      if (!isWebCallerReasonNote(newReason)) throw new CliRefusalError("--new requires a short reason on one line, up to 240 characters");
+    }
     const continuation = (id: string | undefined, note: string) => {
       if (!id) return {};
       const quote = platform === "win32"
@@ -1224,20 +1333,38 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
       return {
         sessionId: id,
         nextAction: {
-          command: `tela agent ask --provider ${provider} --profile ${profile.id} --cwd ${quote(cwd)} --session ${quote(id)} --timeout-ms ${timeoutMs}`,
+          command: `tela agent ask --provider ${provider} --profile ${profile.id} --cwd ${quote(cwd)} --session ${quote(id)}`,
           note,
         },
       };
     };
-    const timeoutContinuation = (id: string | undefined) => continuation(id,
+    const interruptedContinuation = (id: string | undefined) => continuation(id,
       "Check the last turn in the provider session, then supply a follow-up via stdin or --prompt.");
     const inUseContinuation = (id: string | undefined) => continuation(id,
-      "Nothing was sent. Another program has this conversation open, usually the ChatGPT app, which releases it only when it quits. Ask the user to restart the app and then send the same request again, or start a new request without --session and include the context it needs.");
+      "Nothing was sent. Another program has this conversation open, usually the ChatGPT app, which releases it only when it quits. Ask the user to restart the app and then send the same request again, or start a new conversation with --new \"<reason>\" and include the context it needs.");
 
     const prompt = await resolvePromptInput(values, { readPrompt, platform,
       stdinIsFile: deps.readPrompt ? false : isStandardInputRegularFile() });
     if (!prompt.trim()) {
       throw new CliRefusalError("agent ask requires a non-empty prompt via stdin, --prompt or --prompt-file");
+    }
+
+    const known = readAgentConversations(conversationsFile);
+    if (sessionId) {
+      const current = known.find(record => record.provider === provider && record.profile === profile.id && record.conversationId === sessionId);
+      if (current?.status === "running") {
+        emit({ ok: false, provider, profile: profile.id, cwd, sessionId, submissionState: "not_submitted", error: "session_busy",
+          message: "This conversation is still working on its last request. Nothing was sent. Send this again after it finishes; tela agent sessions shows its last activity." }, 1);
+        return;
+      }
+    } else if (!newReason) {
+      const candidates = continuableAgentConversations(known, { provider, profile: profile.id, project: projectIdentity(cwd), now: now() });
+      if (candidates.length > 0) {
+        emit({ ok: false, provider, profile: profile.id, cwd, submissionState: "not_submitted", error: "conversation_choice_required",
+          message: CONVERSATION_CHOICE_MESSAGE,
+          conversations: candidates.slice(0, CONVERSATION_CHOICE_LIMIT).map(record => ({ continueWith: `--session ${record.conversationId}`, ...describeAgentConversation(record, now()) })) }, 1);
+        return;
+      }
     }
 
     const checkUpdate = (force: boolean) => deps.cliVersions
@@ -1255,6 +1382,20 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
       emit({ ...payload, ...(cliUpdate ? { cliUpdate } : {}) }, exitCode);
     };
 
+    const sent = { request: { prompt, newReason } };
+    let liveId: string | undefined;
+    let touchedAt = 0;
+    const quiet = watchQuiet((ms, last) => writeProgress(quietNotice(ms, last,
+      "Keep waiting, or stop this command if the work is no longer needed.")), deps.quietNoticeMs);
+    // Antigravity reports nothing until it finishes, so silence there means nothing.
+    if (provider === "antigravity") quiet.stop();
+    const active = (activity?: string) => {
+      quiet.active(activity);
+      if (!liveId || quiet.lastActivityAt - touchedAt < TOUCH_INTERVAL_MS) return;
+      touchedAt = quiet.lastActivityAt;
+      try { touchAgentConversation(conversationsFile, provider, profile.id, liveId, now()); } catch { /* ignore metadata store errors */ }
+    };
+    try {
     if (provider === "codex") {
       let emitted = false;
       let startedThreadId: string | undefined = sessionId;
@@ -1266,20 +1407,24 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
           {
             cwd,
             ...(profile.codexHome ? { codexHome: profile.codexHome } : {}),
-            timeoutMs,
+            timeoutMs: PREPARE_TIMEOUT_MS,
           },
           async (client) => {
-            const exactModel = model ? await resolveCodexModel(client, model, timeoutMs) : undefined;
+            const exactModel = model ? await resolveCodexModel(client, model, PREPARE_TIMEOUT_MS) : undefined;
             const turnResult = await runCodexAppServerTurn(client, {
               prompt,
               cwd,
               ...(exactModel ? { model: exactModel } : {}),
               ...(effort ? { effort } : {}),
               ...(sessionId ? { sessionId } : {}),
-              timeoutMs,
+              requestTimeoutMs: PREPARE_TIMEOUT_MS,
+              onActivity: active,
+              onRetry: message => writeProgress(`Codex had a problem and is trying again: ${message}`),
               onThreadStarted: (threadId) => {
                 startedThreadId = threadId;
                 threadOpened = true;
+                liveId = threadId;
+                touchedAt = Date.now();
                 try {
                   recordAgentConversation(conversationsFile, {
                     provider,
@@ -1287,6 +1432,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
                     conversationId: threadId,
                     cwd,
                     status: "running",
+                    ...sent,
                     now: now(),
                   });
                 } catch { /* ignore metadata store errors */ }
@@ -1304,6 +1450,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
                   cwd,
                   status: turnResult.ok ? "completed" : "failed",
                   ...(turnResult.submissionUncertain ? { submissionUncertain: true } : {}),
+                  contextPercent: codexContextPercent(turnResult.usage),
                   now: now(),
                 });
               } catch { /* ignore metadata store errors */ }
@@ -1317,7 +1464,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
                 cwd,
                 ...modelFields(usedModel),
                 ...(effort ? { effort } : {}),
-                ...timeoutContinuation(recordedSessionId),
+                ...interruptedContinuation(recordedSessionId),
                 response: turnResult.response,
                 turnCompleted: false,
                 exitCode: turnResult.exitCode,
@@ -1386,7 +1533,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
             ...(startedThreadId ? { sessionId: startedThreadId } : {}),
             exitCode: null,
             timedOut,
-            ...(timedOut ? timeoutContinuation(startedThreadId) : {}),
+            ...(timedOut ? interruptedContinuation(startedThreadId) : {}),
             error: error instanceof Error ? error.message : String(error),
           }, 1);
         }
@@ -1394,35 +1541,55 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
       return;
     }
 
-    const claudeTitle = provider === "claude" && !sessionId ? formatAgentConversationTitle(prompt) : undefined;
+    const claude = provider === "claude";
+    const claudeTitle = claude && !sessionId ? formatAgentConversationTitle(prompt) : undefined;
+    // Choosing the ID here keeps the conversation known even if this command is interrupted.
+    const conversationId = sessionId ?? (claude ? randomUUID() : undefined);
+    let workerPid: number | undefined;
+    let contextTokens: number | undefined;
     const result = await runner({
       provider,
-      executable: provider === "claude" ? "claude" : "agy",
-      ...(provider === "claude" ? { stdin: prompt } : {}),
-      args: provider === "claude" ? ["-p", "--output-format", "json", "--dangerously-skip-permissions",
+      executable: claude ? "claude" : "agy",
+      ...(claude ? {
+        stdin: prompt,
+        onStart: (pid: number) => { workerPid = pid; },
+        onLine: (line: string) => {
+          const event = readClaudeEvent(line);
+          if (!liveId && event.sessionId) {
+            liveId = conversationId!;
+            touchedAt = Date.now();
+            try {
+              recordAgentConversation(conversationsFile, { provider, profile: profile.id, conversationId: liveId, cwd,
+                status: "running", ownerPid: workerPid, ...sent, now: now() });
+            } catch { /* ignore metadata store errors */ }
+          }
+          contextTokens = event.contextTokens ?? contextTokens;
+          active(event.activity);
+          return event.type === "result";
+        },
+      } : {}),
+      args: claude ? ["-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions",
         ...(model ? ["--model", model] : []),
         ...(claudeTitle ? ["--name", claudeTitle] : []),
         ...(effort ? ["--effort", effort] : []),
-        ...(sessionId ? ["--resume", sessionId] : [])] : buildAgyAskArgs({
+        ...(sessionId ? ["--resume", sessionId] : ["--session-id", conversationId!])] : buildAgyAskArgs({
         prompt,
         ...(model ? { model } : {}),
         ...(sessionId ? { sessionId } : {}),
       }),
       cwd,
-      timeoutMs,
     });
-    if (result.spawnError || result.timedOut || result.exitCode !== 0) {
-      let recordedSessionId = sessionId;
-      if (result.timedOut && !recordedSessionId && result.stdout) {
-        try {
-          recordedSessionId = (provider === "claude" ? parseClaudeResult(result.stdout) : parseAgyJson(result.stdout)).conversationId;
-        } catch { /* No complete provider receipt arrived before the timeout. */ }
+    if (result.spawnError || result.exitCode !== 0) {
+      let detail = failureSummary(result);
+      if (claude && result.stdout) {
+        try { detail = parseClaudeResult(result.stdout).errorMessage ?? detail; } catch { /* Keep the command's own output. */ }
       }
+      const recordedSessionId = liveId ?? sessionId;
       if (recordedSessionId) {
         try {
           recordAgentConversation(conversationsFile, {
             provider, profile: profile.id, conversationId: recordedSessionId, cwd,
-            status: "failed", submissionUncertain: Boolean(result.timedOut), now: now(),
+            status: "failed", now: now(),
           });
         } catch { /* ignore metadata store errors */ }
       }
@@ -1434,9 +1601,8 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
         ...modelFields(undefined),
         ...(effort ? { effort } : {}),
         exitCode: result.exitCode,
-        timedOut: result.timedOut,
-        ...(result.timedOut ? timeoutContinuation(recordedSessionId) : {}),
-        error: failureSummary(result),
+        ...(liveId ? interruptedContinuation(liveId) : {}),
+        error: detail,
       }, 1);
       return;
     }
@@ -1469,7 +1635,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
             executable: "claude",
             args: claudeArgs,
             cwd,
-            timeoutMs: Math.min(timeoutMs, 30_000),
+            timeoutMs: 30_000,
           });
           const opened = !openResult.spawnError && !openResult.timedOut && openResult.exitCode === 0;
           const alreadyOpen = !opened && /is open in another terminal/i.test(failureSummary(openResult));
@@ -1495,6 +1661,8 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
           recordAgentConversation(conversationsFile, {
             provider, profile: profile.id, conversationId: recordedSessionId, cwd,
             status: ok ? "completed" : "failed",
+            ...(liveId ? {} : sent),
+            contextPercent: contextPercent(contextTokens, claudeResult?.contextWindow),
             ...(desktopOpen?.opened ? { desktopOpened: true } : {}), now: now(),
           });
         } catch { /* ignore metadata store errors */ }
@@ -1535,6 +1703,9 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
       }, 1);
     }
     return;
+    } finally {
+      quiet.stop();
+    }
   }
 
   if (subcommand === "open") {

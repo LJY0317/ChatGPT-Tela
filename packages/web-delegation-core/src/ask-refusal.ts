@@ -1,5 +1,5 @@
 import { CliRefusalError, diagnosticFingerprint, emitDiagnosticIncident } from "@tela/core";
-import { isWebCallerReason, isWebCallerReasonNote } from "./caller-reason";
+import { isWebCallerReasonNote } from "./caller-reason";
 import { isDelegationFailureCode, type DelegationHumanAction, type DelegationSubmissionState, type DelegationFailureCode } from "./failure";
 import type { WebExecutionMode } from "./index";
 import { isRetiredWebProviderId, type ArchivedWebProviderId, type WebProviderId } from "./provider";
@@ -12,7 +12,7 @@ const actions = {
   transcript_unsaved: "recover_turn", session_busy: "retry_request",
   profile_capacity: "retry_request", inspect_active: "retry_request", cleanup_active: "retry_request",
   application_update_in_progress: "retry_request", broker_unavailable: "retry_request",
-  existing_draft: "resolve_draft", conversation_unavailable: "start_new_conversation",
+  existing_draft: "resolve_draft", conversation_choice_required: "choose_conversation", conversation_unavailable: "start_new_conversation",
   context_limit: "start_new_conversation", authentication_required: "correct_target",
   permission_denied: "correct_target", model_unavailable: "correct_target",
   quota_exhausted: "retry_request", rate_limited: "retry_request",
@@ -50,13 +50,10 @@ export function requireActiveWebRecord(record: ArchivedDelegationTranscript): Ar
   return record as ArchivedDelegationTranscript<WebProviderId>;
 }
 
-export function validateCallerReason(reason: unknown, continuing: boolean, note?: unknown): void {
-  if (note !== undefined && (!reason || !isWebCallerReasonNote(note))) {
-    throw new WebAskRefusal("invalid_request", "--reason-note requires --reason and one nonempty line up to 240 characters", "request_validation");
-  }
+export function validateNewReason(reason: unknown, continuing: boolean): void {
   if (reason === undefined) return;
-  if (!isWebCallerReason(reason)) throw new WebAskRefusal("invalid_request", "--reason must be new_topic or continuation_failed", "request_validation");
-  if (continuing) throw new WebAskRefusal("invalid_request", "--reason requires a new conversation (use --rotate with --session)", "request_validation");
+  if (!isWebCallerReasonNote(reason)) throw new WebAskRefusal("invalid_request", "--new requires a short reason on one line, up to 240 characters", "request_validation");
+  if (continuing) throw new WebAskRefusal("invalid_request", "--new starts a new conversation, so it cannot be combined with --session (add --rotate to replace that conversation)", "request_validation");
 }
 
 export function webAskNextAction(code: WebAskErrorCode, state: DelegationSubmissionState): WebAskNextAction {
@@ -70,6 +67,7 @@ const nextActionGuidance: Readonly<Record<WebAskResolvedNextAction, string>> = {
   correct_target: "Check the provider, profile, sign-in, or request options, then try again.",
   select_session: "Choose a valid session ID from web sessions, then try again.",
   start_new_conversation: "Start a new conversation without --session (or use --rotate).",
+  choose_conversation: "Add one continueWith value or --new \"<short reason>\", then send the same request again.",
   resolve_draft: "Review the existing composer draft, or pass --replace-draft with consent.",
   wait: "Wait briefly, then send the same request again.",
   wait_until_reset: "Wait until quota resets, then send the same request again.",
