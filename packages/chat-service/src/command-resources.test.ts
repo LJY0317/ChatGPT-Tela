@@ -13,12 +13,13 @@ import {
 } from "./command-resources";
 import { consumeProcessOutput, type ProcessOutputState } from "./process-output";
 
+const LIMITS_PATH = join("config", COMMAND_LIMITS_FILENAME);
 const GB = 1024 ** 3;
 const MIN = 60 * 1000;
 
 test("pure decision warns at 50% and 75% once each, stops above the limit, then escalates to kill", () => {
   let nowMs = 5_000;
-  const guard = new CommandResourceGuard({ physicalRamBytes: 32 * GB, memoryLimitPercent: 100, now: () => nowMs });
+  const guard = new CommandResourceGuard({ limitsPath: LIMITS_PATH, physicalRamBytes: 32 * GB, memoryLimitPercent: 100, now: () => nowMs });
 
   // Below 50%: no notice.
   expect(guard.evaluate({ memoryBytes: 15 * GB, cpuNsByPid: new Map([[1, 0]]) }))
@@ -61,7 +62,9 @@ test("pure decision warns at 50% and 75% once each, stops above the limit, then 
   expect(stop.notices).toHaveLength(1);
   expect(stop.notices[0]).toStartWith("[Tela] ");
   expect(stop.notices[0]).toContain("33.0 GB");
-  expect(stop.notices[0]).toContain(COMMAND_LIMITS_FILENAME);
+  expect(stop.notices[0]).toContain(LIMITS_PATH);
+  expect(stop.notices[0]).toContain('{"version":1,"memoryLimitPercent":N}');
+  expect(stop.notices[0]).toContain("ask the user");
 
   // Next sample still above 100%: escalate to kill without repeating the stop notice.
   nowMs += 5_000;
@@ -71,7 +74,7 @@ test("pure decision warns at 50% and 75% once each, stops above the limit, then 
 
 test("pure decision scales warnings to custom memoryLimitPercent and disables stop when 0", () => {
   let nowMs = 5_000;
-  const custom = new CommandResourceGuard({ physicalRamBytes: 10 * GB, memoryLimitPercent: 200, now: () => nowMs });
+  const custom = new CommandResourceGuard({ limitsPath: LIMITS_PATH, physicalRamBytes: 10 * GB, memoryLimitPercent: 200, now: () => nowMs });
   // 50% of 200% (20 GB) = 10 GB.
   expect(custom.evaluate({ memoryBytes: 9.9 * GB, cpuNsByPid: new Map() }).notices).toEqual([]);
   nowMs += 5_000;
@@ -89,7 +92,7 @@ test("pure decision scales warnings to custom memoryLimitPercent and disables st
   expect(custom.evaluate({ memoryBytes: 20.1 * GB, cpuNsByPid: new Map() }).action).toBe("terminate");
 
   // memoryLimitPercent = 0 disables stopping; warnings use physical RAM.
-  const disabled = new CommandResourceGuard({ physicalRamBytes: 10 * GB, memoryLimitPercent: 0, now: () => nowMs });
+  const disabled = new CommandResourceGuard({ limitsPath: LIMITS_PATH, physicalRamBytes: 10 * GB, memoryLimitPercent: 0, now: () => nowMs });
   expect(disabled.evaluate({ memoryBytes: 5 * GB, cpuNsByPid: new Map() }).notices).toHaveLength(1);
   nowMs += 5_000;
   expect(disabled.evaluate({ memoryBytes: 7.5 * GB, cpuNsByPid: new Map() }).notices).toHaveLength(1);
@@ -101,7 +104,7 @@ test("pure decision scales warnings to custom memoryLimitPercent and disables st
 test("pure decision warns on continuous CPU >= 0.9 core at 30m, 1h, 2h, 4h and resets below 0.9", () => {
   let nowMs = 0;
   let cpuNs = 0;
-  const guard = new CommandResourceGuard({ physicalRamBytes: 32 * GB, now: () => nowMs });
+  const guard = new CommandResourceGuard({ limitsPath: LIMITS_PATH, physicalRamBytes: 32 * GB, now: () => nowMs });
 
   // Initial baseline sample.
   expect(guard.evaluate({ memoryBytes: 100 * 1024 * 1024, cpuNsByPid: new Map([[10, cpuNs]]) }))
@@ -153,7 +156,7 @@ test("pure decision warns on continuous CPU >= 0.9 core at 30m, 1h, 2h, 4h and r
 
 test("pure decision sums positive per-pid CPU deltas when a member exits", () => {
   let nowMs = 0;
-  const guard = new CommandResourceGuard({ physicalRamBytes: 32 * GB, now: () => nowMs });
+  const guard = new CommandResourceGuard({ limitsPath: LIMITS_PATH, physicalRamBytes: 32 * GB, now: () => nowMs });
 
   // Baseline: pid 1 has huge accumulated CPU (1000s), pid 2 has 0.
   guard.evaluate({ memoryBytes: 0, cpuNsByPid: new Map([[1, 1000e9], [2, 0]]) });

@@ -16,6 +16,7 @@ import { commandInvocation } from "./command-environment";
 import { assertTerminalSupported, commandIdentity, commandInput, commandInputAvailable, spawnCommand, terminalRequested, type CommandChild } from "./command-terminal";
 import {
   appendResourceNotice,
+  commandLimitsPath,
   CommandResourceGuard,
   createWindowsProcessJob,
   DEFAULT_SAMPLE_INTERVAL_MS,
@@ -196,6 +197,7 @@ export async function runProcessOwnerWorker(guardOverrides: ResourceGuardOverrid
   const resourceGuard = new CommandResourceGuard({
     physicalRamBytes: guardOverrides.physicalRamBytes ?? totalmem(),
     memoryLimitPercent: readMemoryLimitPercent(input.approvedRootsPath),
+    limitsPath: commandLimitsPath(input.approvedRootsPath),
   });
   const checkResources = () => {
     if (state !== "running" || !child?.pid) return;

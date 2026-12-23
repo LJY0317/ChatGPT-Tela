@@ -95,7 +95,7 @@ test("resource guard stops a runaway command above the injected memory limit and
     };
     expect(final.state).toBe("signaled");
     expect(final.output).toContain("[Tela] Stopped command:");
-    expect(final.output).toContain(COMMAND_LIMITS_FILENAME);
+    expect(final.output).toContain(join(state, COMMAND_LIMITS_FILENAME));
   } finally {
     if (workspaceId && operationId) {
       try { await runtime.call("cancel_process", { workspace_id: workspaceId, operation_id: operationId }); } catch { /* Already stopped. */ }

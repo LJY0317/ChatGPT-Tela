@@ -116,8 +116,9 @@ A command that Tela stopped can still show `exitCode: 0` when its shell had
 already ended, so read the output as well.
 
 To change the limit, create `command-limits-v1.json` next to
-`approved-roots-v1.json` in Tela's `chat` configuration folder. It applies to
-commands started afterwards:
+`approved-roots-v1.json` in Tela's `chat` configuration folder. The stop notice
+shows the full path. The file is read when a command starts, so remove it after
+starting one command to raise the limit only for that one:
 
 ```json
 { "version": 1, "memoryLimitPercent": 100 }

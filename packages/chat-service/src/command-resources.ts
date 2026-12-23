@@ -23,10 +23,15 @@ export interface ResourceDecision {
   readonly action: ResourceAction;
 }
 
-/** Optional owner file next to the approved roots. An unusable file never blocks a command. */
+/** Optional owner file next to the approved roots. */
+export function commandLimitsPath(approvedRootsPath: string): string {
+  return join(dirname(approvedRootsPath), COMMAND_LIMITS_FILENAME);
+}
+
+/** An unusable file never blocks a command. */
 export function readMemoryLimitPercent(approvedRootsPath: string): number {
   try {
-    const value = JSON.parse(readBoundedProcessState(join(dirname(approvedRootsPath), COMMAND_LIMITS_FILENAME), 16 * 1024).toString("utf8"));
+    const value = JSON.parse(readBoundedProcessState(commandLimitsPath(approvedRootsPath), 16 * 1024).toString("utf8"));
     const percent = value.memoryLimitPercent;
     if (value.version === 1 && Number.isSafeInteger(percent) && (percent === 0 || (percent >= 10 && percent <= 1000))) return percent;
   } catch { /* Missing or unreadable: use the default. */ }
@@ -43,6 +48,7 @@ function formatGb(bytes: number): string {
 export class CommandResourceGuard {
   readonly #physicalRamBytes: number;
   readonly #memoryLimitPercent: number;
+  readonly #limitsPath: string;
   readonly #now: () => number;
   #warned50 = false;
   #warned75 = false;
@@ -55,10 +61,12 @@ export class CommandResourceGuard {
   constructor(options: {
     readonly physicalRamBytes: number;
     readonly memoryLimitPercent?: number;
+    readonly limitsPath: string;
     readonly now?: () => number;
   }) {
     this.#physicalRamBytes = options.physicalRamBytes;
     this.#memoryLimitPercent = options.memoryLimitPercent ?? DEFAULT_MEMORY_LIMIT_PERCENT;
+    this.#limitsPath = options.limitsPath;
     this.#now = options.now ?? Date.now;
   }
 
@@ -83,7 +91,7 @@ export class CommandResourceGuard {
           this.#warned75 = true;
           action = "terminate";
           notices.push(
-            `[Tela] Stopped command: memory reached ${formatGb(sample.memoryBytes)} GB, above the ${this.#memoryLimitPercent}% limit (${formatGb(stopLimitBytes)} GB of ${formatGb(this.#physicalRamBytes)} GB physical RAM; override in ${COMMAND_LIMITS_FILENAME}).`,
+            `[Tela] Stopped command: memory reached ${formatGb(sample.memoryBytes)} GB, above the ${this.#memoryLimitPercent}% limit (${formatGb(stopLimitBytes)} GB of ${formatGb(this.#physicalRamBytes)} GB physical RAM). Run unchanged, it will probably be stopped again, so first check whether it ever finishes. If it really needs this much memory, ask the user before raising the limit: save {"version":1,"memoryLimitPercent":N} (N is a percentage of physical RAM, up to 1000) as ${this.#limitsPath}. It applies to commands started afterwards.`,
           );
         } else {
           action = "kill";
