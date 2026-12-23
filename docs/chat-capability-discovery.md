@@ -8,13 +8,14 @@ call, so a listed tool is neither permission nor proof of success.
 | Tool | Notes |
 | --- | --- |
 | `open_workspace` | Opens an approved folder and returns its instructions; creates private review state |
-| `list_directory`, `search_text` | Bounded; report partial coverage |
-| `read`, `read_many` | Exact relative files and ranges; `max_total_lines` bounds a batch. `read` returns the text as `fileText` |
+| `list_directory` | Bounded; reports partial coverage |
+| `search_text` | Searches the files Git tracks or would add first, then ignored ones. `scanComplete=false` means project files were missed; `ignoredFilesPartial` concerns ignored files only |
+| `read`, `read_many` | Exact relative files and ranges; `max_total_lines` bounds a batch. `read` returns the text as `fileText`, or a PNG, JPEG, GIF or WebP up to 5 MiB as an image. `read_many` returns `files` |
 | `apply_patch` | Applies file changes as one transaction; inspect before repeating |
 | `exec_command` | Runs with the OS user's permissions under an operation ID |
 | `write_stdin` | Input to a live process, or its new output when `chars` is omitted; may consume output |
 | `list_processes`, `process_status` | Status without consuming output |
-| `show_changes` | Diff against a private baseline, which it may advance; never commits |
+| `show_changes` | Diff against a private baseline, which it may advance; never commits. The model gets at most 24,000 characters (`patchTruncated`); the review card gets up to 1 MiB |
 
 ## Commands
 
@@ -54,8 +55,11 @@ Never repeat an uncertain change through the other connection.
 that exact set is still in context. If it matches, the reply has
 `instructionsUnchanged: true` and an empty list, which means keep using the set,
 not that there is none. A changed set returns in full and replaces the old one.
-Files in `availableInstructionFiles` must be read separately; the revision does
-not cover them.
+
+Every other result carries the current `instructionRevision`. When it differs
+from the one you hold, open the workspace again before continuing. It covers the
+text of the global, root and listed nested files. Files in
+`availableInstructionFiles` must still be read separately.
 
 ## Worktrees
 

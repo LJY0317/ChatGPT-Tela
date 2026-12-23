@@ -118,7 +118,8 @@ export interface WebCommandOptions {
   readonly repoRoot?: string;
   readonly onAskRequest?: (request: WebAskRequest) => void;
   /** Commands that Tela Chat is still running, from any caller. */
-  readonly listRunningCommands?: () => Promise<readonly { readonly workspaceName: string; readonly startedAt: string }[]>;
+  readonly listRunningCommands?: () => Promise<readonly { readonly workspaceName: string; readonly startedAt: string;
+    readonly workspaceId: string; readonly operationId: string }[]>;
   readonly listGeminiTasks?: (slot: number) => readonly GeminiTask[];
   readonly listPresentProfiles?: (providerId: WebProviderId) => readonly number[];
   readonly now?: () => number;
@@ -1125,8 +1126,8 @@ async function commandsLeftRunning(result: WebAskCommandResult, list: WebCommand
   const since = Date.parse(result.turn.createdAt);
   const running = (await list().catch(() => [])).filter(command => Date.parse(command.startedAt) >= since);
   if (!running.length) return undefined;
-  return { message: "Commands started during this delegation are still running here. Removing the folder can break them. Check with tela maintenance processes.",
-    commands: running.map(({ workspaceName, startedAt }) => ({ folder: workspaceName, startedAt })) };
+  return { message: "Commands started during this delegation are still running here and keep using memory and CPU. Removing the folder can break them but does not stop them. Check with tela maintenance processes; stop one with tela maintenance cancel-process <workspaceId> <operationId>.",
+    commands: running.map(({ workspaceName, startedAt, workspaceId, operationId }) => ({ folder: workspaceName, startedAt, workspaceId, operationId })) };
 }
 
 /** A clean completed ask omits the echoed prompt and, unless requested or unsaved, the answer. */

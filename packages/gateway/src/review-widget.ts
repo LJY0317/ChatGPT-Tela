@@ -88,6 +88,8 @@ export const CHATGPT_TELA_REVIEW_WIDGET_HTML = String.raw`<!doctype html>
     function count(value) { return Number.isSafeInteger(value) && value >= 0 ? String(value) : "0"; }
     function toolPayload(envelope) {
       if (!envelope || typeof envelope !== "object" || envelope.isError === true) return undefined;
+      const review = envelope._meta?.["tela/review"];
+      if (review && typeof review === "object") return review;
       if (envelope.structuredContent && typeof envelope.structuredContent === "object") return envelope.structuredContent;
       const items = Array.isArray(envelope.content) ? envelope.content : [];
       const text = items.find((item) => item && item.type === "text" && typeof item.text === "string")?.text;
@@ -120,6 +122,7 @@ export const CHATGPT_TELA_REVIEW_WIDGET_HTML = String.raw`<!doctype html>
       removalsCount.textContent = "-" + count(summary.removals);
       scope.textContent = delta?.since === "workspace_open" ? "Since workspace open" : delta ? "Since last review" : result.historical === true ? "Saved review" : "Current workspace";
       const notices = [];
+      if ((delta ?? result).patchTruncated === true) notices.push("The diff is too large to show in full.");
       if (result.reviewDelta?.available === false) notices.push("Comparison unavailable. Showing the captured workspace changes instead.");
       if (summary.complete === false) notices.push("Line counts are partial; binary or uncaptured files may contain more changes.");
       notice.style.display = notices.length ? "block" : "none";
@@ -178,7 +181,7 @@ export const CHATGPT_TELA_REVIEW_WIDGET_HTML = String.raw`<!doctype html>
     }, { passive: true });
 
     const metadata = window.openai?.toolResponseMetadata;
-    render(metadata?.mcp_tool_result ?? metadata?.call_tool_result ?? { structuredContent: window.openai?.toolOutput });
+    render(metadata?.["tela/review"] ? { _meta: metadata } : metadata?.mcp_tool_result ?? metadata?.call_tool_result ?? { structuredContent: window.openai?.toolOutput });
     try {
       await request("ui/initialize", {
         appInfo: { name: "chatgpt-tela-review", version: "1.0.0" },

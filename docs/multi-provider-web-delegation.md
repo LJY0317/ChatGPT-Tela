@@ -105,9 +105,12 @@ for Gemini Task.
   observed byte counts. Those are not token counts.
 - `runningCommands` appears when commands started during the work are still
   running, for example because a provider reached its own tool-call limit during
-  a test run. It lists each folder and start time for every Tela Chat caller, so
-  it can include another agent's command. Removing a listed folder can break its
-  command; `tela maintenance processes` shows what still runs. Tela never
+  a test run. It lists each folder, start time and ID for every Tela Chat caller,
+  so it can include another agent's command. Removing a listed folder can break
+  its command but does not stop it: a test that never ends keeps taking memory.
+  `tela maintenance processes` shows what still runs, and `tela maintenance
+  cancel-process <workspaceId> <operationId>` stops one, also after its folder
+  was removed. Scripts that shorten this result must keep this field. Tela never
   resends or continues the turn: the caller reads the answer and decides.
 
 ### When nothing was sent

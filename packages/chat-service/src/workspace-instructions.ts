@@ -41,6 +41,42 @@ function readInstruction(root: string, path: string): { readonly bytes: number; 
   return Object.freeze({ bytes: bytes.byteLength, content: bytes.toString("utf8") });
 }
 
+const REVISION_LENGTH = 12;
+const MAX_REMEMBERED_ROOTS = 256;
+/** Nested files found by the last discovery, so a later check needs no folder walk. */
+const nestedFiles = new Map<string, readonly string[]>();
+
+function contentHash(read: () => Buffer | string): string {
+  try { return createHash("sha256").update(read()).digest("hex"); }
+  catch (error) { return `unavailable:${(error as NodeJS.ErrnoException).code ?? "refused"}`; }
+}
+
+/** One short value for the text of every instruction file known for this folder. */
+function revisionOf(root: string, globalPath: string, nested: readonly string[],
+  loaded: ReadonlyMap<string, string> = new Map()): string {
+  const rows: (readonly [string, string])[] = [["global", contentHash(() => loaded.get("global") ?? readFileSync(globalPath))]];
+  for (const name of readdirSync(root).filter(name => INSTRUCTION_NAMES.has(name)).sort()) {
+    rows.push([name, contentHash(() => loaded.get(name) ?? readFileSync(resolveExistingWorkspacePath(root, name)))]);
+  }
+  for (const path of nested) rows.push([path, contentHash(() => readFileSync(resolveExistingWorkspacePath(root, path)))]);
+  return createHash("sha256").update("tela-chat-instructions-v2\0")
+    .update(JSON.stringify([resolve(root), rows])).digest("hex").slice(0, REVISION_LENGTH);
+}
+
+function globalInstructionFile(codexHome?: string): string {
+  return resolve(codexHome ?? resolve(homedir(), ".codex"), "AGENTS.md");
+}
+
+/**
+ * The revision that open_workspace would report now. Every tool result carries it, so a
+ * conversation that keeps using an open workspace can see that its instructions changed.
+ */
+export function currentInstructionRevision(root: string, codexHome?: string): string {
+  const nested = nestedFiles.get(root);
+  if (!nested) return discoverWorkspaceInstructions(root, codexHome === undefined ? {} : { codexHome }).instructionRevision;
+  return revisionOf(root, globalInstructionFile(codexHome), nested);
+}
+
 /**
  * Discover explicit workspace instruction files without silently injecting nested context.
  * Root instructions are loaded when bounded; nested instructions are advertised for an explicit read
@@ -60,8 +96,7 @@ export function discoverWorkspaceInstructions(root: string, options: {
   // Standalone Chat has no Native instruction-revision channel. Read only the
   // conventional user Codex home file; workspace roots do not authorize arbitrary
   // reads elsewhere on the filesystem. Re-resolve it on each explicit discovery.
-  const globalHome = resolve(options.codexHome ?? resolve(homedir(), ".codex"));
-  const globalInstructionPath = resolve(globalHome, "AGENTS.md");
+  const globalInstructionPath = globalInstructionFile(options.codexHome);
   try {
     const fileStat = statSync(globalInstructionPath);
     if (!fileStat.isFile()) throw new Error("global Codex instructions must be a regular file");
@@ -151,8 +186,13 @@ export function discoverWorkspaceInstructions(root: string, options: {
   };
   // The caller supplies a revision only when its exact prior result remains in context.
   // No server-side cache or Native revision can establish delivery to a new Chat.
-  const instructionRevision = createHash("sha256").update("tela-chat-instructions-v1\0")
-    .update(JSON.stringify({ root: resolve(root), ...context })).digest("hex");
+  const nested = context.availableInstructionFiles.filter(path => path.includes("/"));
+  nestedFiles.delete(root);
+  nestedFiles.set(root, nested);
+  if (nestedFiles.size > MAX_REMEMBERED_ROOTS) nestedFiles.delete(nestedFiles.keys().next().value!);
+  // Hash the text being returned, so an edit during discovery still changes the next revision.
+  const instructionRevision = revisionOf(root, globalInstructionPath, nested,
+    new Map(loaded.map(row => [row.source === "global" ? "global" : row.path, row.content])));
   const instructionsUnchanged = options.knownInstructionRevision === instructionRevision;
   return Object.freeze({ ...context, instructionRevision, instructionsUnchanged,
     instructions: instructionsUnchanged ? Object.freeze([]) : context.instructions });

@@ -29,18 +29,37 @@ interface Bootstrap {
   readonly rows?: number;
 }
 
+/** The shell held its PID for exactly this long, so only its own children can name it as parent. */
+export interface ExitedShellLifetime {
+  readonly startedAt: number;
+  readonly exitedAt: number;
+}
+
+/** taskkill /T cannot start from an exited shell; end each surviving child tree instead. */
+export function windowsOrphanTreeScript(pid: number, shell: ExitedShellLifetime): string {
+  const utc = (time: number) => `[DateTimeOffset]::FromUnixTimeMilliseconds(${Math.trunc(time)}).UtcDateTime`;
+  return `$ErrorActionPreference='Stop';$from=${utc(shell.startedAt)};$to=${utc(shell.exitedAt)};`
+    + `$children=@(Get-CimInstance Win32_Process -Filter 'ParentProcessId=${pid}'|Where-Object{$born=$_.CreationDate.ToUniversalTime();$born -ge $from -and $born -le $to});`
+    + "if($children.Count -eq 0){exit 1};$failed=0;"
+    + "foreach($child in $children){& taskkill.exe /PID $child.ProcessId /T /F|Out-Null;if($LASTEXITCODE -ne 0){$failed=1}};exit $failed";
+}
+
 /** Only the freshly spawned, isolated owned-process tree is eligible. */
-export async function terminateOwnedProcessTree(pid: number): Promise<void> {
+export async function terminateOwnedProcessTree(pid: number, exitedShell?: ExitedShellLifetime): Promise<void> {
   if (!Number.isSafeInteger(pid) || pid < 1) throw Error("invalid owned process identity");
   if (process.platform === "win32") {
     // Windows has no POSIX process groups; taskkill /T targets this exact owned tree.
+    const [executable, args] = exitedShell
+      ? ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", windowsOrphanTreeScript(pid, exitedShell)]] as const
+      : ["taskkill", ["/PID", String(pid), "/T", "/F"]] as const;
     await new Promise<void>((resolve, reject) => {
-      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+      const killer = spawn(executable, args, { stdio: "ignore", windowsHide: true });
       killer.once("error", reject);
       killer.once("close", code => code === 0 ? resolve() : reject(Error("owned tree cancellation failed")));
     });
   } else {
     // The owned shell is a new session/group leader, never the worker's group.
+    // The group outlives a shell that exited before its children.
     process.kill(-pid, "SIGTERM");
   }
 }
@@ -92,6 +111,7 @@ export async function runProcessOwnerWorker(): Promise<void> {
   const output: ProcessOutputState = { chunks: [], outputBytes: 0, baseOffset: 0, readOffset: 0, truncated: false };
   let state: ProcessOperationState = "starting", child: CommandChild | undefined;
   let exitCode: number | undefined, signal: string | undefined, endedAt: string | undefined;
+  let shellStartedAt = 0, shellExitedAt: number | undefined;
   const completionWaiters = new Set<() => void>();
   const waitForCompletion = (observationSignal?: AbortSignal, duration?: number): Promise<void> => {
     if (!["starting", "running"].includes(state) || observationSignal?.aborted) return Promise.resolve();
@@ -138,10 +158,13 @@ export async function runProcessOwnerWorker(): Promise<void> {
       commandInput(child, chars, dimensions);
     },
     async cancelOwnedExecution() {
-      workspace(); // Re-prove the original approved workspace before ending owned work.
+      // This worker started the tree itself. Its folder may already be gone and
+      // its shell may have exited; neither makes the remaining work unowned.
       if (state !== "starting" && state !== "running") return snapshot();
-      if (!child?.pid || child.exitCode !== null || child.signalCode !== null) throw Error("owned execution has no live started process");
-      await terminateOwnedProcessTree(child.pid);
+      if (!child?.pid) throw Error("owned execution has no started process");
+      const exited = child.exitCode !== null || child.signalCode !== null;
+      await terminateOwnedProcessTree(child.pid, exited
+        ? { startedAt: shellStartedAt, exitedAt: shellExitedAt ?? Date.now() } : undefined);
       // Signal delivery is not terminal completion (the child can ignore TERM
       // or keep inherited pipes open). Keep the owner reachable for status.
       return snapshot();
@@ -173,12 +196,14 @@ export async function runProcessOwnerWorker(): Promise<void> {
     journal.publishLive(claim, control.descriptor);
     const invocation = commandInvocation(input.command, { cwd, workspaceRoot: root.root });
     try {
+      shellStartedAt = Date.now();
       child = spawnCommand(invocation, cwd, { interactive, ...(tty ? { tty } : {}), detached: process.platform !== "win32" }, output);
     } catch {
       settle(null, null, true);
       throw new Error("worker could not start the requested command");
     }
     child.once("spawn", () => { state = "running"; process.stdout.write("TELA_OPERATION_READY\n"); });
+    child.once("exit", () => { shellExitedAt = Date.now(); });
     child.once("error", () => {
       if (child?.pid === undefined) settle(null, null, true);
       else {

@@ -12,12 +12,16 @@ import { resolvePackagedMenuBarLaunch } from "./runtime";
 import { LocalServiceSupervisor } from "@tela/service-supervisor";
 import { ChatServiceClient, descriptorForService } from "@tela/service-protocol/client";
 
+/** These commands matter most when runaway work has made the whole computer slow. */
+const MAINTENANCE_STATUS_TIMEOUT_MS = 15_000;
+
 async function maintenanceChatClient(options: PackagedLifecycleOptions): Promise<ChatServiceClient> {
   const paths = resolveProductPaths(options);
   const owner = readOwnershipManifest(paths.installManifest);
   if (!owner) throw Error("No owned Tela installation");
   const current = await new LocalServiceSupervisor({ installId: owner.installId }).current({
-    service: "chat", descriptorPath: join(paths.serviceRuntime("chat"), "descriptor.json") });
+    service: "chat", descriptorPath: join(paths.serviceRuntime("chat"), "descriptor.json"),
+    requestTimeoutMs: MAINTENANCE_STATUS_TIMEOUT_MS });
   if (!current || current.status.state !== "ready") throw Error("Chat service is unavailable for maintenance");
   return new ChatServiceClient(descriptorForService(current.descriptor, "chat"));
 }

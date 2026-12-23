@@ -306,7 +306,9 @@ test("OS-backed config lock never steals a slow live holder, recovers immediatel
       db.exec("BEGIN IMMEDIATE");
       console.log("LOCKED");
       setInterval(() => { db.exec("SELECT 1"); }, 10_000);
-    `], { stdout: "pipe", stderr: "pipe" });
+      // The test holds this pipe open, so the holder cannot outlive an interrupted run.
+      process.stdin.on("end", () => process.exit()).resume();
+    `], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     const reader = holder.stdout.getReader();
     const firstChunk = await reader.read();
     expect(new TextDecoder().decode(firstChunk.value)).toContain("LOCKED");

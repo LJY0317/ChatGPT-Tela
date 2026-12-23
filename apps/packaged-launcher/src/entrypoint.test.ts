@@ -327,14 +327,14 @@ test("one compiled runtime dispatches isolated daemons, CLI and a real owned com
     const opened = await call("open_workspace", { path: project });
     expect(opened.isError).not.toBe(true);
     const localWorkspace = JSON.parse((opened.content as { text: string }[])[0]!.text);
-    const read = await call("read", { workspace_id: localWorkspace.id, path: "result.txt" });
+    const read = await call("read", { workspace_id: localWorkspace.workspace_id, path: "result.txt" });
     expect(read.isError).not.toBe(true);
     expect(JSON.stringify(read.content)).toContain("shared-runtime-worker");
     const fileOpened = await fileCall("open_workspace", { path: project });
     expect(fileOpened.isError).not.toBe(true);
     const fileWorkspace = JSON.parse((fileOpened.content as { text: string }[])[0]!.text);
-    expect(fileWorkspace.id).toBe(localWorkspace.id);
-    const fileScope = { workspace_id: fileWorkspace.id };
+    expect(fileWorkspace.workspace_id).toBe(localWorkspace.workspace_id);
+    const fileScope = { workspace_id: fileWorkspace.workspace_id };
     expect(JSON.stringify((await fileCall("read", { ...fileScope, path: "result.txt" })).content)).toContain("shared-runtime-worker");
     expect(JSON.stringify((await fileCall("list_directory", { ...fileScope })).content)).toContain("result.txt");
     expect(JSON.stringify((await fileCall("search_text", { ...fileScope, query: "shared-runtime-worker" })).content)).toContain("result.txt");
@@ -352,18 +352,18 @@ test("one compiled runtime dispatches isolated daemons, CLI and a real owned com
     expect(command.isError).not.toBe(true);
     expect(readFileSync(join(project, "generic-command.txt"), "utf8").trim()).toBe("generic-runtime");
     expect((await fileCall("read", { ...fileScope, path: "result.txt", extra: true })).isError).toBe(true);
-    await denied("read", { workspace_id: localWorkspace.id, path: "../unapproved-project/result.txt" }, "path escapes the workspace");
-    const write = await call("exec_command", { workspace_id: localWorkspace.id, cmd: "echo upgraded-runtime > upgraded.txt" });
+    await denied("read", { workspace_id: localWorkspace.workspace_id, path: "../unapproved-project/result.txt" }, "path escapes the workspace");
+    const write = await call("exec_command", { workspace_id: localWorkspace.workspace_id, cmd: "echo upgraded-runtime > upgraded.txt" });
     expect(write.isError).not.toBe(true);
     expect(readFileSync(join(project, "upgraded.txt"), "utf8").trim()).toBe("upgraded-runtime");
     manageChatApprovedRoots(policyPath, "disallow-root", project);
     expect(await policy.workspacePolicyFingerprint()).toBe(chatApprovedRootsFingerprint(saved));
-    expect((await call("read", { workspace_id: localWorkspace.id, path: "result.txt" })).isError).not.toBe(true);
+    expect((await call("read", { workspace_id: localWorkspace.workspace_id, path: "result.txt" })).isError).not.toBe(true);
     expect(await policy.workspacePolicyFingerprint(undefined, "POST")).toBe(empty);
     expect(await inventory()).toEqual([]);
     expect((await workspaceClient.listTools()).tools).toEqual(workspaceTools);
     await denied("open_workspace", { path: project }, "unavailable");
-    await denied("read", { workspace_id: localWorkspace.id, path: "result.txt" }, "unavailable");
+    await denied("read", { workspace_id: localWorkspace.workspace_id, path: "result.txt" }, "unavailable");
     expect((await fileCall("read", { ...fileScope, path: "generic.txt" })).isError).toBe(true);
     expect((await fileCall("apply_patch", { ...fileScope, patch: "*** Begin Patch\n*** Delete File: generic.txt\n*** End Patch" })).isError).toBe(true);
     expect(readFileSync(join(project, "generic.txt"), "utf8").trim()).toBe("second");
@@ -371,7 +371,7 @@ test("one compiled runtime dispatches isolated daemons, CLI and a real owned com
     // itself must still be denied, not merely hidden by the empty catalog.
     const other = manageChatApprovedRoots(policyPath, "allow-root", outside);
     expect(await policy.workspacePolicyFingerprint(undefined, "POST")).toBe(chatApprovedRootsFingerprint(other));
-    await denied("read", { workspace_id: localWorkspace.id, path: "result.txt" }, "no longer inside locally approved roots");
+    await denied("read", { workspace_id: localWorkspace.workspace_id, path: "result.txt" }, "no longer inside locally approved roots");
     await denied("open_workspace", { path: project }, "outside locally approved roots");
     expect(readFileSync(join(project, "result.txt"), "utf8").trim()).toBe("shared-runtime-worker");
     expect(readFileSync(join(outside, "result.txt"), "utf8")).toBe("outside sentinel");
@@ -605,7 +605,7 @@ test("compiled Tela Chat payload runs isolated local Chat and optional Gateway w
       expect(restrictedClient.getInstructions()).toContain("Local permission: read-only");
       const opened = await restrictedClient.callTool({ name: "open_workspace", arguments: { path: project } });
       expect(opened.isError).not.toBe(true);
-      const id = JSON.parse((opened.content as { text: string }[])[0]!.text).id;
+      const id = JSON.parse((opened.content as { text: string }[])[0]!.text).workspace_id;
       const denied = await restrictedClient.callTool({ name: "exec_command",
         arguments: { workspace_id: id, cmd: "echo forbidden" } });
       expect(denied.isError).toBe(true);
@@ -627,7 +627,7 @@ test("compiled Tela Chat payload runs isolated local Chat and optional Gateway w
       expect((await filesClient.callTool({ name: "exec_command", arguments: {} })).isError).toBe(true);
       const opened = await filesClient.callTool({ name: "open_workspace", arguments: { path: project } });
       expect(opened.isError).not.toBe(true);
-      const id = JSON.parse((opened.content as { text: string }[])[0]!.text).id;
+      const id = JSON.parse((opened.content as { text: string }[])[0]!.text).workspace_id;
       expect(JSON.stringify((await filesClient.callTool({ name: "read", arguments: { workspace_id: id, path: "sample.txt" } })).content)).toContain("local sample");
     } finally { await filesClient.close(); }
 
@@ -640,7 +640,7 @@ test("compiled Tela Chat payload runs isolated local Chat and optional Gateway w
     const opened = await call("open_workspace", { path: project });
     expect(opened.isError).not.toBe(true);
     const workspace = JSON.parse((opened.content as { text: string }[])[0]!.text);
-    const scope = { workspace_id: workspace.id };
+    const scope = { workspace_id: workspace.workspace_id };
     expect(JSON.stringify((await call("read", { ...scope, path: "sample.txt" })).content)).toContain("local sample");
     expect((await call("apply_patch", { ...scope, patch: "*** Begin Patch\n*** Add File: created.txt\n+chat-only\n*** End Patch" })).isError).not.toBe(true);
     expect(readFileSync(join(project, "created.txt"), "utf8").trim()).toBe("chat-only");

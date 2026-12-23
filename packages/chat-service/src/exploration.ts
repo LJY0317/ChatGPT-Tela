@@ -1,4 +1,5 @@
-import { lstatSync, readFileSync, readdirSync, statSync, type Dirent } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { closeSync, lstatSync, openSync, readFileSync, readSync, readdirSync, type Dirent } from "node:fs";
 import { relative, resolve, sep } from "node:path";
 import type { ChatWorkspaceRegistry } from "./workspaces";
 import { resolveExistingWorkspacePath, resolveWorkspaceDirectory } from "./paths";
@@ -7,6 +8,8 @@ const SKIPPED_SEARCH_DIRECTORIES = new Set([".git", ".hg", ".svn", "node_modules
 const MAX_DIRECTORY_ENTRIES = 400;
 const MAX_SEARCH_RESULTS = 200;
 const MAX_SEARCH_FILES = 4_096;
+const MAX_GIT_SEARCH_FILES = 20_000;
+const BINARY_PROBE_BYTES = 8 * 1024;
 const MAX_SEARCH_DIRECTORIES = 4_096;
 const MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_SEARCH_TOTAL_BYTES = 32 * 1024 * 1024;
@@ -37,7 +40,32 @@ export interface ChatTextSearchResult {
   readonly binaryFilesSkipped: number;
   readonly oversizedFilesSkipped: number;
   readonly hasMore: boolean;
+  /** Covers the project files: what Git tracks or would add, or every searched folder outside Git. */
   readonly scanComplete: boolean;
+  /** Present when files that Git ignores were only partly searched. */
+  readonly ignoredFilesPartial?: true;
+}
+
+/** Project files in Git's own view, relative to the folder; undefined outside a usable repository. */
+function gitProjectFiles(directory: string): readonly string[] | undefined {
+  const list = (...selection: string[]) => execFileSync("git", ["-c", "core.fsmonitor=false", "ls-files", "-z", ...selection], {
+    cwd: directory, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+  }).split("\0").filter(path => path && !path.endsWith("/"));
+  try {
+    // New files under dependency or build folders are output that nobody has ignored yet.
+    return [...list("--cached"), ...list("--others", "--exclude-standard")
+      .filter(path => !path.split("/").slice(0, -1).some(part => SKIPPED_SEARCH_DIRECTORIES.has(part)))];
+  } catch { return undefined; }
+}
+
+function looksBinary(absolute: string): boolean {
+  const descriptor = openSync(absolute, "r");
+  try {
+    const head = Buffer.alloc(BINARY_PROBE_BYTES);
+    return head.subarray(0, readSync(descriptor, head, 0, head.length, 0)).includes(0);
+  } finally { closeSync(descriptor); }
 }
 
 function portableRelative(root: string, absolute: string): string {
@@ -83,13 +111,13 @@ export class ChatExplorationTools {
     });
   }
 
-  searchText(input: {
+  async searchText(input: {
     readonly workspaceId: string;
     readonly query: string;
     readonly path?: string;
     readonly caseSensitive?: boolean;
     readonly maxResults?: number;
-  }): ChatTextSearchResult {
+  }): Promise<ChatTextSearchResult> {
     const workspace = this.workspaces.get(input.workspaceId);
     if (typeof input.query !== "string" || !input.query || input.query.includes("\u0000")) {
       throw new Error("search query is invalid");
@@ -116,11 +144,25 @@ export class ChatExplorationTools {
     let binaryFilesSkipped = 0;
     let oversizedFilesSkipped = 0;
     let scanComplete = true;
+    let ignoredFilesPartial = false;
     let hasMore = false;
 
+    // Search the project's own files first. Ignored build output is often far
+    // larger and must not use up the budget before the source is covered.
+    const projectFiles = startStat.isDirectory() ? gitProjectFiles(start) : undefined;
+    const project = new Map<string, string>();
+    for (const path of projectFiles ?? []) {
+      if (project.size >= MAX_GIT_SEARCH_FILES) { scanComplete = false; break; }
+      const absolute = resolve(start, path);
+      project.set(absolute.normalize("NFC"), absolute);
+    }
+    files.push(...project.values());
+    const incomplete = (ignored: boolean) => { if (ignored) ignoredFilesPartial = true; else scanComplete = false; };
+    const walkIsIgnored = projectFiles !== undefined;
+    let walked = 0;
     while (directories.length > 0) {
-      if (directoriesScanned >= MAX_SEARCH_DIRECTORIES || files.length >= MAX_SEARCH_FILES) {
-        scanComplete = false;
+      if (directoriesScanned >= MAX_SEARCH_DIRECTORIES || walked >= MAX_SEARCH_FILES) {
+        incomplete(walkIsIgnored);
         break;
       }
       const directory = directories.shift()!;
@@ -129,7 +171,7 @@ export class ChatExplorationTools {
       try {
         entries = readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
       } catch {
-        scanComplete = false;
+        incomplete(walkIsIgnored);
         continue;
       }
       for (const entry of entries) {
@@ -139,36 +181,46 @@ export class ChatExplorationTools {
           if (!SKIPPED_SEARCH_DIRECTORIES.has(entry.name)) directories.push(absolute);
           continue;
         }
-        if (entry.isFile()) files.push(absolute);
-        if (files.length >= MAX_SEARCH_FILES) {
-          scanComplete = false;
+        if (!entry.isFile() || project.has(absolute.normalize("NFC"))) continue;
+        if (walked >= MAX_SEARCH_FILES) {
+          incomplete(walkIsIgnored);
           break;
         }
+        files.push(absolute);
+        walked += 1;
       }
     }
 
-    for (const absolute of files) {
-      if (filesScanned >= MAX_SEARCH_FILES) {
-        scanComplete = false;
-        break;
-      }
-      const stat = statSync(absolute);
-      if (stat.size > MAX_SEARCH_FILE_BYTES) {
-        oversizedFilesSkipped += 1;
-        scanComplete = false;
+    for (const [position, absolute] of files.entries()) {
+      const ignored = walkIsIgnored && position >= project.size;
+      // A large project takes about a second; let other calls run in between.
+      if (position % 200 === 199) await new Promise(resolveTurn => setImmediate(resolveTurn));
+      let bytes: Buffer;
+      try {
+        const stat = lstatSync(absolute);
+        if (!stat.isFile()) continue;
+        if (looksBinary(absolute)) {
+          filesScanned += 1;
+          binaryFilesSkipped += 1;
+          continue;
+        }
+        if (stat.size > MAX_SEARCH_FILE_BYTES) {
+          oversizedFilesSkipped += 1;
+          incomplete(ignored);
+          continue;
+        }
+        if (bytesScanned + stat.size > MAX_SEARCH_TOTAL_BYTES) {
+          incomplete(ignored);
+          break;
+        }
+        bytes = readFileSync(absolute);
+      } catch (error) {
+        // Git lists a tracked file until its deletion is staged.
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") incomplete(ignored);
         continue;
       }
-      if (bytesScanned + stat.size > MAX_SEARCH_TOTAL_BYTES) {
-        scanComplete = false;
-        break;
-      }
-      const bytes = readFileSync(absolute);
       filesScanned += 1;
       bytesScanned += bytes.byteLength;
-      if (bytes.includes(0)) {
-        binaryFilesSkipped += 1;
-        continue;
-      }
       const lines = bytes.toString("utf8").split(/\r?\n/);
       for (let index = 0; index < lines.length; index += 1) {
         const line = lines[index]!;
@@ -197,6 +249,7 @@ export class ChatExplorationTools {
       oversizedFilesSkipped,
       hasMore,
       scanComplete,
+      ...(ignoredFilesPartial ? { ignoredFilesPartial: true as const } : {}),
     });
   }
 }

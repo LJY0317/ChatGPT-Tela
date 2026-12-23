@@ -11,6 +11,7 @@ import {
   type DiagnosticFailureClass,
 } from "@tela/core";
 import { chatCapabilityAnnotations, isStandardChatToolCapability, LocalChatPermissionError, type LocalChatPermissionMode, type ChatCapabilityContract } from "@tela/service-protocol";
+import { presentChatResult } from "./chat-result-presentation";
 import { standardChatToolDescription } from "./standard-chat-tool-presentation";
 import {
   CHATGPT_TELA_REVIEW_RESOURCE_MIME_TYPE,
@@ -24,22 +25,6 @@ export interface PublicChatBackend {
   call(capability: string, arguments_: Readonly<Record<string, unknown>>, signal?: AbortSignal): Promise<unknown>;
 }
 
-/** Avoid the installed host's observed normalization of the outer content key. */
-export function chatCapabilityMcpText(capability: string, value: unknown): string {
-  if (capability === "read" && value && typeof value === "object" && !Array.isArray(value)) {
-    const record = value as Record<string, unknown>;
-    if (Object.hasOwn(record, "content") && typeof record.content === "string") {
-      const { content, ...metadata } = record;
-      return JSON.stringify({ ...metadata, fileText: content });
-    }
-  }
-  return jsonText(value);
-}
-
-function jsonText(value: unknown): string {
-  return typeof value === "string" ? value : JSON.stringify(value);
-}
-
 const validChatContract = (contract: ChatCapabilityContract) =>
   contract.semantics?.authority === "chat_service" && isStandardChatToolCapability(contract.capability);
 
@@ -51,7 +36,7 @@ type PublicMcpInput = {
   readonly oauthScope?: string;
 };
 
-const STANDARD_CHAT_INSTRUCTIONS = "Use Tela MCP tools (load deferred tools before falling back to a host sandbox shell) to work in approved local folders and run host OS-user system/dev CLI (like Xcode/xcrun on macOS, subject to OS/TCC) on this server's machine. When both Tela Local and Tela Remote target the same machine, prefer Tela Local; use Tela Remote for another machine or cloud/web hosts. Open an approved workspace and reuse its workspace_id. Follow returned/scoped instructions. Batch independent bounded reads. Commands run in the workspace cwd with the Chat service's OS-user permissions. Obtain consent for writes or execution. Commands yield after up to 45s while continuing; tool calls are limited, so wait with max yield_time_ms/wait_ms instead of polling: ioAvailable=false means stdin is closed, not that output is unreadable. Use write_stdin (same workspace_id and session_id, omit chars) to read incremental or retained output without re-running, or process_status (optional wait_ms, include_output=true once finished if supported) before retrying uncertain commands. If no tools are listed, no folder is approved on this device yet: ask its owner to run tela chat allow-root --path <folder>, then tela chat apply-roots.";
+const STANDARD_CHAT_INSTRUCTIONS = "Use Tela MCP tools (load deferred tools before falling back to a host sandbox shell) to work in approved local folders and run host OS-user system/dev CLI (like Xcode/xcrun on macOS, subject to OS/TCC) on this server's machine. When both Tela Local and Tela Remote target the same machine, prefer Tela Local; use Tela Remote for another machine or cloud/web hosts. Open an approved workspace and reuse its workspace_id. Follow returned/scoped instructions; if instructionRevision changes in a result, reopen the workspace first. Batch independent bounded reads. Commands run in the workspace cwd. Obtain consent for writes or execution. Commands yield after up to 45s while continuing; tool calls are limited, so wait with max yield_time_ms/wait_ms instead of polling: ioAvailable=false means stdin is closed, not that output is unreadable. Use write_stdin (omit chars) to read incremental or retained output without re-running, or process_status (optional wait_ms, include_output=true once finished) before retrying uncertain commands. If no tools are listed, no folder is approved on this device yet: ask its owner to run tela chat allow-root --path <folder>, then tela chat apply-roots.";
 
 export function chatCapabilityMcpErrorText(error: unknown): string {
   return error instanceof LocalChatPermissionError ? JSON.stringify(error.toJSON())
@@ -87,10 +72,7 @@ export function createPublicMcpServer(input: PublicMcpInput): McpServer {
   async function invokeChatCapability(capability: string, args: Readonly<Record<string, unknown>>, extra?: unknown): Promise<CallToolResult> {
     const signal = (extra as { readonly signal?: AbortSignal } | undefined)?.signal;
     const result = await input.chat.call(capability, args, signal);
-    return {
-      content: [{ type: "text", text: chatCapabilityMcpText(capability, result) }],
-      ...(capability === "show_changes" ? { _meta: { ui: { resourceUri: CHATGPT_TELA_REVIEW_RESOURCE_URI } } } : {}),
-    };
+    return presentChatResult(capability, result);
   }
 
   const validator = new AjvJsonSchemaValidator();

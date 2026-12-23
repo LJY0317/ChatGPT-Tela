@@ -100,9 +100,9 @@ test("restricted local permission is enforced by the same Chat dispatcher across
         expect(opened.isError).not.toBe(true);
         const workspace = JSON.parse((opened.content as { text: string }[])[0]!.text);
         expect(workspace.reviewBaseline.available).toBe(false);
-        expect((await call("read", { workspace_id: workspace.id, path: "sample.txt" })).isError).not.toBe(true);
+        expect((await call("read", { workspace_id: workspace.workspace_id, path: "sample.txt" })).isError).not.toBe(true);
         const file = mode + ".txt";
-        const patch = await call("apply_patch", { workspace_id: workspace.id,
+        const patch = await call("apply_patch", { workspace_id: workspace.workspace_id,
           patch: `*** Begin Patch\n*** Add File: ${file}\n+created\n*** End Patch` });
         if (mode === "read-only") {
           expect(patch.isError).toBe(true);
@@ -113,10 +113,10 @@ test("restricted local permission is enforced by the same Chat dispatcher across
           expect(readFileSync(join(root, file), "utf8")).toContain("created");
         }
         {
-          const denied = await call("exec_command", { workspace_id: workspace.id, cmd: "echo forbidden > denied.txt" });
+          const denied = await call("exec_command", { workspace_id: workspace.workspace_id, cmd: "echo forbidden > denied.txt" });
           expect(denied.isError).toBe(true);
           expect(JSON.parse((denied.content as { text: string }[])[0]!.text)).toMatchObject({ code: "local_permission_denied", permissionMode: mode });
-          expect((await call("show_changes", { workspace_id: workspace.id })).isError).toBe(true);
+          expect((await call("show_changes", { workspace_id: workspace.workspace_id })).isError).toBe(true);
           expect(existsSync(join(root, "denied.txt"))).toBe(false);
         }
       }
@@ -135,7 +135,7 @@ test("restricted local permission is enforced by the same Chat dispatcher across
     const opened = await client.callTool({ name: "open_workspace", arguments: { path: root } });
     const workspace = JSON.parse((opened.content as { text: string }[])[0]!.text);
     const result = await client.callTool({ name: "exec_command", arguments: {
-      workspace_id: workspace.id, cmd: "echo full-authority", yield_time_ms: 1000,
+      workspace_id: workspace.workspace_id, cmd: "echo full-authority", yield_time_ms: 1000,
     } });
     expect(result.isError).not.toBe(true);
     expect(JSON.stringify(result.content)).toContain("full-authority");
@@ -229,7 +229,7 @@ test("Chat-only MCP isolates two explicit device installations and never falls b
   const instances = [];
   const clients: Client[] = [];
   const workspaceClients: Client[] = [];
-  const workspaces: { id: string }[] = [];
+  const workspaces: { workspace_id: string }[] = [];
   const stopped = new Set<string>();
   try {
     // A Chat-only public server must not be mistaken for the device-local entry point.
@@ -282,10 +282,10 @@ test("Chat-only MCP isolates two explicit device installations and never falls b
       expect(publicTools.some(tool => tool.name === "chatgpt_tela_chat_capability_call")).toBe(false);
       const result = await client.callTool({ name: "open_workspace",
         arguments: { path: instance.allowed } });
-      const workspace = JSON.parse(((result as { content: readonly { text: string }[] }).content[0]!).text) as { id: string };
+      const workspace = JSON.parse(((result as { content: readonly { text: string }[] }).content[0]!).text) as { workspace_id: string };
       workspaces.push(workspace);
       const read = await client.callTool({ name: "read",
-        arguments: { workspace_id: workspace.id, path: "sample.txt" } });
+        arguments: { workspace_id: workspace.workspace_id, path: "sample.txt" } });
       expect(JSON.stringify((read as { content: unknown }).content)).toContain(instance.label);
       const fileServer = createDeviceLocalChatMcpServer(instance.paths);
       const [fileServerTransport, fileClientTransport] = InMemoryTransport.createLinkedPair();
@@ -295,8 +295,8 @@ test("Chat-only MCP isolates two explicit device installations and never falls b
       await fileClient.connect(fileClientTransport);
       expect((await fileClient.listTools()).tools).toEqual(listed);
       const opened = await fileClient.callTool({ name: "open_workspace", arguments: { path: instance.allowed } });
-      expect(JSON.parse((opened.content as { text: string }[])[0]!.text).id).toBe(workspace.id);
-      expect((await fileClient.callTool({ name: "apply_patch", arguments: { workspace_id: workspace.id,
+      expect(JSON.parse((opened.content as { text: string }[])[0]!.text).workspace_id).toBe(workspace.workspace_id);
+      expect((await fileClient.callTool({ name: "apply_patch", arguments: { workspace_id: workspace.workspace_id,
         patch: `*** Begin Patch\n*** Add File: local.txt\n+${instance.label}\n*** End Patch` } })).isError).not.toBe(true);
       expect(readFileSync(join(instance.allowed, "local.txt"), "utf8").trim()).toBe(instance.label);
     }
@@ -306,13 +306,13 @@ test("Chat-only MCP isolates two explicit device installations and never falls b
       expect(outside.isError).toBe(true);
       expect(JSON.stringify(outside.content)).toContain("outside locally approved roots");
       const cross = await clients[index]!.callTool({ name: "read",
-        arguments: { workspace_id: workspaces[1 - index]!.id, path: "sample.txt" } });
+        arguments: { workspace_id: workspaces[1 - index]!.workspace_id, path: "sample.txt" } });
       expect(cross.isError).toBe(true);
       const crossWrite = await clients[index]!.callTool({ name: "apply_patch",
-        arguments: { workspace_id: workspaces[1 - index]!.id,
+        arguments: { workspace_id: workspaces[1 - index]!.workspace_id,
           patch: `*** Begin Patch\n*** Update File: sample.txt\n@@\n-${instances[1 - index]!.label}\n+cross-write\n*** End Patch` } });
       expect(crossWrite.isError).toBe(true);
-      const crossScope = { workspace_id: workspaces[1 - index]!.id };
+      const crossScope = { workspace_id: workspaces[1 - index]!.workspace_id };
       expect((await workspaceClients[index]!.callTool({ name: "open_workspace",
         arguments: { path: instances[1 - index]!.allowed } })).isError).toBe(true);
       expect((await workspaceClients[index]!.callTool({ name: "read",
@@ -331,14 +331,14 @@ test("Chat-only MCP isolates two explicit device installations and never falls b
       writeFileSync(firstDescriptor, readFileSync(secondDescriptor));
       expect((await clients[0]!.listTools()).tools).toEqual([]);
       const denied = await clients[0]!.callTool({ name: "read",
-        arguments: { workspace_id: workspaces[1]!.id, path: "sample.txt" } });
+        arguments: { workspace_id: workspaces[1]!.workspace_id, path: "sample.txt" } });
       expect(denied.isError).toBe(true);
       expect(JSON.stringify(denied.content)).toContain("Tela Chat backend is unavailable");
     } finally { writeFileSync(firstDescriptor, original); }
     await instances[0]!.service.close(); stopped.add(instances[0]!.label);
     expect((await clients[0]!.listTools()).tools).toEqual([]);
     const available = await clients[1]!.callTool({ name: "read",
-      arguments: { workspace_id: workspaces[1]!.id, path: "sample.txt" } });
+      arguments: { workspace_id: workspaces[1]!.workspace_id, path: "sample.txt" } });
     expect(available.isError).not.toBe(true);
     expect(JSON.stringify(available.content)).toContain("two");
     // Even a still-running local stdio connection cannot keep accessing a
@@ -348,9 +348,9 @@ test("Chat-only MCP isolates two explicit device installations and never falls b
     writeOwnershipManifest(instances[1]!.paths.installManifest,
       createOwnershipManifest("test", new Date(), "replacement"));
     const replaced = await clients[1]!.callTool({ name: "read",
-      arguments: { workspace_id: workspaces[1]!.id, path: "sample.txt" } });
+      arguments: { workspace_id: workspaces[1]!.workspace_id, path: "sample.txt" } });
     expect(replaced.isError).toBe(true);
-    expect((await workspaceClients[1]!.callTool({ name: "read", arguments: { workspace_id: workspaces[1]!.id, path: "local.txt" } })).isError).toBe(true);
+    expect((await workspaceClients[1]!.callTool({ name: "read", arguments: { workspace_id: workspaces[1]!.workspace_id, path: "local.txt" } })).isError).toBe(true);
     expect(readFileSync(join(instances[1]!.allowed, "sample.txt"), "utf8")).toBe("two");
   } finally {
     await Promise.all(workspaceClients.map(client => client.close()));
@@ -440,21 +440,21 @@ test("real stdio Local MCP cancels only process_status wait observer and retriev
     await client.connect(transport);
     const listed = (await client.listTools()).tools;
     expect(listed).toHaveLength(11);
-    const opened = JSON.parse(((await client.callTool({ name: "open_workspace", arguments: { path: workspaceRoot } })).content as { text: string }[])[0]!.text) as { id: string };
+    const opened = JSON.parse(((await client.callTool({ name: "open_workspace", arguments: { path: workspaceRoot } })).content as { text: string }[])[0]!.text) as { workspace_id: string };
     const operationId = randomUUID();
     const cmd = process.platform === "win32"
       ? `"${process.execPath}" stdio-wait.ts`
       : `'${process.execPath}' stdio-wait.ts`;
     const started = JSON.parse(((await client.callTool({
       name: "exec_command",
-      arguments: { workspace_id: opened.id, cmd, operation_id: operationId, yield_time_ms: 0 },
+      arguments: { workspace_id: opened.workspace_id, cmd, operation_id: operationId, yield_time_ms: 0 },
     })).content as { text: string }[])[0]!.text) as { state: string; ioAvailable: boolean };
     expect(["starting", "running"]).toContain(started.state);
     expect(started.ioAvailable).toBe(false);
 
     const controller = new AbortController();
     const waiting = client.callTool(
-      { name: "process_status", arguments: { workspace_id: opened.id, operation_id: operationId, wait_ms: 5000 } },
+      { name: "process_status", arguments: { workspace_id: opened.workspace_id, operation_id: operationId, wait_ms: 5000 } },
       undefined,
       { signal: controller.signal },
     );
@@ -463,7 +463,7 @@ test("real stdio Local MCP cancels only process_status wait observer and retriev
 
     const settled = JSON.parse(((await client.callTool({
       name: "process_status",
-      arguments: { workspace_id: opened.id, operation_id: operationId, wait_ms: 5000, include_output: true },
+      arguments: { workspace_id: opened.workspace_id, operation_id: operationId, wait_ms: 5000, include_output: true },
     })).content as { text: string }[])[0]!.text) as { state: string; exitCode: number; outputStatus: string; output: string };
     expect(settled).toMatchObject({ state: "exited", exitCode: 0, outputStatus: "retained" });
     expect(settled.output).toContain("stdio:out-1");

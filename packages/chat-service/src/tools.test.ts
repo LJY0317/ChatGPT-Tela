@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -84,8 +84,8 @@ describe("Tela Chat first vertical slice", () => {
       const many = await f.runtime.call("read_many", {
         workspace_id: workspace.id,
         reads: [{ path: "README.md", limit: 1 }, { path: "README.md", offset: 2, limit: 1 }],
-      }) as readonly { content: string }[];
-      expect(many.map(item => item.content)).toEqual(["1: hello", "2: world"]);
+      }) as { files: readonly { content: string }[] };
+      expect(many.files.map(item => item.content)).toEqual(["1: hello", "2: world"]);
 
       await f.runtime.call("apply_patch", {
         workspace_id: workspace.id,
@@ -191,7 +191,7 @@ describe("Tela Chat first vertical slice", () => {
         workspace_id: workspace.id,
         path: "src",
       }) as { path: string; entries: readonly { name: string; kind: string }[]; hasMore: boolean };
-      expect(listed).toEqual({
+      expect(listed).toMatchObject({
         path: "src",
         entries: [
           { name: "alpha.ts", kind: "file" },
@@ -215,12 +215,56 @@ describe("Tela Chat first vertical slice", () => {
     }
   });
 
+  test("search covers project files before ignored output uses up the budget", async () => {
+    const f = fixture();
+    try {
+      // Ignored output sorts first and alone exceeds the 32 MiB text budget.
+      mkdirSync(join(f.root, "cache"));
+      mkdirSync(join(f.root, "src"));
+      writeFileSync(join(f.root, ".gitignore"), "cache/\nnotes.local\n");
+      const filler = ("x".repeat(1023) + "\n").repeat(1900);
+      for (let index = 0; index < 20; index += 1) writeFileSync(join(f.root, "cache", `${index}.txt`), filler);
+      writeFileSync(join(f.root, "notes.local"), "Needle in an ignored note\n");
+      writeFileSync(join(f.root, "src", "deep.ts"), "Needle\n");
+      writeFileSync(join(f.root, "src", "한글.ts"), "Needle\n");
+      writeFileSync(join(f.root, "src", "gone.ts"), "Needle\n");
+      git(f.root, ["add", "."]);
+      rmSync(join(f.root, "src", "gone.ts"));
+      const { id } = await f.runtime.call("open_workspace", { path: f.root }) as { id: string };
+      const found = await f.runtime.call("search_text", { workspace_id: id, query: "Needle" }) as {
+        matches: readonly { path: string }[]; scanComplete: boolean; ignoredFilesPartial?: boolean };
+      expect(found.matches.map(row => row.path.normalize("NFC")).sort()).toEqual(["notes.local", "src/deep.ts", "src/한글.ts"]);
+      expect(found).toMatchObject({ scanComplete: true, ignoredFilesPartial: true });
+    } finally { await f.runtime.close(); removeFixture(f.base); }
+  });
+
+  test("every later result shows that root or nested instructions changed", async () => {
+    const f = fixture();
+    try {
+      mkdirSync(join(f.root, "nested"));
+      writeFileSync(join(f.root, "AGENTS.md"), "root v1\n");
+      writeFileSync(join(f.root, "nested", "AGENTS.md"), "nested v1\n");
+      const opened = await f.runtime.call("open_workspace", { path: f.root }) as { id: string; instructionRevision: string };
+      const revision = async () => (await f.runtime.call("list_directory", { workspace_id: opened.id }) as { instructionRevision: string }).instructionRevision;
+      expect(await revision()).toBe(opened.instructionRevision);
+      writeFileSync(join(f.root, "nested", "AGENTS.md"), "nested v2\n");
+      const nested = await revision();
+      expect(nested).not.toBe(opened.instructionRevision);
+      const edited = await f.runtime.call("exec_command", { workspace_id: opened.id, cmd: "echo root v2 > AGENTS.md" }) as { instructionRevision: string };
+      expect(edited.instructionRevision).not.toBe(nested);
+      const reopened = await f.runtime.call("open_workspace", { path: f.root, known_instruction_revision: opened.instructionRevision }) as {
+        instructionRevision: string; instructions: readonly { content: string }[] };
+      expect(reopened.instructionRevision).toBe(await revision());
+      expect(reopened.instructions.some(row => row.content.includes("root v2"))).toBe(true);
+    } finally { await f.runtime.close(); removeFixture(f.base); }
+  });
+
   test("read_many reports each path separately without erasing a valid neighbor or exposing host paths",async()=>{
     const f=fixture();
     try{
       const workspace=await f.runtime.call("open_workspace",{path:f.root}) as {id:string};
       writeFileSync(join(f.root,"binary.dat"),Buffer.from([0,1,2,3]));
-      const results=await f.runtime.call("read_many",{
+      const {files:results}=await f.runtime.call("read_many",{
         workspace_id:workspace.id,reads:[
           {path:"README.md",limit:1},
           {path:"missing-file-sensitive-name.txt"},
@@ -229,7 +273,7 @@ describe("Tela Chat first vertical slice", () => {
           {path:"."},
           {path:"README.md",offset:2,limit:1},
         ],
-      }) as ReadonlyArray<{path:string;status:string;content:string;error?:{code:string;message:string}}>;
+      }) as {files:ReadonlyArray<{path:string;status:string;content:string;error?:{code:string;message:string}}>};
       expect(results.map(x=>x.status)).toEqual(["ok","error","error","error","error","ok"]);
       expect(results[0]?.content).toBe("1: hello");
       expect(results[1]?.error?.code).toBe("not_found");
@@ -254,13 +298,13 @@ describe("Tela Chat first vertical slice", () => {
       const workspace=await f.runtime.call("open_workspace",{path:f.root}) as {id:string};
       writeFileSync(join(f.root,"giant.txt"),("a".repeat(1600)+"\n").repeat(400));
       writeFileSync(join(f.root,"many.txt"),Array.from({length:400},(_,i)=>`line ${i}\n`).join(""));
-      const results=await f.runtime.call("read_many",{
+      const {files:results}=await f.runtime.call("read_many",{
         workspace_id:workspace.id,reads:[
           {path:"giant.txt",limit:400}, {path:"README.md",limit:1},
           {path:"many.txt",limit:400},{path:"many.txt",limit:400},
           {path:"many.txt",limit:400},{path:"README.md",limit:1},
         ],
-      }) as ReadonlyArray<{status:string;content:string;error?:{code:string}}>;
+      }) as {files:ReadonlyArray<{status:string;content:string;error?:{code:string}}>};
       expect(results).toHaveLength(6);
       expect(results[0]?.status).toBe("skipped");
       expect(results[0]?.error?.code).toBe("batch_budget_exhausted");
@@ -270,10 +314,10 @@ describe("Tela Chat first vertical slice", () => {
       expect(results[4]?.status).toBe("ok");
       expect(results[5]?.status).toBe("skipped");
       expect(results[5]?.error?.code).toBe("batch_budget_exhausted");
-      const bounded = await f.runtime.call("read_many", {
+      const { files: bounded } = await f.runtime.call("read_many", {
         workspace_id: workspace.id, max_total_lines: 2,
         reads: [{ path: "README.md", limit: 1 }, { path: "many.txt" }, { path: "README.md" }],
-      }) as ReadonlyArray<{ status: string; content: string; hasMore: boolean }>;
+      }) as { files: ReadonlyArray<{ status: string; content: string; hasMore: boolean }> };
       expect(bounded.map(row => row.status)).toEqual(["ok", "ok", "skipped"]);
       expect(bounded[1]).toMatchObject({ content: "1: line 0", hasMore: true });
       for (const max_total_lines of [0, 1201]) {

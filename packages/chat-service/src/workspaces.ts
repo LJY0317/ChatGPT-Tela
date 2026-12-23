@@ -253,6 +253,11 @@ export class ChatWorkspaceRegistry {
     return validateWorkspaceIdentity(workspace, workspace.kind === "user" ? this.#allowedRoots : this.#managedRoots);
   }
 
+  /** Display only: the folder may no longer exist or be approved. */
+  recordedName(id: string): string | undefined {
+    return this.#byId.get(id)?.root.split(/[\\/]/).filter(Boolean).at(-1);
+  }
+
   list(): readonly ChatWorkspace[] {
     return Object.freeze([...this.#byId.values()].map(workspace => this.get(workspace.id)));
   }

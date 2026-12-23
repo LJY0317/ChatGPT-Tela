@@ -40,8 +40,8 @@ export const TELA_CHAT_CAPABILITY_CONTRACTS: readonly ChatCapabilityContract[] =
       mode: Object.freeze({ type: "string", enum: Object.freeze(["checkout", "worktree"]) }),
       base_ref: { ...string(512), description: "Git ref for worktree mode only; defaults to HEAD." },
       known_instruction_revision: {
-      type: "string", pattern: "^[a-f0-9]{64}$",
-      description: "Only pass instructionRevision from this workspace's prior Tela Chat result when its full instructions remain in your current context. Omit in a new chat or after context loss. Matching sources return instructionsUnchanged=true without repeating bodies; edits return full instructions.",
+      type: "string", pattern: "^[a-f0-9]{12,64}$",
+      description: "Pass instructionRevision only while its full instructions are still in your context; omit in a new chat or after context loss. Unchanged files return no bodies. If a later result shows another instructionRevision, reopen and reread the nested instruction files you follow.",
     } }, ["path"]),
   },
   {
@@ -51,7 +51,7 @@ export const TELA_CHAT_CAPABILITY_CONTRACTS: readonly ChatCapabilityContract[] =
   },
   {
     capability: "search_text",
-    description: "Search bounded text content recursively inside an opened workspace without shell execution. Dependency/build trees and symlink traversal are skipped; scanComplete=false means the bounded search did not cover every candidate file.",
+    description: "Search bounded text content recursively inside an opened workspace without shell execution. In a Git folder the tracked and new files are searched first, then ignored files within the remaining budget. Dependency/build trees and symlink traversal are skipped; scanComplete=false means some project files were not covered, and ignoredFilesPartial=true only that ignored files were not fully covered.",
     inputSchema: object({
       workspace_id: workspaceId,
       query: string(4 * 1024),
@@ -62,7 +62,7 @@ export const TELA_CHAT_CAPABILITY_CONTRACTS: readonly ChatCapabilityContract[] =
   },
   {
     capability: "read",
-    description: "Read a bounded line range from one file inside an opened Tela Chat workspace.",
+    description: "Read a bounded line range from one file inside an opened Tela Chat workspace, or view one PNG, JPEG, GIF or WebP image of up to 5 MiB.",
     inputSchema: object({ workspace_id: workspaceId, path, offset: integer(1), limit: integer(1, 400) }, ["workspace_id", "path"]),
   },
   {

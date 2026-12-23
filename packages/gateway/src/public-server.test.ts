@@ -46,7 +46,7 @@ test("local ordinary MCP tools follow runtime capabilities and share the origina
     expect((await list()).map(t => t.name).sort()).toEqual([
       "read", "show_changes",
     ].sort());
-    expect((await invoke("show_changes"))._meta).toEqual({ ui: { resourceUri: CHATGPT_TELA_REVIEW_RESOURCE_URI } });
+    expect((await invoke("show_changes"))._meta).toMatchObject({ ui: { resourceUri: CHATGPT_TELA_REVIEW_RESOURCE_URI } });
     expect((await client.callTool({ name: "chatgpt_tela_chat_capability_call", arguments: { capability: "read", arguments: args } })).isError).toBe(true);
     catalog.push(contract("apply_patch", "workspace_write"), contract("future_runtime_tool", "workspace_write"));
     const listed = await list();

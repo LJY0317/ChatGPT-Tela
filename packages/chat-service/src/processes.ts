@@ -1107,6 +1107,10 @@ export class ChatProcessManager {
 
   status(workspaceId: string, operationId: string): ChatProcessStatus {
     this.#workspaces.get(workspaceId);
+    return this.#recordedStatus(workspaceId, operationId);
+  }
+
+  #recordedStatus(workspaceId: string, operationId: string): ChatProcessStatus {
     const stored = this.#operations.get(uuid(operationId)) ?? this.#archive.get(operationId);
     if (!stored || stored.workspaceId !== workspaceId) throw new Error("unknown process operation in this workspace");
     return this.#statusSnapshot(this.#reconcileOwnedCompletion(stored));
@@ -1223,6 +1227,10 @@ export class ChatProcessManager {
     }
   }
 
+  maintenanceObserve(workspaceId: string, operationId: string): Promise<ChatProcessStatus> {
+    return this.#observeProcess(workspaceId, operationId, "status");
+  }
+
   async waitUntilResolved(signal?: AbortSignal): Promise<void> {
     while (true) {
       signal?.throwIfAborted();
@@ -1325,6 +1333,7 @@ export class ChatProcessManager {
         signal?.throwIfAborted();
       }
     }
+    this.#workspaces.get(workspaceId);
     const observed = await this.#observeProcess(workspaceId, operationId, "status", signal);
     if (options.includeOutput !== true) return observed;
     const current = this.#operations.get(observed.operationId) ?? this.#archive.get(observed.operationId);
@@ -1351,7 +1360,9 @@ export class ChatProcessManager {
   }
 
   async #observeProcess(workspaceId: string, operationId: string, action: "status" | "cancel", signal?: AbortSignal): Promise<ChatProcessStatus> {
-    const known = this.status(workspaceId, operationId);
+    // The recorded reservation and its signed owner identify the execution, also
+    // after its folder was removed. Callers that read output check the workspace.
+    const known = this.#recordedStatus(workspaceId, operationId);
     const operation = this.#operations.get(known.operationId);
     if (!operation || !this.#needsSettlement(operation)) return known;
     if (operation.executionMode !== "owned-worker-v1") {
@@ -1359,7 +1370,7 @@ export class ChatProcessManager {
       return known;
     }
     const observed = await this.#observeOwned(operation, { action }, signal);
-    const settled = this.status(workspaceId, operationId);
+    const settled = this.#recordedStatus(workspaceId, operationId);
     // A signed terminal journal wins if the owner completed while replying.
     if (["exited", "signaled", "spawn_failed"].includes(settled.state)) return settled;
     return Object.freeze({ ...settled,

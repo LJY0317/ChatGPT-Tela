@@ -72,22 +72,22 @@ describe("Web Chat independent tool path acceptance", () => {
         "open_workspace", "apply_patch", "exec_command", "read", "list_directory", "search_text",
       ]));
       const workspace = jsonContent(await call("open_workspace", { path: root })) as {
-        id: string; instructionRevision: string; instructions: { content: string }[];
+        workspace_id: string; instructionRevision: string; instructions: { content: string }[];
       };
       expect(workspace.instructions.some(row => row.content === "project instruction receipt\n")).toBe(true);
       expect(jsonContent(await call("open_workspace", {
         path: root, known_instruction_revision: workspace.instructionRevision,
       }))).toMatchObject({ instructionsUnchanged: true, instructions: [] });
       expect(jsonContent(await call("search_text", {
-        workspace_id: workspace.id, query: "webRoute", case_sensitive: true, max_results: 5,
+        workspace_id: workspace.workspace_id, query: "webRoute", case_sensitive: true, max_results: 5,
       }))).toMatchObject({ matches: [{ path: "src/web-route.ts", line: 1 }], hasMore: false, scanComplete: true });
       jsonContent(await call("apply_patch", {
-        workspace_id: workspace.id,
+        workspace_id: workspace.workspace_id,
         patch: "*** Begin Patch\n*** Add File: notes.txt\n+created-through-chat\n*** End Patch",
       }));
       expect(readFileSync(join(root, "notes.txt"), "utf8")).toBe("created-through-chat\n");
       const readback = jsonContent(await call("read", {
-        workspace_id: workspace.id, path: "notes.txt",
+        workspace_id: workspace.workspace_id, path: "notes.txt",
       })) as { fileText: string };
       expect(readback.fileText).toContain("created-through-chat");
       const rows = readFileSync(diagnosticFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
@@ -111,15 +111,15 @@ describe("Web Chat independent tool path acceptance", () => {
         ? "echo command-complete > command.txt"
         : "printf command-complete > command.txt";
       const execution = jsonContent(await call("exec_command", {
-        workspace_id: workspace.id, cmd: command, operation_id: operationId, yield_time_ms: 1000,
+        workspace_id: workspace.workspace_id, cmd: command, operation_id: operationId, yield_time_ms: 1000,
       })) as { state: string; sessionId: number };
       if (execution.state !== "exited") {
         jsonContent(await call("write_stdin", {
-          workspace_id: workspace.id, session_id: execution.sessionId, chars: "", yield_time_ms: 1000,
+          workspace_id: workspace.workspace_id, session_id: execution.sessionId, chars: "", yield_time_ms: 1000,
         }));
       }
       expect(jsonContent(await call("process_status", {
-        workspace_id: workspace.id, operation_id: operationId,
+        workspace_id: workspace.workspace_id, operation_id: operationId,
       }))).toMatchObject({ state: "exited", exitCode: 0 });
       expect(readFileSync(join(root, "command.txt"), "utf8")).toContain("command-complete");
       const delivered = readFileSync(diagnosticFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
@@ -135,7 +135,7 @@ describe("Web Chat independent tool path acceptance", () => {
           body_bytes: expect.any(Number), result_bytes: expect.any(Number) });
 
       chatAvailable = false;
-      const unavailable = await call("read", { workspace_id: workspace.id, path: "notes.txt" });
+      const unavailable = await call("read", { workspace_id: workspace.workspace_id, path: "notes.txt" });
       expect(unavailable.isError).toBe(true);
       const errorRows = readFileSync(diagnosticFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
       expect(errorRows.some(row => row.stage === "mcp_rpc_emitted" && row.error_result === true
@@ -144,7 +144,7 @@ describe("Web Chat independent tool path acceptance", () => {
       chatAvailable = true;
       expect((await client.listTools()).tools.some(item => item.name === "read")).toBe(true);
       expect((jsonContent(await call("read", {
-        workspace_id: workspace.id, path: "notes.txt",
+        workspace_id: workspace.workspace_id, path: "notes.txt",
       })) as { fileText: string }).fileText).toContain("created-through-chat");
 
       // A real Chat service restart changes its private endpoint and bearer,
@@ -154,15 +154,15 @@ describe("Web Chat independent tool path acceptance", () => {
       // The descriptor still points at the stopped Chat process. A socket-level
       // failure must stay on the Chat route, even though a Native backend is
       // present in the same public MCP connection.
-      const stoppedChat = await call("read", { workspace_id: workspace.id, path: "notes.txt" });
+      const stoppedChat = await call("read", { workspace_id: workspace.workspace_id, path: "notes.txt" });
       expect(stoppedChat.isError).toBe(true);
       const restartedTools = createTools();
 
       currentToken = "d".repeat(48);
       chat = await startChatService({ bearerToken: currentToken, tools: restartedTools });
       expect(chat.instanceId).not.toBe(previousInstanceId);
-      const recovered = jsonContent(await call("open_workspace", { path: root })) as { id: string };
-      expect(recovered.id).toBe(workspace.id);
+      const recovered = jsonContent(await call("open_workspace", { path: root })) as { workspace_id: string };
+      expect(recovered.workspace_id).toBe(workspace.workspace_id);
       // A restarted Chat service does not need a delivery registry to reuse a caller's retained result.
       expect(jsonContent(await call("open_workspace", {
         path: root, known_instruction_revision: workspace.instructionRevision,
@@ -174,7 +174,7 @@ describe("Web Chat independent tool path acceptance", () => {
       expect(updated.instructionsUnchanged).toBe(false);
       expect(updated.instructions.some(row => row.content === "updated project instructions\n")).toBe(true);
       expect(jsonContent(await call("process_status", {
-        workspace_id: recovered.id, operation_id: operationId,
+        workspace_id: recovered.workspace_id, operation_id: operationId,
       }))).toMatchObject({ state: "exited", exitCode: 0 });
     } finally {
       await client.close().catch(() => {});
@@ -253,14 +253,14 @@ describe("Web Chat independent tool path acceptance", () => {
       expect(byName.get("exec_command")!.description!.split(". ")[0]).toContain("Xcode/xcrun");
 
       for (const [label, client] of [["local", localClient], ["remote", remoteClient]] as const) {
-        const workspace = jsonContent(await client.callTool({ name: "open_workspace", arguments: { path: root } })) as { id: string };
+        const workspace = jsonContent(await client.callTool({ name: "open_workspace", arguments: { path: root } })) as { workspace_id: string };
         const operationId = randomUUID();
         const cmd = process.platform === "win32"
           ? `"${process.execPath}" async-fixture.ts ${label}`
           : `'${process.execPath}' async-fixture.ts ${label}`;
         const started = jsonContent(await client.callTool({
           name: "exec_command",
-          arguments: { workspace_id: workspace.id, cmd, operation_id: operationId, yield_time_ms: 0 },
+          arguments: { workspace_id: workspace.workspace_id, cmd, operation_id: operationId, yield_time_ms: 0 },
         })) as { state: string; ioAvailable: boolean; nextAction: string };
         expect(["starting", "running"]).toContain(started.state);
         expect(started.ioAvailable).toBe(false);
@@ -269,7 +269,7 @@ describe("Web Chat independent tool path acceptance", () => {
         // Cancelling a bounded process_status wait aborts only the observer on this transport.
         const controller = new AbortController();
         const waiting = client.callTool(
-          { name: "process_status", arguments: { workspace_id: workspace.id, operation_id: operationId, wait_ms: 5000 } },
+          { name: "process_status", arguments: { workspace_id: workspace.workspace_id, operation_id: operationId, wait_ms: 5000 } },
           undefined,
           { signal: controller.signal },
         );
@@ -279,7 +279,7 @@ describe("Web Chat independent tool path acceptance", () => {
         // Underlying execution continues and finishes; include_output=true retrieves merged stdout+stderr tail.
         const settled = jsonContent(await client.callTool({
           name: "process_status",
-          arguments: { workspace_id: workspace.id, operation_id: operationId, wait_ms: 5000, include_output: true },
+          arguments: { workspace_id: workspace.workspace_id, operation_id: operationId, wait_ms: 5000, include_output: true },
         })) as { state: string; exitCode: number; ioAvailable: boolean; outputStatus: string; output: string; outputRecovered: boolean };
         expect(settled).toMatchObject({
           state: "exited",
@@ -296,32 +296,32 @@ describe("Web Chat independent tool path acceptance", () => {
         // Recover through the parameters available in an older Local MCP catalog.
         const status = jsonContent(await client.callTool({
           name: "process_status",
-          arguments: { workspace_id: workspace.id, operation_id: operationId },
+          arguments: { workspace_id: workspace.workspace_id, operation_id: operationId },
         })) as { state: string; sessionId: number; nextAction: string };
         expect(status.state).toBe("exited");
         expect(status).not.toHaveProperty("output");
         expect(status.nextAction).toContain("omitting chars");
         const recovered = jsonContent(await client.callTool({
           name: "write_stdin",
-          arguments: { workspace_id: workspace.id, session_id: status.sessionId },
+          arguments: { workspace_id: workspace.workspace_id, session_id: status.sessionId },
         })) as { state: string; output: string };
         expect(recovered.state).toBe("exited");
         expect(recovered.output).toContain(`${label}:stdout-3`);
       }
 
       // write_stdin with omitted chars also collects output when ioAvailable=false.
-      const workspace = jsonContent(await localClient.callTool({ name: "open_workspace", arguments: { path: root } })) as { id: string };
+      const workspace = jsonContent(await localClient.callTool({ name: "open_workspace", arguments: { path: root } })) as { workspace_id: string };
       const pollCmd = process.platform === "win32"
         ? `"${process.execPath}" async-fixture.ts poll`
         : `'${process.execPath}' async-fixture.ts poll`;
       const running = jsonContent(await localClient.callTool({
         name: "exec_command",
-        arguments: { workspace_id: workspace.id, cmd: pollCmd, yield_time_ms: 0 },
+        arguments: { workspace_id: workspace.workspace_id, cmd: pollCmd, yield_time_ms: 0 },
       })) as { sessionId: number; ioAvailable: boolean };
       expect(running.ioAvailable).toBe(false);
       const collected = jsonContent(await localClient.callTool({
         name: "write_stdin",
-        arguments: { workspace_id: workspace.id, session_id: running.sessionId, yield_time_ms: 5000 },
+        arguments: { workspace_id: workspace.workspace_id, session_id: running.sessionId, yield_time_ms: 5000 },
       })) as { state: string; output: string; ioAvailable: boolean };
       expect(collected.state).toBe("exited");
       expect(collected.ioAvailable).toBe(false);

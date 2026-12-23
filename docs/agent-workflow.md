@@ -44,7 +44,9 @@ bun run package:build --edition full --version 0.1.0-preview.1 \
 - macOS signing is ad-hoc by default. Use `--mac-codesign-identity` for a release, and
   notarize where the channel needs it. Keep private keys out of the repository.
 - `--mac-bundled-agents` selects another macOS registration mode at build time; test
-  that mode itself.
+  that mode itself. Build an update in the mode of the installed app: when that app has
+  `Contents/Library/LaunchAgents`, a build without this option stops the services and
+  then cannot register them.
 - Output goes to `build/packages/<version>/<edition>-<platform>-<arch>/`; use the path
   the builder prints. Older builds there are removed automatically except the new, the
   installed and the previous one, so keep nothing else in that folder.

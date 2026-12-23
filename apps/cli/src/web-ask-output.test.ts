@@ -72,10 +72,10 @@ test("attention and failure results stay fully visible", async () => {
 });
 
 test("a settled ask names only the commands started during it that still run", async () => {
-  const listed = async () => [{ workspaceName: "older", startedAt: "2026-12-21T23:59:59.000Z" },
-    { workspaceName: "wt-tests", startedAt: "2026-12-22T00:00:05.000Z" }];
+  const listed = async () => [{ workspaceName: "older", startedAt: "2026-12-21T23:59:59.000Z", workspaceId: "w-1", operationId: "o-1" },
+    { workspaceName: "wt-tests", startedAt: "2026-12-22T00:00:05.000Z", workspaceId: "w-2", operationId: "o-2" }];
   expect(JSON.parse(await print(completed, [], listed)).runningCommands.commands)
-    .toEqual([{ folder: "wt-tests", startedAt: "2026-12-22T00:00:05.000Z" }]);
+    .toEqual([{ folder: "wt-tests", startedAt: "2026-12-22T00:00:05.000Z", workspaceId: "w-2", operationId: "o-2" }]);
   expect(JSON.parse(await print(completed, [], async () => []))).not.toHaveProperty("runningCommands");
   expect(JSON.parse(await print(completed, [], async () => { throw Error("Chat is stopped"); }))).toMatchObject({ turn: { status: "completed" } });
 });

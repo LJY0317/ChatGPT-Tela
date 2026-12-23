@@ -82,7 +82,7 @@ test("maintenance inventory preserves orphaned blockers without scanning complet
     expect(listed).toHaveLength(61);
     expect(listed.filter(row => row.workspaceId === f.first.id)).toHaveLength(60);
     expect(listed.find(row => row.workspaceId === f.first.id)).toMatchObject({
-      workspaceName: "Unavailable workspace", state: "unknown", liveness: "unknown",
+      workspaceName: "first", state: "unknown", liveness: "unknown",
     });
     expect(listed.filter(row => row.workspaceId === f.second.id)).toHaveLength(1);
     expect(listed.some(row => row.sessionId === 61)).toBe(false);

@@ -3,6 +3,7 @@ import type { ChatWorkspaceRegistry } from "./workspaces";
 import { resolveExistingWorkspacePath } from "./paths";
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_READ_LINES = 400;
 const MAX_READ_MANY_FILES = 20;
 const MAX_READ_MANY_LINES = 1_200;
@@ -15,6 +16,22 @@ export interface ChatReadResult {
   readonly totalLines: number;
   readonly hasMore: boolean;
   readonly content: string;
+}
+
+export interface ChatImageReadResult {
+  readonly path: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
+  readonly imageBase64: string;
+}
+
+function imageMimeType(bytes: Buffer): string | undefined {
+  if (bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
+  if (bytes.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) return "image/jpeg";
+  const head = bytes.subarray(0, 12).toString("latin1");
+  if (head.startsWith("GIF87a") || head.startsWith("GIF89a")) return "image/gif";
+  if (head.startsWith("RIFF") && head.endsWith("WEBP")) return "image/webp";
+  return undefined;
 }
 
 export interface ChatReadManyResult extends ChatReadResult {
@@ -108,6 +125,17 @@ export class ChatFileTools {
       hasMore: startIndex + selected.length < lines.length,
       content: selected.map((line, index) => `${offset + index}: ${line}`).join("\n"),
     });
+  }
+
+  /** A picture is returned whole for the host to show the model; undefined means the file is not one. */
+  readImage(input: { readonly workspaceId: string; readonly path: string }): ChatImageReadResult | undefined {
+    const absolute = resolveExistingWorkspacePath(this.workspaces.get(input.workspaceId).root, input.path);
+    const stat = statSync(absolute);
+    if (!stat.isFile() || stat.size > MAX_IMAGE_BYTES) return undefined;
+    const bytes = readFileSync(absolute);
+    const mimeType = imageMimeType(bytes);
+    if (!mimeType) return undefined;
+    return Object.freeze({ path: input.path, mimeType, sizeBytes: bytes.byteLength, imageBase64: bytes.toString("base64") });
   }
 
   readMany(input: {
