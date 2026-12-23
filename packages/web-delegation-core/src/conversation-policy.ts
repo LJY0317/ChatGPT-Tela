@@ -210,12 +210,13 @@ export function conversationPolicy(session: DelegationSession<ArchivedWebProvide
   if (!isWebProviderId(session.providerId)) return { ...base, reopenable: false, state: "unavailable",
     rotationRecommended: false, reason: "provider_retired", nextAction: "start_new_conversation" };
   const reopenable = session.kind !== "temporary" && !!(session.conversationId || session.conversationUrl) && session.status !== "closed";
+  // Nothing is left to recover in a deleted conversation, even from an unresolved turn.
+  if (session.remoteDeletedAt) return { ...base, reopenable: false, state: "unavailable",
+    rotationRecommended: true, reason: "conversation_unavailable", nextAction: "start_new_conversation" };
   if (turns.some(unresolvedDelegationTurn)) return { ...base, reopenable, state: "active",
     rotationRecommended: false, reason: "unresolved_turn", nextAction: "recover_turn" };
   if (session.kind === "temporary") return { ...base, reopenable: false, state: "closed",
     rotationRecommended: false, reason: "temporary_chat", nextAction: "start_new_conversation" };
-  if (session.remoteDeletedAt) return { ...base, reopenable: false, state: "unavailable",
-    rotationRecommended: true, reason: "conversation_unavailable", nextAction: "start_new_conversation" };
   if (session.status === "closed") return { ...base, reopenable: false, state: "closed",
     rotationRecommended: false, reason: "closed", nextAction: "start_new_conversation" };
   if (session.conversationUnavailableObserved || turns.at(-1)?.code === "conversation_unavailable"

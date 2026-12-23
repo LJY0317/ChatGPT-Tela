@@ -1250,6 +1250,16 @@ test("Gemini broker inherits parent connector on --follow-up, respects --no-conn
     }).catch(error => error);
     expect(ambiguous).toBeInstanceOf(WebAskRefusal);
     expect(ambiguous).toMatchObject({ code: "unknown_session", submissionState: "not_submitted" });
+    rmSync(join(directory, duplicateId + ".json"));
+
+    // A follow-up to a conversation already known to be deleted opens no browser.
+    const latest = archive.read(t1.session.id)!;
+    archive.save({ session: { ...latest.session, conversationUnavailableObserved: true } as never, turns: latest.turns as never });
+    const deleted = await invoke({
+      kind: "ask",
+      request: { ...scope, mode: "task", sessionId: t1.session.id, followUp: true, noConnector: true, prompt: "deleted" },
+    }).catch(error => error);
+    expect(deleted).toMatchObject({ code: "conversation_unavailable", submissionState: "not_submitted" });
     expect(sends).toBe(4);
   } finally {
     await broker.close();

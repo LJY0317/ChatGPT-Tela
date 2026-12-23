@@ -129,6 +129,8 @@ async function captureCli(
     now?: () => number;
     quietNoticeMs?: number;
     writeProgress?: (text: string) => void;
+    claudeHome?: string;
+    claudeAppSessions?: string;
   },
 ): Promise<{ stdout: string; exitCode: number | undefined; calls: AgentCommandSpec[]; interactiveCalls: AgentCommandSpec[] }> {
   const calls: AgentCommandSpec[] = [];
@@ -149,6 +151,8 @@ async function captureCli(
       ...(options.now ? { now: options.now } : {}),
       ...(options.quietNoticeMs ? { quietNoticeMs: options.quietNoticeMs } : {}),
       ...(options.writeProgress ? { writeProgress: options.writeProgress } : {}),
+      ...(options.claudeHome ? { claudeHome: options.claudeHome } : {}),
+      ...(options.claudeAppSessions ? { claudeAppSessions: options.claudeAppSessions } : {}),
       runner: async spec => {
         calls.push(spec);
         if (options.runner) return options.runner(spec);
@@ -1101,6 +1105,64 @@ test("continuing after the user wrote in the conversation reports what was added
     expect(await ask("--session", "thr")).not.toHaveProperty("userTurns");
     const plan = JSON.parse((await captureCli(["cleanup", "--provider", "codex", "--dry-run"], { configPath, now: () => at + 3 * day })).stdout);
     expect(plan.candidates).toMatchObject([{ conversationId: "thr" }]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("continuing a conversation the user deleted says to start a new one and stops offering it", async () => {
+  const root = makeTempDir("tela-agent-gone-");
+  const configPath = join(root, "profiles-v1.json");
+  const conversationsPath = join(root, "conversations-v1.json");
+  const claudeHome = join(root, "claude"), claudeAppSessions = join(root, "app"), markers = join(claudeAppSessions, "account", "organization");
+  const gone = { ok: false, submissionState: "not_submitted", error: "conversation_unavailable", message: expect.stringContaining("--new") };
+  const seed = (provider: "codex" | "claude", conversationId: string) =>
+    recordAgentConversation(conversationsPath, { provider, profile: "default", conversationId, cwd: root, status: "completed" });
+  const state = (id: string) => readAgentConversations(conversationsPath).find(record => record.conversationId === id);
+  try {
+    for (const provider of ["codex", "claude"]) {
+      await captureCli(["profile", "set", "--provider", provider, "--profile", "default", "--enabled", "true"], { configPath });
+    }
+    // Codex: the thread list decides, not the wording of the resume failure.
+    for (const listed of [false, true]) {
+      const id = listed ? "thr_kept" : "thr_gone";
+      seed("codex", id);
+      const base = createFakeCodexFactory({ threadId: id });
+      const result = JSON.parse((await captureCli(["ask", "--provider", "codex", "--cwd", root, "--session", id], { configPath, prompt: "go on",
+        codexAppServer: async options => {
+          const client = await base(options);
+          return Object.assign(Object.create(client), { request: async (method: string, params: unknown, timeoutMs?: number) => {
+            if (method === "thread/resume" || method === "thread/unarchive") throw new Error("resume failed");
+            if (method === "thread/list") return { data: listed ? [{ id }] : [] };
+            return client.request(method, params as never, timeoutMs);
+          } });
+        } })).stdout);
+      if (listed) expect(result).toMatchObject({ ok: false, error: "resume failed" });
+      else expect(result).toMatchObject(gone);
+      expect(state(id)?.deletedAt).toEqual(listed ? undefined : expect.any(String));
+    }
+
+    // Claude: the CLI reports a missing conversation in its only event.
+    seed("claude", "sess_gone");
+    const missing = JSON.parse((await captureCli(["ask", "--provider", "claude", "--cwd", root, "--session", "sess_gone"], { configPath, prompt: "go on",
+      claudeHome, claudeAppSessions, runner: async spec => {
+        const line = JSON.stringify({ type: "result", subtype: "error_during_execution", is_error: true, session_id: "sess_gone",
+          errors: ["No conversation found"], startup_failure_reason: "resume_target_not_found" });
+        spec.onLine?.(line);
+        return { exitCode: 1, stdout: line, stderr: "", timedOut: false };
+      } })).stdout);
+    expect(missing).toMatchObject(gone);
+    expect(missing).not.toHaveProperty("nextAction");
+    expect(state("sess_gone")?.deletedAt).toEqual(expect.any(String));
+
+    // Deleted in the app: the transcript is still there, but nothing is sent or offered.
+    seed("claude", "sess_app");
+    mkdirSync(markers, { recursive: true });
+    writeFileSync(join(markers, "deleted_sess_app"), "1");
+    const options = { configPath, prompt: "go on", claudeHome, claudeAppSessions };
+    const refused = await captureCli(["ask", "--provider", "claude", "--cwd", root, "--session", "sess_app"], options);
+    expect(JSON.parse(refused.stdout)).toMatchObject(gone);
+    expect(refused.calls).toEqual([]);
+    const fresh = await captureCli(["ask", "--provider", "claude", "--cwd", root, "--no-desktop-open"], { ...options, runner: async spec => claudeDone("ok", spec) });
+    expect(JSON.parse(fresh.stdout)).toMatchObject({ ok: true });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

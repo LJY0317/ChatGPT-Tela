@@ -1338,6 +1338,11 @@ function conversationPending(snapshot: GeminiPageSnapshot, entrypoint: string, t
   return undefined;
 }
 
+function conversationHttpMissing(surface: BrowserSurfaceLease, targetUrl: string): boolean {
+  const response = surface.capability(BROWSER_MAIN_FRAME_HTTP_STATUS)?.current();
+  return response?.url === targetUrl && response.status === 404;
+}
+
 /** A reopened conversation is ready once its latest question has a real body
  * and, when an answer is recorded, some answer does too. A long conversation
  * may render only its latest messages, so the saved total is not required. */
@@ -1415,7 +1420,11 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       boundary = "composer";
       const minimumHistory = reopening ? input.minimumHistory ?? { userCount: 1, assistantCount: 0 } : undefined;
       let snapshot = await this.waitForComposer(page, undefined, controller.signal, minimumHistory,
-        current => conversationPending(current, this.entrypoint, { ...input, minimumHistory }));
+        current => conversationPending(current, this.entrypoint, { ...input, minimumHistory }))
+        .catch(async error => {
+          if (reopening) await this.refuseDeletedConversation(surface, page, input, controller.signal);
+          throw error;
+        });
       const exactUrl = input.conversationUrl !== undefined && snapshot.url === input.conversationUrl;
       const recoveredDrafts = new Map<string, ComposerDraftRecord>();
       if (!reopening) {
@@ -2752,6 +2761,41 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
 
   /** Maintenance deliberately bypasses model discovery, composer preparation,
    * and submit/recovery. The caller holds an exclusive profile broker job. */
+  /** Whether the opened page proves that this conversation no longer exists.
+   * The caller has already matched the account. */
+  private async conversationMissing(surface: BrowserSurfaceLease, id: string, targetUrl: string,
+    snapshot: GeminiPageSnapshot, signal: AbortSignal): Promise<boolean> {
+    const emptySurface = snapshot.userMessages.length === 0 && snapshot.assistantMessages.length === 0
+      && snapshot.approval.cards.length === 0 && !snapshot.composerText.trim() && snapshot.selectedConnectors.length === 0;
+    if (!emptySurface) return false;
+    const notFoundNotice = snapshot.pageError !== undefined
+      && /\b404\b|not found|unavailable|doesn't exist|deleted|찾을 수 없|삭제되었|불러올 수 없/i.test(snapshot.pageError);
+    if (conversationHttpMissing(surface, targetUrl) || notFoundNotice) return true;
+    const onLanding = validGeminiConversationUrl(snapshot.url, this.entrypoint)
+      && /^\/(?:app|task|tasks)?\/?$/.test(new URL(snapshot.url).pathname) && !snapshot.conversationId;
+    return onLanding && await observeGeminiSidebarLinkCount(surface, id, this.entrypoint, signal) === 0;
+  }
+
+  /** A saved conversation that would not open may have been deleted by the user.
+   * Then a retry cannot help, so say that instead of a general page failure. */
+  private async refuseDeletedConversation(surface: BrowserSurfaceLease, page: BrowserPageAutomation,
+    target: { readonly mode: WebExecutionMode; readonly conversationId?: string; readonly conversationUrl?: string; readonly expectedAccountFingerprint?: string },
+    signal: AbortSignal): Promise<void> {
+    if (!target.conversationId || !target.expectedAccountFingerprint || signal.aborted) return;
+    const url = target.conversationUrl ?? legacyConversationUrl(this.entrypoint, target.conversationId, target.mode);
+    let missing = false;
+    try {
+      const snapshot = await this.observe({ page }, signal);
+      missing = !snapshot.loginRequired
+        && geminiAccountFingerprintFromEmail(snapshot.accountEmail) === target.expectedAccountFingerprint
+        && await this.conversationMissing(surface, target.conversationId, url, snapshot, signal);
+    } catch { return; } // Keep the original failure.
+    if (!missing) return;
+    const detail = "This Gemini conversation no longer exists; it was probably deleted in Gemini. Start a new one and include the context it needs, because the new conversation does not know the earlier messages";
+    throw new DelegationProviderFailureError(detail,
+      classifyDelegationFailure({ code: "conversation_unavailable", detail, submissionState: "not_submitted" }));
+  }
+
   async cleanupConversation(
     record: ArchivedDelegationTranscript,
     stillCurrent: () => boolean,
@@ -2796,14 +2840,10 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       phase = "observe_target";
       const page = surface.capability(BROWSER_PAGE_AUTOMATION);
       if (!page) return finish("unproven", { reasonClass: "page_automation_unavailable" });
-      const httpMissing = () => {
-        const response = surface.capability(BROWSER_MAIN_FRAME_HTTP_STATUS)?.current();
-        return response?.url === targetUrl && response.status === 404;
-      };
       const navigate = async () => {
         ownerSignal.throwIfAborted();
         try { await surface.navigate(targetUrl); }
-        catch (error) { if (!httpMissing()) throw error; }
+        catch (error) { if (!conversationHttpMissing(surface, targetUrl)) throw error; }
       };
       const observe = async (): Promise<"owned" | "user_continued" | "missing" | "unproven"> => {
         if (!stillCurrent() || ownerSignal.aborted) {
@@ -2827,17 +2867,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
         if (!account) { observeUnproven = { reasonClass: "account_unobserved" }; return "unproven"; }
         if (account !== session.accountFingerprint) { observeUnproven = { reasonClass: "account_mismatch" }; return "unproven"; }
         if (snapshot.loginRequired) { observeUnproven = { reasonClass: "login_required" }; return "unproven"; }
-        const emptySurface = snapshot.userMessages.length === 0 && snapshot.assistantMessages.length === 0
-          && snapshot.approval.cards.length === 0 && !snapshot.composerText.trim() && snapshot.selectedConnectors.length === 0;
-        const notFoundNotice = snapshot.pageError !== undefined
-          && /\b404\b|not found|unavailable|doesn't exist|deleted|찾을 수 없|삭제되었|불러올 수 없/i.test(snapshot.pageError);
-        const onLanding = validGeminiConversationUrl(snapshot.url, this.entrypoint)
-          && /^\/(?:app|task|tasks)?\/?$/.test(new URL(snapshot.url).pathname) && !snapshot.conversationId;
-        if (emptySurface && (httpMissing() || notFoundNotice)) return "missing";
-        if (emptySurface && onLanding) {
-          const sidebarCount = await observeGeminiSidebarLinkCount(surface, id, this.entrypoint, ownerSignal);
-          if (sidebarCount === 0) return "missing";
-        }
+        if (await this.conversationMissing(surface, id, targetUrl, snapshot, ownerSignal)) return "missing";
         const ownership = this.inspectSnapshotOwnership(record, snapshot, account);
         if (ownership.state === "unproven") {
           observeUnproven = { reasonClass: ownership.reasonClass ?? "unproven", requestCount: ownership.requestCount, authorCount: ownership.authorCount };
@@ -2975,8 +3005,8 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
   }
 
   private async observe(
-    state: Pick<GeminiSessionState, "page" | "controller">,
-    signal: AbortSignal = state.controller.signal,
+    state: Pick<GeminiSessionState, "page"> & Partial<Pick<GeminiSessionState, "controller">>,
+    signal: AbortSignal | undefined = state.controller?.signal,
   ): Promise<GeminiPageSnapshot> {
     return state.page.evaluate<undefined, GeminiPageSnapshot>(
       observeGeminiPageSource, undefined, signal,

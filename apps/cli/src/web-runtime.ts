@@ -795,6 +795,10 @@ async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskR
     const records = exact ? [exact] : archive.list().filter(record => archiveOwnsTask(record, task));
     if (records.length > 1) throw new WebAskRefusal("unknown_session", "Gemini Task has ambiguous archived sessions", "session_lookup");
     previous = records[0];
+    if (request.followUp && previous && conversationPolicy(previous.session, previous.turns).reason === "conversation_unavailable") {
+      throw new WebAskRefusal("conversation_unavailable",
+        "This Gemini conversation no longer exists. Start a new one and include the context it needs", "session_admission");
+    }
     if (!request.rotate && previous?.session.status === "closed") throw new WebAskRefusal("session_closed", "Delegation conversation is closed", "session_admission");
     if (request.rotate) {
       if (unresolvedGeminiTask(task)

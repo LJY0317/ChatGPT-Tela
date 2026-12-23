@@ -28,6 +28,9 @@ import {
   agentConversationsPath,
   attachClaudeDesktopCleanupGuidance,
   continuableAgentConversations,
+  isCodexThreadGone,
+  listDeletedInClaudeApp,
+  markAgentConversationDeleted,
   markAgentConversationDesktopOpened,
   planAgentCleanup,
   readAgentConversations,
@@ -176,6 +179,7 @@ export interface AgentDeps {
   cleanupMode?: DelegationCleanupMode;
   codexHomeFallback?: string;
   claudeHome?: string;
+  claudeAppSessions?: string;
   trashFile?: (filePath: string) => void;
   env?: Readonly<Record<string, string | undefined>>;
   codexAppServer?: CodexAppServerClientFactory;
@@ -651,7 +655,7 @@ export function parseAgyJson(stdout: string): {
   return result;
 }
 
-function parseClaudeResult(stdout: string): ReturnType<typeof parseAgyJson> & { usedModels: readonly string[]; contextWindow?: number } {
+function parseClaudeResult(stdout: string): ReturnType<typeof parseAgyJson> & { usedModels: readonly string[]; contextWindow?: number; conversationMissing?: boolean } {
   const value: unknown = JSON.parse(stdout);
   if (!isPlainRecord(value) || value.type !== "result") throw new Error("Claude Code returned no terminal result");
   const response = typeof value.result === "string" ? value.result : undefined;
@@ -664,7 +668,10 @@ function parseClaudeResult(stdout: string): ReturnType<typeof parseAgyJson> & { 
     ...(typeof value.session_id === "string" ? { conversationId: value.session_id } : {}),
     usedModels,
     ...(isPlainRecord(main) && typeof main.contextWindow === "number" ? { contextWindow: main.contextWindow } : {}),
-    ...(!success ? { errorMessage: response?.trim() || "Claude Code did not complete successfully" } : {}),
+    ...(value.startup_failure_reason === "resume_target_not_found" ? { conversationMissing: true } : {}),
+    ...(!success ? { errorMessage: response?.trim()
+      || (Array.isArray(value.errors) ? value.errors.filter(item => typeof item === "string").join("; ") : "")
+      || "Claude Code did not complete successfully" } : {}),
   };
 }
 
@@ -1354,6 +1361,18 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
     }
 
     const known = readAgentConversations(conversationsFile);
+    const emitConversationGone = (id: string) => {
+      // Cleanup still has to remove the transcript that a deletion in the Claude app leaves behind.
+      if (!deletedInApp.has(id)) {
+        try { markAgentConversationDeleted(conversationsFile, provider, profile.id, id, now()); } catch { /* ignore metadata store errors */ }
+      }
+      emit({ ok: false, provider, profile: profile.id, cwd, sessionId: id, submissionState: "not_submitted", error: "conversation_unavailable",
+        message: "This conversation no longer exists; it was probably deleted in the app. Nothing was sent. Start a new one with --new \"<reason>\" instead of --session, and include the context it needs, because the new conversation does not know the earlier messages." }, 1);
+    };
+    // The Claude app leaves the transcript behind, so the CLI alone could still open what the user deleted.
+    const deletedInApp = new Set(provider === "claude" ? listDeletedInClaudeApp(known.filter(record => record.profile === profile.id), {
+      ...(deps.claudeHome ? { claudeHome: deps.claudeHome } : {}),
+      ...(deps.claudeAppSessions ? { claudeAppSessions: deps.claudeAppSessions } : {}) }).map(({ record }) => record.conversationId) : []);
     // Set for a continued conversation when the user wrote there since Tela's last request.
     let userTurns: ReturnType<typeof describeUserTurns>;
     let previousRequestMs: number | undefined;
@@ -1364,9 +1383,14 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
           message: "This conversation is still working on its last request. Nothing was sent. Send this again after it finishes; tela agent sessions shows its last activity." }, 1);
         return;
       }
+      if (deletedInApp.has(sessionId)) {
+        emitConversationGone(sessionId);
+        return;
+      }
       if (current) previousRequestMs = Date.parse(current.lastActivityAt) + ACTIVITY_TOLERANCE_MS;
     } else if (!newReason) {
-      const candidates = continuableAgentConversations(known, { provider, profile: profile.id, project: projectIdentity(cwd), now: now() });
+      const candidates = continuableAgentConversations(known, { provider, profile: profile.id, project: projectIdentity(cwd), now: now() })
+        .filter(record => !deletedInApp.has(record.conversationId));
       if (candidates.length > 0) {
         const conversations = candidates.slice(0, CONVERSATION_CHOICE_LIMIT)
           .map(record => ({ continueWith: `--session ${record.conversationId}`, ...describeAgentConversation(record, now()) }));
@@ -1451,6 +1475,12 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
               },
             });
 
+            if (sessionId && !threadOpened && !turnResult.ok && !turnResult.timedOut
+              && await isCodexThreadGone(client, sessionId, PREPARE_TIMEOUT_MS)) {
+              emitConversationGone(sessionId);
+              emitted = true;
+              return;
+            }
             usedModel = turnResult.model ?? exactModel;
             const recordedSessionId = turnResult.threadId ?? startedThreadId;
             if (recordedSessionId && threadOpened) {
@@ -1574,7 +1604,8 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
         onStart: (pid: number) => { workerPid = pid; },
         onLine: (line: string) => {
           const event = readClaudeEvent(line);
-          if (!liveId && event.sessionId) {
+          // A result without an earlier event means that the conversation never opened.
+          if (!liveId && event.sessionId && event.type !== "result") {
             liveId = conversationId!;
             touchedAt = Date.now();
             try {
@@ -1601,7 +1632,14 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
     if (result.spawnError || result.exitCode !== 0) {
       let detail = failureSummary(result);
       if (claude && result.stdout) {
-        try { detail = parseClaudeResult(result.stdout).errorMessage ?? detail; } catch { /* Keep the command's own output. */ }
+        try {
+          const failed = parseClaudeResult(result.stdout);
+          if (sessionId && failed.conversationMissing) {
+            emitConversationGone(sessionId);
+            return;
+          }
+          detail = failed.errorMessage ?? detail;
+        } catch { /* Keep the command's own output. */ }
       }
       const recordedSessionId = liveId ?? sessionId;
       if (recordedSessionId) {

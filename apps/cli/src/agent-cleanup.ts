@@ -292,6 +292,16 @@ export function touchAgentConversation(filePath: string, provider: AgentProvider
   }));
 }
 
+/** The conversation no longer exists at the provider, so it is not offered or cleaned up again. */
+export function markAgentConversationDeleted(filePath: string, provider: AgentProviderId, profile: string, conversationId: string, at: number): void {
+  const id = conversationRecordId(provider, profile, conversationId);
+  updateAgentConversationStore(filePath, store => ({
+    conversations: store.conversations.map(item => item.id === id && !item.deletedAt
+      ? { ...item, deletedAt: new Date(at).toISOString() } : item),
+    lastDesktopGuidanceAt: store.lastDesktopGuidanceAt, result: undefined,
+  }));
+}
+
 /** The user's own use counts too, from when Tela noticed it. */
 function lastUsedMs(record: AgentConversationRecord): number {
   return Math.max(Date.parse(record.lastActivityAt), record.userContinuedAt ? Date.parse(record.userContinuedAt) : 0);
@@ -467,7 +477,7 @@ function readClaudeAppDeletions(root = defaultClaudeAppSessions()): ReadonlyMap<
 }
 
 /** Tela's records whose conversation was deleted in the Claude app and not used again afterwards. */
-function listDeletedInClaudeApp(
+export function listDeletedInClaudeApp(
   records: readonly AgentConversationRecord[],
   options: Pick<AgentCleanupOptions, "claudeHome" | "claudeAppSessions">,
 ): { readonly record: AgentConversationRecord; readonly files: readonly string[] }[] {
@@ -604,6 +614,22 @@ function moveFileToOsTrash(filePath: string, platform: NodeJS.Platform): boolean
   return !existsSync(filePath);
 }
 
+async function isCodexThreadListed(client: CodexAppServerClient, threadId: string, archived: boolean, timeoutMs: number): Promise<boolean> {
+  const list = await client.request<{ data: readonly CodexThread[] }>("thread/list", {
+    includedThreadIds: [threadId],
+    archived,
+    sourceKinds: [...ALL_CODEX_SOURCE_KINDS],
+  }, timeoutMs);
+  return list.data.some(thread => thread.id === threadId);
+}
+
+/** True only when Codex answers that it has this thread neither open nor archived. */
+export async function isCodexThreadGone(client: CodexAppServerClient, threadId: string, timeoutMs: number): Promise<boolean> {
+  try {
+    return !await isCodexThreadListed(client, threadId, false, timeoutMs) && !await isCodexThreadListed(client, threadId, true, timeoutMs);
+  } catch { return false; }
+}
+
 /**
  * Codex cleanup archives first and deletes a week later: the official app drops an archived
  * conversation from its sidebar, but keeps a dead entry for one that was deleted directly.
@@ -615,14 +641,7 @@ async function cleanupCodexConversationViaAppServer(
   timeoutMs: number,
 ): Promise<DelegationCleanupStatus> {
   const threadId = record.conversationId;
-  const isListed = async (archived: boolean) => {
-    const list = await client.request<{ data: readonly CodexThread[] }>("thread/list", {
-      includedThreadIds: [threadId],
-      archived,
-      sourceKinds: [...ALL_CODEX_SOURCE_KINDS],
-    }, timeoutMs);
-    return list.data.some(thread => thread.id === threadId);
-  };
+  const isListed = (archived: boolean) => isCodexThreadListed(client, threadId, archived, timeoutMs);
   try {
     const archived = await isListed(true);
     if (!archived && !await isListed(false)) return "already_missing";

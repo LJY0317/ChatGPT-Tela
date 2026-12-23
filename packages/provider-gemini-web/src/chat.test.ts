@@ -247,6 +247,31 @@ test.each(["landing", "account"] as const)("unresolved saved Task %s stays not_s
   expect(harness.released).toEqual(["gemini-lease"]);
 });
 
+test.each([
+  ["deleted", 0, "owner@example.com", "conversation_unavailable"],
+  ["still listed", 1, "owner@example.com", undefined],
+  ["another account", 0, undefined, undefined],
+] as const)("a saved Task that lands on the start page is reported as deleted only with proof (%s)", async (_name, linkCount, accountEmail, code) => {
+  const url = "https://gemini.google.com/app/private-fixture";
+  const landing = { ...pageSnapshot({ mode: "task", url: "https://gemini.google.com/app", conversationId: null, users: [] }),
+    ...(accountEmail ? { accountEmail } : {}) };
+  const harness = providerHarness([landing, landing]);
+  const evaluate = harness.page.evaluate.bind(harness.page);
+  harness.page.evaluate = (async (source: string, argument: unknown, signal?: AbortSignal) =>
+    (argument as { stage?: string } | undefined)?.stage === "sidebarPresence" ? { linkCount } : evaluate(source, argument, signal)) as typeof harness.page.evaluate;
+  harness.page.waitForReadOnlyTransition = async (inspect, _options, owner) => {
+    expect(await inspect(harness.page, owner)).toBeUndefined();
+    throw new BrowserPageTransitionTimeoutError();
+  };
+  const error = await harness.provider.openSession({ mode: "task", profileSlot: 1, conversationId: "private-fixture", conversationUrl: url,
+    expectedAccountFingerprint: geminiAccountFingerprintFromEmail("owner@example.com")! }).catch(value => value);
+  expect(error.failure.submissionState).toBe("not_submitted");
+  if (code) expect(error.failure.code).toBe(code);
+  else expect(error.message).toContain("did not become ready before input (conversation_unobserved)");
+  expect(harness.typed).toEqual([]);
+  expect(harness.released).toEqual(["gemini-lease"]);
+});
+
 test("accepted steering stays with its original Task, persists immediately, and completes on the latest response after restart", async () => {
   const directory = mkdtempSync(join(tmpdir(), "tela-gemini-steering-checkpoint-"));
   const url = "https://gemini.google.com/app/fixture";

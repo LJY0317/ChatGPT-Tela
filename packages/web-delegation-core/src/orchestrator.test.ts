@@ -477,6 +477,8 @@ test("cleanup-due and verified remotely deleted sessions rotate even with a long
   expect(rotated.session).toMatchObject({ predecessorSessionId: session.id, rotationReason: "idle_expired" });
   const deleted = archive.markRemoteDeleted(record);
   expect(conversationPolicy(deleted.session, deleted.turns)).toMatchObject({ state: "unavailable", reopenable: false, rotationRecommended: true });
+  expect(conversationPolicy(deleted.session, deleted.turns.map(turn => ({ ...turn, submissionState: "unconfirmed" as const }))))
+    .toMatchObject({ reason: "conversation_unavailable", nextAction: "start_new_conversation" });
   const next = await orchestrator.ask({ sessionId: session.id, prompt: "after deletion" });
   expect(next.session).toMatchObject({ predecessorSessionId: session.id, rotationReason: "conversation_unavailable" });
   expect(gemini.opens).toHaveLength(2);
