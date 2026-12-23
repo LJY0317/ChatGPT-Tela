@@ -7,6 +7,7 @@ import {
   appendResourceNotice,
   COMMAND_LIMITS_FILENAME,
   CommandResourceGuard,
+  DEFAULT_MEMORY_LIMIT_PERCENT,
   readMemoryLimitPercent,
   sampleOwnedCommandResources,
 } from "./command-resources";
@@ -15,9 +16,9 @@ import { consumeProcessOutput, type ProcessOutputState } from "./process-output"
 const GB = 1024 ** 3;
 const MIN = 60 * 1000;
 
-test("pure decision warns at 50% and 75% once each, stops above 100%, then escalates to kill", () => {
+test("pure decision warns at 50% and 75% once each, stops above the limit, then escalates to kill", () => {
   let nowMs = 5_000;
-  const guard = new CommandResourceGuard({ physicalRamBytes: 32 * GB, now: () => nowMs });
+  const guard = new CommandResourceGuard({ physicalRamBytes: 32 * GB, memoryLimitPercent: 100, now: () => nowMs });
 
   // Below 50%: no notice.
   expect(guard.evaluate({ memoryBytes: 15 * GB, cpuNsByPid: new Map([[1, 0]]) }))
@@ -169,7 +170,7 @@ test("override file sets the limit and an unusable file keeps the default", () =
   const dir = mkdtempSync(join(tmpdir(), "tela-limits-"));
   const read = () => readMemoryLimitPercent(join(dir, "approved-roots.json"));
   try {
-    expect(read()).toBe(100);
+    expect(read()).toBe(DEFAULT_MEMORY_LIMIT_PERCENT);
     for (const percent of [0, 10, 250, 1000]) {
       writeFileSync(join(dir, COMMAND_LIMITS_FILENAME), JSON.stringify({ version: 1, memoryLimitPercent: percent }));
       expect(read()).toBe(percent);
@@ -177,7 +178,7 @@ test("override file sets the limit and an unusable file keeps the default", () =
     for (const invalid of ["{not json", "null", "[]", ...[9, 1001, -1, 50.5, "50"].map(memoryLimitPercent => JSON.stringify({ version: 1, memoryLimitPercent })),
       JSON.stringify({ version: 2, memoryLimitPercent: 50 })]) {
       writeFileSync(join(dir, COMMAND_LIMITS_FILENAME), invalid);
-      expect(read()).toBe(100);
+      expect(read()).toBe(DEFAULT_MEMORY_LIMIT_PERCENT);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

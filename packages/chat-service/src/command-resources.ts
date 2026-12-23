@@ -5,7 +5,8 @@ import { appendProcessOutput, type ProcessOutputState } from "./process-output";
 import { readBoundedProcessState } from "./process-state";
 
 export const COMMAND_LIMITS_FILENAME = "command-limits-v1.json";
-export const DEFAULT_MEMORY_LIMIT_PERCENT = 100;
+/** Leaves room for the system and other apps, whose memory the command shares. */
+export const DEFAULT_MEMORY_LIMIT_PERCENT = 75;
 export const DEFAULT_SAMPLE_INTERVAL_MS = 5_000;
 export const CPU_WARN_CORES = 0.9;
 export const CPU_INITIAL_WARN_MS = 30 * 60 * 1000;

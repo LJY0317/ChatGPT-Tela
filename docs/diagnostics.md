@@ -101,8 +101,13 @@ command runs. Its notices start with `[Tela]` in the command's output.
 | Condition | Result |
 | --- | --- |
 | Memory reaches 50% and 75% of the limit | One warning each |
-| Memory exceeds the limit (100% of the computer's memory) | Tela stops the command and says why |
+| Memory exceeds the limit (75% of the computer's memory) | Tela stops the command and says why |
 | About one CPU core used without a pause for 30 minutes, then 1, 2, 4 hours | A warning; never stopped |
+
+The limit applies to each command separately. With the default, a computer with
+16 GB warns at 6 GB and 9 GB and stops at 12 GB; with 32 GB it is 12, 18 and
+24 GB. Raise it for work that needs more, such as large AI models or virtual
+machines.
 
 Memory includes compressed and swapped memory. On Windows it is the memory the
 programs have reserved, which can be more than they use.
@@ -115,7 +120,7 @@ To change the limit, create `command-limits-v1.json` next to
 commands started afterwards:
 
 ```json
-{ "version": 1, "memoryLimitPercent": 150 }
+{ "version": 1, "memoryLimitPercent": 100 }
 ```
 
 Use 10 to 1000, or 0 to keep the warnings and never stop a command.
