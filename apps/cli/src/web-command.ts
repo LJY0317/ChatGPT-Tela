@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import type { ProductPaths } from "@tela/product-lifecycle";
 import { remoteConnectorBlocker } from "./remote-reachability";
 import {
-  WebAskRefusal, requireActiveWebProvider, requireActiveWebRecord, validateNewReason, CONVERSATION_CHOICE_LIMIT, CONVERSATION_CHOICE_MESSAGE, conversationUsage, recordWebAskFailure, webAskNextAction, formatWebAskFailureMessage, isDelegationFailureCode, isDelegationSubmissionState,
+  WebAskRefusal, requireActiveWebProvider, requireActiveWebRecord, validateNewReason, CONVERSATION_CHOICE_LIMIT, conversationChoiceMessage, conversationUsage, recordWebAskFailure, webAskNextAction, formatWebAskFailureMessage, isDelegationFailureCode, isDelegationSubmissionState,
   type RecordWebAskFailureRequest, type WebAskErrorCode, type WebAskResolvedNextAction,
   FileTranscriptArchive, WEB_PROVIDER_IDS, configuredWebProfileSlots, enabledWebProviders,
   setWebApprovalAutomation, setWebConcurrency, setWebProfileAlias, setWebProfileDefaultModel, setWebProfileEnabled, setWebProviderEnabled,
@@ -638,7 +638,9 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
       const limit = listLimit(brief ? 10 : Number.MAX_SAFE_INTEGER);
       const records = archive.list().filter(record =>
         (filterProvider === undefined || record.session.providerId === filterProvider)
-        && (slot === undefined || record.session.profileSlot === slot));
+        && (slot === undefined || record.session.profileSlot === slot)
+        // Stopped by a human check before anything was sent; the kept request is the one to follow.
+        && !(record.turns.length === 1 && record.turns[0]!.failure?.submissionState === "not_submitted" && record.turns[0]!.failure.humanAction));
       if (brief) records.sort((a, b) => sessionActivity(b) - sessionActivity(a) || a.session.id.localeCompare(b.session.id));
       const selected = records.slice(0, limit);
       const live = await runningWebSessions(selected.flatMap(({ session: { providerId, profileSlot }, turns }) =>
@@ -659,14 +661,14 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
           state: entry.status === "queued" ? "waiting_verification" : "running",
           reopenable: false,
           nextAction: "wait",
-          reason: "human_verification_queued",
+          reason: entry.status === "queued" ? "human_verification_queued" : "live_broker",
         }) : ({
           sessionId: entry.sessionId,
           providerId: scope.providerId,
           mode: entry.request.mode,
           profileSlot: scope.profileSlot,
           status: entry.status === "queued" ? "waiting_verification" : "running",
-          submissionState: entry.submissionState,
+          ...(entry.status === "queued" ? { submissionState: "queued" } : {}),
           createdAt: entry.queuedAt,
           lastActivityAt: entry.queuedAt,
           turnCount: 0,
@@ -943,16 +945,17 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
       && conversationPolicy(session, turns, false, config.conversationPolicy.idleDays, now).nextAction === "continue")
       .sort((a, b) => sessionActivity(b) - sessionActivity(a));
     if (conversations.length > 0) {
+      const choices = conversations.slice(0, CONVERSATION_CHOICE_LIMIT).map(record => {
+        const { session, turns } = record;
+        const usage = session.usage ?? conversationUsage(turns);
+        return { continueWith: `--session ${session.id}${session.mode === "task" ? " --follow-up" : ""}`,
+          mode: session.mode, profileSlot: session.profileSlot,
+          ...(session.historyTruncated ? {} : { subject: briefLine(turns[0]?.prompt) }),
+          minutesSinceLastActivity: Math.max(0, Math.floor((now - sessionActivity(record)) / 60_000)),
+          turnCount: usage.submittedTurns, conversationBytes: usage.inputBytes + usage.outputBytes };
+      });
       return { error: "conversation_choice_required", submissionState: "not_submitted", nextAction: "choose_conversation",
-        message: CONVERSATION_CHOICE_MESSAGE, conversations: conversations.slice(0, CONVERSATION_CHOICE_LIMIT).map(record => {
-          const { session, turns } = record;
-          const usage = session.usage ?? conversationUsage(turns);
-          return { continueWith: `--session ${session.id}${session.mode === "task" ? " --follow-up" : ""}`,
-            mode: session.mode, profileSlot: session.profileSlot,
-            ...(session.historyTruncated ? {} : { subject: briefLine(turns[0]?.prompt) }),
-            minutesSinceLastActivity: Math.max(0, Math.floor((now - sessionActivity(record)) / 60_000)),
-            turnCount: usage.submittedTurns, conversationBytes: usage.inputBytes + usage.outputBytes };
-        }) };
+        message: conversationChoiceMessage(choices[0]!), conversations: choices };
     }
   }
   if (replaceDraft && !prompt.trim()) {

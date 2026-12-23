@@ -72,7 +72,7 @@ help, also for another phase, file or subgoal. Send only the change.
   provider, profile and mode from the last two days. If there are any, it sends
   nothing and returns `conversation_choice_required` with up to five, each with
   its first request, turn count, minutes since last activity and the flags to
-  continue it (`continueWith`). If there are none, it starts one. Worktrees of
+  continue it (`continueWith`). `message` names the latest one. If there are none, it starts one. Worktrees of
   one repository are one project.
 
 `tela web sessions --brief [--provider P] [--slot N] [--limit 5]` lists recent
@@ -140,7 +140,8 @@ notice or an HTTP 404 does, without saying who removed it.
 
 If Google shows a human check or sign-in page before sending, Tela keeps the
 request, opens one window that explains what to click, and returns
-`waiting_verification` with a plain `userMessage` and `agentGuidance`
+`waiting_verification` with `submissionState: "queued"`, a plain `userMessage`
+and `agentGuidance`
 (`doNotResend`, `retrieveCommand`, `cancelCommand`, `reopenCommand`). Its own
 background work for that profile pauses.
 

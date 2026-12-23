@@ -66,7 +66,7 @@ function createBackend(): FakeBackend {
 class FakeGeminiProvider implements GeminiTaskProvider {
   constructor(private readonly backend: FakeBackend) {}
 
-  async openSession(input: { readonly mode: "task"; readonly profileSlot: number; readonly conversationId?: string; readonly conversationUrl?: string }): Promise<DelegationSession> {
+  async openSession(input: { readonly mode: "task"; readonly profileSlot: number; readonly conversationId?: string; readonly conversationUrl?: string; readonly expectedAccountFingerprint?: string }): Promise<DelegationSession> {
     this.backend.opens.push(input);
     return Object.freeze({
       id: randomUUID(),
@@ -75,6 +75,7 @@ class FakeGeminiProvider implements GeminiTaskProvider {
       profileSlot: input.profileSlot,
       ...(input.conversationId ? { conversationId: input.conversationId } : {}),
       ...(input.conversationUrl ? { conversationUrl: input.conversationUrl } : {}),
+      ...(input.expectedAccountFingerprint ? { accountFingerprint: input.expectedAccountFingerprint } : {}),
       status: "ready",
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -127,6 +128,10 @@ class FakeGeminiProvider implements GeminiTaskProvider {
 
   getConversationUrl(): string | undefined {
     return this.backend.conversationUrl;
+  }
+
+  getAccountFingerprint(): string | undefined {
+    return "a".repeat(64);
   }
 
   getTurnCheckpoint(_session: DelegationSession, turnId: string): GeminiTurnCheckpoint | undefined {
@@ -207,6 +212,8 @@ test("persists Task identity and restores the conversation and final result afte
     const firstRuntime = createAdapter(directory, backend);
     const created = await firstRuntime.createTask({ prompt: "Inspect the project and summarize its structure" });
     expect(created.status).toBe("running");
+    // Learned after the session opened without one.
+    expect(created.accountFingerprint).toBe("a".repeat(64));
     expect(created.conversationId).toBe(backend.conversationId);
     expect(created.turn?.prompt).toBe("Inspect the project and summarize its structure");
     const turn = backend.turns.get(created.turn!.id)!;

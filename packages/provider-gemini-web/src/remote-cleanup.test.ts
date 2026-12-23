@@ -661,6 +661,7 @@ test("first saved Gemini title prefixes the original live lease once, including 
     { title: "Inline  title", renameMode: "inline", renamed: true },
     { title: "Scrolled title", scroll: "growing", renamed: true },
     { title: "Task  title", mode: "task", selectedConnector: "DemoTool", renamed: true },
+    { title: "Late account", mode: "task", lateAccount: true, renamed: true },
     { title: "Task mismatch", mode: "task", selectedConnector: "DemoTool", authorMismatch: true, renamed: false },
     { title: "Local title", human: true, renamed: false },
     { title: "[Tela Agent] Already", renamed: false },
@@ -679,11 +680,15 @@ test("first saved Gemini title prefixes the original live lease once, including 
       // Model the rendered user-query body, including the visually hidden h5
       // screen-reader label and selected @connector; do not change ownership rules.
       if (connector) f.setUserMessages(["You said\n@" + connector + "\nquestion"]);
+      if ("lateAccount" in scenario) f.setEmail(undefined);
       const session = await f.provider.openSession({ mode, profileSlot: 2 });
+      expect(session.accountFingerprint).toBe("lateAccount" in scenario ? undefined : ACCOUNT);
+      f.setEmail(EMAIL);
       const submitted = await f.provider.submitTurn(session, { prompt: "question" });
       const turn = await f.provider.observeTurn(session, submitted.id);
       expect(turn?.status).toBe("completed");
       expect(turn?.id).toBe(submitted.id);
+      expect(f.provider.getAccountFingerprint(session)).toBe(ACCOUNT);
       const logicalId = "logical-" + session.id;
       const current = archive.save({
         session: { ...session, id: logicalId, kind: "saved", ownership: "created", accountFingerprint: ACCOUNT,

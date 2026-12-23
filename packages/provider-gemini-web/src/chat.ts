@@ -131,7 +131,7 @@ interface GeminiComposerFocus {
 }
 
 interface GeminiSessionState {
-  readonly session: DelegationSession;
+  session: DelegationSession;
   readonly surface: BrowserSurfaceLease;
   readonly page: BrowserPageAutomation;
   readonly controller: AbortController;
@@ -1450,7 +1450,8 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       geminiDiagnostic("web_session_open_completed", { mode: input.mode, duration_ms: Date.now() - started,
         composer_count: snapshot.composerCount, user_count: snapshot.userMessages.length,
         assistant_count: snapshot.assistantMessages.length, document_hidden: snapshot.documentHidden ?? false,
-        document_focused: snapshot.documentFocused ?? false });
+        document_focused: snapshot.documentFocused ?? false,
+        account_known: Boolean(accountFingerprint), ...snapshot.accountEvidence });
       return session;
     } catch (error) {
       geminiDiagnostic("web_session_open_failed", { phase: boundary,
@@ -2270,6 +2271,10 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
 
   getConversationUrl(session: DelegationSession): string | undefined {
     return this.requireSession(session).conversationUrl;
+  }
+
+  getAccountFingerprint(session: DelegationSession): string | undefined {
+    return this.requireSession(session).session.accountFingerprint;
   }
 
   getTurnCheckpoint(session: DelegationSession, turnId: string): GeminiTurnCheckpoint | undefined {
@@ -3213,6 +3218,12 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       throw new Error("Gemini saved conversation target became unavailable before input (" + pending + ")");
     }
     this.assertConversation(state, snapshot);
+    // The account control can render after the composer. Until its first send, a chat
+    // created here belongs to whichever account the page shows.
+    if (!state.session.accountFingerprint && state.createdHere && !state.turns.size) {
+      const accountFingerprint = geminiAccountFingerprintFromEmail(snapshot.accountEmail);
+      if (accountFingerprint) state.session = Object.freeze({ ...state.session, accountFingerprint });
+    }
   }
 
   private requireSession(session: DelegationSession): GeminiSessionState {

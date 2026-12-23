@@ -17,6 +17,7 @@ import { runWebCommand } from "./web-command";
 import type { WebInspectionOpenOptions } from "./web-inspection-window";
 import {
   buildHumanActionWaitingResult,
+  enqueueVerificationRequest,
   humanActionFromError,
   humanActionWindowCopy,
   isVerificationOriginError,
@@ -229,7 +230,7 @@ test("broker human verification & sign-in flow reveals once, relaxes ask gate, u
         status: "waiting_verification",
         humanAction: "verification",
         queued: true,
-        submissionState: "not_submitted",
+        submissionState: "queued",
         windowOpened: true,
         inspectCommand: "tela web inspect --provider gemini --slot 1",
       });
@@ -266,6 +267,11 @@ test("broker human verification & sign-in flow reveals once, relaxes ask gate, u
         archive, config: config(),
       }) as { sessions: Array<{ sessionId: string; state: string }> };
       expect(sessionsRes.sessions.some(s => s.sessionId === s1 && s.state === "waiting_verification")).toBe(true);
+      // The stopped first attempts are not listed beside the kept requests, and every profile's kept requests are.
+      const other = enqueueVerificationRequest({ providerId: "gemini", profileSlot: 2 }, { providerId: "gemini", mode: "chat", profileSlot: 2, prompt: "other" }).entry;
+      const allSessions = await runWebCommand(["sessions", "--provider", "gemini"], { archive, config: config() }) as { sessions: Array<{ sessionId: string }> };
+      expect(allSessions.sessions.map(s => s.sessionId).sort()).toEqual([s1, String(r2.sessionId), String(r3.sessionId), other.sessionId].sort());
+      expect(allSessions.sessions.every(s => (s as { submissionState?: string }).submissionState === "queued")).toBe(true);
 
       // 4. Explicit cleanup is paused without opening a page.
       const cleanupRes = await invokeProfileBroker(scope, {
@@ -380,6 +386,10 @@ test("sign-in and verification copy are localized (ko/en), jargon-free, and sepa
         });
         expect(res.userMessage).not.toMatch(/\b(slot|profile|broker|gate|tela web)\b/i);
         expect(res.agentGuidance.doNotResend).toBe(true);
+        // A caller that shows only the message must still not send the request again.
+        expect(res.submissionState).toBe("queued");
+        expect(res.message).toContain("Do not send it again");
+        expect(res.message).toContain(res.agentGuidance.retrieveCommand);
         expect(res.agentGuidance.retrieveCommand).toContain("--session vq_1");
         expect(res.agentGuidance.reopenCommand).toBe("tela web inspect --provider gemini --slot 1");
       }

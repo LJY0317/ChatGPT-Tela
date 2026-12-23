@@ -491,6 +491,7 @@ test("Gemini --model and --effort reach the production Electron composition befo
     const requested = requests.length;
     expect(await runWebCommand(["ask", "--provider", "gemini"], options)).toMatchObject({
       error: "conversation_choice_required", submissionState: "not_submitted",
+      message: expect.stringContaining(`--session ${result.session.id} --follow-up`),
       conversations: [{ continueWith: `--session ${result.session.id} --follow-up`, subject: "q", turnCount: 1 }],
     });
     expect(requests).toHaveLength(requested);
@@ -2470,7 +2471,7 @@ test("fresh pre-send provider-open and provider-submit failures record correlate
     expect(verifyOut).toMatchObject({
       status: "waiting_verification",
       queued: true,
-      submissionState: "not_submitted",
+      submissionState: "queued",
       inspectCommand: "tela web inspect --provider gemini --slot 1",
     });
     expect(typeof verifyOut.queueId).toBe("string");

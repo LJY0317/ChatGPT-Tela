@@ -842,7 +842,8 @@ export class WebDelegationOrchestrator {
     try {
       const current = this.manager.getSessionSnapshot(progress.runtimeSessionId);
       session = { ...session, ...(current.conversationId !== undefined ? { conversationId: current.conversationId } : {}),
-        ...(current.conversationUrl !== undefined ? { conversationUrl: current.conversationUrl } : {}) };
+        ...(current.conversationUrl !== undefined ? { conversationUrl: current.conversationUrl } : {}),
+        ...(current.accountFingerprint !== undefined ? { accountFingerprint: current.accountFingerprint } : {}) };
       this.onSessionOwner?.(session);
       const metadata = this.manager.getTranscriptSnapshot(progress.runtimeSessionId);
       const model = metadata?.model ?? progress.previous?.model;

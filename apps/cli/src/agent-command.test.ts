@@ -1094,6 +1094,7 @@ test("an ask without a choice lists this project's recent conversations and send
     at += 60 * 60_000;
     for (const cwd of [join(repo, "src"), worktree]) {
       expect(await ask(cwd)).toMatchObject({ ok: false, error: "conversation_choice_required", submissionState: "not_submitted",
+        message: expect.stringContaining('"Build it": --session thr_1'),
         conversations: [{ continueWith: "--session thr_1", subject: "Build it", turnCount: 1, minutesSinceLastActivity: 60 }] });
     }
     expect(await ask(other)).toMatchObject({ ok: true });

@@ -2,7 +2,7 @@ import { CliRefusalError, projectIdentity, quietNotice, watchQuiet } from "@tela
 import { resolveProductPaths, type ProductPaths } from "@tela/product-lifecycle";
 import {
   CONVERSATION_CHOICE_LIMIT,
-  CONVERSATION_CHOICE_MESSAGE,
+  conversationChoiceMessage,
   DEFAULT_DELEGATION_TITLE,
   DELEGATION_TITLE_PREFIX,
   formatDelegationConversationTitle,
@@ -1360,9 +1360,10 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
     } else if (!newReason) {
       const candidates = continuableAgentConversations(known, { provider, profile: profile.id, project: projectIdentity(cwd), now: now() });
       if (candidates.length > 0) {
+        const conversations = candidates.slice(0, CONVERSATION_CHOICE_LIMIT)
+          .map(record => ({ continueWith: `--session ${record.conversationId}`, ...describeAgentConversation(record, now()) }));
         emit({ ok: false, provider, profile: profile.id, cwd, submissionState: "not_submitted", error: "conversation_choice_required",
-          message: CONVERSATION_CHOICE_MESSAGE,
-          conversations: candidates.slice(0, CONVERSATION_CHOICE_LIMIT).map(record => ({ continueWith: `--session ${record.conversationId}`, ...describeAgentConversation(record, now()) })) }, 1);
+          message: conversationChoiceMessage(conversations[0]!), conversations }, 1);
         return;
       }
     }

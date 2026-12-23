@@ -217,6 +217,7 @@ export interface WebDelegationProvider {
   /** A provider may learn the canonical conversation identity after opening a session. */
   getConversationId?(session: DelegationSession): string | undefined;
   getConversationUrl?(session: DelegationSession): string | undefined;
+  getAccountFingerprint?(session: DelegationSession): string | undefined;
   /** Only provider-verified execution metadata belongs in this snapshot. */
   getTranscript?(session: DelegationSession): SaveDelegationTranscriptInput;
   /** Read-only, positive proof that the owner has continued a created conversation. */
@@ -418,8 +419,11 @@ export class WebDelegationManager {
       if (session.status === "ready") this.conversationIds.set(sessionId, conversationId);
     }
     const conversationUrl = session.status === "ready" ? this.requireProvider(session.providerId).getConversationUrl?.(session) ?? session.conversationUrl : session.conversationUrl;
+    const accountFingerprint = session.accountFingerprint
+      ?? (session.status === "ready" ? this.requireProvider(session.providerId).getAccountFingerprint?.(session) : undefined);
     return Object.freeze({ ...session, ...(conversationId !== undefined ? { conversationId } : {}),
-      ...(conversationUrl !== undefined ? { conversationUrl } : {}) });
+      ...(conversationUrl !== undefined ? { conversationUrl } : {}),
+      ...(accountFingerprint !== undefined ? { accountFingerprint } : {}) });
   }
 
   getTranscriptSnapshot(sessionId: string): SaveDelegationTranscriptInput | undefined {
@@ -438,7 +442,7 @@ export class WebDelegationManager {
     const session = this.requireOpenSession(sessionId);
     const owner = record.session;
     if (session.providerId !== owner.providerId || session.mode !== owner.mode || session.profileSlot !== owner.profileSlot
-      || session.conversationId !== owner.conversationId || session.accountFingerprint !== owner.accountFingerprint) {
+      || session.conversationId !== owner.conversationId || this.getSessionSnapshot(sessionId).accountFingerprint !== owner.accountFingerprint) {
       throw new Error("Conversation inspection has mismatched ownership");
     }
     return await this.requireProvider(session.providerId).inspectConversation?.(session, record) ?? "unproven";

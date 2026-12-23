@@ -95,6 +95,7 @@ export interface GeminiTaskProvider {
   closeSession(session: DelegationSession): Promise<void>;
   getConversationId(session: DelegationSession): string | undefined;
   getConversationUrl?(session: DelegationSession): string | undefined;
+  getAccountFingerprint?(session: DelegationSession): string | undefined;
   getTurnCheckpoint(session: DelegationSession, turnId: string): GeminiTurnCheckpoint | undefined;
   getObservationUnconfirmedReason?(session: DelegationSession, turnId: string): string | undefined;
   restoreTurn(session: DelegationSession, checkpoint: GeminiTurnCheckpoint): void;
@@ -566,6 +567,7 @@ export class GeminiTaskAdapter {
         const checkpoint = this.options.provider.getTurnCheckpoint(session, turn.id);
         const conversationId = this.options.provider.getConversationId(session);
         const conversationUrl = this.options.provider.getConversationUrl?.(session) ?? session.conversationUrl;
+        const accountFingerprint = task.accountFingerprint ?? this.options.provider.getAccountFingerprint?.(session);
         const conversation = conversationScope({
           ...(conversationId ? { conversationId } : {}),
           ...(conversationUrl ? { conversationUrl } : {}),
@@ -579,6 +581,7 @@ export class GeminiTaskAdapter {
         task = Object.freeze({
           ...task,
           ...conversation,
+          ...(accountFingerprint !== undefined ? { accountFingerprint } : {}),
           turn: checkpoint,
           ...(model !== undefined ? { model } : {}),
           ...(input.effort !== undefined ? { reasoningEffort: input.effort.normalize("NFKC").replace(/\s+/g, " ").trim() } : {}),

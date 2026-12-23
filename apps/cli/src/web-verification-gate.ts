@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   DelegationProviderFailureError,
@@ -45,7 +45,8 @@ export interface HumanActionWaitingResult {
   readonly queued: true;
   readonly queueId: string;
   readonly sessionId: string;
-  readonly submissionState: "not_submitted";
+  /** Kept by Tela and sent after the check, unlike a refused request that the caller must send again. */
+  readonly submissionState: "queued";
   readonly providerId: WebProviderId;
   readonly profileSlot: number;
   readonly windowOpened: boolean;
@@ -212,14 +213,14 @@ export function buildHumanActionWaitingResult(input: {
     }
   }
   const actionLabel = input.action === "sign_in" ? "sign-in" : "human verification";
-  const summary = `Request was NOT submitted (sessionId: ${input.entry.sessionId}). Tell the user the exact userMessage above so a human can complete Google ${actionLabel} directly. Do NOT resend the prompt. Once completed, the window closes automatically and the queued request runs on its own; retrieve the answer with: \`${retrieveCommand}\`. If the window was closed early or needs to be opened manually, run: \`${reopenCommand}\`.`;
+  const summary = `Tela kept this request and has not sent it to the provider yet (sessionId: ${input.entry.sessionId}). Tell the user the exact userMessage above so a human can complete Google ${actionLabel} directly. Do NOT resend the prompt. Once completed, the window closes automatically and the queued request runs on its own; retrieve the answer with: \`${retrieveCommand}\`. If the window was closed early or needs to be opened manually, run: \`${reopenCommand}\`.`;
   return {
     status: "waiting_verification",
     humanAction: input.action,
     queued: true,
     queueId: input.entry.queueId,
     sessionId: input.entry.sessionId,
-    submissionState: "not_submitted",
+    submissionState: "queued",
     providerId: input.scope.providerId,
     profileSlot: input.scope.profileSlot,
     windowOpened: input.windowOpened,
@@ -236,7 +237,7 @@ export function buildHumanActionWaitingResult(input: {
       reopenCommand,
       summary,
     },
-    message: userMessage,
+    message: `${userMessage} Tela kept this request and sends it by itself after the check. Do not send it again. Get the answer with: ${retrieveCommand}`,
   };
 }
 
@@ -419,16 +420,8 @@ export function listQueuedVerificationEntries(
   const providers = filter?.providerId ? [filter.providerId] : WEB_PROVIDER_IDS;
   const results: { readonly scope: { readonly providerId: WebProviderId; readonly profileSlot: number }; readonly entry: QueuedVerificationRequest; readonly gate: VerificationGateState }[] = [];
   for (const providerId of providers) {
-    const slots = filter?.profileSlot !== undefined ? [filter.profileSlot] : (() => {
-      const base = dirname(resolveWebProfile(providerId, 1).userDataDir);
-      if (!existsSync(base)) return [1];
-      const found: number[] = [];
-      for (const name of readdirSync(base)) {
-        const match = /^profile-(\d+)$/.exec(name);
-        if (match) found.push(Number(match[1]));
-      }
-      return found.length ? found.sort((a, b) => a - b) : [1];
-    })();
+    const slots = filter?.profileSlot !== undefined ? [filter.profileSlot]
+      : Array.from({ length: 99 }, (_, i) => i + 1).filter(profileSlot => existsSync(verificationGatePath({ providerId, profileSlot })));
     for (const profileSlot of slots) {
       const scope = { providerId, profileSlot };
       const gate = readVerificationGate(scope);
