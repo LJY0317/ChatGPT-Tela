@@ -5,6 +5,9 @@ import { join } from "node:path";
 import {
   FileTranscriptArchive,
   conversationBodyFingerprint,
+  cumulativeConversationUsage,
+  recordUserTurns,
+  userTurnsBefore,
   remoteCleanupReason,
   remoteCleanupCandidates,
   partitionRemoteCleanupCandidates,
@@ -320,11 +323,11 @@ test("one retention policy enforces record and turn counts without evicting unre
     const tighter = new FileTranscriptArchive({ directory: root, now: () => now, maxSessions: 1 });
     expect(tighter.list().map(record => record.session.id)).toEqual(["pending"]);
     expect(() => tighter.save(makeInput("blocked"))).toThrow("protected recovery");
-    expect(() => tighter.release(tighter.read("pending")!)).toThrow("unresolved");
+    expect(() => tighter.markUserContinued(tighter.read("pending")!)).toThrow("settled creation receipt");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("creation receipts survive body compaction; release is compare-and-swap and expires without retaining bodies", () => {
+test("creation receipts survive body compaction; a user continuation is compare-and-swap, keeps the record and ends with the next sent request", () => {
   const root = mkdtempSync(join(tmpdir(), "tela-ownership-retention-"));
   try {
     let now = Date.parse("2026-12-08T00:00:00.000Z");
@@ -340,19 +343,30 @@ test("creation receipts survive body compaction; release is compare-and-swap and
     expect(b.turns).toEqual([second]);
     expect(b.session.ownershipReceipt?.authors.map(author => author.turnId)).toEqual(["first", "second"]);
     expect(b.session.usage?.submittedTurns).toBe(2);
-    expect(() => archive.release(a)).toThrow("changed");
+    expect(() => archive.markUserContinued(a)).toThrow("changed");
+    const day = 86400000;
+    expect(remoteCleanupReason(b, now + 3 * day)).toBe("completed_2_days");
+    const kept = archive.markUserContinued(b);
+    expect(kept.turns).toEqual([second]);
+    expect(remoteCleanupReason(kept, now + 30 * day)).toBeUndefined();
+    const own = recordUserTurns(session.id, [{ prompt: "mine", answer: "yours" }], at);
+    const failed: DelegationTurn = { ...first, id: "failed", status: "failed", submissionState: "not_submitted" };
+    const wide = new FileTranscriptArchive({ directory: root, now: () => now });
+    const save = (previous: typeof kept, turns: DelegationTurn[]) =>
+      wide.save({ session: { ...previous.session, usage: cumulativeConversationUsage(turns, previous) } as DelegationSession, turns });
+    const withOwn = save(kept, [second, ...own, failed]);
+    expect(withOwn.session.userContinuedAt).toBe(kept.session.userContinuedAt!);
+    expect(withOwn.session.ownershipReceipt?.authors).toHaveLength(3);
+    const third: DelegationTurn = { ...first, id: "third" };
+    const reused = save(withOwn, [second, ...own, failed, third]);
+    expect(reused.session.userContinuedAt).toBeUndefined();
+    expect(remoteCleanupReason(reused, now + 3 * day)).toBe("completed_2_days");
+    expect(userTurnsBefore(reused.turns, "third").map(turn => turn.prompt)).toEqual(["mine"]);
+    expect(userTurnsBefore(reused.turns, "second")).toEqual([]);
     now += 31 * 86400000;
     const compact = archive.read(session.id)!;
     expect(compact.turns).toEqual([]);
-    expect(compact.session.ownershipReceipt).toEqual(b.session.ownershipReceipt);
-    const released = archive.release(compact);
-    expect(released.session).toMatchObject({ ownership: "released", status: "closed", conversationId: session.conversationId });
-    expect(released.session.ownershipReceipt).toBeUndefined();
-    expect(released.turns).toEqual([]);
-    expect(JSON.stringify(released)).not.toContain("private");
-    expect(() => archive.save(b)).toThrow("released");
-    now += 7 * 86400000 + 1;
-    expect(archive.read(session.id)).toBeUndefined();
+    expect(compact.session.ownershipReceipt).toEqual(reused.session.ownershipReceipt);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -459,7 +473,7 @@ test("an unresolved turn protects a conversation for 7 days and its local record
     }
     now = t0 + 7 * day - 1;
     expect(() => archive.markRemoteDeleted(running)).toThrow("settled creation receipt");
-    expect(() => archive.release(running)).toThrow("unresolved");
+    expect(() => archive.markUserContinued(running)).toThrow("settled creation receipt");
     now = t0 + 7 * day;
     expect(archive.markRemoteDeleted(running)).toMatchObject({ session: { status: "closed", lastSettledOutcome: "cancelled" }, turns: [{ status: "cancelled" }] });
     now = t0 + 60 * day;

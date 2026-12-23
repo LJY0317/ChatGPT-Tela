@@ -13,7 +13,7 @@ import { AiStudioWebProvider, ensureAiStudioUserDataDirectory, resolveAiStudioWe
 import { resolveProductPaths, type ProductPaths } from "@tela/product-lifecycle";
 import {
   DelegationProviderFailureError, WebAskRefusal, requireActiveWebRecord, validateNewReason, type WebAskNextAction, FileTranscriptArchive, readWebDelegationConfig, WebDelegationManager, WebDelegationOrchestrator,
-  isExistingDraftError, type ExistingDraftSummary,
+  isExistingDraftError, type ExistingDraftSummary, describeUserTurns, recordUserTurns, userTurnsBefore, type UserConversationTurn,
   conversationPolicy, cumulativeConversationUsage, unresolvedDelegationTurn, isRemoteCleanupSupportedProvider, remoteCleanupCandidates, REMOTE_CLEANUP_LIMIT,
   type WebDelegationAskResult, type WebDelegationConfig, type WebDelegationProvider, type WebDelegationOrchestratorOptions,
   type WebApprovalAutomation, type WebExecutionMode, type WebProviderId, type DelegationCleanupMode, type DelegationSession, type DelegationSubmissionState, type DelegationTurn, type ArchivedDelegationTranscript,
@@ -24,7 +24,7 @@ export type LiveControlOperation =
   | { readonly command: "cancel" };
 
 export type WebRuntimeRequest = WebModelsRequest & Pick<WebAskRequest, "model" | "effort" | "connector" | "replaceDraft"> & { readonly approvalAutomation?: WebApprovalAutomation };
-export type WebCommandArchive = Pick<FileTranscriptArchive, "save" | "read" | "list" | "release" | "markRemoteDeleted" | "recordRemoteCleanupUnproven">;
+export type WebCommandArchive = Pick<FileTranscriptArchive, "save" | "read" | "list" | "markUserContinued" | "markRemoteDeleted" | "recordRemoteCleanupUnproven">;
 
 export interface WebAskResult extends WebDelegationAskResult {
   readonly taskId?: string;
@@ -33,6 +33,8 @@ export interface WebAskResult extends WebDelegationAskResult {
   readonly lastSteeringError?: string;
   /** The browser lease may acquire a new id on recovery; the archive keeps its original id. */
   readonly runtimeError?: string;
+  /** What the user wrote in this conversation since the previous request. */
+  readonly userTurns?: ReturnType<typeof describeUserTurns>;
   /** The prompt was sent, but the settled conversation cannot prove its answer. */
   readonly reconciliation?: { readonly state: "unconfirmed"; readonly reason: string };
 }
@@ -596,7 +598,7 @@ export async function runWebCleanup(request: WebCleanupRequest, options: WebExec
           if (status === "unproven" && options.signal?.aborted) options.signal.throwIfAborted();
           if (status === "deleted" || status === "already_missing" || status === "user_continued") {
             try {
-              if (status === "user_continued") options.archive.release(record);
+              if (status === "user_continued") options.archive.markUserContinued(record);
               else {
                 const deleted = options.archive.markRemoteDeleted(record);
                 if (record.session.providerId === "gemini") runtime.geminiTasks?.markRemoteDeleted(record, deleted.session.remoteDeletedAt!);
@@ -880,7 +882,14 @@ async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskR
     try { task = await adapter.createTask({ taskId, prompt: request.prompt,
       archiveSessionId,
       ...(request.replaceDraft === true ? { replaceDraft: true } : {}),
-      ...(parent ? { parentTaskId: parent.taskId } : {}),
+      ...(parent ? { parentTaskId: parent.taskId, previous: previous!, onUserTurns: (userTurns: readonly UserConversationTurn[]) => {
+        const now = new Date().toISOString();
+        const base = previous!;
+        const turns = [...base.turns, ...recordUserTurns(base.session.id, userTurns, now)];
+        previous = archive.save({ session: { ...base.session, updatedAt: now, lastActivityAt: now, usage: cumulativeConversationUsage(turns, base) }, turns,
+          ...(base.model !== undefined ? { model: base.model } : {}),
+          ...(base.reasoningEffort !== undefined ? { reasoningEffort: base.reasoningEffort } : {}) }, base);
+      } } : {}),
       ...(predecessor ? { predecessorSessionId: predecessor.id, rotationReason: rotationReason ?? "caller_requested" } : {}),
       ...(request.replacesSessionId !== undefined ? { replacesSessionId: request.replacesSessionId } : {}),
       ...(request.project !== undefined ? { project: request.project } : {}),
@@ -1202,5 +1211,8 @@ export async function runWebAsk(request: WebAskRequest, options: WebExecutionOpt
   if (existingDraftResult) {
     return { ...existingDraftResult, ...(runtimeError !== undefined ? { runtimeError } : {}) };
   }
-  return { ...result!, ...(runtimeError !== undefined ? { runtimeError } : {}) };
+  const { transcript, turn } = result!;
+  const userTurns = transcript && describeUserTurns(userTurnsBefore(transcript.turns, turn.id),
+    `tela web transcripts --session ${transcript.session.id}`);
+  return { ...result!, ...(userTurns ? { userTurns } : {}), ...(runtimeError !== undefined ? { runtimeError } : {}) };
 }

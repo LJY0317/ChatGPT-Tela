@@ -13,6 +13,7 @@ export * from "./ask-refusal";
 export * from "./caller-reason";
 import type { WebCallerReason } from "./caller-reason";
 export * from "./existing-draft";
+export * from "./user-turns";
 import type { ExistingDraftSummary } from "./existing-draft";
 export * from "./conversation-policy";
 import type { WebContextLimitUsageObservation, WebConversationKind, WebConversationUsage } from "./conversation-policy";
@@ -80,6 +81,8 @@ export interface DelegationSession<P extends ArchivedWebProviderId = WebProvider
   readonly kind?: WebConversationKind;
   readonly ownership?: "created" | "adopted" | "unknown" | "released";
   readonly releasedAt?: string;
+  /** The user wrote last, seen at this time. Tela keeps the conversation until it sends there again. */
+  readonly userContinuedAt?: string;
   /** Verified remote absence; local transcript keeps its independent lifetime. */
   readonly remoteDeletedAt?: string;
   /** Persisted remote cleanup deferral / manual-review state for fair profile rotation. */
@@ -137,6 +140,8 @@ export interface TurnModelObservation {
 export interface DelegationTurn {
   readonly id: string;
   readonly sessionId: string;
+  /** Absent for requests that Tela sent. */
+  readonly author?: "user";
   readonly status: Exclude<DelegationStatus, "ready" | "closed">;
   readonly prompt: string;
   readonly steeringInputBytes?: number;
@@ -191,6 +196,11 @@ export interface SubmitDelegationTurnInput {
   readonly replaceDraft?: boolean;
 }
 
+/** `user_continued` lists what the user added after the last recorded turn, oldest first. */
+export type ConversationInspection =
+  | { readonly state: "owned" | "unproven" }
+  | { readonly state: "user_continued"; readonly userTurns: readonly import("./user-turns").UserConversationTurn[] };
+
 export interface WebDelegationProvider {
   readonly id: WebProviderId;
   /** Static modes avoid probing every model merely to open a session. */
@@ -221,7 +231,7 @@ export interface WebDelegationProvider {
   /** Only provider-verified execution metadata belongs in this snapshot. */
   getTranscript?(session: DelegationSession): SaveDelegationTranscriptInput;
   /** Read-only, positive proof that the owner has continued a created conversation. */
-  inspectConversation?(session: DelegationSession, record: import("./transcript-archive").ArchivedDelegationTranscript): Promise<"owned" | "user_continued" | "unproven">;
+  inspectConversation?(session: DelegationSession, record: import("./transcript-archive").ArchivedDelegationTranscript): Promise<ConversationInspection>;
   renameCreatedConversation?(record: import("./transcript-archive").ArchivedDelegationTranscript): Promise<"confirmed" | "rejected" | "unknown" | void>;
   /** Opportunistically repair pending `[Tela Agent]` prefixes on an already-open surface. Never opens a new window. */
   repairPendingHistoryPrefixes?(
@@ -445,7 +455,7 @@ export class WebDelegationManager {
       || session.conversationId !== owner.conversationId || this.getSessionSnapshot(sessionId).accountFingerprint !== owner.accountFingerprint) {
       throw new Error("Conversation inspection has mismatched ownership");
     }
-    return await this.requireProvider(session.providerId).inspectConversation?.(session, record) ?? "unproven";
+    return await this.requireProvider(session.providerId).inspectConversation?.(session, record) ?? { state: "unproven" as const };
   }
 
   private requireProvider(providerId: WebProviderId): WebDelegationProvider {

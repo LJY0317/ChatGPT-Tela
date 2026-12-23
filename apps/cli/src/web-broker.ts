@@ -841,7 +841,7 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
                 });
                 emitDiagnosticEvent("chatgpt_tela_work", "web_automatic_cleanup_finished", {
                   attempted: result.results.length, verified_missing: result.results.filter(item => item.status === "deleted" || item.status === "already_missing").length,
-                  released: result.results.filter(item => item.status === "user_continued").length,
+                  user_continued: result.results.filter(item => item.status === "user_continued").length,
                 });
               });
             } catch (error) {

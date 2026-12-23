@@ -8,7 +8,7 @@ import type { ArchivedDelegationTranscript } from "./transcript-archive";
 const actions = {
   invalid_request: "correct_target", unknown_session: "select_session",
   target_mismatch: "correct_target", session_closed: "start_new_conversation",
-  ownership_released: "start_new_conversation", unresolved_turn: "recover_turn",
+  unresolved_turn: "recover_turn",
   transcript_unsaved: "recover_turn", session_busy: "retry_request",
   profile_capacity: "retry_request", inspect_active: "retry_request", cleanup_active: "retry_request",
   application_update_in_progress: "retry_request", broker_unavailable: "retry_request",

@@ -34,6 +34,7 @@ export const DEFAULT_TRANSCRIPT_ARCHIVE_MAX_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_TRANSCRIPT_ARCHIVE_MAX_SESSION_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_TRANSCRIPT_ARCHIVE_MAX_SESSIONS = 1000;
 export const DEFAULT_TRANSCRIPT_ARCHIVE_MAX_TURNS = 256;
+/** Records that older versions emptied when the user continued a conversation. They expire within a week. */
 const RELEASED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface ArchivedDelegationTranscript<P extends ArchivedWebProviderId = ArchivedWebProviderId> {
@@ -177,6 +178,7 @@ function validateTranscript(value: unknown): ArchivedDelegationTranscript {
     || (session.kind === "temporary" && session.providerId !== "chatgpt")
     || (session.ownership !== undefined && !["created", "adopted", "unknown", "released"].includes(session.ownership))
     || (session.releasedAt !== undefined && !validDate(session.releasedAt))
+    || (session.userContinuedAt !== undefined && !validDate(session.userContinuedAt))
     || (session.remoteDeletedAt !== undefined && (!validDate(session.remoteDeletedAt)
       || session.ownership !== "created" || session.kind !== "saved" || session.status !== "closed" || session.conversationUnavailableObserved !== true))
     || (session.ownership === "released" && (session.status !== "closed" || !validDate(session.releasedAt) || value.turns.length !== 0))
@@ -207,7 +209,7 @@ function validateTranscript(value: unknown): ArchivedDelegationTranscript {
   for (const item of value.turns) {
     if (!isRecord(item) || typeof item.id !== "string" || !item.id.trim()
       || item.sessionId !== session.id || !["running", "waiting_approval", "completed", "failed", "cancelled"].includes(String(item.status))
-      || typeof item.prompt !== "string" || !validDate(item.createdAt) || !validDate(item.updatedAt)
+      || (item.author !== undefined && item.author !== "user") || typeof item.prompt !== "string" || !validDate(item.createdAt) || !validDate(item.updatedAt)
       || (item.steeringInputBytes !== undefined && (typeof item.steeringInputBytes !== "number" || !Number.isSafeInteger(item.steeringInputBytes) || item.steeringInputBytes < 0))
       || (item.steeringProofs !== undefined && (!Array.isArray(item.steeringProofs)
         || !item.steeringProofs.every(proof => isRecord(proof) && validFingerprint(proof.questionFingerprint)
@@ -291,34 +293,24 @@ export class FileTranscriptArchive {
     return this.withWriter(() => this.saveOwned(input, expected));
   }
 
-  /** Replace exactly the observed, settled created record with a short-lived,
-   * payload-free tombstone. A stale observation must not release a newer turn. */
-  release(expected: ArchivedDelegationTranscript): ArchivedDelegationTranscript {
+  /** The user wrote last in this conversation: keep it at the provider and here. */
+  markUserContinued(expected: ArchivedDelegationTranscript): ArchivedDelegationTranscript {
     return this.withWriter(() => {
       const entry = this.readEntry(sessionFileName(expected.session.id));
-      if (!entry || JSON.stringify(entry.record) !== JSON.stringify(expected)
-        || entry.record.session.ownership !== "created" || entry.record.session.remoteDeletedAt
-        || (entry.record.turns.some(unresolvedDelegationTurn)
-          && !unresolvedCleanupExpired(entry.record.session.lastActivityAt ?? entry.record.session.updatedAt, this.now()))) {
-        throw new Error("Conversation changed or has unresolved turns; cannot release ownership");
+      if (!entry || JSON.stringify(entry.record) !== JSON.stringify(expected) || !hasRemoteCleanupReceipt(entry.record, this.now())) {
+        throw new Error("Conversation changed or has no settled creation receipt; cannot record that the user continued it");
       }
-      const { id, providerId, mode, profileSlot, conversationId, conversationUrl, accountFingerprint, createdAt } = entry.record.session;
-      const releasedAt = new Date(this.now()).toISOString();
-      const record: ArchivedDelegationTranscript = {
-        owner: ARCHIVE_OWNER, schemaVersion: ARCHIVE_SCHEMA_VERSION, archivedAt: releasedAt, turns: [],
-        session: { id, providerId, mode, profileSlot, ...(conversationId ? { conversationId } : {}),
-          ...(conversationUrl ? { conversationUrl } : {}), ...(accountFingerprint ? { accountFingerprint } : {}),
-          kind: "saved", ownership: "released", status: "closed", createdAt, updatedAt: releasedAt, releasedAt,
-          ...(entry.record.session.callerReason !== undefined ? { callerReason: entry.record.session.callerReason } : {}) },
-      };
+      const { remoteCleanup: _remoteCleanup, ...session } = entry.record.session;
+      const record: ArchivedDelegationTranscript = { ...entry.record,
+        session: { ...session, userContinuedAt: new Date(this.now()).toISOString() } };
       validateTranscript(record);
       this.writeEntry(entry.path, record);
       return Object.freeze(record);
     });
   }
 
-  /** CAS after verified remote absence. Unlike human continuation, this must
-   * not discard local plaintext or extend its original retention deadline. */
+  /** CAS after verified remote absence. This must not discard
+   * local plaintext or extend its original retention deadline. */
   markRemoteDeleted(expected: ArchivedDelegationTranscript): ArchivedDelegationTranscript {
     return this.withWriter(() => {
       const entry = this.readEntry(sessionFileName(expected.session.id));
@@ -398,7 +390,7 @@ export class FileTranscriptArchive {
       || existing?.record.turns.some(unresolvedDelegationTurn) && hasRecoverableConversation(existing.record))) {
       throw new Error("Conversation has an unresolved turn; recover it before closing");
     }
-    const { ownershipReceipt: _ownershipReceipt, lastSettledOutcome: _outcome, remoteCleanup: _remoteCleanup, ...session } = input.session;
+    const { ownershipReceipt: _ownershipReceipt, lastSettledOutcome: _outcome, remoteCleanup: _remoteCleanup, userContinuedAt: _userContinuedAt, ...session } = input.session;
     const last = input.turns.at(-1);
     const outcome = last && !unresolvedDelegationTurn(last) && (last.status === "completed" || last.status === "failed" || last.status === "cancelled")
       ? last.status : existing?.record.session.lastSettledOutcome;
@@ -408,11 +400,18 @@ export class FileTranscriptArchive {
     const keepCleanup = existingCleanup !== undefined && Number.isFinite(nextActivityMs) && Number.isFinite(prevCleanupActivityMs)
       && nextActivityMs <= prevCleanupActivityMs && input.turns.length <= existing!.record.turns.length
       && !input.turns.some(unresolvedDelegationTurn);
+    // The user's turn stays the latest one until another request of Tela is delivered.
+    const isSubmitted = (turn: DelegationTurn) => turn.submissionState === "submitted";
+    const latest = input.turns.filter(isSubmitted).at(-1);
+    const userContinuedAt = latest?.author === "user" ? existing?.record.session.userContinuedAt ?? latest.createdAt
+      : !latest || existing?.record.turns.some(turn => turn.id === latest.id && isSubmitted(turn))
+        ? existing?.record.session.userContinuedAt : undefined;
     const candidateSession = { ...session, ...(existing?.record.session.historyTruncated ? { historyTruncated: true } : {}) };
     const receipt = conversationOwnershipReceipt(candidateSession, input.turns, existing?.record.session.ownershipReceipt);
     let record: ArchivedDelegationTranscript<WebProviderId> = {
       owner: ARCHIVE_OWNER, schemaVersion: ARCHIVE_SCHEMA_VERSION, session: { ...session,
         ...(existing?.record.session.historyTruncated ? { historyTruncated: true } : {}),
+        ...(userContinuedAt ? { userContinuedAt } : {}),
         ...(keepCleanup ? { remoteCleanup: existingCleanup } : {}),
         ...(receipt ? { ownershipReceipt: receipt } : {}),
         ...(receipt && outcome ? { lastSettledOutcome: outcome } : {}) },

@@ -323,7 +323,7 @@ test("archive failure preserves the final result and can be repaired without sub
   const orchestrator = new WebDelegationOrchestrator({
     manager: new WebDelegationManager([aiStudio.adapter]),
     config: enabledConfig(["ai-studio"]),
-    archive: { read: id => archive.read(id), list: () => archive.list(), release: record => archive.release(record), save(input) {
+    archive: { read: id => archive.read(id), list: () => archive.list(), save(input) {
       if (fail && !input.turns.some(turn => turn.id.startsWith("intent:"))) throw new Error("disk unavailable");
       return archive.save(input);
     } },
@@ -531,7 +531,7 @@ test("a failure to persist submission intent never submits the prompt", () => wi
   const orchestrator = new WebDelegationOrchestrator({
     manager: new WebDelegationManager([aiStudio.adapter]),
     config: enabledConfig(["ai-studio"]),
-    archive: { read: id => archive.read(id), list: () => archive.list(), release: record => archive.release(record), save() { throw new Error("disk unavailable"); } },
+    archive: { read: id => archive.read(id), list: () => archive.list(), save() { throw new Error("disk unavailable"); } },
   });
   await expect(orchestrator.ask({ prompt: "do not send" })).rejects.toThrow("no prompt was sent");
   expect(aiStudio.prompts).toEqual([]);

@@ -8,6 +8,7 @@ import {
   formatDelegationConversationTitle,
   isDelegationCleanupSupportedProvider,
   isWebCallerReasonNote,
+  describeUserTurns,
   type DelegationCleanupMode,
 } from "@tela/web-delegation-core";
 import { randomUUID } from "node:crypto";
@@ -22,6 +23,8 @@ import {
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import {
+  ACTIVITY_TOLERANCE_MS,
+  claudeUserTurnsAfter,
   agentConversationsPath,
   attachClaudeDesktopCleanupGuidance,
   continuableAgentConversations,
@@ -34,6 +37,7 @@ import {
   type AgentConversationRecord,
 } from "./agent-cleanup";
 import {
+  codexUserTurnsAfter,
   runCodexAppServerTurn,
   CodexAppServerRequestTimeoutError,
   isCodexThreadInUse,
@@ -1350,6 +1354,9 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
     }
 
     const known = readAgentConversations(conversationsFile);
+    // Set for a continued conversation when the user wrote there since Tela's last request.
+    let userTurns: ReturnType<typeof describeUserTurns>;
+    let previousRequestMs: number | undefined;
     if (sessionId) {
       const current = known.find(record => record.provider === provider && record.profile === profile.id && record.conversationId === sessionId);
       if (current?.status === "running") {
@@ -1357,6 +1364,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
           message: "This conversation is still working on its last request. Nothing was sent. Send this again after it finishes; tela agent sessions shows its last activity." }, 1);
         return;
       }
+      if (current) previousRequestMs = Date.parse(current.lastActivityAt) + ACTIVITY_TOLERANCE_MS;
     } else if (!newReason) {
       const candidates = continuableAgentConversations(known, { provider, profile: profile.id, project: projectIdentity(cwd), now: now() });
       if (candidates.length > 0) {
@@ -1380,7 +1388,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
     });
     const emitAsk = async (payload: { readonly error?: string } & Record<string, unknown>, exitCode: number) => {
       const cliUpdate = await update ?? (needsNewerCli(payload.error) ? await checkUpdate(true) : undefined);
-      emit({ ...payload, ...(cliUpdate ? { cliUpdate } : {}) }, exitCode);
+      emit({ ...payload, ...(userTurns ? { userTurns } : {}), ...(cliUpdate ? { cliUpdate } : {}) }, exitCode);
     };
 
     const sent = { request: { prompt, newReason, continued: Boolean(sessionId) } };
@@ -1421,7 +1429,10 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
               requestTimeoutMs: PREPARE_TIMEOUT_MS,
               onActivity: active,
               onRetry: message => writeProgress(`Codex had a problem and is trying again: ${message}`),
-              onThreadStarted: (threadId) => {
+              onThreadStarted: (threadId, thread) => {
+                if (thread && previousRequestMs !== undefined) {
+                  userTurns = describeUserTurns(codexUserTurnsAfter(thread, previousRequestMs), thread.path ?? undefined);
+                }
                 startedThreadId = threadId;
                 threadOpened = true;
                 liveId = threadId;
@@ -1551,6 +1562,10 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
     const conversationId = sessionId ?? (claude ? randomUUID() : undefined);
     let workerPid: number | undefined;
     let contextTokens: number | undefined;
+    if (claude && previousRequestMs !== undefined) {
+      const added = claudeUserTurnsAfter(conversationId!, previousRequestMs, deps.claudeHome);
+      userTurns = added && describeUserTurns(added.turns, added.path);
+    }
     const result = await runner({
       provider,
       executable: claude ? "claude" : "agy",

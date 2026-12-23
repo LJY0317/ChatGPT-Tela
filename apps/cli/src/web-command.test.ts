@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { WebAskRefusal, classifyDelegationFailure, DelegationProviderFailureError, ExistingDraftError, FileTranscriptArchive, parseWebDelegationConfig, summarizeExistingDraft,
+import { WebAskRefusal, classifyDelegationFailure, DelegationProviderFailureError, ExistingDraftError, FileTranscriptArchive, parseWebDelegationConfig, remoteCleanupReason, summarizeExistingDraft,
   type DelegationTurn, type WebDelegationProvider, type WebProviderId } from "@tela/web-delegation-core";
 import { BROWSER_PAGE_AUTOMATION, BROWSER_USER_HIDE, BROWSER_INSPECTION_INPUT, ControlledBrowserHost, type BrowserPageAutomation, type BrowserSurfaceCapability } from "@tela/browser-host";
 import { GeminiTaskAdapter, GeminiWebChatProvider, GEMINI_TASK_RECOVERY_WARNING, type GeminiTask, type GeminiTaskProvider } from "@tela/provider-gemini-web";
@@ -99,8 +99,8 @@ test("inspect requires an explicit provider and slot, never reads prompt or crea
   expect(calls).toEqual([{ providerId: "ai-studio", profileSlot: 3, sessionId: "conversation" }, { providerId: "ai-studio", profileSlot: 3, close: true }]);
 });
 
-test("web ask releases proven user-continued conversations before any new intent or send", async () => {
-  const root = mkdtempSync(join(tmpdir(), "tela-web-release-"));
+test("web ask continues a conversation the user wrote in, records it and tells the caller", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-web-user-turns-"));
   try {
     const archive = new FileTranscriptArchive({ directory: root });
     const now = new Date().toISOString();
@@ -109,26 +109,28 @@ test("web ask releases proven user-continued conversations before any new intent
       status: "ready", conversationId, accountFingerprint: "a".repeat(64), createdAt: now, updatedAt: now } as const;
     archive.save({ session, turns: [{ id: "first", sessionId: session.id, prompt: "question", answer: "answer", status: "completed",
       submissionState: "submitted", createdAt: now, updatedAt: now, completedAt: now }] });
-    let inspected = 0, sent = 0, closed = 0;
     const createRuntime: WebRuntimeFactory = async () => ({ provider: {
       id: "gemini", getCapabilities: async () => ({ modes: ["chat"], connectors: true, approvals: true, models: [] }),
-      openSession: async input => { expect(input.conversationId).toBe(conversationId); return { ...session, id: "runtime" }; },
-      inspectConversation: async (active, record) => {
-        inspected++;
-        expect(active.id).toBe("runtime");
-        expect(record.session.ownershipReceipt?.authors).toHaveLength(1);
-        expect(archive.read(session.id)?.turns.map(turn => turn.id)).toEqual(["first"]);
-        return "user_continued";
+      openSession: async () => ({ ...session, id: "runtime" }),
+      inspectConversation: async (_active, record) => record.turns.length === 1
+        ? { state: "user_continued", userTurns: [{ prompt: "my own question", answer: "x".repeat(5000) }, { prompt: "unanswered" }] } : { state: "owned" },
+      submitTurn: async (active, input) => {
+        // Recorded before anything is sent.
+        expect(archive.read(session.id)?.turns.map(turn => turn.author)).toEqual([undefined, "user", "user", undefined]);
+        return { id: "second", sessionId: active.id, prompt: input.prompt, answer: "done", status: "completed", submissionState: "submitted",
+          createdAt: now, updatedAt: now, completedAt: now };
       },
-      submitTurn: async () => { sent++; throw new Error("must not send"); },
-      observeTurn: async () => undefined, closeSession: async () => { closed++; },
+      observeTurn: async () => undefined, closeSession: async () => {},
     }, close: async () => {} });
     const options = { archive, createRuntime, config: enabledConfig(["gemini"]), readPrompt: async () => "new request" };
-    await expect(runWebCommand(["ask", "--session", session.id], options)).rejects.toThrow("ownership released. No prompt was sent");
-    expect([inspected, sent, closed]).toEqual([1, 0, 1]);
-    expect(archive.read(session.id)).toMatchObject({ session: { ownership: "released", status: "closed" }, turns: [] });
-    await expect(runWebCommand(["ask", "--session", session.id], options)).rejects.toThrow("closed");
-    expect([inspected, sent, closed]).toEqual([1, 0, 1]);
+    const result = await runWebCommand(["ask", "--session", session.id], options) as WebAskCommandResult;
+    expect(result).toMatchObject({ turn: { status: "completed", answer: "done" }, userTurns: { count: 2,
+      message: expect.stringContaining("can still be continued"), fullText: "tela web transcripts --session created",
+      turns: [{ prompt: "my own question", answer: expect.stringMatching(/^x+…$/) }, { prompt: "unanswered" }] } });
+    const saved = archive.read(session.id)!;
+    expect(saved.turns.map(turn => turn.prompt)).toEqual(["question", "my own question", "unanswered", "new request"]);
+    expect(saved.session.ownershipReceipt?.authors).toHaveLength(saved.session.usage!.submittedTurns);
+    expect(remoteCleanupReason(saved, Date.now() + 3 * 86_400_000)).toBe("completed_2_days");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -1002,7 +1004,7 @@ test("uncertain Gemini Task submission survives transcript failure and exact res
     return { provider, geminiTasks: adapter, close: () => adapter.close() };
   };
   const options = { config: enabledConfig(["gemini"]), createRuntime, readPrompt: async () => "exact prompt",
-    archive: { read: archive.read.bind(archive), list: archive.list.bind(archive), release: archive.release.bind(archive), markRemoteDeleted: archive.markRemoteDeleted.bind(archive), recordRemoteCleanupUnproven: archive.recordRemoteCleanupUnproven.bind(archive), save(input: Parameters<typeof archive.save>[0]) {
+    archive: { read: archive.read.bind(archive), list: archive.list.bind(archive), markUserContinued: archive.markUserContinued.bind(archive), markRemoteDeleted: archive.markRemoteDeleted.bind(archive), recordRemoteCleanupUnproven: archive.recordRemoteCleanupUnproven.bind(archive), save(input: Parameters<typeof archive.save>[0]) {
       if (failSave) throw new Error("archive unavailable");
       return archive.save(input);
     } } };
@@ -1045,9 +1047,11 @@ test.each(["id_and_url", "url_only"] as const)("completed Gemini Task follow-ups
   let status: "completed" | "waiting_approval" = "waiting_approval";
   let uncertain = false;
   let failOpen = false;
+  let userTurns: { prompt: string; answer: string }[] = [];
   const provider: GeminiTaskProvider & WebDelegationProvider = {
     id: "gemini",
     async getCapabilities() { return { modes: ["task"], connectors: true, approvals: true, models: [] }; },
+    async inspectConversation() { return userTurns.length ? { state: "user_continued", userTurns } : { state: "owned" }; },
     async openSession(input) {
       opens.push(input);
       if (failOpen) throw new Error("Gemini page not found (404)");
@@ -1102,17 +1106,20 @@ test.each(["id_and_url", "url_only"] as const)("completed Gemini Task follow-ups
     const completed = await runWebCommand(["ask", "--session", first.session.id], options) as WebAskCommandResult;
     expect(completed.turn.answer).toBe("answer to first assignment");
     prompt = "second assignment";
+    userTurns = [{ prompt: "my question", answer: "its answer" }];
     const second = await follow(first.taskId!);
+    userTurns = [];
+    expect(second.userTurns).toMatchObject({ count: 1, turns: [{ prompt: "my question", answer: "its answer" }] });
     expect(second.taskId).not.toBe(first.taskId);
     expect(second.parentTaskId).toBe(first.taskId);
     expect(second.session.id).toBe(first.session.id);
     expect(second.session.conversationId).toBe(conversationId);
     expect(second.turn.answer).toBe("answer to second assignment");
-    expect(second.transcript).toMatchObject({ sessionId: first.session.id, conversationUrl, turnCount: 2 });
+    expect(second.transcript).toMatchObject({ sessionId: first.session.id, conversationUrl, turnCount: 3 });
     expect(second.session.conversationUrl).toBe(conversationUrl);
     expect(second.transcript).not.toHaveProperty("turns");
     expect(JSON.stringify(second)).not.toContain("answer to first assignment");
-    expect(archive.read(first.session.id)?.turns.map(turn => turn.answer)).toEqual(["answer to first assignment", "answer to second assignment"]);
+    expect(archive.read(first.session.id)?.turns.map(turn => turn.answer)).toEqual(["answer to first assignment", "its answer", "answer to second assignment"]);
     expect(opens.at(-1)).toEqual({ mode: "task", profileSlot: 2, ...(conversationId ? { conversationId } : {}), conversationUrl,
       minimumHistory: { userCount: 1, assistantCount: 1 } });
     expect(await runWebCommand(["tasks", "--slot", "2"], options)).toMatchObject({ tasks: expect.arrayContaining([
@@ -1122,7 +1129,7 @@ test.each(["id_and_url", "url_only"] as const)("completed Gemini Task follow-ups
     prompt = "";
     const original = await runWebCommand(["ask", "--session", first.taskId!, "--slot", "2"], options) as WebAskCommandResult;
     expect(original.turn).toEqual(completed.turn);
-    expect(original.transcript?.turnCount).toBe(2);
+    expect(original.transcript?.turnCount).toBe(3);
     await expect(follow(second.taskId!)).rejects.toThrow("standard input");
     prompt = "not sent because reopen failed";
     failOpen = true;
@@ -1137,12 +1144,12 @@ test.each(["id_and_url", "url_only"] as const)("completed Gemini Task follow-ups
     const third = await follow(first.session.id);
     expect(third.parentTaskId).toBe(second.taskId);
     expect(third.turn.error).toContain("unknown");
-    expect(third.transcript?.turnCount).toBe(4);
+    expect(third.transcript?.turnCount).toBe(5);
     expect(await follow(first.session.id).catch(error => error)).toMatchObject({ code: "conversation_unavailable", submissionState: "not_submitted", message: expect.stringContaining("completed Task") });
     prompt = "";
     const resumed = await runWebCommand(["ask", "--session", first.session.id], options) as WebAskCommandResult;
     expect(resumed.taskId).toBe(third.taskId);
-    expect(resumed.transcript?.turnCount).toBe(4);
+    expect(resumed.transcript?.turnCount).toBe(5);
     expect(prompts).toEqual(["first assignment", "second assignment", "third assignment"]);
     expect(archive.list()).toHaveLength(1);
   } finally {

@@ -228,7 +228,9 @@ export function conversationPolicy(session: DelegationSession<ArchivedWebProvide
   if (!reopenable) return { ...base, reopenable, state: "unavailable", rotationRecommended: false,
     reason: "conversation_unavailable", nextAction: "start_new_conversation" };
   const cleanupDue = remoteCleanupReason({ session, turns }, now);
-  if (cleanupDue || now - Date.parse(session.lastActivityAt ?? session.updatedAt) >= idleDays * DAY_MS) {
+  const lastUsedMs = Math.max(Date.parse(session.lastActivityAt ?? session.updatedAt),
+    session.userContinuedAt ? Date.parse(session.userContinuedAt) : 0);
+  if (cleanupDue || now - lastUsedMs >= idleDays * DAY_MS) {
     return { ...base, reopenable: cleanupDue ? false : reopenable, state: "expired", rotationRecommended: true, reason: "idle_expired", nextAction: "start_new_conversation" };
   }
   // An explicitly calibrated soft byte budget is an estimate, not a token window.
@@ -315,7 +317,7 @@ export function hasRemoteCleanupReceipt(record: Pick<ArchivedDelegationTranscrip
 }
 
 function recoveredAnswerAt(record: Pick<ArchivedDelegationTranscript, "session" | "turns">): number | undefined {
-  const completed = record.turns.find(turn => turn.status === "completed" && turn.answer !== undefined);
+  const completed = record.turns.find(turn => turn.author !== "user" && turn.status === "completed" && turn.answer !== undefined);
   if (completed) return Date.parse(completed.completedAt ?? completed.updatedAt);
   if (record.turns.length === 0 && record.session.lastSettledOutcome === "completed") {
     return Date.parse(record.session.lastActivityAt ?? record.session.updatedAt);
@@ -401,7 +403,7 @@ export function remoteCleanupReason(
   now = Date.now(),
   records?: readonly ArchivedDelegationTranscript[],
 ) {
-  if (!hasRemoteCleanupReceipt(record, now)) return;
+  if (record.session.userContinuedAt || !hasRemoteCleanupReceipt(record, now)) return;
   const { session, turns } = record;
   const lastActivityAt = session.lastActivityAt ?? session.updatedAt;
   const lastActivityMs = Date.parse(lastActivityAt);

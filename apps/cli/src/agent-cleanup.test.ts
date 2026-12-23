@@ -5,6 +5,7 @@ import { expect, test } from "bun:test";
 import { formatDelegationConversationTitle, isRemoteCleanupSupportedProvider } from "@tela/web-delegation-core";
 import {
   attachClaudeDesktopCleanupGuidance,
+  claudeUserTurnsAfter,
   CLAUDE_DESKTOP_CLEANUP_INSTRUCTION,
   collectClaudeDesktopCleanupGuidance,
   isOfficialClaudeDesktopCaller,
@@ -344,6 +345,27 @@ test("Codex 2-stage cleanup archives at 48h/7d (ignoring clicks/updatedAt), retr
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("Claude history yields only what the user typed after the last request, with the final answer", () => {
+  const root = makeTempDir("tela-claude-user-turns-");
+  try {
+    const file = join(root, "projects", "p", "sess.jsonl");
+    mkdirSync(join(file, ".."), { recursive: true });
+    const line = (minutes: number, type: string, content: unknown, extra = {}) => JSON.stringify({ type, sessionId: "sess",
+      timestamp: new Date(BASE_NOW + minutes * 60_000).toISOString(), message: { role: type, content }, ...extra });
+    const text = (value: string) => [{ type: "text", text: value }];
+    writeFileSync(file, [
+      line(-1, "user", "delegated"), line(-1, "assistant", text("delegated answer")),
+      line(1, "user", "<command-name>/model</command-name>"), line(1, "user", "reminder", { isMeta: true }),
+      line(2, "user", text("mine")), line(3, "assistant", text("working")),
+      line(3, "user", [{ type: "tool_result", content: "output" }]), line(3, "assistant", text("side"), { isSidechain: true }),
+      line(4, "user", "<task-notification>done</task-notification>", { origin: { kind: "task-notification" } }), line(4, "assistant", text("final")),
+      line(5, "user", "last"), "{broken",
+    ].join("\n"));
+    expect(claudeUserTurnsAfter("sess", BASE_NOW, root)).toEqual({ path: file, turns: [{ prompt: "mine", answer: "final" }, { prompt: "last" }] });
+    expect(claudeUserTurnsAfter("absent", BASE_NOW, root)).toBeUndefined();
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test("Claude cleanup trashes only the exact recorded session file, skips desktopOpened and user_continued, and never purges project folder", async () => {

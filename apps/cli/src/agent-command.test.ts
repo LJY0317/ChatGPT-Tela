@@ -26,6 +26,7 @@ import {
   type CodexAppServerClientFactory,
   type CodexAppServerLaunchOptions,
   type CodexAppServerNotification,
+  type CodexThread,
 } from "./codex-app-server";
 
 function makeTempDir(prefix: string): string {
@@ -47,6 +48,7 @@ function createFakeCodexFactory(options: {
   readonly titleError?: boolean;
   readonly archived?: boolean;
   readonly inUse?: boolean;
+  readonly history?: Pick<CodexThread, "turns" | "path">;
   readonly models?: readonly { readonly model: string; readonly hidden?: boolean }[];
   readonly onLaunch?: (launch: CodexAppServerLaunchOptions) => void;
   readonly calls?: FakeCodexRpcCall[];
@@ -76,7 +78,7 @@ function createFakeCodexFactory(options: {
         if (method === "thread/resume") {
           if (options.inUse) throw new Error(`thread ${threadId} already has an active writer`);
           if (archived) throw new Error(`session ${threadId} is archived.`);
-          return { thread: { id: String(params?.threadId ?? threadId), name: options.existingName ?? null } } as T;
+          return { thread: { id: String(params?.threadId ?? threadId), name: options.existingName ?? null, ...options.history } } as T;
         }
         if (method === "turn/start") {
           const tid = String(params?.threadId ?? threadId);
@@ -1071,6 +1073,34 @@ test("Codex gets a missing title prefix after a later turn, but a conversation t
     }
     const plan = JSON.parse((await captureCli(["cleanup", "--provider", "codex", "--dry-run"], { configPath, now: () => later })).stdout);
     expect(plan.candidates.map((item: { conversationId: string }) => item.conversationId)).toEqual(["thr_cut"]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("continuing after the user wrote in the conversation reports what was added and makes it due for cleanup again", async () => {
+  const root = makeTempDir("tela-agent-user-turns-");
+  const configPath = join(root, "profiles-v1.json");
+  const conversationsPath = join(root, "conversations-v1.json");
+  let at = Date.parse("2026-12-22T00:00:00.000Z");
+  const day = 24 * 60 * 60_000;
+  try {
+    const user = (text: string) => ({ type: "userMessage", content: [{ type: "text", text }] });
+    const history = { path: "/history/thr.jsonl", turns: [
+      { id: "1", status: "completed", startedAt: at / 1000 - 60, items: [user("Build it"), { type: "agentMessage", text: "built" }] },
+      { id: "2", status: "completed", startedAt: at / 1000 + 600, items: [user("my change"), { type: "agentMessage", text: "working" }, { type: "agentMessage", text: "changed" }] },
+    ] };
+    await captureCli(["profile", "set", "--provider", "codex", "--profile", "default", "--enabled", "true"], { configPath });
+    recordAgentConversation(conversationsPath, { provider: "codex", profile: "default", conversationId: "thr", cwd: root, status: "completed", now: at });
+    const store = JSON.parse(readFileSync(conversationsPath, "utf8"));
+    store.conversations[0].userContinuedAt = new Date(at + 2 * day).toISOString();
+    writeFileSync(conversationsPath, JSON.stringify(store));
+    at += 3 * day;
+    const ask = async (...extra: string[]) => JSON.parse((await captureCli(["ask", "--provider", "codex", "--cwd", root, ...extra],
+      { configPath, prompt: "go on", now: () => at, codexAppServer: createFakeCodexFactory({ threadId: "thr", history }) })).stdout);
+    expect(await ask()).toMatchObject({ error: "conversation_choice_required", conversations: [{ continueWith: "--session thr", userContinued: true }] });
+    expect(await ask("--session", "thr")).toMatchObject({ ok: true, userTurns: { count: 1, turns: [{ prompt: "my change", answer: "changed" }] } });
+    expect(await ask("--session", "thr")).not.toHaveProperty("userTurns");
+    const plan = JSON.parse((await captureCli(["cleanup", "--provider", "codex", "--dry-run"], { configPath, now: () => at + 3 * day })).stdout);
+    expect(plan.candidates).toMatchObject([{ conversationId: "thr" }]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

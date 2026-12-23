@@ -131,8 +131,11 @@ A Gemini message box that holds text Tela cannot prove it wrote returns
 owner's consent repeat the request with `--replace-draft`; otherwise start a new
 conversation with `--replaces`. AI Studio does not support that flag.
 
-If Tela can prove that you continued a conversation yourself, it leaves that
-conversation to you and refuses the send. If a saved conversation redirects to another page, Tela sends nothing. A
+You may continue a delegated conversation yourself, and an agent may use it
+again afterwards. Its result then has `userTurns`: what you wrote in between and
+the answers, or their beginning and how to read the rest. For Gemini Tela saves
+your turns in its own record (`author: "user"`); for Codex and Claude Code it
+reads them from their history on this computer. If a saved conversation redirects to another page, Tela sends nothing. A
 redirect alone does not prove deletion; the provider's missing-conversation
 notice or an HTTP 404 does, without saying who removed it.
 
@@ -355,8 +358,9 @@ turns this off. `web cleanup --provider gemini [--slot N]` runs it now and
 | Failed or cancelled | 7 days after last activity |
 | Left waiting for approval, running or uncertain | 7 days after last activity, with live proof that it is idle and Tela's |
 
-A conversation you continued yourself, live work and anything whose ownership is
-unclear is never deleted. Tela rechecks account, address, prompts, steering
+Live work and anything whose ownership is unclear is never deleted. Neither is a
+conversation you continued yourself (`userContinued`), until an agent uses it
+again; then the times above count from that use. Tela rechecks account, address, prompts, steering
 instructions and answer on the page, deletes through Gemini's own menu and
 records a deletion only after the address no longer opens the conversation. A
 failed or unconfirmed replacement does not release the old conversation.
@@ -376,8 +380,9 @@ Codex cleanup has two steps, because deleting directly leaves a dead entry in
 the ChatGPT app. After 2 days (7 if failed or cancelled) the conversation is
 archived; 7 days later it is deleted. Results report `archived` and `deleted`
 separately. Continuing it restores it first. Adding a message or unarchiving it
-yourself makes it yours (`user_continued`); only opening it does not. One that
-another program holds open is reported as `in_use` and tried after the next ask.
+yourself keeps it (`user_continued`) until an agent uses it again; only opening
+it does not. One that another program holds open is reported as `in_use` and
+tried after the next ask.
 `tela agent cleanup` runs this now.
 
 ## How it works

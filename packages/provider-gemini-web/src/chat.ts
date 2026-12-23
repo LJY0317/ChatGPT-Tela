@@ -28,7 +28,7 @@ import {
   APPROVAL_DISPATCH_OBSERVATION_TIMEOUT_MS, WEB_ACCEPTANCE_OBSERVATION_TIMEOUT_MS,
   classifyDelegationFailure, compactConversationText, conversationBodyFingerprint,
   DelegationProviderFailureError, ExistingDraftError, hasRemoteCleanupReceipt,
-  cleanupAuthors, isAbandonedApprovalTurn, isExistingDraftError, summarizeExistingDraft, unresolvedDelegationTurn, type ExistingDraftSummary,
+  cleanupAuthors, type ConversationInspection, type UserConversationTurn, isAbandonedApprovalTurn, isExistingDraftError, summarizeExistingDraft, unresolvedDelegationTurn, type ExistingDraftSummary,
 } from "@tela/web-delegation-core";
 import {
   approveGeminiToolCall,
@@ -914,6 +914,23 @@ function matchesVerifiedGeminiAuthor(
     body.slice(0, mention.length).toLowerCase() === normalizedMention
     && exact(body.slice(mention.length)),
   );
+}
+
+/** Rows of the page that hold a request, not a pressed approval choice. */
+function geminiRequestIndexes(snapshot: GeminiPageSnapshot): number[] {
+  return snapshot.userMessages.flatMap((_, index) => snapshot.userMessageDetails?.[index]?.approvalChoice ? [] : [index]);
+}
+
+/** Requests after the recorded ones, each with its answer when questions and answers pair up. */
+function geminiUserTurnsAfter(snapshot: GeminiPageSnapshot, recorded: number): UserConversationTurn[] {
+  const requests = geminiRequestIndexes(snapshot);
+  return requests.slice(recorded).map((at, offset) => {
+    const detail = snapshot.userMessageDetails?.[at];
+    const next = requests[recorded + offset + 1] ?? snapshot.userMessages.length;
+    const response = snapshot.historyPaired ? snapshot.assistantMessages[next - 1] : undefined;
+    return { prompt: (detail?.recoveryContent ?? detail?.content ?? snapshot.userMessages[at] ?? "").trim(),
+      ...(response?.text.trim() && !response.busy && !response.failed ? { answer: response.text } : {}) };
+  });
 }
 
 /** Read-only reconciliation of a truncated prefix. A matching prompt alone is
@@ -2510,12 +2527,12 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     active: DelegationSession,
     record: ArchivedDelegationTranscript,
     signal?: AbortSignal,
-  ): Promise<"owned" | "user_continued" | "unproven"> {
+  ): Promise<ConversationInspection> {
     const state = this.requireSession(active);
     const { session } = record;
     if (!hasRemoteCleanupReceipt(record) || session.providerId !== this.id || session.profileSlot !== this.options.profileSlot
       || !session.accountFingerprint || !session.conversationId || state.conversationId !== session.conversationId
-      || state.closing || record.turns.some(unresolvedDelegationTurn)) return "unproven";
+      || state.closing || record.turns.some(unresolvedDelegationTurn)) return { state: "unproven" };
     const ownerSignal = signal ? AbortSignal.any([state.controller.signal, signal]) : state.controller.signal;
     ownerSignal.throwIfAborted();
     try {
@@ -2523,6 +2540,9 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       const account = geminiAccountFingerprintFromEmail(snapshot.accountEmail);
       const ownership = account && account === session.accountFingerprint
         ? this.inspectSnapshotOwnership(record, snapshot, account).state : "unproven";
+      // An answer still being written is not recorded yet; the send is refused until it ends.
+      if (ownership === "user_continued") return snapshot.generating || snapshot.stopControlCount > 0
+        ? { state: "unproven" } : { state: ownership, userTurns: geminiUserTurnsAfter(snapshot, cleanupAuthors(record).length) };
       if (ownership === "unproven") {
         const last = snapshot.assistantMessages.at(-1);
         const expected = session.ownershipReceipt?.authors.at(-1)?.answerFingerprint;
@@ -2539,10 +2559,10 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
           login_required: snapshot.loginRequired, page_error: Boolean(snapshot.pageError),
         });
       }
-      return ownership;
+      return { state: ownership };
     } catch (error) {
       if (ownerSignal.aborted) throw error;
-      return "unproven";
+      return { state: "unproven" };
     }
   }
 
@@ -2919,8 +2939,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     const maxCards = last?.status === "running" ? 1 : 0;
     // Recorded approval choices continue the request before them, and its
     // answer is in the response after the last one.
-    const requests = snapshot.userMessages.flatMap((_, index) =>
-      snapshot.userMessageDetails?.[index]?.approvalChoice ? [] : [index]);
+    const requests = geminiRequestIndexes(snapshot);
     const authors = cleanupAuthors(record);
     const counts = { requestCount: requests.length, authorCount: authors.length };
     if (requests.length < authors.length) return { state: "unproven", reasonClass: "author_missing", ...counts };

@@ -12,6 +12,7 @@ import {
   type DelegationCleanupReason,
   type DelegationCleanupStatus,
   type RemoteCleanupState,
+  type UserConversationTurn,
 } from "@tela/web-delegation-core";
 import { projectIdentity } from "@tela/core";
 import type { ProductPaths } from "@tela/product-lifecycle";
@@ -44,7 +45,8 @@ export const CLAUDE_DESKTOP_CLEANUP_INSTRUCTION =
   "Only if you have an official app tool for deleting conversations, answer the user's current request first, then at the end of the same reply add a brief plain-language note in the user's language and invoke that conversation deletion tool once for the listed conversationIds. App conversation IDs may have a prefix before the listed conversationId, so match each listed ID against the app's conversation list and skip any that are not found. In the note, state that these conversations were created automatically by Tela, have been unused for over 2 days, give the exact count, explain that approving permanently deletes them (irreversible) while declining keeps them, and do not ask the user to reply in chat. Put the same one-line purpose in the tool's reason field. If no official conversation deletion tool is available, omit this note completely.";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const ACTIVITY_TOLERANCE_MS = 5_000;
+/** Clock and write delays around the end of a delegated turn. */
+export const ACTIVITY_TOLERANCE_MS = 5_000;
 const DEFAULT_CLAUDE_TITLE = "[Tela Agent]";
 
 export interface AgentConversationRecord {
@@ -69,6 +71,7 @@ export interface AgentConversationRecord {
   readonly status: "completed" | "failed" | "running";
   readonly submissionUncertain?: boolean;
   readonly desktopOpened?: boolean;
+  /** The user wrote last. Tela keeps the conversation until it sends there again. */
   readonly userContinuedAt?: string;
   /** Tela only continued it. It belongs to the user, so Tela neither renames nor removes it. */
   readonly adopted?: true;
@@ -289,15 +292,20 @@ export function touchAgentConversation(filePath: string, provider: AgentProvider
   }));
 }
 
+/** The user's own use counts too, from when Tela noticed it. */
+function lastUsedMs(record: AgentConversationRecord): number {
+  return Math.max(Date.parse(record.lastActivityAt), record.userContinuedAt ? Date.parse(record.userContinuedAt) : 0);
+}
+
 /** Recent conversations of the same project that a new request could continue, newest first. */
 export function continuableAgentConversations(records: readonly AgentConversationRecord[], target: {
   readonly provider: AgentProviderId; readonly profile: string; readonly project: string; readonly now: number;
 }): AgentConversationRecord[] {
   return records.filter(record => record.provider === target.provider && record.profile === target.profile
     && record.project === target.project && record.status !== "running"
-    && !record.deletedAt && !record.archivedAt && !record.userContinuedAt
-    && target.now - Date.parse(record.lastActivityAt) < REMOTE_CLEANUP_COMPLETED_DAYS * DAY_MS)
-    .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+    && !record.deletedAt && !record.archivedAt
+    && target.now - lastUsedMs(record) < REMOTE_CLEANUP_COMPLETED_DAYS * DAY_MS)
+    .sort((a, b) => lastUsedMs(b) - lastUsedMs(a));
 }
 
 export function recordAgentConversation(
@@ -547,6 +555,34 @@ function readClaudeSessionMetadata(filePath: string): {
     ...(cwd ? { cwd } : {}),
     hasWorktree,
   };
+}
+
+/** What the user asked in a Claude Code conversation after a moment, each with the last text of its answer. */
+export function claudeUserTurnsAfter(conversationId: string, sinceMs: number, claudeHome = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude")):
+  { readonly turns: readonly UserConversationTurn[]; readonly path: string } | undefined {
+  const [path, other] = findClaudeSessionFiles(claudeHome, conversationId);
+  if (!path || other) return undefined;
+  const turns: { prompt: string; answer?: string }[] = [];
+  for (const line of readFileSync(path, "utf8").split("\n")) {
+    let entry: unknown;
+    try { entry = JSON.parse(line); } catch { continue; }
+    if (!isPlainRecord(entry) || !isPlainRecord(entry.message) || entry.isSidechain === true
+      || (parseTimestampMs(entry.timestamp) ?? 0) <= sinceMs) continue;
+    const content = entry.message.content;
+    const text = typeof content === "string" ? content : Array.isArray(content)
+      ? content.flatMap(part => isPlainRecord(part) && part.type === "text" && typeof part.text === "string" ? [part.text] : []).join("\n") : "";
+    if (!text.trim()) continue;
+    if (entry.type === "assistant") {
+      const asked = turns.at(-1);
+      if (asked) asked.answer = text;
+    } else if (isClaudeUserMessageEntry(entry) && entry.isCompactSummary !== true) {
+      // Notifications and local command output are also stored as user entries.
+      const origin = isPlainRecord(entry.origin) ? entry.origin.kind : undefined;
+      if (origin !== undefined && origin !== "human" || /^\s*(?:<(?:local-)?command-|<task-notification|\[Request interrupted)/.test(text)) continue;
+      turns.push({ prompt: text });
+    }
+  }
+  return { turns, path };
 }
 
 function moveFileToOsTrash(filePath: string, platform: NodeJS.Platform): boolean {

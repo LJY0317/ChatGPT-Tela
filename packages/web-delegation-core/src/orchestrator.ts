@@ -10,6 +10,7 @@ import { steeringProof, conversationPolicy, cumulativeConversationUsage, measure
 import { classifyDelegationFailure, DelegationProviderFailureError, type DelegationFailure, type DelegationFallback } from "./failure";
 import { WebAskRefusal, recordWebAskFailure, requireActiveWebRecord, validateNewReason } from "./ask-refusal";
 import { isExistingDraftError } from "./existing-draft";
+import { recordUserTurns } from "./user-turns";
 
 export interface WebDelegationScope {
   readonly providerId?: WebProviderId;
@@ -64,7 +65,7 @@ export interface WebDelegationAskResult {
 export interface WebDelegationOrchestratorOptions {
   readonly manager: WebDelegationManager;
   readonly config?: WebDelegationConfig;
-  readonly archive?: Pick<FileTranscriptArchive, "save" | "read" | "list" | "release">;
+  readonly archive?: Pick<FileTranscriptArchive, "save" | "read" | "list">;
   /** Registered browser providers must belong to this profile. Use one manager per profile. */
   readonly profileSlot?: number;
   readonly pollIntervalMs?: number;
@@ -220,7 +221,7 @@ function failureResultFields(turn: DelegationTurn) {
 export class WebDelegationOrchestrator {
   private readonly manager: WebDelegationManager;
   private readonly config: WebDelegationConfig;
-  private readonly archive: Pick<FileTranscriptArchive, "save" | "read" | "list" | "release">;
+  private readonly archive: Pick<FileTranscriptArchive, "save" | "read" | "list">;
   private readonly profileSlot: number;
   private readonly pollIntervalMs: number;
   private readonly eventDriven: boolean;
@@ -427,19 +428,13 @@ export class WebDelegationOrchestrator {
       if (progress.dirty) throw new WebAskRefusal("transcript_unsaved", "Session transcript is not saved; observe the previous turn to retry persistence", "session_admission");
       input.signal?.throwIfAborted();
 
-      // Inspect the exact reopened lease before persisting or sending a new
-      // intent. A positive continuation releases only this unchanged archive
-      // snapshot; lack of proof never authorizes release or remote deletion.
-      if (progress.reused && archived?.session.ownership === "created" && archived.session.ownershipReceipt
-        && await this.manager.inspectConversation(activeSession.id, archived) === "user_continued") {
-        input.signal?.throwIfAborted();
-        this.archive.release(archived);
-        await this.manager.closeSession(activeSession.id);
-        this.runtimeSessions.delete(archived.session.id);
-        this.progress.delete(activeSession.id);
-        createdSessionId = undefined;
-        throw new WebAskRefusal("ownership_released", "Conversation was continued outside Tela; ownership released. No prompt was sent", "session_admission");
-      }
+      // What the user added goes into the record with the new intent, before it
+      // is sent. Lack of proof changes nothing.
+      const inspection = progress.reused && archived?.session.ownership === "created" && archived.session.ownershipReceipt
+        ? await this.manager.inspectConversation(activeSession.id, archived) : undefined;
+      const userTurns = inspection?.state === "user_continued"
+        ? recordUserTurns(progress.logicalSession.id, inspection.userTurns, new Date().toISOString()) : [];
+      for (const userTurn of userTurns) progress.turns.set(userTurn.id, userTurn);
       input.signal?.throwIfAborted();
 
       // Persist intent before entering a provider's submit method. A crash
@@ -450,7 +445,7 @@ export class WebDelegationOrchestrator {
         createdAt: intentAt, updatedAt: intentAt };
       const intentResult = this.record(activeSession, progress, intent);
       if (intentResult.archiveError) {
-        progress.turns.delete(intent.id);
+        for (const unsaved of [intent, ...userTurns]) progress.turns.delete(unsaved.id);
         progress.dirty = false;
         throw new WebAskRefusal("transcript_unsaved", "Submission intent could not be saved; no prompt was sent: " + intentResult.archiveError, "archive");
       }

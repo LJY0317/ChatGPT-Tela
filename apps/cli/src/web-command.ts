@@ -223,6 +223,7 @@ function summarizeTranscript(record: ArchivedDelegationTranscript) {
     turnCount: record.turns.length, model: record.model, reasoningEffort: record.reasoningEffort,
     ...(record.turns.at(-1)?.modelObservation ? { lastModelObservation: record.turns.at(-1)!.modelObservation } : {}),
     ...(record.session.callerReason !== undefined ? { callerReason: record.session.callerReason } : {}),
+    ...(record.session.userContinuedAt ? { userContinued: true } : {}),
     archivedAt: record.archivedAt };
 }
 
@@ -690,6 +691,7 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
           ...(lastModelObservation ? { lastModelObservation } : {}),
           ...(remoteCleanup?.deferredUntil && (options.now ?? Date.now)() < Date.parse(remoteCleanup.deferredUntil)
               ? { cleanupStatus: "deferred" as const } : {}),
+          ...(record.session.userContinuedAt ? { userContinued: true } : {}),
           ...(historyTruncated ? { historyTruncated } : {}),
           ...(first ? { firstPromptPreview: first } : {}),
           ...(latest && latest !== first ? { latestPromptPreview: latest } : {}),
@@ -898,7 +900,7 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
     });
   }
   if (replaceDraft && target.providerId !== "gemini") throw new CliRefusalError("--replace-draft is supported only for Gemini Chat/Task");
-  if (!rotate && archived?.session.status === "closed" && !archived.session.remoteDeletedAt) throw new WebAskRefusal(archived.session.ownership === "released" ? "ownership_released" : "session_closed", "Delegation conversation is closed", "session_admission");
+  if (!rotate && archived?.session.status === "closed" && !archived.session.remoteDeletedAt) throw new WebAskRefusal("session_closed", "Delegation conversation is closed", "session_admission");
   if (followUp && !(target.providerId === "gemini" && target.mode === "task")) {
     throw new CliRefusalError("--follow-up is supported only for Gemini Task");
   }

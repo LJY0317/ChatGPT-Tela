@@ -701,7 +701,19 @@ test("first saved Gemini title prefixes the original live lease once, including 
       f.setTitle(scenario.title);
       if ("human" in scenario) f.humanInput();
       if ("authorMismatch" in scenario) f.setUserMessages(["You said\n@DemoTool\nother request"]);
-      if (mode === "task") expect(await f.provider.inspectConversation(session, current)).toBe("authorMismatch" in scenario ? "unproven" : "owned");
+      if (mode === "task") expect(await f.provider.inspectConversation(session, current)).toEqual({ state: "authorMismatch" in scenario ? "unproven" : "owned" });
+      if (scenario.title === "Late account") {
+        const [users, answers] = [["question"], [turn!.answer!]];
+        f.setUserMessages([...users, "from the user"]);
+        f.setAnswers([...answers, "answer to the user"]);
+        f.setGenerating(true);
+        expect(await f.provider.inspectConversation(session, current)).toEqual({ state: "unproven" });
+        f.setGenerating(false);
+        expect(await f.provider.inspectConversation(session, current)).toEqual({ state: "user_continued",
+          userTurns: [{ prompt: "from the user", answer: "answer to the user" }] });
+        f.setUserMessages(users);
+        f.setAnswers(answers);
+      }
       await f.provider.renameCreatedConversation(current);
       const inline = "renameMode" in scenario && scenario.renameMode === "inline";
       const opened = "editorOpened" in scenario;

@@ -59,7 +59,7 @@ test("cleanup dry-run is local and read-only, uses the 2/7-day boundaries and re
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("explicit cleanup caps attempts, retains transcripts on verified remote absence, releases human continuations, and preserves unproven records", async () => {
+test("explicit cleanup caps attempts, retains transcripts on verified remote absence, keeps human continuations, and preserves unproven records", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-cleanup-run-"));
   try {
     const archive = new FileTranscriptArchive({ directory: root });
@@ -83,7 +83,7 @@ test("explicit cleanup caps attempts, retains transcripts on verified remote abs
     expect(called).toEqual([1, 2, 3, 4, 5].map(n => "session-" + n));
     expect(closed).toBe(1);
     for (const n of [1, 2]) expect(archive.read("session-" + n)).toMatchObject({ session: { ownership: "created", status: "closed", remoteDeletedAt: expect.any(String), conversationUnavailableObserved: true }, turns: [{ prompt: "private prompt", answer: "private answer" }] });
-    expect(archive.read("session-3")).toMatchObject({ session: { ownership: "released", status: "closed" }, turns: [] });
+    expect(archive.read("session-3")).toMatchObject({ session: { ownership: "created", status: "ready", userContinuedAt: expect.any(String) }, turns: [{ prompt: "private prompt" }] });
     for (const n of [4, 5, 6, 7]) expect(archive.read("session-" + n)?.session.ownership).toBe("created");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

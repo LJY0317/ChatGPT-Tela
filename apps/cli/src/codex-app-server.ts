@@ -2,6 +2,7 @@ import {
   DEFAULT_DELEGATION_TITLE,
   DELEGATION_TITLE_PREFIX,
   formatDelegationConversationTitle,
+  type UserConversationTurn,
 } from "@tela/web-delegation-core";
 import { existsSync } from "node:fs";
 
@@ -22,6 +23,7 @@ export interface CodexThreadItem {
   readonly id?: string;
   readonly type: string;
   readonly text?: string;
+  readonly content?: readonly { readonly type?: string; readonly text?: string }[];
   readonly startedAtMs?: number | null;
   readonly completedAtMs?: number | null;
 }
@@ -43,6 +45,8 @@ export interface CodexThread {
   readonly createdAt?: number;
   readonly updatedAt?: number;
   readonly turns?: readonly CodexTurn[];
+  /** The saved history file on this computer. */
+  readonly path?: string | null;
 }
 
 export interface CodexAppServerNotification {
@@ -111,27 +115,27 @@ function parseTimestampMs(value: unknown): number | undefined {
  * Strictly ignores thread.updatedAt, recencyAt, settings, and file mtimes so
  * clicking/viewing a thread never counts as user continuation.
  */
+function codexUserTurnMs(turn: CodexTurn): number | undefined {
+  const times = (turn.items ?? []).filter(item => item.type === "userMessage")
+    .map(item => parseTimestampMs(item.completedAtMs) ?? parseTimestampMs(item.startedAtMs) ?? parseTimestampMs(turn.startedAt) ?? parseTimestampMs(turn.completedAt))
+    .filter(time => time !== undefined);
+  return times.length ? Math.max(...times) : undefined;
+}
+
 export function extractCodexLastUserTurnMs(thread: CodexThread): number | undefined {
-  let latestMs: number | undefined;
-  for (const turn of thread.turns ?? []) {
+  const times = (thread.turns ?? []).map(codexUserTurnMs).filter(time => time !== undefined);
+  return times.length ? Math.max(...times) : undefined;
+}
+
+/** What the user asked in the thread after a moment, each with the last message of its answer. */
+export function codexUserTurnsAfter(thread: CodexThread, sinceMs: number): UserConversationTurn[] {
+  return (thread.turns ?? []).filter(turn => (codexUserTurnMs(turn) ?? 0) > sinceMs).flatMap(turn => {
     const items = turn.items ?? [];
-    const userItems = items.filter(item => item.type === "userMessage");
-    if (userItems.length === 0) continue;
-    let turnMs: number | undefined;
-    for (const item of userItems) {
-      const candidate = parseTimestampMs(item.completedAtMs) ?? parseTimestampMs(item.startedAtMs);
-      if (candidate !== undefined && (turnMs === undefined || candidate > turnMs)) {
-        turnMs = candidate;
-      }
-    }
-    if (turnMs === undefined) {
-      turnMs = parseTimestampMs(turn.startedAt) ?? parseTimestampMs(turn.completedAt);
-    }
-    if (turnMs !== undefined && (latestMs === undefined || turnMs > latestMs)) {
-      latestMs = turnMs;
-    }
-  }
-  return latestMs;
+    const prompt = items.filter(item => item.type === "userMessage")
+      .flatMap(item => item.content ?? []).flatMap(part => part.type === "text" && part.text ? [part.text] : []).join("\n");
+    const answer = items.filter(item => item.type === "agentMessage" && item.text).at(-1)?.text;
+    return prompt ? [{ prompt, ...(answer ? { answer } : {}) }] : [];
+  });
 }
 
 function replyToServerRequest(
@@ -412,7 +416,8 @@ export interface CodexTurnRunInput {
   readonly sessionId?: string;
   /** Bounds each request that prepares the conversation, never the turn itself. */
   readonly requestTimeoutMs: number;
-  readonly onThreadStarted?: (threadId: string) => void;
+  /** A continued thread carries its earlier turns. */
+  readonly onThreadStarted?: (threadId: string, thread?: CodexThread) => void;
   readonly onActivity?: (activity?: string) => void;
   readonly onRetry?: (message: string) => void;
 }
@@ -446,6 +451,7 @@ export async function runCodexAppServerTurn(
   input: CodexTurnRunInput,
 ): Promise<CodexTurnRunResult> {
   let threadId: string | undefined = input.sessionId;
+  let thread: CodexThread | undefined;
   let turnSubmitted = false;
   let usage: unknown;
   let usedModel: string | undefined;
@@ -467,7 +473,8 @@ export async function runCodexAppServerTurn(
         await client.request("thread/unarchive", { threadId: sessionId }, input.requestTimeoutMs).catch(() => { throw error; });
         return resume();
       });
-      threadId = resumed?.thread?.id ?? input.sessionId;
+      thread = resumed?.thread;
+      threadId = thread?.id ?? input.sessionId;
       usedModel = input.model ?? resumed?.model;
     } else {
       const started = await client.request<{ thread?: CodexThread; model?: string }>("thread/start", {
@@ -490,7 +497,7 @@ export async function runCodexAppServerTurn(
         };
       }
     }
-    input.onThreadStarted?.(threadId);
+    input.onThreadStarted?.(threadId, thread);
   } catch (error) {
     return {
       ok: false,

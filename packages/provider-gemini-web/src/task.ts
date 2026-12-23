@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { diagnosticFingerprint, withDiagnosticContext } from "@tela/core";
-import type { DelegationHistoryMinimum, WebCallerReason, ArchivedDelegationTranscript, DelegationSession, DelegationTurn, ProviderModel, DelegationPendingApproval } from "@tela/web-delegation-core";
+import type { ConversationInspection, UserConversationTurn, DelegationHistoryMinimum, WebCallerReason, ArchivedDelegationTranscript, DelegationSession, DelegationTurn, ProviderModel, DelegationPendingApproval } from "@tela/web-delegation-core";
 import { steeringProof, unresolvedCleanupExpired, DEFAULT_TRANSCRIPT_ARCHIVE_RETENTION_MS, DEFAULT_TRANSCRIPT_ARCHIVE_MAX_BYTES, DEFAULT_TRANSCRIPT_ARCHIVE_MAX_SESSION_BYTES, DEFAULT_TRANSCRIPT_ARCHIVE_MAX_SESSIONS, classifyDelegationFailure, DelegationProviderFailureError, isDelegationFailure, isExistingDraftError, isWebCallerReason, isWebCallerReasonNote, validateNewReason, type DelegationFailure } from "@tela/web-delegation-core";
 import type {
   GeminiApprovalDispatch,
@@ -89,6 +89,7 @@ export interface GeminiTaskProvider {
   }): Promise<DelegationSession>;
   submitTurn(session: DelegationSession, input: { readonly prompt: string; readonly model?: string; readonly effort?: string; readonly requireIdle?: boolean; readonly replaceDraft?: boolean }): Promise<DelegationTurn>;
   discoverModels?(session: DelegationSession): Promise<readonly ProviderModel[]>;
+  inspectConversation?(session: DelegationSession, record: ArchivedDelegationTranscript): Promise<ConversationInspection>;
   observeTurn(session: DelegationSession, turnId: string, readOnly?: boolean, recoveryRecord?: ArchivedDelegationTranscript): Promise<DelegationTurn | undefined>;
   turnRevision?(session: DelegationSession, turnId: string, recoveryRecord?: ArchivedDelegationTranscript): Promise<number>;
   waitForTurnChange?(session: DelegationSession, turnId: string, revision: number, signal?: AbortSignal, recoveryRecord?: ArchivedDelegationTranscript): Promise<void>;
@@ -456,7 +457,9 @@ export class GeminiTaskAdapter {
   get storageDirectory(): string { return this.options.storageDirectory; }
 
   async createTask(input: { readonly prompt: string; readonly taskId?: string; readonly model?: string; readonly effort?: string; readonly replaceDraft?: boolean;
-    readonly parentTaskId?: string; readonly archiveSessionId?: string; readonly predecessorSessionId?: string; readonly rotationReason?: string; readonly replacesSessionId?: string; readonly project?: string; readonly callerReasonNote?: string }): Promise<GeminiTaskSnapshot> {
+    readonly parentTaskId?: string; readonly archiveSessionId?: string; readonly predecessorSessionId?: string; readonly rotationReason?: string; readonly replacesSessionId?: string; readonly project?: string; readonly callerReasonNote?: string;
+    /** Saved conversation of a follow-up. What the user added there is handed over before anything is sent. */
+    readonly previous?: ArchivedDelegationTranscript; readonly onUserTurns?: (turns: readonly UserConversationTurn[]) => void }): Promise<GeminiTaskSnapshot> {
     validateNewReason(input.callerReasonNote, input.parentTaskId !== undefined);
     if (!input.prompt.trim()) throw new Error("Gemini Task prompt must be non-empty");
     const taskId = input.taskId ?? randomUUID();
@@ -537,6 +540,11 @@ export class GeminiTaskAdapter {
           ...(session.accountFingerprint !== undefined ? { accountFingerprint: session.accountFingerprint } : {}),
           sessionId: session.id, updatedAt: new Date().toISOString() });
         this.store.write(task);
+
+        if (parent && input.previous && input.onUserTurns) {
+          const inspection = await this.options.provider.inspectConversation?.(session, input.previous);
+          if (inspection?.state === "user_continued") input.onUserTurns(inspection.userTurns);
+        }
 
         // Resolve a requested model to the live catalog identity. Submission
         // independently verifies the selected identity and thinking level.
