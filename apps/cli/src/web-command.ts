@@ -38,7 +38,7 @@ export const WEB_USAGE = [
   "web connect --provider gemini|ai-studio [--slot N] [--profile ALIAS]",
   "web inspect --provider gemini|ai-studio --slot N [--profile ALIAS] [--session ID|--close]",
   "web models --provider gemini|ai-studio [--slot N|--profile ALIAS] [--mode task|playground] [--set-default ID|--clear-default]",
-  "web ask [--provider gemini|ai-studio] [--mode task|playground] [--slot N|--profile ALIAS] [--owner ID] [--session ID] [--follow-up|--rotate] [--replaces ID] [--new REASON] [--model ID] [--effort LEVEL] [--connector NAME|--no-connector] [--no-auto-approval] [--answer] [--replace-draft] [--prompt TEXT|--prompt-file PATH]",
+  "web ask [--provider gemini|ai-studio] [--mode task|playground] [--slot N|--profile ALIAS] [--owner ID] [--session ID] [--follow-up|--rotate|--wait] [--replaces ID] [--new REASON] [--model ID] [--effort LEVEL] [--connector NAME|--no-connector] [--no-auto-approval] [--answer] [--replace-draft] [--prompt TEXT|--prompt-file PATH]",
   "web transcripts [--provider gemini|ai-studio] [--session ID [--turn ID]] [--limit N] [--full]",
   "web tasks [--slot N] [--profile ALIAS]",
   "web steer --session ID [--slot N] [--provider gemini|ai-studio] [--profile ALIAS] [--prompt TEXT|--prompt-file PATH]",
@@ -155,7 +155,7 @@ Text requests need nothing else. For file or command tools, connect Tela Remote 
 Provider and slot can be omitted when only one is enabled. A disabled provider fails without switching to another.
 
 --session ID     Continue that conversation. A completed Gemini Task also needs --follow-up; while it is running use tela web steer.
-                 With no prompt, wait for or recover its current answer.
+--wait           With --session: wait for or recover its current answer. Sends nothing and needs no prompt.
 --new REASON     Start a new conversation. Give a short reason without secrets.
 --rotate         With --session: continue in a new conversation, which receives only this prompt.
 --replaces ID    New conversation that takes over from an earlier one, also from another provider.
@@ -191,7 +191,7 @@ function parseOptions(args: readonly string[], allowed: readonly string[]): Map<
     if (name === "--reason" || name === "--reason-note") throw new CliRefusalError(name + " was replaced by --new \"<short reason>\"");
     if (!allowed.includes(name)) throw new CliRefusalError("Unknown web option: " + name);
     if (options.has(name)) throw new CliRefusalError(name + " may be specified only once");
-    if (name === "--follow-up" || name === "--answer" || name === "--full" || name === "--brief" || name === "--no-auto-approval" || name === "--no-connector" || name === "--replace-draft" || name === "--rotate" || name === "--dry-run" || name === "--close" || name === "--wait-idle" || name === "--clear-alias" || name === "--clear-default") {
+    if (name === "--follow-up" || name === "--answer" || name === "--full" || name === "--brief" || name === "--no-auto-approval" || name === "--no-connector" || name === "--replace-draft" || name === "--rotate" || name === "--wait" || name === "--dry-run" || name === "--close" || name === "--wait-idle" || name === "--clear-alias" || name === "--clear-default") {
       options.set(name, "true");
       continue;
     }
@@ -321,7 +321,7 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
   const allowed = command === "connect" ? ["--provider", "--slot", "--profile"]
     : command === "inspect" ? ["--provider", "--slot", "--profile", "--session", "--close"]
     : command === "models" ? ["--provider", "--slot", "--profile", "--mode", "--set-default", "--clear-default"]
-    : command === "ask" ? ["--provider", "--mode", "--slot", "--profile", "--owner", "--session", "--model", "--effort", "--connector", "--no-connector", "--follow-up", "--no-auto-approval", "--answer", "--replace-draft", "--rotate", "--replaces", "--new", "--prompt", "--prompt-file"]
+    : command === "ask" ? ["--provider", "--mode", "--slot", "--profile", "--owner", "--session", "--model", "--effort", "--connector", "--no-connector", "--follow-up", "--no-auto-approval", "--answer", "--replace-draft", "--rotate", "--wait", "--replaces", "--new", "--prompt", "--prompt-file"]
     : command === "sessions" ? ["--provider", "--slot", "--profile", "--brief", "--limit"]
     : command === "close" ? ["--session"]
     : command === "capacity" ? ["--provider", "--owner", "--wait-idle"]
@@ -822,6 +822,10 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
   const mode = requestedMode(flags);
   const sessionId = flags.get("--session");
   const followUp = flags.has("--follow-up");
+  const wait = flags.has("--wait");
+  if (wait && (!flags.has("--session") || ["--follow-up", "--rotate", "--prompt", "--prompt-file", "--replace-draft"].some(name => flags.has(name)))) {
+    throw new CliRefusalError("--wait requires --session and cannot be combined with a prompt, --follow-up, --rotate or --replace-draft");
+  }
   const rotate = flags.has("--rotate");
   const replacesSessionId = flags.get("--replaces");
   const callerReasonNote = flags.get("--new")?.trim();
@@ -935,7 +939,8 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
     throw new CliRefusalError("AI Studio Playground does not support --effort or --connector");
   }
   if (!options.handlers?.ask && !options.createRuntime && !options.broker) throw Error("Web broker is unavailable");
-  const prompt = await resolvePromptInput(flags, options);
+  // An agent's shell may leave standard input open forever, so waiting never reads it.
+  const prompt = wait ? "" : await resolvePromptInput(flags, options);
   if (canBeReadOnlyObservation && !isReadOnlyAskObservation({ providerId: target.providerId, mode: target.mode, sessionId, prompt, followUp, rotate })) {
     resolveWebDelegationTarget(config, { providerId: target.providerId, mode: target.mode, profileSlot });
   }

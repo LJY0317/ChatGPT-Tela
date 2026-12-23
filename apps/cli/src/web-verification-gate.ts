@@ -75,7 +75,7 @@ export function verificationRetrieveCommand(
   mode: WebAskRequest["mode"],
   sessionId: string,
 ): string {
-  return `tela web ask --provider ${scope.providerId} --mode ${mode} --slot ${scope.profileSlot} --session ${sessionId}`;
+  return `tela web ask --provider ${scope.providerId} --mode ${mode} --slot ${scope.profileSlot} --session ${sessionId} --wait --answer`;
 }
 
 export function verificationGatePath(scope: { readonly providerId: WebProviderId; readonly profileSlot: number }): string {

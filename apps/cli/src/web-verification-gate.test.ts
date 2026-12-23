@@ -390,7 +390,7 @@ test("sign-in and verification copy are localized (ko/en), jargon-free, and sepa
         expect(res.submissionState).toBe("queued");
         expect(res.message).toContain("Do not send it again");
         expect(res.message).toContain(res.agentGuidance.retrieveCommand);
-        expect(res.agentGuidance.retrieveCommand).toContain("--session vq_1");
+        expect(res.agentGuidance.retrieveCommand).toContain("--session vq_1 --wait --answer");
         expect(res.agentGuidance.reopenCommand).toBe("tela web inspect --provider gemini --slot 1");
       }
     }

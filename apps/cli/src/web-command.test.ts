@@ -1102,9 +1102,13 @@ test.each(["id_and_url", "url_only"] as const)("completed Gemini Task follow-ups
     expect(await follow(first.taskId!).catch(error => error)).toMatchObject({ code: "unresolved_turn", submissionState: "not_submitted", message: expect.stringContaining("web steer") });
     expect(prompts).toEqual(["first assignment"]);
     status = "completed";
-    prompt = "";
-    const completed = await runWebCommand(["ask", "--session", first.session.id], options) as WebAskCommandResult;
+    // An agent's standard input may never close, so waiting must not read it.
+    const completed = await runWebCommand(["ask", "--session", first.session.id, "--wait"],
+      { ...options, readPrompt: () => new Promise<string>(() => {}) }) as WebAskCommandResult;
     expect(completed.turn.answer).toBe("answer to first assignment");
+    for (const args of [["--wait"], ["--session", first.session.id, "--wait", "--prompt", "x"], ["--session", first.session.id, "--wait", "--follow-up"]]) {
+      await expect(runWebCommand(["ask", "--provider", "gemini", ...args], options)).rejects.toThrow("--wait requires --session");
+    }
     prompt = "second assignment";
     userTurns = [{ prompt: "my question", answer: "its answer" }];
     const second = await follow(first.taskId!);
@@ -2649,6 +2653,7 @@ test("runWebCli preserves observed observationError/archiveError and appends sen
   try {
     await runWebCli(["ask", "--provider", "gemini", "--prompt", "hello"], {
       config: enabledConfig(["gemini"]),
+      archive: { read: () => undefined, list: () => [] } as unknown as FileTranscriptArchive,
       broker: async () => ({
         observationError: "Gemini tab closed during answer stream",
         turn: { id: "t1", sessionId: "s1", status: "running", prompt: "hello", submissionState: "submitted", createdAt: "2026-12-20T00:00:00.000Z", updatedAt: "2026-12-20T00:00:00.000Z" },
@@ -2673,6 +2678,7 @@ test("runWebCli includes official --wait-idle command in cleanup_active guidance
   try {
     await runWebCli(["ask", "--provider", "gemini", "--prompt", "hello"], {
       config: enabledConfig(["gemini"]),
+      archive: { read: () => undefined, list: () => [] } as unknown as FileTranscriptArchive,
       broker: async () => ({
         error: "cleanup_active",
         providerId: "gemini",

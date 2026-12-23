@@ -171,11 +171,11 @@ not a running clock. Quiet alone is not a failure.
 ### Recover an answer
 
 If the calling command ends, Tela keeps watching a sent prompt for up to one
-hour and saves the answer. The same session with empty input returns it and
-never sends the prompt again:
+hour and saves the answer. This returns it and never
+sends a prompt:
 
 ```sh
-tela web ask --session ID < /dev/null
+tela web ask --session ID --wait --answer
 ```
 
 `web tasks --slot N` lists Gemini Tasks even when no transcript was saved. Their

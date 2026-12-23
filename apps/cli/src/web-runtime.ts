@@ -313,7 +313,7 @@ export function approvalContinuation(host: BrowserHost, providerId: WebProviderI
         turnId: initial.turn.id,
         ...(initial.turn.pendingApproval !== undefined ? { pendingApproval: initial.turn.pendingApproval } : {}),
         guidance: detach
-          ? "Review the request in the opened browser, or close it to suspend observation. Resume the same Task with web ask --session."
+          ? "Review the request in the opened browser, or close it to suspend observation. Resume the same Task with web ask --session ID --wait."
           : "Review the request in the opened browser. The same turn will resume after your decision." }));
       while (result.turn.status === "waiting_approval" && !result.observationError) {
         signal.throwIfAborted();
@@ -771,7 +771,7 @@ function applyTaskFallback(result: WebAskResult, config: WebDelegationConfig, ar
 }
 
 function geminiUnconfirmedObservationMessage(sessionId: string, reason: string): string {
-  return `Gemini Task is not generating and ownership could not be proven (${reason}); local observation ended. The prompt was already sent; do not resend. Resume read-only with \`tela web ask --provider gemini --mode task --session ${sessionId} < /dev/null\`.`;
+  return `Gemini Task is not generating and ownership could not be proven (${reason}); local observation ended. The prompt was already sent; do not resend. Resume read-only with \`tela web ask --provider gemini --mode task --session ${sessionId} --wait --answer\`.`;
 }
 
 /** Use the Task adapter as the only submit/restore owner. The archive is a projection, not a second sender. */
