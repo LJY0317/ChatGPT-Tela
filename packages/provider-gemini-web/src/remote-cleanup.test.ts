@@ -1090,6 +1090,26 @@ test("Gemini cleanup matches steering in order and protects human continuations"
   }
 }));
 
+test("Gemini cleanup proves a long conversation from the latest requests that the page shows", () => withRecord(async (record, archive) => {
+  const turns = [record.turns[0]!, ...["two", "three", "four"].map(prompt => ({ ...record.turns[0]!, id: prompt, prompt, answer: "answer to " + prompt }))];
+  const saved = archive.save({ session: { ...record.session, usage: { ...record.session.usage!, submittedTurns: 4 } }, turns });
+  for (const [shown, expected] of [
+    [["question", "two", "three", "four"], "deleted"],
+    [["three", "four"], "deleted"],
+    [["three", "four", "human"], "user_continued"],
+    [["question", "two", "three"], "unproven"],
+    [["two", "four"], "unproven"],
+    [["human", "four"], "unproven"],
+  ] as const) {
+    const f = createFixture();
+    try {
+      f.setUserMessages([...shown]);
+      f.setAnswers(shown.map(prompt => "answer to " + prompt));
+      expect(await f.provider.cleanupConversation(saved, () => true)).toBe(expected);
+    } finally { await f.host.close(); }
+  }
+}));
+
 test("Gemini first-turn rename waits for async sidebar title generation and aborts immediately on human input", () => withRecord(async (_record, archive) => {
   for (const scenario of [
     { initial: "", pending: "Generated Gemini title", human: false, expected: "[Tela Agent] Generated Gemini title" },

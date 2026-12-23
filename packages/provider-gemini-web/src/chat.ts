@@ -2539,11 +2539,11 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       const snapshot = await this.observe(state, ownerSignal);
       const account = geminiAccountFingerprintFromEmail(snapshot.accountEmail);
       const ownership = account && account === session.accountFingerprint
-        ? this.inspectSnapshotOwnership(record, snapshot, account).state : "unproven";
+        ? this.inspectSnapshotOwnership(record, snapshot, account) : undefined;
       // An answer still being written is not recorded yet; the send is refused until it ends.
-      if (ownership === "user_continued") return snapshot.generating || snapshot.stopControlCount > 0
-        ? { state: "unproven" } : { state: ownership, userTurns: geminiUserTurnsAfter(snapshot, cleanupAuthors(record).length) };
-      if (ownership === "unproven") {
+      if (ownership?.state === "user_continued") return snapshot.generating || snapshot.stopControlCount > 0
+        ? { state: "unproven" } : { state: "user_continued", userTurns: geminiUserTurnsAfter(snapshot, ownership.shownAuthors!) };
+      if (ownership?.state !== "owned") {
         const last = snapshot.assistantMessages.at(-1);
         const expected = session.ownershipReceipt?.authors.at(-1)?.answerFingerprint;
         const conversationFingerprint = historyConversationFingerprint("gemini", session.conversationId);
@@ -2559,7 +2559,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
           login_required: snapshot.loginRequired, page_error: Boolean(snapshot.pageError),
         });
       }
-      return { state: ownership };
+      return { state: ownership?.state === "owned" ? "owned" : "unproven" };
     } catch (error) {
       if (ownerSignal.aborted) throw error;
       return { state: "unproven" };
@@ -2917,7 +2917,8 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     record: ArchivedDelegationTranscript,
     snapshot: GeminiPageSnapshot,
     accountFingerprint: string,
-  ): { readonly state: "owned" | "user_continued" | "unproven"; readonly reasonClass?: string; readonly requestCount?: number; readonly authorCount?: number } {
+  ): { readonly state: "owned" | "user_continued" | "unproven"; readonly reasonClass?: string; readonly requestCount?: number; readonly authorCount?: number;
+    /** Tela requests among those shown. */ readonly shownAuthors?: number } {
     const { session, turns } = record;
     const receipt = session.ownershipReceipt;
     if (!receipt || session.providerId !== this.id || session.kind !== "saved" || session.ownership !== "created"
@@ -2942,21 +2943,24 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     const requests = geminiRequestIndexes(snapshot);
     const authors = cleanupAuthors(record);
     const counts = { requestCount: requests.length, authorCount: authors.length };
-    if (requests.length < authors.length) return { state: "unproven", reasonClass: "author_missing", ...counts };
-    for (let i = 0; i < authors.length; i++) {
-      const author = authors[i]!;
-      const at = requests[i]!;
+    const bodies = requests.map(at => {
       const detail = snapshot.userMessageDetails?.[at];
-      const bodies = [
+      return [
         snapshot.userMessages[at] ?? "",
         detail?.content ?? "",
         ...(detail?.recoveryContent !== undefined ? [detail.recoveryContent] : []),
         ...(detail?.hiddenContents ?? []),
       ];
-      const userMatched = matchesVerifiedGeminiAuthor(bodies, author);
-      if (!userMatched) return { state: "unproven", reasonClass: "author_mismatch", ...counts };
+    });
+    // Gemini shows only the latest part of a long conversation. What it shows
+    // must continue Tela's requests in order, up to and including the last one.
+    const hidden = authors.findIndex((_, from) => authors.length - from <= requests.length
+      && authors.slice(from).every((author, index) => matchesVerifiedGeminiAuthor(bodies[index]!, author)));
+    if (hidden < 0) {
+      return { state: "unproven", reasonClass: requests.length < authors.length ? "author_missing" : "author_mismatch", ...counts };
     }
-    if (requests.length > authors.length) return { state: "user_continued", ...counts };
+    const shownAuthors = authors.length - hidden;
+    if (requests.length > shownAuthors) return { state: "user_continued", shownAuthors, ...counts };
     if (snapshot.generating || snapshot.stopControlCount > 0 || snapshot.assistantMessages.some(message => message.busy)) {
       return { state: "unproven", reasonClass: "generating", ...counts };
     }
