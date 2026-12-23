@@ -93,7 +93,34 @@ or `write_stdin` enters the dispatcher, with the tool name and at most a
 workspace fingerprint. Failed patches keep their exact error and file headers
 only in opt-in private capture.
 
-### Local command recovery
+### Runaway commands
+
+Tela checks a command and everything it started every 5 seconds, only while the
+command runs. Its notices start with `[Tela]` in the command's output.
+
+| Condition | Result |
+| --- | --- |
+| Memory reaches 50% and 75% of the limit | One warning each |
+| Memory exceeds the limit (100% of the computer's memory) | Tela stops the command and says why |
+| About one CPU core used without a pause for 30 minutes, then 1, 2, 4 hours | A warning; never stopped |
+
+Memory includes compressed and swapped memory. On Windows it is the memory the
+programs have reserved, which can be more than they use.
+
+A command that Tela stopped can still show `exitCode: 0` when its shell had
+already ended, so read the output as well.
+
+To change the limit, create `command-limits-v1.json` next to
+`approved-roots-v1.json` in Tela's `chat` configuration folder. It applies to
+commands started afterwards:
+
+```json
+{ "version": 1, "memoryLimitPercent": 150 }
+```
+
+Use 10 to 1000, or 0 to keep the warnings and never stop a command.
+
+## Local command recovery
 
 Keep the workspace and operation ID, and choose the operation ID before the first
 call when a command can have effects. A new ID is a new operation.

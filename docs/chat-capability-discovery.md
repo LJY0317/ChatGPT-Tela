@@ -29,6 +29,8 @@ call, so a listed tool is neither permission nor proof of success.
   tail of the output.
 - `max_output_tokens` returns only the tail (about four bytes per token). Check
   `outputTruncated` before relying on completeness.
+- A line starting with `[Tela]` in the output comes from Tela, not the command. See
+  [runaway commands](diagnostics.md#runaway-commands).
 
 The folder selects where a command starts; it is not a file or network sandbox.
 See [local command recovery](diagnostics.md#local-command-recovery) for lost

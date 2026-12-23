@@ -3,7 +3,8 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { terminateOwnedProcessTree, windowsOrphanTreeScript } from "./process-owner-worker";
+import { COMMAND_LIMITS_FILENAME } from "./command-resources";
+import { terminateOwnedProcessTree } from "./process-owner-worker";
 import { createChatToolRuntime } from "./tools";
 
 test("cancellation ends only the isolated owned shell and its noninteractive descendant", async () => {
@@ -27,24 +28,6 @@ test("cancellation ends only the isolated owned shell and its noninteractive des
     }
   }
 });
-
-test("Windows ends only children created while the exited shell held its PID", () => {
-  const script = windowsOrphanTreeScript(4321, { startedAt: 1000, exitedAt: 2000.9 });
-  expect(script).toContain("ParentProcessId=4321'");
-  expect(script).toContain("FromUnixTimeMilliseconds(1000)");
-  expect(script).toContain("FromUnixTimeMilliseconds(2000)");
-  expect(script).toContain("taskkill.exe /PID $child.ProcessId /T /F");
-});
-
-test("Windows cancellation reaches a child whose shell already exited", async () => {
-  if (process.platform !== "win32") return;
-  const startedAt = Date.now();
-  const shell = spawn("cmd.exe", ["/d", "/s", "/c", "start /b ping -n 60 127.0.0.1"], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-  const closed = new Promise<void>(resolve => shell.once("close", () => resolve()));
-  await new Promise<void>(resolve => shell.once("exit", () => resolve()));
-  await terminateOwnedProcessTree(shell.pid!, { startedAt, exitedAt: Date.now() });
-  await Promise.race([closed, new Promise((_, reject) => setTimeout(() => reject(Error("orphaned child still runs")), 5000))]);
-}, 30000);
 
 test("a runaway command can be cancelled after its shell exited and its folder was removed", async () => {
   if (process.platform === "win32") return; // The fixture launches the worker through a POSIX script.
@@ -79,3 +62,46 @@ test("a runaway command can be cancelled after its shell exited and its folder w
     if (existsSync(base)) rmSync(base, { recursive: true, force: true });
   }
 }, 30000);
+
+test("resource guard stops a runaway command above the injected memory limit and retains the notice", async () => {
+  if (process.platform === "win32") return; // The fixture launches the worker through a POSIX script.
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "tela-mem-guard-"))), state = join(base, "state"), folder = join(base, "worktree");
+  mkdirSync(state); mkdirSync(folder);
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+  const worker = join(base, "worker"), runner = join(base, "worker.ts"), approvedRootsPath = join(state, "approved-roots.json");
+  writeFileSync(
+    runner,
+    `import { runProcessOwnerWorker } from ${JSON.stringify(join(import.meta.dir, "process-owner-worker.ts"))};\n`
+    + `await runProcessOwnerWorker({ sampleIntervalMs: 200, physicalRamBytes: 120 * 1024 * 1024 });\n`,
+  );
+  writeFileSync(worker, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(runner)} "$@"\n`, { mode: 0o700 });
+  writeFileSync(approvedRootsPath, JSON.stringify({ version: 1, roots: [base] }));
+  // 50% of 120 MB = 60 MB limit; child allocates and touches 120 MB (< 400 MB test ceiling).
+  writeFileSync(join(state, COMMAND_LIMITS_FILENAME), JSON.stringify({ version: 1, memoryLimitPercent: 50 }));
+  const runtime = createChatToolRuntime({ allowedRoots: [base], stateRoot: state,
+    ownerWorker: { executable: worker, workspaceStorePath: join(state, "workspaces-v1.json"), approvedRootsPath } });
+  let workspaceId = "", operationId = "";
+  try {
+    const workspace = runtime.workspaces.open(folder);
+    workspaceId = workspace.id;
+    const cmd = `${quote(process.execPath)} -e "const b = new Uint32Array((120 * 1024 * 1024) / 4); for (let i = 0; i < b.length; i += 1024) b[i] = (i * 2654435761) >>> 0; globalThis.__b = b; console.log('ALLOCATED'); setInterval(() => { if (b[0] === 999999999) console.log(b[0]); }, 1000);"`;
+    const started = await runtime.call("exec_command", { workspace_id: workspace.id, cmd, yield_time_ms: 5000 }) as {
+      operationId: string; state: string; output: string;
+    };
+    operationId = started.operationId;
+    await runtime.processes.waitUntilResolved(AbortSignal.timeout(10_000));
+    const final = await runtime.call("process_status", { workspace_id: workspace.id, operation_id: started.operationId, include_output: true }) as {
+      state: string; signal?: string; output: string;
+    };
+    expect(final.state).toBe("signaled");
+    expect(final.output).toContain("[Tela] Stopped command:");
+    expect(final.output).toContain(COMMAND_LIMITS_FILENAME);
+  } finally {
+    if (workspaceId && operationId) {
+      try { await runtime.call("cancel_process", { workspace_id: workspaceId, operation_id: operationId }); } catch { /* Already stopped. */ }
+      try { await runtime.processes.waitUntilResolved(AbortSignal.timeout(3_000)); } catch { /* Best-effort cleanup. */ }
+    }
+    await runtime.close();
+    if (existsSync(base)) rmSync(base, { recursive: true, force: true });
+  }
+}, 30_000);

@@ -35,6 +35,8 @@ export async function runIndependentLifecycleProcess(input: {
   } finally {
     // If the caller itself dies, the child and these receipts survive. The
     // existing durable lifecycle journal owns recovery; never replay here.
-    rmSync(directory, { recursive: true, force: true });
+    // Windows may still hold the receipts briefly. The lifecycle has already
+    // finished, so a leftover temporary folder must not replace its result.
+    try { rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* left to the OS temp cleanup */ }
   }
 }

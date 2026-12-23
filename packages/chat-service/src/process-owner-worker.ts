@@ -1,5 +1,6 @@
 import { createHmac } from "node:crypto";
 import { spawn } from "node:child_process";
+import { totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { lstatSync, mkdirSync } from "node:fs";
 import { ChatWorkspaceRegistry } from "./workspaces";
@@ -13,6 +14,15 @@ import { startProcessOwnerControl } from "./process-owner";
 import type { ProcessOperationState } from "./processes";
 import { commandInvocation } from "./command-environment";
 import { assertTerminalSupported, commandIdentity, commandInput, commandInputAvailable, spawnCommand, terminalRequested, type CommandChild } from "./command-terminal";
+import {
+  appendResourceNotice,
+  CommandResourceGuard,
+  createWindowsProcessJob,
+  DEFAULT_SAMPLE_INTERVAL_MS,
+  readMemoryLimitPercent,
+  sampleOwnedCommandResources,
+  type WindowsProcessJob,
+} from "./command-resources";
 
 interface Bootstrap {
   readonly version: 1;
@@ -29,43 +39,31 @@ interface Bootstrap {
   readonly rows?: number;
 }
 
-/** The shell held its PID for exactly this long, so only its own children can name it as parent. */
-export interface ExitedShellLifetime {
-  readonly startedAt: number;
-  readonly exitedAt: number;
-}
-
-/** taskkill /T cannot start from an exited shell; end each surviving child tree instead. */
-export function windowsOrphanTreeScript(pid: number, shell: ExitedShellLifetime): string {
-  const utc = (time: number) => `[DateTimeOffset]::FromUnixTimeMilliseconds(${Math.trunc(time)}).UtcDateTime`;
-  return `$ErrorActionPreference='Stop';$from=${utc(shell.startedAt)};$to=${utc(shell.exitedAt)};`
-    + `$children=@(Get-CimInstance Win32_Process -Filter 'ParentProcessId=${pid}'|Where-Object{$born=$_.CreationDate.ToUniversalTime();$born -ge $from -and $born -le $to});`
-    + "if($children.Count -eq 0){exit 1};$failed=0;"
-    + "foreach($child in $children){& taskkill.exe /PID $child.ProcessId /T /F|Out-Null;if($LASTEXITCODE -ne 0){$failed=1}};exit $failed";
+/** Test seam only; the packaged worker always uses the real machine and interval. */
+export interface ResourceGuardOverrides {
+  readonly sampleIntervalMs?: number;
+  readonly physicalRamBytes?: number;
 }
 
 /** Only the freshly spawned, isolated owned-process tree is eligible. */
-export async function terminateOwnedProcessTree(pid: number, exitedShell?: ExitedShellLifetime): Promise<void> {
+export async function terminateOwnedProcessTree(pid: number, signal: NodeJS.Signals = "SIGTERM"): Promise<void> {
   if (!Number.isSafeInteger(pid) || pid < 1) throw Error("invalid owned process identity");
   if (process.platform === "win32") {
     // Windows has no POSIX process groups; taskkill /T targets this exact owned tree.
-    const [executable, args] = exitedShell
-      ? ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", windowsOrphanTreeScript(pid, exitedShell)]] as const
-      : ["taskkill", ["/PID", String(pid), "/T", "/F"]] as const;
     await new Promise<void>((resolve, reject) => {
-      const killer = spawn(executable, args, { stdio: "ignore", windowsHide: true });
+      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
       killer.once("error", reject);
       killer.once("close", code => code === 0 ? resolve() : reject(Error("owned tree cancellation failed")));
     });
   } else {
     // The owned shell is a new session/group leader, never the worker's group.
     // The group outlives a shell that exited before its children.
-    process.kill(-pid, "SIGTERM");
+    process.kill(-pid, signal);
   }
 }
 
 /** Called only through the verified Chat executable's private operation-owner role. */
-export async function runProcessOwnerWorker(): Promise<void> {
+export async function runProcessOwnerWorker(guardOverrides: ResourceGuardOverrides = {}): Promise<void> {
   const chunks: Buffer[] = [];
   let bytes = 0;
   for await (const chunk of process.stdin) {
@@ -111,8 +109,13 @@ export async function runProcessOwnerWorker(): Promise<void> {
   const output: ProcessOutputState = { chunks: [], outputBytes: 0, baseOffset: 0, readOffset: 0, truncated: false };
   let state: ProcessOperationState = "starting", child: CommandChild | undefined;
   let exitCode: number | undefined, signal: string | undefined, endedAt: string | undefined;
-  let shellStartedAt = 0, shellExitedAt: number | undefined;
+  let windowsJob: WindowsProcessJob | undefined;
+  let sampleTimer: ReturnType<typeof setInterval> | undefined;
   const completionWaiters = new Set<() => void>();
+  /** The Windows job also holds children whose parents exited; taskkill cannot reach those. */
+  const terminateCommand = async (pid: number, signal?: NodeJS.Signals): Promise<void> => {
+    if (!windowsJob?.terminateMembers()) await terminateOwnedProcessTree(pid, signal);
+  };
   const waitForCompletion = (observationSignal?: AbortSignal, duration?: number): Promise<void> => {
     if (!["starting", "running"].includes(state) || observationSignal?.aborted) return Promise.resolve();
     return new Promise(resolve => {
@@ -162,9 +165,7 @@ export async function runProcessOwnerWorker(): Promise<void> {
       // its shell may have exited; neither makes the remaining work unowned.
       if (state !== "starting" && state !== "running") return snapshot();
       if (!child?.pid) throw Error("owned execution has no started process");
-      const exited = child.exitCode !== null || child.signalCode !== null;
-      await terminateOwnedProcessTree(child.pid, exited
-        ? { startedAt: shellStartedAt, exitedAt: shellExitedAt ?? Date.now() } : undefined);
+      await terminateCommand(child.pid);
       // Signal delivery is not terminal completion (the child can ignore TERM
       // or keep inherited pipes open). Keep the owner reachable for status.
       return snapshot();
@@ -192,18 +193,34 @@ export async function runProcessOwnerWorker(): Promise<void> {
     } catch { state = "unknown"; }
     for (const waiter of [...completionWaiters]) waiter();
   };
+  const resourceGuard = new CommandResourceGuard({
+    physicalRamBytes: guardOverrides.physicalRamBytes ?? totalmem(),
+    memoryLimitPercent: readMemoryLimitPercent(input.approvedRootsPath),
+  });
+  const checkResources = () => {
+    if (state !== "running" || !child?.pid) return;
+    const sample = sampleOwnedCommandResources(child.pid, windowsJob);
+    if (!sample) return;
+    const { notices, action } = resourceGuard.evaluate(sample);
+    for (const notice of notices) appendResourceNotice(output, notice);
+    // The tree may end between the sample and the signal.
+    if (action !== "none") terminateCommand(child.pid, action === "kill" ? "SIGKILL" : "SIGTERM").catch(() => {});
+  };
   try {
     journal.publishLive(claim, control.descriptor);
     const invocation = commandInvocation(input.command, { cwd, workspaceRoot: root.root });
+    windowsJob = createWindowsProcessJob();
     try {
-      shellStartedAt = Date.now();
       child = spawnCommand(invocation, cwd, { interactive, ...(tty ? { tty } : {}), detached: process.platform !== "win32" }, output);
     } catch {
       settle(null, null, true);
       throw new Error("worker could not start the requested command");
     }
-    child.once("spawn", () => { state = "running"; process.stdout.write("TELA_OPERATION_READY\n"); });
-    child.once("exit", () => { shellExitedAt = Date.now(); });
+    child.once("spawn", () => {
+      state = "running";
+      process.stdout.write("TELA_OPERATION_READY\n");
+      sampleTimer = setInterval(checkResources, guardOverrides.sampleIntervalMs ?? DEFAULT_SAMPLE_INTERVAL_MS);
+    });
     child.once("error", () => {
       if (child?.pid === undefined) settle(null, null, true);
       else {
@@ -216,5 +233,9 @@ export async function runProcessOwnerWorker(): Promise<void> {
     });
     child.once("close", (code, terminated) => { if (state === "starting" || state === "running") settle(code, terminated); });
     await waitForCompletion();
-  } finally { await control.close(); }
+  } finally {
+    clearInterval(sampleTimer);
+    windowsJob?.close();
+    await control.close();
+  }
 }
