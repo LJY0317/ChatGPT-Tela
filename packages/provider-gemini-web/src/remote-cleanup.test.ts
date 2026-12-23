@@ -2091,6 +2091,21 @@ test("Gemini prefix repair skips missing rows and confirms a visible prefix with
   }
 }));
 
+test("Gemini prefix repair names a conversation whose observer was stopped, once Gemini has finished", () => withRecord(async record => {
+  const { answer: _answer, ...turn } = record.turns[0]!;
+  const stopped = { ...record, turns: [{ ...turn, status: "running" as const }] };
+  for (const generating of [true, false]) {
+    const f = createFixture({ saveOutcome: { outcome: "confirmed", httpStatus: 200, durationMs: 12 } });
+    try {
+      f.setGenerating(generating);
+      await f.provider.runWithSharedCleanupSurface(async () => {
+        await f.provider.repairPendingHistoryPrefixes([stopped], () => {});
+      });
+      expect(f.clicks).toEqual(generating ? [2] : [2, 10, 21, 50, 51]);
+    } finally { await f.host.close(); }
+  }
+}));
+
 test("Gemini prefix repair opens the sidebar target and requires persisted author proof before rename", () => withRecord(async record => {
   for (const owned of [true, false]) {
     const f = createFixture({ saveOutcome: { outcome: "confirmed", httpStatus: 200, durationMs: 12 } });

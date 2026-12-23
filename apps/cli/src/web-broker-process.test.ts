@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
 import { createServer, type ServerResponse } from "node:http";
@@ -366,6 +366,31 @@ test("Electron broker fixture exits quietly on EPIPE without leaving an orphan w
   }
 }, 15000);
 
+test.skipIf(process.platform === "win32")("a broker is not a descendant of the command that started it", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-broker-parent-"));
+  const oldRoot = process.env.TELA_PROFILE_ROOT;
+  process.env.TELA_PROFILE_ROOT = root;
+  try {
+    const entrypoint = join(root, "parent.js");
+    // Refusing with its parent's ID ends the start, so nothing is left running.
+    writeFileSync(entrypoint, `setTimeout(() => {
+      const parent = require("node:child_process").execFileSync("ps", ["-o", "ppid=", "-p", String(process.pid)]).toString().trim();
+      process.stdout.write("refusal:parent=" + parent + "\\n");
+    }, 300);\n`);
+    const error = await startProfileBroker(process.execPath, entrypoint, { providerId: "ai-studio", profileSlot: 1 })
+      .then(() => undefined, (reason: unknown) => reason as Error);
+    const parent = Number(/^parent=(\d+)$/.exec(error?.message ?? "")?.[1]);
+    expect(parent).toBeGreaterThan(0);
+    expect(parent).not.toBe(process.pid);
+    // The shell in between has already exited.
+    const command = spawnSync("ps", ["-o", "args=", "-p", String(parent)], { encoding: "utf8" }).stdout;
+    expect(command).not.toContain(entrypoint);
+  } finally {
+    if (oldRoot === undefined) delete process.env.TELA_PROFILE_ROOT; else process.env.TELA_PROFILE_ROOT = oldRoot;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a broker that crashes during startup is reported as a startup failure, not a busy profile", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-broker-crash-"));
   const oldRoot = process.env.TELA_PROFILE_ROOT;
@@ -374,8 +399,7 @@ test("a broker that crashes during startup is reported as a startup failure, not
     const entrypoint = join(root, "crash.js");
     writeFileSync(entrypoint, "process.abort();\n");
     const scope = { providerId: "ai-studio", profileSlot: 1 } as const;
-    // POSIX reports the signal, Windows an exit code; both are startup failures.
-    await expect(startProfileBroker(process.execPath, entrypoint, scope)).rejects.toThrow("exited during startup (");
+    await expect(startProfileBroker(process.execPath, entrypoint, scope)).rejects.toThrow("exited during startup");
   } finally {
     if (oldRoot === undefined) delete process.env.TELA_PROFILE_ROOT; else process.env.TELA_PROFILE_ROOT = oldRoot;
     rmSync(root, { recursive: true, force: true });

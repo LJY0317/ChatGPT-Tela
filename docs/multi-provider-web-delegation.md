@@ -208,8 +208,9 @@ when steering returns `confirmed: false`.
 | `not_submitted` | Fix the reported cause before sending again |
 | `pending`, `unknown` | Check the conversation first. Tela blocks a repeat of the same instruction |
 
-`web cancel --session ID` stops a Gemini Task or live Chat. `web close
---session ID` cancels a live Chat and closes the local session; the remote
+`web cancel --session ID` stops a Gemini Task or live Chat. Stopping the
+`web ask` command itself does not: Gemini works on and Tela watches it for up to
+an hour. `web close --session ID` cancels a live Chat and closes the local session; the remote
 conversation stays. Both report whether Gemini confirmed the stop.
 
 ### Look at a profile
@@ -344,8 +345,8 @@ Tela puts `[Tela Agent] ` before the title of a Gemini conversation it created,
 after the first answer. It keeps the current title and skips the change if you
 are using that page, the title would be too long or the conversation cannot be
 verified. Gemini can show a title it did not save, so cleanup checks
-conversations used in the last 48 hours on a freshly loaded page and repeats the
-rename if needed.
+conversations used in the last 48 hours on a freshly loaded page and renames
+those without the prefix, also when their `web ask` was stopped.
 
 ### Remote conversation cleanup
 

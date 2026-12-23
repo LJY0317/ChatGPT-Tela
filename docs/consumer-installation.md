@@ -66,11 +66,15 @@ Below, `tela` means the installed launcher (`& $tela` in PowerShell, `"$tela"` o
 macOS) and `./tela` the extracted one (`& $source`, `"$source_cli"`). Check each
 exit code before continuing (`$LASTEXITCODE` in PowerShell).
 
-### Optional: add Tela to PATH
+### The `tela` command
 
-Installation leaves PATH unchanged. To let agents and scripts call plain `tela`,
-add the launcher's folder yourself, then open a new terminal. Remove the entry
-before uninstalling.
+On macOS and Linux, installing or updating links `tela` into `~/.local/bin` when
+that folder exists, and removal deletes the link. Another `tela` already there is
+left alone. The folder must be on your PATH. If it does not exist yet, create it and
+run `repair`, or add the launcher's folder to PATH.
+
+On Windows, add the launcher's folder yourself, then open a new terminal. Remove the
+entry before uninstalling.
 
 ~~~powershell
 $bin = Split-Path $tela
@@ -78,10 +82,7 @@ $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 [Environment]::SetEnvironmentVariable('Path', "$userPath;$bin", 'User')
 ~~~
 
-~~~sh
-# macOS, in ~/.zshrc
-export PATH="$HOME/Applications/Tela.app/Contents/MacOS:$PATH"
-~~~
+`tela --version` shows the installed version.
 
 ### Services
 

@@ -310,10 +310,15 @@ export function hasRemoteCleanupReceipt(record: Pick<ArchivedDelegationTranscrip
   const uncertain = turns.some((turn, index) => turnBlocksRemoteCleanup(turn, index === turns.length - 1))
     || receipt?.authors.some(a => a.steered && !turns.some(t => t.id === a.turnId && t.steeringProofs?.length));
   if (uncertain && !unresolvedCleanupExpired(session.lastActivityAt ?? session.updatedAt, now)) return false;
-  if (!receipt || receipt.version !== 1
-    || receipt.conversationId !== session.conversationId || receipt.accountFingerprint !== session.accountFingerprint
-    || receipt.authors.length === 0 || receipt.authors.length !== session.usage?.submittedTurns) return false;
-  return true;
+  return hasOwnershipReceipt(record);
+}
+
+/** Tela wrote every recorded request of this conversation, whether or not their answers were seen. */
+export function hasOwnershipReceipt({ session }: Pick<ArchivedDelegationTranscript, "session">): boolean {
+  const receipt = session.ownershipReceipt;
+  return !session.remoteDeletedAt && validCleanupSession(session) && receipt?.version === 1
+    && receipt.conversationId === session.conversationId && receipt.accountFingerprint === session.accountFingerprint
+    && receipt.authors.length > 0 && receipt.authors.length === session.usage?.submittedTurns;
 }
 
 function recoveredAnswerAt(record: Pick<ArchivedDelegationTranscript, "session" | "turns">): number | undefined {

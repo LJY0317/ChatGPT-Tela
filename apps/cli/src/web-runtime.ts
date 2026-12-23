@@ -571,8 +571,7 @@ export async function runWebCleanup(request: WebCleanupRequest, options: WebExec
   const pendingPrefixes = () => request.providerId !== "gemini" ? [] : options.archive.list({ readOnly: true }).filter(item =>
     item.session.providerId === "gemini" && item.session.profileSlot === request.profileSlot
     && item.session.kind === "saved" && item.session.ownership === "created"
-    && Boolean(item.session.conversationId) && !item.session.remoteDeletedAt && !item.session.historyPrefixConfirmedAt
-    && !item.turns.some(unresolvedDelegationTurn));
+    && Boolean(item.session.conversationId) && !item.session.remoteDeletedAt && !item.session.historyPrefixConfirmedAt);
   // Older unconfirmed titles are checked only when a page opens anyway.
   const prefixDue = () => pendingPrefixes().some(item =>
     now() - Date.parse(item.session.lastActivityAt ?? item.session.updatedAt) < PREFIX_VERIFICATION_WINDOW_MS);

@@ -9,6 +9,7 @@ import {
 import { join, resolve } from "node:path";
 import {
   resolveProductPaths,
+  linkInstalledCli,
   readPackagedProductManifest,
   cancelPackagedUpgrade,
   PackagedServiceShutdownNotStartedError,
@@ -137,8 +138,11 @@ export async function runPackagedLifecycleCommand(
     "packaged payload",
   );
   const environment = lifecycleEnvironment(options);
-  const refreshPlugin = (root: string) => refreshInstalledLocalPlugin({ ...environment,
-    launcherExecutablePath: join(root, readPackagedProductManifest(root).launcher!.executable) });
+  const connectCallers = async (root: string) => {
+    const launcherExecutablePath = join(root, readPackagedProductManifest(root).launcher!.executable);
+    return { localPlugin: await refreshInstalledLocalPlugin({ ...environment, launcherExecutablePath }),
+      cliLink: linkInstalledCli(launcherExecutablePath, environment) };
+  };
 
   if (parsed.command === "cancel-upgrade") {
     const input = { sourcePayloadPath: payloadSourcePath, ...environment };
@@ -175,11 +179,11 @@ export async function runPackagedLifecycleCommand(
       payloadSourcePath,
       ...environment,
     });
-    const localPlugin = await refreshPlugin(planned.blueprint.payload.resource.path);
+    const callers = await connectCallers(planned.blueprint.payload.resource.path);
     return Object.freeze({
       command: parsed.command,
       mode: parsed.mode,
-      localPlugin,
+      ...callers,
       productVersion: result.manifest.productVersion,
       installId: result.manifest.installId,
       apply: result.apply,
@@ -213,8 +217,8 @@ export async function runPackagedLifecycleCommand(
       services,
       ...environment,
     });
-    const localPlugin = await refreshPlugin(plan.blueprint.payload.resource.path);
-    return Object.freeze({ command: parsed.command, mode: parsed.mode, ...result, localPlugin });
+    const callers = await connectCallers(plan.blueprint.payload.resource.path);
+    return Object.freeze({ command: parsed.command, mode: parsed.mode, ...result, ...callers });
   }
 
   const plan = await planPackagedUpgradeFromPayload({
@@ -253,6 +257,6 @@ export async function runPackagedLifecycleCommand(
     services,
     ...environment,
   });
-  const localPlugin = await refreshPlugin(plan.targetBlueprint.payload.resource.path);
-  return Object.freeze({ command: parsed.command, mode: parsed.mode, ...result, localPlugin });
+  const callers = await connectCallers(plan.targetBlueprint.payload.resource.path);
+  return Object.freeze({ command: parsed.command, mode: parsed.mode, ...result, ...callers });
 }

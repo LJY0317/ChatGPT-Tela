@@ -6,6 +6,7 @@ import { PRODUCT_BRAND } from "@tela/core";
 import { payloadRootForLauncherExecutable, preparePackagedServiceLaunch, runPackagedServiceLauncher, runPackagedChatControlCenter } from "./runtime";
 import { parsePackagedLifecycleCommand, runPackagedLifecycleCommand } from "./lifecycle";
 import { runIndependentLifecycleProcess } from "./lifecycle-process";
+import { readPackagedProductManifest } from "@tela/product-lifecycle";
 import { runProductUninstall } from "@tela/product-uninstall";
 import { readConfigurationInput, runPackagedBootstrapCommand } from "./bootstrap";
 import { runPackagedChatCommand } from "./chat";
@@ -42,6 +43,7 @@ Usage:
   tela local-mcp [config] --auto-start [--permission full|files|read-only]
   tela local-mcp [package <destination>|register|status]
   tela mcp-names [device <auto|none|name>|local-suffix <true|false>]
+  tela --version
   tela bootstrap-status
   tela remote-mcp <status|disable>
   tela remote-mcp enable [--allow-unauthenticated-development]
@@ -65,6 +67,11 @@ export async function runSharedPackagedCommand(args: readonly string[], edition:
   bug?: (args: readonly string[], edition: "chat" | "full") => Promise<void>;
 } = {}): Promise<boolean> {
   const command = args[0];
+  if (args.length === 1 && ["--version", "-v", "version"].includes(command!)) {
+    const { productVersion } = readPackagedProductManifest(payloadRootForLauncherExecutable());
+    process.stdout.write(`${edition === "chat" ? PRODUCT_BRAND.chat : PRODUCT_BRAND.name} ${productVersion}\n`);
+    return true;
+  }
   if (edition === "chat") {
     if (!args.length || args.length === 1 && ["--help", "-h"].includes(command!)) {
       process.stdout.write(CHAT_ONLY_USAGE);

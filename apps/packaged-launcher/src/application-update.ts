@@ -10,7 +10,7 @@ import {
   macApplicationUpdatePath, mutateOwnershipManifest, packagedInstallSpecFromPayload, packagedPayloadFingerprint,
   PackagedPlatformServiceController, PackagedServiceShutdownNotStartedError, readMacApplicationUpdate,
   readOwnershipManifest, readPackagedPayloadReceipt, readPackagedProductManifest, recordInstalledApplicationPayload, resolveProductPaths, ServiceRegistrationInstaller,
-  hasActiveWebBroker, retireRemovedPackagedResources, webBrokerActivityBlockers, withPackagedTransitionOwner, type MacApplicationUpdate, type TelaServiceId,
+  hasActiveWebBroker, linkInstalledCli, retireRemovedPackagedResources, webBrokerActivityBlockers, withPackagedTransitionOwner, type MacApplicationUpdate, type TelaServiceId,
 } from "@tela/product-lifecycle";
 import { ownedServiceShutdown } from "./service-shutdown";
 import { settleOwnedUpdateWork } from "./update-work";
@@ -262,7 +262,9 @@ export async function runApplicationUpdate(action: "wait" | "prepare" | "finish"
       await step("payload_record", () => recordInstalledApplicationPayload(blueprint.payload.resource, current, spec.productVersion, fingerprint));
       let manifest = await step("ownership_record", () => mutateOwnershipManifest({ path: paths.installManifest, installId: current.installId,
         productVersion: spec.productVersion, mutate(value) { return { ...value, productVersion: spec.productVersion, updatedAt: new Date().toISOString() }; } }));
-      const localPlugin = await step("local_plugin_refresh", () => refreshInstalledLocalPluginOwned({ ...options, launcherExecutablePath: join(blueprint.payload.resource.path, readPackagedProductManifest(root).launcher!.executable) }));
+      const launcherExecutablePath = join(blueprint.payload.resource.path, readPackagedProductManifest(root).launcher!.executable);
+      const localPlugin = await step("local_plugin_refresh", () => refreshInstalledLocalPluginOwned({ ...options, launcherExecutablePath }));
+      const cliLink = linkInstalledCli(launcherExecutablePath, options);
       // Unknown stop settlement never authorizes replacing a service owner. Restore only acknowledged peers.
       if (fingerprint !== state.sourceFingerprint) manifest = await step("registration_convergence", () => convergeMacBundleRegistrations({ blueprint, manifest, ...(options.runner ? { runner: options.runner } : {}) }));
       if (fingerprint !== state.sourceFingerprint) manifest = await step("registration_retirement", () => retireRemovedPackagedResources({
@@ -292,7 +294,7 @@ export async function runApplicationUpdate(action: "wait" | "prepare" | "finish"
           ...(options.runner ? { runner: options.runner } : {}), ...(options.userId === undefined ? {} : { userId: options.userId }) }));
       }
       rmSync(path);
-      return { ready: true, restored: true, productVersion: spec.productVersion, buildVersion: build, localPlugin,
+      return { ready: true, restored: true, productVersion: spec.productVersion, buildVersion: build, localPlugin, cliLink,
         ...(fingerprint === state.sourceFingerprint ? { sourceRestoredFor: state.targetBuild } : {}) };
     };
     if (action === "cancel" && previous) {

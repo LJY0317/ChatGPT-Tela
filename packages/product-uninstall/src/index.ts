@@ -32,6 +32,7 @@ import {
   ServiceRegistrationManager,
   ServiceRegistrationOwnershipObserver,
   SystemServiceRegistrationCommandRunner,
+  unlinkInstalledCli,
   unregisterOwnedResource,
   webBrokerActivityBlockers,
   type OwnedResource,
@@ -340,6 +341,8 @@ async function runProductUninstallOwned(input: ProductUninstallOptions): Promise
 
   for (const step of result.steps) {
     if (step.outcome !== "removed" && step.outcome !== "already-absent") continue;
+    const resource = manifest.resources.find(row => row.id === step.resourceId);
+    if (resource?.kind === "directory" && resource.dataClass === "binary") unlinkInstalledCli(resource.path, input);
     if (!existsSync(paths.installManifest)) continue;
     await unregisterOwnedResource({
       path: paths.installManifest,

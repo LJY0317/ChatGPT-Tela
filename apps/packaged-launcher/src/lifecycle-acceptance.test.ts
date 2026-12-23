@@ -1,6 +1,6 @@
 import { systemdUnitFixture } from "../../../tests/support/systemd-unit";
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -67,7 +67,7 @@ test("local MCP opt-in starts only owned Chat and respects durable stop intent a
   const root = realpathSync(mkdtempSync(join(tmpdir(), "tela-local-mcp-lazy-")));
   try {
     const home = join(root, "home"), launcher = join(root, "launcher"), payload = join(root, "payload");
-    mkdirSync(home);
+    mkdirSync(join(home, ".local", "bin"), { recursive: true });
     writeFileSync(launcher, "fixture launcher", { mode: 0o755 });
     buildPackagedPayload({ outputPath: payload, productVersion: "1.0.0", edition: "chat",
       launcherSourcePath: launcher, lifecycle: CURRENT_PACKAGED_LIFECYCLE,
@@ -82,6 +82,8 @@ test("local MCP opt-in starts only owned Chat and respects durable stop intent a
     const paths = resolveProductPaths(options);
     const installId = readOwnershipManifest(paths.installManifest)!.installId;
     const ready: string[] = [];
+    const command = join(home, ".local", "bin", "tela");
+    if (process.platform !== "win32") expect(realpathSync(command)).toBe(join(paths.binaryRoot, "tela"));
     const controls = { payloadRoot: paths.binaryRoot, pathOptions: options, runner, shutdownService: options.shutdownService,
       waitUntilReady: async (service: string, timeoutMs: number) => {
         expect(service).toBe("chat"); expect(timeoutMs).toBeGreaterThan(0); ready.push(service);
@@ -136,6 +138,7 @@ test("local MCP opt-in starts only owned Chat and respects durable stop intent a
     expect((await runPackagedServicesCommand(["services", "stop", "chat"], controls)).success).toBe(true);
     expect(await runProductUninstall({ ...options, paths, mode: "apply", removeData: true,
       serviceRegistrationRunner: runner, executingBinaryPath: join(payload, "tela") })).toMatchObject({ failedCount: 0 });
+    expect(lstatSync(command, { throwIfNoEntry: false })).toBeUndefined();
     expect(existsSync(paths.installManifest)).toBe(false);
   } finally { removeFixture(root); }
 });

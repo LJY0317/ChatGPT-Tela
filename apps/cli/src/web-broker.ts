@@ -128,8 +128,10 @@ function askRequestKind(request: Pick<WebAskRequest, "sessionId" | "rotate" | "f
   return request.prompt.trim() === "" ? "observe" : "continue";
 }
 
-function submittedReceiptLine(receipt: NonNullable<AskJob["receipt"]>): string {
-  return `submitted session_id=${receipt.sessionId} turn_id=${receipt.turnId}${receipt.taskId ? ` task_id=${receipt.taskId}` : ""} at=${receipt.submittedAt}`;
+function submittedReceiptLine(receipt: NonNullable<AskJob["receipt"]>, scope: ProfileScope): string {
+  const line = `submitted session_id=${receipt.sessionId} turn_id=${receipt.turnId}${receipt.taskId ? ` task_id=${receipt.taskId}` : ""} at=${receipt.submittedAt}`;
+  return scope.providerId !== "gemini" ? line
+    : `${line}\nStopping this command does not stop Gemini. To cancel the work: tela web cancel --session ${receipt.sessionId} --slot ${scope.profileSlot}`;
 }
 
 function chatAnswerActivity(ask: AskJob) {
@@ -553,8 +555,13 @@ export async function startProfileBroker(executable: string, entrypoint: string,
   mkdirSync(dirname(descriptorPath(scope)), { recursive: true, mode: 0o700 });
   const prior = readDescriptor(scope);
   if (prior && await send(prior, { kind: "status" })) return;
-  const child = spawn(executable, [entrypoint, "broker", scope.providerId, String(scope.profileSlot),
-    ...(installed ? [installed.installId, installed.version] : [])], {
+  const args = [entrypoint, "broker", scope.providerId, String(scope.profileSlot),
+    ...(installed ? [installed.installId, installed.version] : [])];
+  // Hosts stop a command together with its descendants. A shell that exits at once
+  // leaves the broker without this CLI as a parent, so work of other callers survives.
+  const [command, commandArgs] = process.platform === "win32" ? [executable, args]
+    : ["/bin/sh", ["-c", '"$@" &', "sh", executable, ...args]];
+  const child = spawn(command, commandArgs, {
     ...(cwd ? { cwd } : {}), detached: true, stdio: ["ignore", "pipe", "ignore"],
   });
   let output = "";
@@ -566,7 +573,8 @@ export async function startProfileBroker(executable: string, entrypoint: string,
       // "close" follows stdout, so any status line above is read first. A broker
       // that dies without one crashed during startup: it is not a busy profile.
       child.once("close", (code, signal) => finish(false,
-        Error(`Web browser runtime exited during startup (${signal ?? "exit code " + code})`)));
+        Error(process.platform === "win32" ? `Web browser runtime exited during startup (${signal ?? "exit code " + code})`
+          : "Web browser runtime exited during startup")));
       child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
         // Electron on Windows can write a blank line (or CRLF) to a piped
         // stdout before the runtime's own status; the status is the first
@@ -954,7 +962,7 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
           status: ask.receipt.status, state: "submitted", submitted: true,
           archive_error: Boolean(result.archiveError),
         });
-        for (const listener of ask.listeners) listener(submittedReceiptLine(ask.receipt));
+        for (const listener of ask.listeners) listener(submittedReceiptLine(ask.receipt, scope));
         if (ask.mode === "chat" && result.turn.status === "running") {
           ask.runningTurn = result;
           const line = chatProgressLine(ask);
@@ -1361,7 +1369,7 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
             return;
           }
           disconnect = subscribe(active, line => write({ progress: line }));
-          if (active.receipt) write({ progress: submittedReceiptLine(active.receipt) });
+          if (active.receipt) write({ progress: submittedReceiptLine(active.receipt, scope) });
           requestFingerprint = active.requestFingerprint;
           try { end({ result: await active.result, requestFingerprint: active.requestFingerprint }); }
           finally { disconnect(); }

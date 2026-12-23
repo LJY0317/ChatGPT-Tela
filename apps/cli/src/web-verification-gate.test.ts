@@ -478,5 +478,13 @@ test("a renamed title is confirmed only by a later fresh page, even when nothing
     await run();
     expect(opens).toBe(2);
     expect(seen).toEqual([["recent"], ["recent"]]);
+    // The caller was stopped before the answer was seen; the title is still due.
+    const { historyPrefixConfirmedAt: _confirmed, ...session } = archive.read("recent")!.session;
+    const { answer: _answer, ...turn } = archive.read("recent")!.turns[0]!;
+    archive.save({ session: { ...session, id: "stopped", conversationId: "conv-stopped", conversationUrl: "https://gemini.google.com/app/conv-stopped" } as typeof session & { providerId: "gemini" },
+      turns: [{ ...turn, id: "stopped-turn", sessionId: "stopped", status: "running" }] });
+    saved = false;
+    await run();
+    expect(seen.at(-1)).toEqual(["stopped"]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

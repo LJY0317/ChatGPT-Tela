@@ -27,7 +27,7 @@ import type {
 import {
   APPROVAL_DISPATCH_OBSERVATION_TIMEOUT_MS, WEB_ACCEPTANCE_OBSERVATION_TIMEOUT_MS,
   classifyDelegationFailure, compactConversationText, conversationBodyFingerprint,
-  DelegationProviderFailureError, ExistingDraftError, hasRemoteCleanupReceipt,
+  DelegationProviderFailureError, ExistingDraftError, hasOwnershipReceipt, hasRemoteCleanupReceipt,
   cleanupAuthors, type ConversationInspection, type UserConversationTurn, isAbandonedApprovalTurn, isExistingDraftError, summarizeExistingDraft, unresolvedDelegationTurn, type ExistingDraftSummary,
 } from "@tela/web-delegation-core";
 import {
@@ -2704,7 +2704,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
           ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
         });
         if (!hasAgentHistoryPrefix(observed)) {
-          if (attempts >= 3 || !hasRemoteCleanupReceipt(record)) continue;
+          if (attempts >= 3 || !hasOwnershipReceipt(record)) continue;
           if (!await clickGeminiSidebarConversation(surface, id, this.entrypoint, () => !ownerSignal.aborted, ownerSignal)) continue;
           const inspect = async (signal: AbortSignal) => {
             const snapshot = await page.evaluate<undefined, GeminiPageSnapshot>(observeGeminiPageSource, undefined, signal);
@@ -2712,6 +2712,8 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
             const account = geminiAccountFingerprintFromEmail(snapshot.accountEmail);
             if (account && account !== record.session.accountFingerprint) return false;
             if (snapshot.conversationId !== id || !account || snapshot.userMessages.length === 0) return undefined;
+            // Its observer may have been stopped while Gemini works on; a later pass names it.
+            if (snapshot.generating || snapshot.stopControlCount > 0) return false;
             return this.inspectSnapshotOwnership(record, snapshot, account).state === "owned";
           };
           const owned = await waitForPageTransition(page, (_, signal) => inspect(signal), {}, ownerSignal);
@@ -2922,8 +2924,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     const { session, turns } = record;
     const receipt = session.ownershipReceipt;
     if (!receipt || session.providerId !== this.id || session.kind !== "saved" || session.ownership !== "created"
-      || receipt.authors.length !== session.usage?.submittedTurns
-      || !hasRemoteCleanupReceipt(record)) {
+      || !hasOwnershipReceipt(record)) {
       return { state: "unproven", reasonClass: "receipt_invalid" };
     }
     if (receipt.accountFingerprint !== accountFingerprint || session.accountFingerprint !== accountFingerprint) {

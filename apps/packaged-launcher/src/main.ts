@@ -31,6 +31,7 @@ import { BUG_USAGE } from "../../cli/src/bug-command";
 const USAGE = `${PRODUCT_BRAND.name} packaged runtime
 
 Usage:
+  tela --version
   tela configure --file <product-config.json>
   tela configure --stdin [--if-missing]
   tela ingress status --public [--public-dns-url <DNS-JSON-URL>]
@@ -206,7 +207,7 @@ async function main(): Promise<void> {
     process.stdout.write(USAGE);
     return;
   }
-  if (args.length !== 1 || args[0] !== "menu-bar") throw new CliRefusalError("usage: tela --help");
+  if (args.length !== 1 || args[0] !== "menu-bar") throw new CliRefusalError(`unknown command: ${args[0]}. Use tela --help`);
   process.exitCode = await runPackagedServiceLauncher({ launch: resolvePackagedMenuBarLaunch({
     payloadRoot: payloadRootForLauncherExecutable(), launcherExecutablePath: process.execPath,
   }) });

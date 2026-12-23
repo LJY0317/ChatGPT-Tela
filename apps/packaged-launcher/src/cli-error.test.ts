@@ -58,7 +58,7 @@ describe("packaged CLI top-level error reporting", () => {
 
     const cases = [
       { entry: fullEntry, args: ["uninstall", "--unknown-flag"], expected: "unknown uninstall argument: --unknown-flag" },
-      { entry: fullEntry, args: ["--not-a-command"], expected: "usage: tela --help" },
+      { entry: fullEntry, args: ["--not-a-command"], expected: "unknown command: --not-a-command. Use tela --help" },
       { entry: fullEntry, args: ["install"], expected: "choose exactly one of --dry-run or --apply" },
       { entry: fullEntry, args: ["services", "--bad"], expected: "usage: services <start|stop> [chat|gateway] | services restart <chat|gateway>" },
       { entry: fullEntry, args: ["web", "--bad"], expected: "Unknown web command. Use tela web --help" },
