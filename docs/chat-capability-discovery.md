@@ -78,8 +78,10 @@ output are removed with it.
 ## Finding the tools
 
 An empty list means that Chat is not ready or no approved folder is applied. Use
-the [Local or Remote probes](diagnostics.md#local-mcp-and-remote-triage). Load
-tools that the host defers before falling back to its own sandbox shell. When
+the [Local or Remote probes](diagnostics.md#local-mcp-and-remote-triage). An
+agent whose own tools already reach this computer with the needed access can use
+those. Otherwise it loads the tools its host defers; an isolated sandbox shell
+does not reach this computer. When
 Local and Remote reach the same computer, prefer Local; if one is missing, check
 whether the other reaches the same computer and folder. Hosts cache the list for
 each connection, so reconnect after an upgrade. Permission modes are in the

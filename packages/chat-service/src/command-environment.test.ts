@@ -16,10 +16,11 @@ test("minimal macOS daemon PATH includes standard user and project toolchains", 
   });
   expect(result.args).toEqual(["-c", "bun --version"]);
   expect(result.env.PATH!.split(":")).toEqual([
-    "/project/sub/node_modules/.bin", "/project/node_modules/.bin", "/usr/bin", "/bin",
+    "/project/sub/node_modules/.bin", "/project/node_modules/.bin",
     "/home/fixture/.bun/bin", "/custom/cargo/bin", "/home/fixture/.volta/bin",
     "/home/fixture/.local/bin", "/home/fixture/bin", "/opt/homebrew/bin", "/opt/homebrew/sbin",
-    "/opt/local/bin", "/opt/local/sbin", "/usr/local/bin", "/usr/local/sbin", "/usr/sbin", "/sbin",
+    "/opt/local/bin", "/opt/local/sbin", "/usr/local/bin", "/usr/local/sbin",
+    "/usr/bin", "/bin", "/usr/sbin", "/sbin",
   ]);
   expect(result.env).toMatchObject({ HOME: "/home/fixture", LANG: "en_US.UTF-8", CARGO_HOME: "/custom/cargo" });
   for (const key of ["OPENAI_API_KEY", "ENV", "TELA_INSTALL_ID"]) expect(result.env[key]).toBeUndefined();
@@ -49,7 +50,8 @@ test("Linux standard paths include Linuxbrew and respect inherited runtime selec
     environment: { PATH: "/custom/node/bin:/usr/bin", BUN_INSTALL: "/custom/bun", PNPM_HOME: "/custom/pnpm" },
   });
   const paths = result.env.PATH!.split(":");
-  expect(paths.slice(0, 4)).toEqual(["/project/node_modules/.bin", "/custom/node/bin", "/usr/bin", "/custom/bun/bin"]);
+  expect(paths.slice(0, 4)).toEqual(["/project/node_modules/.bin", "/custom/node/bin", "/custom/bun/bin", "/home/fixture/.cargo/bin"]);
+  expect(paths.slice(-4)).toEqual(["/usr/bin", "/bin", "/usr/sbin", "/sbin"]);
   for (const entry of ["/custom/pnpm", "/home/fixture/.linuxbrew/bin", "/home/linuxbrew/.linuxbrew/bin", "/bin"]) {
     expect(paths).toContain(entry);
   }

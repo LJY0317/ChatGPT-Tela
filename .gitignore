@@ -12,15 +12,10 @@ coverage/
 /AGENTS.md
 /STATE.md
 
-# Private operator roadmap and preserved state history; never release inputs.
-/WORK-PLAN.md
-
 # Collected diagnostic evidence is private, never a source/build input.
 *.diagnostics.jsonl
 *.diagnostics.jsonl.1
 /diagnostics/
-/private-diagnostics/
-/.tela/recovery/
 incident_*.json
 artifact_*.html
 artifact_*.jpg

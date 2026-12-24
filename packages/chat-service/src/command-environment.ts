@@ -64,7 +64,12 @@ export function commandInvocation(command: string, context: CommandContext) {
   // Match project tool selection from the requested directory and approved root.
   addUnder(context.cwd, "node_modules", ".bin");
   addUnder(context.workspaceRoot, "node_modules", ".bin");
-  for (const entry of (get("PATH") ?? "").split(path.delimiter)) add(entry);
+  // A background service inherits only the OS directories. Keep those last, as a
+  // login shell does, so old system tools do not hide the user's installed ones.
+  const systemDirectories = windows ? [] : ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+  for (const entry of (get("PATH") ?? "").split(path.delimiter)) {
+    if (!systemDirectories.includes(entry)) add(entry);
+  }
 
   // Standard user-installed toolchains, including explicit installation roots
   // supplied by the existing process environment. Version managers with other
@@ -92,7 +97,7 @@ export function commandInvocation(command: string, context: CommandContext) {
       addUnder(home, ".linuxbrew", "bin");
       add("/home/linuxbrew/.linuxbrew/bin");
     }
-    for (const dir of ["/usr/local/bin", "/usr/local/sbin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]) add(dir);
+    for (const dir of ["/usr/local/bin", "/usr/local/sbin", ...systemDirectories]) add(dir);
   }
   const execPath = context.execPath ?? process.execPath;
   const execName = path.basename(execPath).toLowerCase();
