@@ -25,7 +25,7 @@ import { spawnSync } from "node:child_process";
       cpSync(library, join(framework, "libSparkle.dylib"));
       writeFileSync(join(app, "Contents/Info.plist"), `<?xml version="1.0"?>
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>org.chatgpt-tela.disposable.recovered-abort</string>
+<key>CFBundleIdentifier</key><string>org.tela.disposable.recovered-abort</string>
 <key>CFBundleName</key><string>Tela recovered abort fixture</string>
 <key>CFBundleExecutable</key><string>probe</string>
 <key>CFBundleVersion</key><string>1</string>

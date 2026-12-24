@@ -269,7 +269,7 @@ macOnlyTest("bundled-to-bundled replacement and approval-required ownership rema
 test("update phases retain failure evidence and reject changed payloads before stopping services", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-update-phase-cost-"));
   const events: StructuralDiagnosticEvent[] = [];
-  const unobserve = observeDiagnosticEvents(event => { if (event.event === "chatgpt_tela_update") events.push(event); });
+  const unobserve = observeDiagnosticEvents(event => { if (event.event === "tela_update") events.push(event); });
   try {
     const f = await fixture(root);
     await expect(runApplicationUpdate("prepare", { ...f.input, targetBuild: "2",
@@ -966,7 +966,7 @@ test("application update prepare and finish postpone replacement while an owned 
 macOnlyTest("application update finish bounds a hung local plugin native command as unavailable and continues restoring services", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-update-plugin-timeout-"));
   const events: StructuralDiagnosticEvent[] = [];
-  const unobserve = observeDiagnosticEvents(event => { if (event.event === "chatgpt_tela_update") events.push(event); });
+  const unobserve = observeDiagnosticEvents(event => { if (event.event === "tela_update") events.push(event); });
   try {
     const f = await fixture(root);
     const home = join(root, "home");

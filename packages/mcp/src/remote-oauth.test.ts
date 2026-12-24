@@ -121,7 +121,6 @@ describe("install-local Remote MCP OAuth", () => {
     expect(routes.paths).not.toContain("/.well-known/oauth-authorization-server");
     expect(routes.paths).not.toContain("/register");
     expect(routes.paths).not.toContain("/token");
-    expect(routes.resourceMetadataPaths).not.toContain("/.well-known/oauth-protected-resource/chatgpt-tela");
     for (const path of routes.authorizationMetadataPaths) {
       const response = await auth.handle(new Request(new URL(path, publicUrl)));
       expect(response?.status).toBe(200);
@@ -265,7 +264,7 @@ describe("install-local Remote MCP OAuth", () => {
       }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) });
       expect(browserInitialize.status).toBe(401);
       expect(browserInitialize.headers.get("access-control-expose-headers")).toContain("www-authenticate");
-      expect((await fetch(new URL("/chatgpt-tela", mcpUrl), { method: "HEAD" })).status).toBe(404);
+      expect((await fetch(new URL("/unknown", mcpUrl), { method: "HEAD" })).status).toBe(404);
       expect((await fetch(new URL(routes.authorizationMetadataPaths[1]!, mcpUrl))).status).toBe(200);
       await mcpClient.connect(transport as unknown as Transport);
       expect((await mcpClient.listTools()).tools[0]?.name).toBe("mutate");
@@ -420,7 +419,7 @@ describe("install-local Remote MCP OAuth", () => {
       ...baseState,
       grants: [
         ...baseState.grants,
-        { ...baseState.grants[0]!, id: mismatchGrantId, resource: "https://fixture.invalid/chatgpt-tela" },
+        { ...baseState.grants[0]!, id: mismatchGrantId, resource: "https://fixture.invalid/other" },
         { ...baseState.grants[0]!, id: expiredGrantId, expires: now - 1 },
       ],
       access: [
@@ -447,7 +446,7 @@ describe("install-local Remote MCP OAuth", () => {
     });
     const target = new URL("/tela", server.endpointUrl);
     const rejectedReasons = () => rows
-      .filter(row => row.event === "chatgpt_tela_mcp" && row.stage === "mcp_http_rejected")
+      .filter(row => row.event === "tela_mcp" && row.stage === "mcp_http_rejected")
       .map(row => ({ reason_class: row.reason_class, http_status: row.http_status }));
     try {
       const missingRes = await fetch(target, { method: "HEAD" });

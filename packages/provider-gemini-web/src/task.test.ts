@@ -241,7 +241,7 @@ test("Task creation and observation emit recoverable structural stages without a
   const directory = mkdtempSync(join(tmpdir(), "tela-gemini-task-diagnostic-"));
   const backend = createBackend();
   const events: StructuralDiagnosticEvent[] = [];
-  const stop = observeDiagnosticEvents(row => { if (row.event === "chatgpt_tela_gemini") events.push(row); });
+  const stop = observeDiagnosticEvents(row => { if (row.event === "tela_gemini") events.push(row); });
   const adapter = createAdapter(directory, backend);
   try {
     const created = await adapter.createTask({ prompt: "PRIVATE_TASK_FIXTURE_PROMPT" });

@@ -33,7 +33,7 @@ describe("Tela Chat first vertical slice", () => {
     const f = fixture();
     const observed: unknown[] = [];
     const stop = observeDiagnosticEvents(event => {
-      if (event.event === "chatgpt_tela_chat" && event.stage === "chat_capability_dispatch_received") {
+      if (event.event === "tela_chat" && event.stage === "chat_capability_dispatch_received") {
         observed.push(event);
       }
     });

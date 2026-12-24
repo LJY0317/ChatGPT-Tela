@@ -38,7 +38,7 @@ function classifyLocalMcpBackendFailure(error: unknown, resolverReason?: string)
 function createDeviceLocalChatBackend(paths: ProductPaths = resolveProductPaths(), permissionMode?: LocalChatPermissionMode, autoStart = false) {
   const mode = permissionMode ?? "full";
   const emit = (stage: string, extra?: Readonly<Record<string, string>>) =>
-    emitDiagnosticEvent("chatgpt_tela_service", stage, { transport: "local", mode, ...extra });
+    emitDiagnosticEvent("tela_service", stage, { transport: "local", mode, ...extra });
   const install = readOwnershipManifest(paths.installManifest);
   if (!install) {
     emit("local_mcp_backend_failed", { reason_class: "not_installed" });
@@ -97,7 +97,7 @@ function createDeviceLocalChatBackend(paths: ProductPaths = resolveProductPaths(
 export function createDeviceLocalChatMcpServer(paths?: ProductPaths, permissionMode?: LocalChatPermissionMode, autoStart = false) {
   // Reuse the public Chat tool/asset registration; omit the Native tool bridge entirely.
   const chat = createDeviceLocalChatBackend(paths, permissionMode, autoStart);
-  emitDiagnosticEvent("chatgpt_tela_service", "local_mcp_started", { transport: "local", mode: permissionMode ?? "full" });
+  emitDiagnosticEvent("tela_service", "local_mcp_started", { transport: "local", mode: permissionMode ?? "full" });
   const title = mcpDisplayNames(readProductPreferences(join((paths ?? resolveProductPaths()).configRoot, "preferences-v1.json"))).local;
   const permission = permissionMode === undefined ? {} : { localPermissionMode: permissionMode };
   return createPublicMcpServer({ chat, transport: "local", title, ...permission });

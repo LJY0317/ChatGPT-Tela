@@ -13,8 +13,8 @@ describe("development MCP HTTP exposure", () => {
       exposure(server) {
         local = server;
         return new ExistingHttpsExposure({
-          url: "https://chatgpt-tela.example.ts.net/mcp",
-          authentication: { kind: "bearer", secretReference: "keychain:chatgpt-tela-test" },
+          url: "https://tela.example.ts.net/mcp",
+          authentication: { kind: "bearer", secretReference: "keychain:tela-test" },
           probe: async endpoint => ({
             ready: endpoint.url.pathname === "/mcp" && server.endpointUrl.pathname === "/mcp",
           }),
@@ -27,7 +27,7 @@ describe("development MCP HTTP exposure", () => {
       expect(runtime.exposureKind).toBe("existing-https-endpoint");
       expect(runtime.publicEndpoint.kind).toBe("https");
       if (runtime.publicEndpoint.kind !== "https") throw new Error("expected HTTPS endpoint");
-      expect(runtime.publicEndpoint.url.href).toBe("https://chatgpt-tela.example.ts.net/mcp");
+      expect(runtime.publicEndpoint.url.href).toBe("https://tela.example.ts.net/mcp");
       expect(runtime.publicEndpoint.authentication.kind).toBe("bearer");
       expect(runtime.local.endpointUrl.protocol).toBe("http:");
       expect(runtime.local.endpointUrl.hostname).toBe("127.0.0.1");

@@ -183,7 +183,7 @@ export async function buildPackage(args: readonly string[], repository: string, 
 
     const notices = join(temporary, "third-party-notices");
     mkdirSync(notices);
-    copyFileSync(join(repoRoot, "LICENSE"), join(notices, "ChatGPT-Tela.txt"));
+    copyFileSync(join(repoRoot, "LICENSE"), join(notices, "Tela.txt"));
     // Other platforms retain the complete Electron distribution, including its notices.
     for (const name of macApp ? ["LICENSE", "LICENSES.chromium.html"] : []) {
       copyFileSync(join(electronBundle!, name), join(notices, name === "LICENSE" ? "Electron.txt" : name));

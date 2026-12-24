@@ -7,7 +7,7 @@ const resource: OwnedResource = {
   kind: "service-registration",
   id: "gateway-service",
   owner: "gateway",
-  registrationId: "chatgpt-tela-gateway.fixture",
+  registrationId: "tela-gateway.fixture",
 };
 
 describe("product install plan/apply/verify", () => {

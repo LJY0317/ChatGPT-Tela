@@ -32,7 +32,7 @@ function structuralEvent(raw: unknown, fromMs: number, toMs: number): Structural
   if (typeof value.ts !== "string" || value.ts.length > 64) return undefined;
   const timestamp = Date.parse(value.ts);
   if (!Number.isFinite(timestamp) || timestamp < fromMs || timestamp > toMs) return undefined;
-  if (value.event !== "chatgpt_tela_work" && value.event !== "chatgpt_tela_codex") return undefined;
+  if (value.event !== "tela_work" && value.event !== "tela_codex") return undefined;
   if (typeof value.stage !== "string" || !SAFE_NAME.test(value.stage)) return undefined;
   const fields: Record<string, number | boolean | string> = {};
   for (const [key, field] of Object.entries(value)) {

@@ -443,7 +443,7 @@ describe("packaged platform service controller", () => {
       })).toEqual(["kickstart", "kickstart", "status", "refresh-unregister", "register", "kickstart"]);
       const events = readFileSync(diagFile, "utf8").trim().split("\n")
         .map(line => JSON.parse(line) as Record<string, unknown>)
-        .filter(event => event.event === "chatgpt_tela_update" && (event.stage === "lwcr_resume_step" || event.stage === "lwcr_refresh_step"));
+        .filter(event => event.event === "tela_update" && (event.stage === "lwcr_resume_step" || event.stage === "lwcr_refresh_step"));
       const resumeStages = events
         .filter(event => event.stage === "lwcr_resume_step")
         .map(event => `${event.step}:${event.lwcr_stage}`);
@@ -496,7 +496,7 @@ describe("packaged platform service controller", () => {
       })).toEqual(["kickstart", "kickstart", "status", "refresh-unregister", "register", "kickstart"]);
       const resumeEvents = readFileSync(diagFile, "utf8").trim().split("\n")
         .map(line => JSON.parse(line) as Record<string, unknown>)
-        .filter(event => event.event === "chatgpt_tela_update" && event.stage === "lwcr_resume_step");
+        .filter(event => event.event === "tela_update" && event.stage === "lwcr_resume_step");
       const stage1Kick = resumeEvents.find(event => event.step === "stage1_kickstart");
       expect(stage1Kick?.exit_code).toBe(1);
       expect(typeof stage1Kick?.duration_ms).toBe("number");

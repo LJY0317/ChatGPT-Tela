@@ -7,7 +7,7 @@ import type { BrowserPageInspection, BrowserPageTransitionOptions } from "./page
 
 /**
  * Product-neutral page execution seam for an owned browser surface.
- * `functionSource` is trusted ChatGPT Tela code that evaluates to a unary function; implementations invoke
+ * `functionSource` is trusted Tela code that evaluates to a unary function; implementations invoke
  * it with `argument` inside the page. DOM selectors and product semantics stay in provider packages.
  */
 export interface BrowserPageAutomation {
@@ -105,5 +105,5 @@ export interface BrowserMemoryFile {
 }
 
 export const BROWSER_PAGE_AUTOMATION = createBrowserSurfaceCapability<BrowserPageAutomation>(
-  "chatgpt-tela.browser.page-automation.v1",
+  "tela.browser.page-automation.v1",
 );

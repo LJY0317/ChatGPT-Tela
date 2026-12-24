@@ -7,7 +7,7 @@ export interface BrowserProfileIdentity {
 }
 
 /**
- * Derive the existing persistent partition from a stable ChatGPT Tela-local profile id, never from a mutable
+ * Derive the existing persistent partition from a stable Tela-local profile id, never from a mutable
  * display name. Hashing also keeps path/platform-sensitive characters out of Chromium storage ids.
  */
 export function browserProfileIdentity(profileId: string): BrowserProfileIdentity {
@@ -18,6 +18,6 @@ export function browserProfileIdentity(profileId: string): BrowserProfileIdentit
   const digest = createHash("sha256").update(normalized).digest("hex").slice(0, 24);
   return Object.freeze({
     profileId: normalized,
-    partition: `persist:chatgpt-tela-${digest}`,
+    partition: `persist:tela-${digest}`,
   });
 }

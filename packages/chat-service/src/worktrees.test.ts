@@ -264,7 +264,7 @@ describe("Tela Chat managed worktree ownership", () => {
       const created = await f.manager.create({ sourceWorkspaceId: f.sourceWorkspace.id });
       const rawGitDir = git(created.worktree.path, ["rev-parse", "--git-dir"]);
       const gitDir = resolve(created.worktree.path, rawGitDir);
-      writeFileSync(join(gitDir, "chatgpt-tela-owner-v1.json"), JSON.stringify({ version: 1, installId: "foreign" }));
+      writeFileSync(join(gitDir, "tela-owner-v1.json"), JSON.stringify({ version: 1, installId: "foreign" }));
       expect((await f.manager.inspect(created.worktree.id)).state).toBe("unsafe");
       expect((await f.manager.remove(created.worktree.id))).toMatchObject({ removed: false, preserved: true });
       expect(existsSync(created.worktree.path)).toBe(true);
@@ -329,7 +329,7 @@ describe("Tela Chat managed worktree ownership", () => {
       const created = await f.manager.create({ sourceWorkspaceId: f.sourceWorkspace.id });
       const rawGitDir = git(created.worktree.path, ["rev-parse", "--git-dir"]);
       const gitDir = resolve(created.worktree.path, rawGitDir);
-      rmSync(join(gitDir, "chatgpt-tela-owner-v1.json"), { force: true });
+      rmSync(join(gitDir, "tela-owner-v1.json"), { force: true });
       rmSync(created.worktree.path, { recursive: true, force: true });
       const inspection = await f.manager.inspect(created.worktree.id);
       expect(inspection.state).toBe("ownership-drift");

@@ -122,7 +122,7 @@ export function createChatToolRuntime(input: {
     if (!worktrees || Date.now() - worktreesCheckedAt < 24 * 60 * 60 * 1000) return;
     worktreesCheckedAt = Date.now();
     void worktrees.retireIdle().then(result => {
-      if (result.removed || result.preserved) emitDiagnosticEvent("chatgpt_tela_chat", "idle_worktrees_checked",
+      if (result.removed || result.preserved) emitDiagnosticEvent("tela_chat", "idle_worktrees_checked",
         { removed_count: result.removed, preserved_count: result.preserved });
     }, () => {});
   };
@@ -159,7 +159,7 @@ export function createChatToolRuntime(input: {
     // Its absence alone is not proof of a refusal (logs may be unavailable).
     if (selected === "exec_command" || selected === "apply_patch" || selected === "write_stdin" || selected === "cancel_process") {
       const workspaceId = args.workspace_id;
-      emitDiagnosticEvent("chatgpt_tela_chat", "chat_capability_dispatch_received", {
+      emitDiagnosticEvent("tela_chat", "chat_capability_dispatch_received", {
         capability: selected,
         ...(typeof workspaceId === "string" && workspaceId.length > 0
           && workspaceId.length <= 16_384 && !workspaceId.includes("\0")

@@ -19,8 +19,7 @@ test("macOS Tela translations come from the shipped .lproj bundle and respect th
       "    let prefs = URL(fileURLWithPath: CommandLine.arguments[1])",
       "    telaReloadUILanguage(at: prefs)",
       "    precondition(telaStoredUILanguage(at: prefs) == .english)",
-      "    precondition(ProductIdentity.readEnv(ProductIdentity.productEditionEnv, [\"TELA_PRODUCT_EDITION\": \"\", \"CHATGPT_TELA_PRODUCT_EDITION\": \"old\"]) == \"\")",
-      "    precondition(ProductIdentity.readEnv(ProductIdentity.productEditionEnv, [\"CHATGPT_TELA_PRODUCT_EDITION\": \"old\"]) == nil)",
+      "    precondition(ProductIdentity.readEnv(ProductIdentity.productEditionEnv, [\"TELA_PRODUCT_EDITION\": \"\"]) == \"\")",
       "    precondition(telaText(\"Home\") == \"Home\")",
       ...Object.entries(PRODUCT_BRAND).map(([key, value]) =>
         `    precondition(ProductBrand.${key} == ${JSON.stringify(value)})`),

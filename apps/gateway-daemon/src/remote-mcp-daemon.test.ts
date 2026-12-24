@@ -38,8 +38,6 @@ for (const edition of ["full", "chat", "oauth"] as const) {
       TELA_GATEWAY_LOCAL_MCP_PORT: String(address.port),
       TELA_GATEWAY_ALLOW_UNAUTHENTICATED_PUBLIC_MCP: edition === "oauth" ? "0" : "1",
       ...(edition === "oauth" ? { TELA_GATEWAY_PUBLIC_MCP_AUTHENTICATION: "oauth" } : {}),
-      CHATGPT_TELA_INSTALL_ID: "wrong-legacy-install", CHATGPT_TELA_PRODUCT_EDITION: "full",
-      CHATGPT_TELA_GATEWAY_ALLOW_UNAUTHENTICATED_PUBLIC_MCP: "0",
     }) },
     stdout: "pipe", stderr: "pipe", stdin: "ignore",
   });

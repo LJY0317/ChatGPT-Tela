@@ -79,8 +79,8 @@ export function summarizeDiagnosticWorkload(input: {
         continue;
       }
       if (ts < fromMs || ts > nowMs + 60_000) continue;
-      const isChat = item.event === "chatgpt_tela_chat" && item.stage === "capability_call_complete";
-      const isCodex = item.event === "chatgpt_tela_codex" && item.stage === "tool_invoke_complete";
+      const isChat = item.event === "tela_chat" && item.stage === "capability_call_complete";
+      const isCodex = item.event === "tela_codex" && item.stage === "tool_invoke_complete";
       if (!isChat && !isCodex) continue;
       inWindow += 1;
       latestMs = Math.max(latestMs, ts);

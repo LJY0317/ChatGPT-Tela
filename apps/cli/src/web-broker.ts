@@ -168,7 +168,7 @@ function emitBrokerAskOutcome(
     receipt_emitted: Boolean(ask.receipt),
   };
   if (isWebExistingDraftResult(askResult)) {
-    emitDiagnosticEvent("chatgpt_tela_work", "web_ask_outcome", {
+    emitDiagnosticEvent("tela_work", "web_ask_outcome", {
       ...base,
       ...(askResult.sessionId ? { delegation_fingerprint: diagnosticFingerprint(askResult.sessionId) } : {}),
       outcome: "pre_send_refusal",
@@ -217,7 +217,7 @@ function emitBrokerAskOutcome(
       : askResult.turn.status === "failed" ? "provider_error"
       : undefined);
   const taskId = askResult.taskId ?? ask.receipt?.taskId;
-  emitDiagnosticEvent("chatgpt_tela_work", "web_ask_outcome", {
+  emitDiagnosticEvent("tela_work", "web_ask_outcome", {
     ...base,
     delegation_fingerprint: diagnosticFingerprint(askResult.session.id),
     turn_fingerprint: diagnosticFingerprint(askResult.turn.id),
@@ -260,7 +260,7 @@ function emitBrokerAskThrownOutcome(
   const reasonClass = refusal
     ? refusal.code
     : aborted ? "aborted" : diagnosticFailureClass(error);
-  emitDiagnosticEvent("chatgpt_tela_work", "web_ask_outcome", {
+  emitDiagnosticEvent("tela_work", "web_ask_outcome", {
     provider_kind: scope.providerId,
     profile_slot: scope.profileSlot,
     mode: request.mode,
@@ -649,7 +649,7 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
   const openVerificationGate = (action: DelegationHumanAction = "verification") => {
     const { state, newlyActivated } = activateVerificationGate(scope, action);
     if (newlyActivated) {
-      emitDiagnosticEvent("chatgpt_tela_work", "web_verification_gate_opened", {
+      emitDiagnosticEvent("tela_work", "web_verification_gate_opened", {
         provider_kind: scope.providerId,
         profile_slot: scope.profileSlot,
       });
@@ -696,7 +696,7 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
             || isVerifiedInspectionUrl(observedUrl, profile.entrypoint);
           if (verified) {
             clearVerificationGate(scope);
-            emitDiagnosticEvent("chatgpt_tela_work", "web_verification_gate_cleared", {
+            emitDiagnosticEvent("tela_work", "web_verification_gate_cleared", {
               provider_kind: scope.providerId, profile_slot: scope.profileSlot,
             });
             flushVerificationQueue();
@@ -716,7 +716,7 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
   const queueForVerification = (request: WebAskRequest, action: DelegationHumanAction = "verification") => {
     const { state, entry, newlyActivated } = enqueueVerificationRequest(scope, request, action);
     if (newlyActivated) {
-      emitDiagnosticEvent("chatgpt_tela_work", "web_verification_gate_opened", {
+      emitDiagnosticEvent("tela_work", "web_verification_gate_opened", {
         provider_kind: scope.providerId,
         profile_slot: scope.profileSlot,
       });
@@ -794,7 +794,7 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
   const path = descriptorPath(scope);
   const stopDetached = (ask: AskJob, reason: "deadline" | "shutdown") => {
     if (ask.controller.signal.aborted) return;
-    emitDiagnosticEvent("chatgpt_tela_work", "web_detached_observation_stopped", {
+    emitDiagnosticEvent("tela_work", "web_detached_observation_stopped", {
       reason_class: reason, ...(ask.receipt ? { turn_fingerprint: diagnosticFingerprint(ask.receipt.turnId) } : {}),
     });
     ask.controller.abort();
@@ -806,7 +806,7 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
     return () => {
       if (!ask.listeners.delete(listener) || ask.listeners.size || ask.controller.signal.aborted) return;
       if (!ask.receipt) { ask.controller.abort(); return; }
-      emitDiagnosticEvent("chatgpt_tela_work", "web_observer_detached", {
+      emitDiagnosticEvent("tela_work", "web_observer_detached", {
         turn_fingerprint: diagnosticFingerprint(ask.receipt.turnId), status: ask.receipt.status,
       });
       ask.detachedTimer = setTimeout(() => stopDetached(ask, "deadline"), options.detachedObservationMilliseconds ?? detachedObservationMs);
@@ -847,7 +847,7 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
                 const result = await runWebCleanup({ providerId: scope.providerId, profileSlot: scope.profileSlot }, {
                   config, archive, signal: controller.signal, createRuntime: options.runtime(controller.signal, () => {}),
                 });
-                emitDiagnosticEvent("chatgpt_tela_work", "web_automatic_cleanup_finished", {
+                emitDiagnosticEvent("tela_work", "web_automatic_cleanup_finished", {
                   attempted: result.results.length, verified_missing: result.results.filter(item => item.status === "deleted" || item.status === "already_missing").length,
                   user_continued: result.results.filter(item => item.status === "user_continued").length,
                 });
@@ -857,13 +857,13 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
               if (action) {
                 openVerificationGate(action);
               }
-              if (!controller.signal.aborted) emitDiagnosticEvent("chatgpt_tela_work", "web_automatic_cleanup_failed", {});
+              if (!controller.signal.aborted) emitDiagnosticEvent("tela_work", "web_automatic_cleanup_failed", {});
             }
           })();
           automaticCleanup = { controller, done };
           await done;
         }
-      } catch { emitDiagnosticEvent("chatgpt_tela_work", "web_automatic_cleanup_failed", {}); }
+      } catch { emitDiagnosticEvent("tela_work", "web_automatic_cleanup_failed", {}); }
       finally { automaticCleanup = undefined; cleaning = false; }
     }
     if (!jobs.size && !inspecting && !closing && !preempting && !verificationFlush) await close();
@@ -953,7 +953,7 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
           ...(result.runtimeSessionId ? { runtimeSessionId: result.runtimeSessionId } : {}),
           ...(result.taskId ? { taskId: result.taskId } : {}),
         };
-        emitDiagnosticEvent("chatgpt_tela_work", "web_ask_submitted_receipt", {
+        emitDiagnosticEvent("tela_work", "web_ask_submitted_receipt", {
           provider_kind: scope.providerId, profile_slot: scope.profileSlot,
           mode: ask.mode, kind: ask.kind,
           delegation_fingerprint: diagnosticFingerprint(ask.receipt.sessionId),
@@ -1081,7 +1081,7 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
           activeWindow.close();
         }
         clearVerificationGate(scope);
-        emitDiagnosticEvent("chatgpt_tela_work", "web_verification_gate_cleared", {
+        emitDiagnosticEvent("tela_work", "web_verification_gate_cleared", {
           provider_kind: scope.providerId, profile_slot: scope.profileSlot,
         });
         flushVerificationQueue();
@@ -1273,7 +1273,7 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
                 || isVerifiedInspectionUrl(observedUrl, resolveWebProfile(scope.providerId, scope.profileSlot).entrypoint);
               if (verified) {
                 clearVerificationGate(scope);
-                emitDiagnosticEvent("chatgpt_tela_work", "web_verification_gate_cleared", {
+                emitDiagnosticEvent("tela_work", "web_verification_gate_cleared", {
                   provider_kind: scope.providerId, profile_slot: scope.profileSlot,
                 });
                 flushVerificationQueue();

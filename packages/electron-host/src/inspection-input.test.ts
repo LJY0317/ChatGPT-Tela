@@ -212,7 +212,7 @@ test("unresponsive renderer expires the intercepted gesture without revoking acc
   f.gate.setInteractive(true);
   let release!: (value: unknown) => void;
   f.contents.executeJavaScript = async (code?: string) =>
-    code?.includes("chatgpt-tela-inspection-settled")
+    code?.includes("tela-inspection-settled")
       ? undefined : new Promise(resolve => { release = resolve; });
   const owner = f.gate.current(), observation = f.gate.observationCurrent();
   f.contents.sendInputEvent(down); f.contents.sendInputEvent(up);
@@ -236,7 +236,7 @@ test("Electron unresponsive event immediately drops pending and new input until 
   const f = fixture(1_000); f.gate.setInteractive(true);
   let release!: (value: unknown) => void;
   f.contents.executeJavaScript = async (code?: string) =>
-    code?.includes("chatgpt-tela-inspection-settled")
+    code?.includes("tela-inspection-settled")
       ? undefined : new Promise(resolve => { release = resolve; });
   const owner = f.gate.current(), observed = f.gate.observationCurrent();
   f.contents.sendInputEvent(down); f.contents.sendInputEvent(up);
@@ -276,7 +276,7 @@ test("switching interaction mode discards an unresolved click and blocks delayed
   const f = fixture(30); f.gate.setInteractive(true);
   let release!: (value: unknown) => void;
   f.contents.executeJavaScript = async (code?: string) =>
-    code?.includes("chatgpt-tela-inspection-settled")
+    code?.includes("tela-inspection-settled")
       ? undefined : new Promise(resolve => { release = resolve; });
   f.contents.sendInputEvent(down); f.contents.sendInputEvent(up);
   expect(f.gate.observationCurrent().pending).toBe(true);
@@ -319,7 +319,7 @@ test("pointer classification, target geometry and delivered input share a conten
       closest: () => null, matches: (selector: string) => selector.includes("button"),
       getAttribute: () => null, hasAttribute: () => false,
     };
-    f.contents.executeJavaScript = async (code?: string) => code?.includes("chatgpt-tela-inspection-settled") ? undefined
+    f.contents.executeJavaScript = async (code?: string) => code?.includes("tela-inspection-settled") ? undefined
       : runInNewContext(code!, { document: { elementFromPoint: () => node, activeElement: node, visibilityState: "visible" },
           getComputedStyle: () => ({ userSelect: "text", overflowY: "visible" }) });
     f.gate.setInteractive(true);

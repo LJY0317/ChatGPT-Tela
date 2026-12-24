@@ -72,6 +72,6 @@ export function observeMcpEnvelope(value: unknown, connection: string | undefine
         fields.count = row.result.tools.length;
       } else fields.phase = row.error !== undefined ? "rpc_error" : "rpc_result";
     }
-    emitDiagnosticEvent("chatgpt_tela_mcp", "mcp_rpc_" + direction, fields);
+    emitDiagnosticEvent("tela_mcp", "mcp_rpc_" + direction, fields);
   } catch { /* Observation cannot change protocol delivery. */ }
 }

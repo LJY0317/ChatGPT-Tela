@@ -26,7 +26,7 @@ export function packageOutputPath(repository: string, target: {
   const version = directory(join(packageRoot(repository), target.version));
   const destination = directory(join(version, [target.edition, target.platform, target.arch].join("-")));
   return join(destination, target.edition === "chat" ? "Tela-Chat"
-    : target.platform === "darwin" ? PRODUCT_IDENTIFIERS.appBundle : "ChatGPT-Tela");
+    : target.platform === "darwin" ? PRODUCT_IDENTIFIERS.appBundle : "Tela");
 }
 
 /** Read the actual installed package, never a build receipt or repository marker. */

@@ -18,7 +18,7 @@ test("production sources do not reintroduce the retired product display name", (
       const name = relative(root, path);
       if (definitions.has(name)) continue;
       readFileSync(path, "utf8").split("\n").forEach((line, index) => {
-        if (line.includes("ChatGPT Tela") && !/^\s*(?:\/\/|\/\*|\*)/.test(line)) {
+        if (/chatgpt[-_ ]?tela/i.test(line)) {
           violations.push(`${name}:${index + 1}`);
         }
       });
@@ -71,9 +71,8 @@ test("centralized product branding and Phase 2 targets retain their canonical va
 });
 
 test("Tela environment accepts only current keys, including explicit empty values", () => {
-  expect(readTelaEnv({ TELA_TEST: "new", CHATGPT_TELA_TEST: "old" }, "TEST")).toBe("new");
-  expect(readTelaEnv({ TELA_TEST: "", CHATGPT_TELA_TEST: "old" }, "TEST")).toBe("");
-  expect(readTelaEnv({ CHATGPT_TELA_TEST: "old" }, "TEST")).toBeUndefined();
+  expect(readTelaEnv({ TELA_TEST: "new" }, "TEST")).toBe("new");
+  expect(readTelaEnv({ TELA_TEST: "" }, "TEST")).toBe("");
   expect(readTelaEnv({}, "TEST")).toBeUndefined();
 });
 

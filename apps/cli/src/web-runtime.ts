@@ -985,7 +985,7 @@ async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskR
         if (task.status === "running" && observed.observationUnconfirmedReason) {
           reconciliation = { state: "unconfirmed", reason: observed.observationUnconfirmedReason };
           observationError = geminiUnconfirmedObservationMessage(sessionId, observed.observationUnconfirmedReason);
-          emitDiagnosticEvent("chatgpt_tela_work", "web_observer_released_unconfirmed", {
+          emitDiagnosticEvent("tela_work", "web_observer_released_unconfirmed", {
             provider_kind: "gemini",
             profile_slot: task.profileSlot,
             mode: "task",
@@ -1173,7 +1173,7 @@ export async function runWebAsk(request: WebAskRequest, options: WebExecutionOpt
         : !runtime.provider.renameCreatedConversation ? "provider_unsupported"
         : undefined;
       if (renameSkipReason) {
-        emitDiagnosticEvent("chatgpt_tela_work", "web_history_rename_skipped", {
+        emitDiagnosticEvent("tela_work", "web_history_rename_skipped", {
           action: "rename",
           phase: "eligibility",
           provider_kind: selection.providerId,
@@ -1191,7 +1191,7 @@ export async function runWebAsk(request: WebAskRequest, options: WebExecutionOpt
           // cleanup pass confirms it, or repeats the rename, on a fresh page.
           await runtime.provider.renameCreatedConversation!(result.transcript!);
         } catch (error) {
-          emitDiagnosticEvent("chatgpt_tela_work", "web_history_mutation_unproven", {
+          emitDiagnosticEvent("tela_work", "web_history_mutation_unproven", {
             action: "rename", phase: "eligibility", provider_kind: selection.providerId, mode: selection.mode,
             reason_class: diagnosticFailureClass(error), turn_fingerprint: diagnosticFingerprint(result.turn.id),
             ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),

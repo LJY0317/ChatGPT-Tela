@@ -48,7 +48,7 @@ export async function probePublicMcp(
   requireAvailable = false,
 ): Promise<PublicMcpProbeResult> {
   const transport = new StreamableHTTPClientTransport(url, fetch ? { fetch } : undefined);
-  const client = new Client({ name: "chatgpt-tela-gateway-probe", version: "1.0.0" }, { capabilities: {} });
+  const client = new Client({ name: "tela-gateway-probe", version: "1.0.0" }, { capabilities: {} });
   try {
     await client.connect(transport as unknown as Transport, signal ? { signal } : undefined);
     const listed = await client.listTools(undefined, signal ? { signal } : undefined);

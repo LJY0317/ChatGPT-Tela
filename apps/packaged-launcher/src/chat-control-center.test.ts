@@ -21,7 +21,7 @@ macTest("manual Chat GUI launch releases transition ownership; upgrade and unins
   const paths = resolveProductPaths(pathOptions);
   const installedGUI = join(paths.binaryRoot, CHAT_CONTROL_CENTER_EXECUTABLE);
   const fixture = join(root, "fixture.swift"), binary = join(root, "fixture"), launcher = join(root, "launcher");
-  const bundleId = "org.chatgpttela.disposable." + crypto.randomUUID();
+  const bundleId = "org.tela.disposable." + crypto.randomUUID();
   const registrations = new Map<string, string>();
   const calls: string[] = [];
   const runner: ServiceRegistrationCommandRunner = { async run(command, args) {

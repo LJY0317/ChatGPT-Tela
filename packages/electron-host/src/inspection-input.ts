@@ -47,7 +47,7 @@ export class InspectionInput {
   #invalidateInput(kind: "pointer" | "modifier" | "navigation" | "editing" | "activation" | "other", sequence = 0): void {
     this.#unownedRevision++;
     if (this.#unownedRevision <= 16) withDiagnosticContext(this.#origin, () =>
-      emitDiagnosticEvent("chatgpt_tela_browser", "inspection_ownership_revoked", { input_revision: this.#unownedRevision, kind, interactive: !this.#observing, input_sequence: sequence,
+      emitDiagnosticEvent("tela_browser", "inspection_ownership_revoked", { input_revision: this.#unownedRevision, kind, interactive: !this.#observing, input_sequence: sequence,
         observation_revision: this.#observationRevision }));
     this.#inputAbort.abort(new Error("browser input ownership changed"));
     this.#inputAbort = new AbortController();
@@ -61,7 +61,7 @@ export class InspectionInput {
   }
   #recordInput(kind: "pointer_activation" | "key_activation"): void {
     if (++this.#inputCount > 64) return;
-    withDiagnosticContext(this.#origin, () => emitDiagnosticEvent("chatgpt_tela_browser", "inspection_input_observed", {
+    withDiagnosticContext(this.#origin, () => emitDiagnosticEvent("tela_browser", "inspection_input_observed", {
       kind, owned_input: this.#owned, interactive: !this.#observing,
       input_revision: this.#revision, input_count: this.#inputCount,
     }));
@@ -84,7 +84,7 @@ export class InspectionInput {
     if (this.#interactive !== interactive) {
       const previous = this.#interactive;
       this.#interactive = interactive;
-      withDiagnosticContext(this.#origin, () => emitDiagnosticEvent("chatgpt_tela_browser", "inspection_mode_changed", {
+      withDiagnosticContext(this.#origin, () => emitDiagnosticEvent("tela_browser", "inspection_mode_changed", {
         interactive, previous_mode_known: previous !== undefined, previous_interactive: previous === true,
         input_revision: this.#revision + 1, pending_input: !!this.#pending,
         ownership_revision: this.#unownedRevision, observation_revision: this.#observationRevision,
@@ -94,7 +94,7 @@ export class InspectionInput {
   }
   #notifyObservationSettled(): void {
     if (!this.#disposed) void this.contents.executeJavaScript(
-      `document.dispatchEvent(new Event('chatgpt-tela-inspection-settled'))`).catch(() => {});
+      `document.dispatchEvent(new Event('tela-inspection-settled'))`).catch(() => {});
   }
   reset(): void {
     const pending = !!this.#pending;
@@ -116,7 +116,7 @@ export class InspectionInput {
     this.#clearPendingDeadline();
     this.#pending = undefined;
     this.#selecting = false;
-    withDiagnosticContext(this.#origin, () => emitDiagnosticEvent("chatgpt_tela_browser",
+    withDiagnosticContext(this.#origin, () => emitDiagnosticEvent("tela_browser",
       "inspection_input_classification_unavailable", {
         reason_class: "renderer_unresponsive", input_replayed: false, ownership_revoked: false,
       }));
@@ -142,7 +142,7 @@ export class InspectionInput {
     if (!this.#owned && this.#rendererUnresponsive) {
       event.preventDefault();
       if (input.type === "mouseDown" && ++this.#stalledInputCount <= 16) {
-        withDiagnosticContext(this.#origin, () => emitDiagnosticEvent("chatgpt_tela_browser",
+        withDiagnosticContext(this.#origin, () => emitDiagnosticEvent("tela_browser",
           "inspection_input_classification_unavailable", {
             reason_class: "renderer_unresponsive", input_replayed: false, ownership_revoked: false,
           }));
@@ -186,7 +186,7 @@ export class InspectionInput {
       this.#selecting = false;
       // The intercepted click was never delivered. Preserve the accepted
       // request witness; on renderer recovery the person may click afresh.
-      withDiagnosticContext(this.#origin, () => emitDiagnosticEvent("chatgpt_tela_browser",
+      withDiagnosticContext(this.#origin, () => emitDiagnosticEvent("tela_browser",
         "inspection_input_classification_unavailable", {
           reason_class: "renderer_timeout", input_replayed: false,
           ownership_revoked: false, input_sequence: pending.sequence, deadline_ms: this.classificationDeadlineMs,
@@ -248,14 +248,14 @@ export class InspectionInput {
       // replayed input.
       if (!observing) this.#invalidateInput("pointer", pending.sequence);
       if (++this.#classificationCount <= 16) withDiagnosticContext(this.#origin, () => {
-        emitDiagnosticEvent('chatgpt_tela_browser', 'inspection_input_classified', {
+        emitDiagnosticEvent('tela_browser', 'inspection_input_classified', {
           input_sequence: pending.sequence, input_revision: pending.revision,
           reason_class: ["missing_hit", "local_region_budget", "region_budget", "linked_disclosure", "interactive_control", "text_selection", "nonselectable"].includes(result.reason ?? "") ? result.reason! : "unclassified",
           probe_available: result.probeAvailable === true,
           viewing_proven: allowed === true, interactive: !observing,
           observation_revision: this.#observationRevision + (allowed === true || observing ? 0 : 1),
         });
-        for (const node of result.nodes ?? []) emitDiagnosticEvent('chatgpt_tela_browser', 'inspection_target_observed', {
+        for (const node of result.nodes ?? []) emitDiagnosticEvent('tela_browser', 'inspection_target_observed', {
           input_sequence: pending.sequence, ...node,
         });
       });
@@ -269,7 +269,7 @@ export class InspectionInput {
       if (pending.up) { this.send(pending.up); dispatchedCount++; }
       else this.#selecting = true;
       if (this.#classificationCount <= 16) withDiagnosticContext(this.#origin, () =>
-        emitDiagnosticEvent('chatgpt_tela_browser', 'inspection_input_dispatched', {
+        emitDiagnosticEvent('tela_browser', 'inspection_input_dispatched', {
           input_sequence: pending.sequence, event_count: dispatchedCount,
           viewing_proven: allowed === true,
           observation_revision: this.#observationRevision, ownership_revision: this.#unownedRevision,
@@ -278,7 +278,7 @@ export class InspectionInput {
       if (this.#pending !== pending) return;
       // A failed *read-only* hit test did not send the intercepted gesture.
       // Unknown input is not an edit if it was never delivered.
-      withDiagnosticContext(this.#origin, () => emitDiagnosticEvent("chatgpt_tela_browser",
+      withDiagnosticContext(this.#origin, () => emitDiagnosticEvent("tela_browser",
         "inspection_input_classification_unavailable", {
           reason_class: dispatchStarted ? "input_dispatch_failed" : "renderer_rejected",
           input_sequence: pending.sequence, dispatch_started: dispatchStarted,
@@ -342,7 +342,7 @@ export class InspectionInput {
     })()`).then(value => {
       if (++this.#scrollCount > 16 || !value || typeof value !== 'object') return;
       const result = value as {available?: boolean; above?: number; below?: number};
-      withDiagnosticContext(this.#origin, () => emitDiagnosticEvent('chatgpt_tela_browser', 'inspection_scroll_observed', {
+      withDiagnosticContext(this.#origin, () => emitDiagnosticEvent('tela_browser', 'inspection_scroll_observed', {
         target_available: result.available === true, above_px: result.above ?? 0, below_px: result.below ?? 0,
       }));
     }).catch(() => {});
@@ -350,7 +350,7 @@ export class InspectionInput {
   documentChanged = (): void => { this.#rendererUnresponsive = false; this.reset(); };
   dispose(): void {
     if (this.#disposed) return;
-    withDiagnosticContext(this.#origin, () => emitDiagnosticEvent("chatgpt_tela_browser", "inspection_owner_disposed", {
+    withDiagnosticContext(this.#origin, () => emitDiagnosticEvent("tela_browser", "inspection_owner_disposed", {
       reason_class: "surface_release", input_revision: this.#unownedRevision, interactive: !this.#observing,
       external_input_observed: this.#unownedRevision > 0,
     }));

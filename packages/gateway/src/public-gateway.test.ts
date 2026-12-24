@@ -74,8 +74,8 @@ test("the default /tela route and local server expose identical named tools; no 
     expect(resources).toHaveLength(1);
     expect(resource).toEqual({ resourceUri: resources[0]!.uri });
     expect((await remote.readResource({ uri: resources[0]!.uri })).contents).toHaveLength(1);
-    for (const name of ["tela_chat_read", "tela_chat_open_workspace", "chatgpt_tela_chat_capability_call", "chatgpt_tela_chat_capability_inventory",
-      "chatgpt_tela_codex_tool_call", "goal_control_call", "import_file", "tela_private_codex_tool_call", "tela_private_codex_tool_inventory"]) {
+    for (const name of ["tela_chat_read", "tela_chat_open_workspace",
+      "goal_control_call", "import_file", "tela_private_codex_tool_call", "tela_private_codex_tool_inventory"]) {
       expect((await remote.callTool({ name, arguments: {} })).isError).toBe(true);
     }
     expect((await local.callTool({ name: "tela_chat_read", arguments: {} })).isError).toBe(true);

@@ -3,8 +3,8 @@ import { ExistingHttpsExposure } from "./exposure";
 
 test("operator-managed HTTPS exposure can represent a Tailscale Funnel without a second tunnel", async () => {
   const exposure = new ExistingHttpsExposure({
-    url: "https://chatgpt-tela.example.ts.net/mcp",
-    authentication: { kind: "bearer", secretReference: "keychain:chatgpt-tela" },
+    url: "https://tela.example.ts.net/mcp",
+    authentication: { kind: "bearer", secretReference: "keychain:tela" },
     probe: async endpoint => ({ ready: endpoint.url.pathname === "/mcp" }),
   });
 

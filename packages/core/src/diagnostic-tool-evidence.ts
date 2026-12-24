@@ -24,7 +24,7 @@ export function inspectMcpSessionCalls(events: readonly StructuralDiagnosticEven
       capabilityCall: null, httpResponse: null, modelReceipt: "not_observed" as const,
     });
     const scope = fp(start.scope_fingerprint);
-    const childRows = events.filter(row => row.event === "chatgpt_tela_chat"
+    const childRows = events.filter(row => row.event === "tela_chat"
       && ["capability_call_start", "capability_call_complete", "capability_call_failed"].includes(row.stage)
       && fp(row.parent_fingerprint) === parentRequestFingerprint && fp(row.scope_fingerprint) === scope);
     const childRequests = new Set(childRows.map(row => fp(row.request_fingerprint)).filter(Boolean));
@@ -55,7 +55,7 @@ export function inspectMcpSessionCalls(events: readonly StructuralDiagnosticEven
       : capabilityStarts.length === 1 ? "started_without_settlement_observed" as const
       : capabilityTerminal ? "terminal_without_start_observed" as const : "not_observed" as const;
 
-    const httpRows = events.filter(row => row.event === "chatgpt_tela_http"
+    const httpRows = events.filter(row => row.event === "tela_http"
       && fp(row.request_fingerprint) === requestFingerprint
       && fp(row.parent_fingerprint) === parentRequestFingerprint && fp(row.scope_fingerprint) === scope);
     const responseFinished = httpRows.filter(row => row.stage === "http_response_finished");
@@ -130,12 +130,12 @@ export function inspectMcpSessionCalls(events: readonly StructuralDiagnosticEven
   };
   for (const row of events) {
     const request = fp(row.request_fingerprint);
-    if (row.event === "chatgpt_tela_http" && request) {
+    if (row.event === "tela_http" && request) {
       const rows = httpByRequest.get(request) ?? [];
       rows.push(row);
       httpByRequest.set(request, rows);
     }
-    if (row.event !== "chatgpt_tela_mcp") continue;
+    if (row.event !== "tela_mcp") continue;
     const connection = fp(row.connection_fingerprint), scope = fp(row.scope_fingerprint), rpc = fp(row.rpc_fingerprint);
     if (request) {
       const group = byRequest.get(request) ?? groups();

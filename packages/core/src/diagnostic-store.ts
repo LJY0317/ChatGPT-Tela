@@ -137,7 +137,7 @@ const PROJECTION_ENUMS: Readonly<Record<string, readonly string[]>> = {
 export function structuralDiagnosticEvent(value: unknown): StructuralDiagnosticEvent | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return;
   const row = value as Record<string, unknown>;
-  if (typeof row.ts !== "string" || !Number.isFinite(Date.parse(row.ts)) || typeof row.event !== "string" || !row.event.startsWith("chatgpt_tela_") || !SAFE_NAME.test(row.event)
+  if (typeof row.ts !== "string" || !Number.isFinite(Date.parse(row.ts)) || typeof row.event !== "string" || !row.event.startsWith("tela_") || !SAFE_NAME.test(row.event)
     || typeof row.stage !== "string" || !SAFE_NAME.test(row.stage)) return;
   const safe: Record<string, string | number | boolean> = { ts: new Date(row.ts).toISOString(), event: row.event, stage: row.stage };
   for (const [key, field] of Object.entries(row)) {
@@ -182,7 +182,7 @@ export function structuralDiagnosticEvent(value: unknown): StructuralDiagnosticE
       if (typeof field === "string" && SAFE_ERROR_KINDS.has(field)) safe[key] = field;
       continue;
     }
-    if (row.stage === "mac_background_registration_failed" && row.event === "chatgpt_tela_service") {
+    if (row.stage === "mac_background_registration_failed" && row.event === "tela_service") {
       if (key === "error_domain") {
         if (typeof field === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(field)) safe[key] = field;
         continue;

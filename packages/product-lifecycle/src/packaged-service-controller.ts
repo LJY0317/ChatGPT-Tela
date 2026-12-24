@@ -164,7 +164,7 @@ export class PackagedPlatformServiceController implements PackagedUpgradeService
       }
       if (observed?.launchConstraintViolation) {
         if (returnOnLaunchConstraint) return observed;
-        emitDiagnosticEvent("chatgpt_tela_update", "lwcr_violation_final", { service, launchd: observed.detail.slice(0, 160) });
+        emitDiagnosticEvent("tela_update", "lwcr_violation_final", { service, launchd: observed.detail.slice(0, 160) });
         throw new PackagedServiceTransitionError(launchConstraintFailure
           ?? `Launch Constraint violation for ${service}: stale LWCR reported by launchd`);
       }
@@ -225,7 +225,7 @@ export class PackagedPlatformServiceController implements PackagedUpgradeService
     const initial = await this.#observe(service);
     const staleLWCR = initial.launchConstraintViolation === true;
     if (this.#blueprint.platform === "darwin") {
-      emitDiagnosticEvent("chatgpt_tela_update", "lwcr_resume_step", {
+      emitDiagnosticEvent("tela_update", "lwcr_resume_step", {
         service, step: "initial", lwcr_stage: initial.launchConstraintStage ?? (initial.state === "running" ? "running" : "none"),
         elapsed_ms: Date.now() - resumeStarted, launchd: initial.detail.slice(0, 160),
       });
@@ -292,7 +292,7 @@ export class PackagedPlatformServiceController implements PackagedUpgradeService
       let afterStart: PackagedServiceObservation | undefined;
       try { afterStart = await this.#observe(service); }
       catch { /* Preserve the launchctl result when post-start inspection is unavailable. */ }
-      emitDiagnosticEvent("chatgpt_tela_update", "lwcr_resume_step", {
+      emitDiagnosticEvent("tela_update", "lwcr_resume_step", {
         service, step: "after_first_kickstart", lwcr_stage: afterStart?.launchConstraintStage ?? "none",
         exit_code: result.exitCode, elapsed_ms: Date.now() - resumeStarted, launchd: (afterStart?.detail ?? "unavailable").slice(0, 160),
       });
@@ -315,7 +315,7 @@ export class PackagedPlatformServiceController implements PackagedUpgradeService
       lwcrRefreshed ? persistedLwcrMessage : undefined,
       this.#blueprint.platform === "darwin" && !lwcrRefreshed);
     if (finalObserved.launchConstraintViolation) {
-      emitDiagnosticEvent("chatgpt_tela_update", "lwcr_resume_step", {
+      emitDiagnosticEvent("tela_update", "lwcr_resume_step", {
         service, step: "deferred_lwcr", lwcr_stage: finalObserved.launchConstraintStage ?? "none",
         elapsed_ms: Date.now() - resumeStarted, launchd: finalObserved.detail.slice(0, 160),
       });
@@ -324,7 +324,7 @@ export class PackagedPlatformServiceController implements PackagedUpgradeService
       finalObserved = await this.#waitFor(service, "running", deadline, persistedLwcrMessage);
     }
     if (lwcrRefreshed) {
-      emitDiagnosticEvent("chatgpt_tela_update", "lwcr_resume_step", {
+      emitDiagnosticEvent("tela_update", "lwcr_resume_step", {
         service, step: "running", lwcr_stage: "running", from_stage: "refreshed",
         elapsed_ms: Date.now() - resumeStarted, launchd: finalObserved.detail.slice(0, 160),
       });

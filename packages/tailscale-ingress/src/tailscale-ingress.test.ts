@@ -330,10 +330,10 @@ describe("Tailscale Funnel ownership lease", () => {
     }
   });
 
-  for (const existingLegacy of [false, true]) test(`startup verification failure preserves only pre-existing routes (legacy=${existingLegacy})`, async () => {
+  for (const existingRoute of [false, true]) test(`startup verification failure preserves only pre-existing routes (existing=${existingRoute})`, async () => {
     const root = mkdtempSync(join(tmpdir(), "tela-tailscale-exposure-"));
     const runner = new FakeTailscaleRunner();
-    if (existingLegacy) runner.handlers.set("/chatgpt-tela", "http://127.0.0.1:19000/mcp");
+    if (existingRoute) runner.handlers.set("/other", "http://127.0.0.1:19000/mcp");
     const manager = new TailscaleFunnelLeaseManager({
       runner,
       manifestPath: join(root, "ownership-v1.json"),
@@ -352,7 +352,7 @@ describe("Tailscale Funnel ownership lease", () => {
       expect((await exposure.verify(endpoint)).ready).toBe(false);
       await exposure.stop();
       expect(runner.handlers.has("/tela")).toBe(false);
-      expect(runner.handlers.has("/chatgpt-tela")).toBe(existingLegacy);
+      expect(runner.handlers.has("/other")).toBe(existingRoute);
       expect(readOwnershipManifest(join(root, "ownership-v1.json"))?.resources).toEqual([]);
     } finally {
       rmSync(root, { recursive: true, force: true });

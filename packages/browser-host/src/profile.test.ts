@@ -8,7 +8,7 @@ describe("Persistent browser profile partitions", () => {
     const other = browserProfileIdentity("profile-2");
 
     expect(first).toEqual(replay);
-    expect(first.partition).toMatch(/^persist:chatgpt-tela-[a-f0-9]{24}$/);
+    expect(first.partition).toMatch(/^persist:tela-[a-f0-9]{24}$/);
     expect(other.partition).not.toBe(first.partition);
   });
 

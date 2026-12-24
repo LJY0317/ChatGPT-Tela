@@ -134,7 +134,7 @@ async function nativeJson(host: Host, action: LocalPluginCommandAction, args: re
     if (error instanceof Error && error.message === "Official plugin metadata is invalid") throw error;
     throw Error("Official plugin metadata command failed", { cause: error });
   } finally {
-    emitDiagnosticEvent("chatgpt_tela_update", "local_plugin_command", {
+    emitDiagnosticEvent("tela_update", "local_plugin_command", {
       slot: host.slot, action, duration_ms: Math.round(performance.now() - started), outcome,
     });
   }
@@ -174,13 +174,13 @@ export async function readLocalPluginStatus(input: Input) {
         else if (plugin.version !== LOCAL_CHAT_PLUGIN_VERSION) state = "update";
         else state = "ready";
       } catch (error) {
-        emitDiagnosticEvent("chatgpt_tela_update", "local_plugin_status_failed", { slot: host.slot, ...diagnosticFailureFields(error) });
+        emitDiagnosticEvent("tela_update", "local_plugin_status_failed", { slot: host.slot, ...diagnosticFailureFields(error) });
       }
       return { slot: host.slot, state };
     }));
     return { source: "prepared" as const, profiles: profiles.filter(profile => profile !== undefined) };
   } catch (error) {
-    emitDiagnosticEvent("chatgpt_tela_update", "local_plugin_status_failed", diagnosticFailureFields(error));
+    emitDiagnosticEvent("tela_update", "local_plugin_status_failed", diagnosticFailureFields(error));
     return { source: "unavailable" as const, profiles: [] };
   }
 }
@@ -205,13 +205,13 @@ export async function refreshInstalledLocalPluginOwned(input: Input) {
         refreshed = "updated";
       } catch (error) {
         unavailable = true;
-        emitDiagnosticEvent("chatgpt_tela_update", "local_plugin_refresh_failed", { slot: host.slot, ...diagnosticFailureFields(error) });
+        emitDiagnosticEvent("tela_update", "local_plugin_refresh_failed", { slot: host.slot, ...diagnosticFailureFields(error) });
       }
     }
     return unavailable ? "unavailable" : refreshed;
   } catch (error) {
     // Optional plugin maintenance cannot turn a completed app upgrade into a failed one.
-    emitDiagnosticEvent("chatgpt_tela_update", "local_plugin_refresh_failed", diagnosticFailureFields(error));
+    emitDiagnosticEvent("tela_update", "local_plugin_refresh_failed", diagnosticFailureFields(error));
     return "unavailable";
   }
 }
@@ -224,7 +224,7 @@ export async function refreshInstalledLocalPlugin(input: Input) {
   try {
     return await withPackagedTransitionOwner({ paths, installId: manifest.installId }, () => refreshInstalledLocalPluginOwned(input));
   } catch (error) {
-    emitDiagnosticEvent("chatgpt_tela_update", "local_plugin_refresh_failed", diagnosticFailureFields(error));
+    emitDiagnosticEvent("tela_update", "local_plugin_refresh_failed", diagnosticFailureFields(error));
     return "unavailable";
   }
 }

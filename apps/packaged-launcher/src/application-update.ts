@@ -156,14 +156,14 @@ export async function runApplicationUpdate(action: "wait" | "prepare" | "finish"
   const step = async <T>(phase: string, run: () => T | Promise<T>, service?: TelaServiceId): Promise<T> => {
     const started = performance.now();
     const fields = { action, phase, ...(service ? { service } : {}) };
-    emitDiagnosticEvent("chatgpt_tela_update", "application_update_phase_started", fields);
+    emitDiagnosticEvent("tela_update", "application_update_phase_started", fields);
     let completed = false;
     try {
       const result = await run();
       completed = true;
       return result;
     } finally {
-      emitDiagnosticEvent("chatgpt_tela_update", completed ? "application_update_phase_finished" : "application_update_phase_failed",
+      emitDiagnosticEvent("tela_update", completed ? "application_update_phase_finished" : "application_update_phase_failed",
         { ...fields, outcome: completed ? "completed" : "failed", duration_ms: Math.round(performance.now() - started) });
     }
   };

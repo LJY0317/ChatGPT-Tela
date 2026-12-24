@@ -12,7 +12,7 @@ const original = process.env.TELA_DIAGNOSTIC_FILE;
 function fixture() { const root = mkdtempSync(join(tmpdir(),"tela-diagnostics-test-")); directories.push(root); return root; }
 afterEach(async () => { await new Promise<void>(resolve => setImmediate(resolve)); if (original) process.env.TELA_DIAGNOSTIC_FILE=original; else delete process.env.TELA_DIAGNOSTIC_FILE; for (const root of directories.splice(0)) rmSync(root,{recursive:true,force:true}); });
 const fp = (value: string) => diagnosticFingerprint(value);
-const event = (stage: string, extra: Record<string,unknown> = {}, at = "2026-10-05T00:00:00.000Z") => structuralDiagnosticEvent({ts:at,event:"chatgpt_tela_test",stage,...extra})!;
+const event = (stage: string, extra: Record<string,unknown> = {}, at = "2026-10-05T00:00:00.000Z") => structuralDiagnosticEvent({ts:at,event:"tela_test",stage,...extra})!;
 test("Chat read action classification survives structural diagnostic storage with closed values", () => {
   for (const value of ["read", "read_many", "other", "unknown"]) {
     expect(event("mcp_rpc_received", { chat_action_class: value }).chat_action_class).toBe(value);
@@ -21,7 +21,7 @@ test("Chat read action classification survives structural diagnostic storage wit
     expect(event("mcp_rpc_received", { chat_action_class: value })).not.toHaveProperty("chat_action_class");
   }
   const file = join(fixture(), "events.jsonl");
-  writeFileSync(file, JSON.stringify({ ts: "2026-10-05T00:00:00.000Z", event: "chatgpt_tela_mcp",
+  writeFileSync(file, JSON.stringify({ ts: "2026-10-05T00:00:00.000Z", event: "tela_mcp",
     stage: "mcp_rpc_received", chat_action_class: "read_many", secret: "private source" }) + "\n");
   expect(readDiagnosticTail(file).events[0]).toMatchObject({ chat_action_class: "read_many" });
   expect(JSON.stringify(readDiagnosticTail(file))).not.toContain("private source");
@@ -33,7 +33,7 @@ test("provider restriction classification survives structural projection without
 test("observation provenance survives structural event and incident readback with closed values", () => {
   const root = fixture(), center = join(root, "diagnostics"), file = join(root, "events.jsonl");
   const ts = new Date().toISOString();
-  writeFileSync(file, JSON.stringify({ ts, event: "chatgpt_tela_work", stage: "web_observation_failed",
+  writeFileSync(file, JSON.stringify({ ts, event: "tela_work", stage: "web_observation_failed",
     observation_state: "probable", observation_evidence_class: "composer_readback_unproven",
     observation_evidence_count: 20, prompt: "private prompt", provider_detail: "private provider detail" }) + "\n");
   const row = readDiagnosticTail(file).events.at(-1)!;
@@ -52,7 +52,7 @@ test("observation provenance survives structural event and incident readback wit
 test("preparation provenance survives emitted failure and canonical incident inspection", async () => {
   const root = fixture(), file = join(root, "events.jsonl");
   process.env.TELA_DIAGNOSTIC_FILE = file;
-  emitDiagnosticEvent("chatgpt_tela_profile_startup", "web_admission_failed", {
+  emitDiagnosticEvent("tela_profile_startup", "web_admission_failed", {
     proof_stage: "model-discovery", reason_class: "unknown",
   });
   await new Promise<void>(resolve => setImmediate(resolve));
@@ -70,7 +70,7 @@ test("preparation provenance survives emitted failure and canonical incident ins
 test("preparation exception category survives redaction and incident readback", async () => {
   const root = fixture(), file = join(root, "events.jsonl");
   process.env.TELA_DIAGNOSTIC_FILE = file;
-  emitDiagnosticEvent("chatgpt_tela_work", "web_preparation_failed", {
+  emitDiagnosticEvent("tela_work", "web_preparation_failed", {
     phase: "context_plan", planner_stage: "checkpoint_lookup", planner_substage: "working_checkpoint_publication_read",
     reason_class: "unclassified", error_kind: "type_error",
   });
@@ -105,7 +105,7 @@ test("checkpoint source kinds remain classified and content-free in incident rec
 test("planner substages survive canonical filtering and reject arbitrary strings", async () => {
   const root = fixture(), file = join(root, "events.jsonl");
   process.env.TELA_DIAGNOSTIC_FILE = file;
-  emitDiagnosticEvent("chatgpt_tela_work", "web_preparation_failed", {
+  emitDiagnosticEvent("tela_work", "web_preparation_failed", {
     phase: "context_plan", planner_stage: "native_continuity", reason_class: "unclassified",
   });
   await new Promise<void>(resolve => setImmediate(resolve));
@@ -208,7 +208,7 @@ test("private capture is off, expires without polling, and pairs are bounded", (
   expect(readdirSync(join(root,"private"))).toHaveLength(40);
   const ref=writeDiagnosticIncident(root,{stage:"approval_card_anomaly",observedAt:new Date().toISOString(),timeline:[event("approval_card_anomaly",{operation_fingerprint:fp("op")})]});
   const incident=JSON.stringify(readDiagnosticIncident(root,ref)); expect(incident).toContain("privateArtifacts"); expect(incident).not.toContain("private conversation");
-  writeFileSync(join(root,"capture-policy.json"),JSON.stringify({owner:"chatgpt-tela-diagnostics-v1",enabledUntil:Date.now()-1})); expect(capture()).toBeUndefined();
+  writeFileSync(join(root,"capture-policy.json"),JSON.stringify({owner:"tela-diagnostics-v1",enabledUntil:Date.now()-1})); expect(capture()).toBeUndefined();
 });
 test("normal producer order retains exact capture receipt and availability after pruning", () => {
   const root = fixture(); setPrivateDiagnosticCapture(root, "until-disabled");
@@ -298,12 +298,12 @@ test("ongoing capture refuses malformed or foreign policy and symlink policy fil
   const root=fixture();setPrivateDiagnosticCapture(root,"until-disabled");
   const path=join(root,"capture-policy.json");
   for(const record of [{owner:"other",mode:"until-disabled",enabledUntil:0},
-    {owner:"chatgpt-tela-diagnostics-v1",mode:"until-disabled",enabledUntil:1},
-    {owner:"chatgpt-tela-diagnostics-v1",mode:"unknown",enabledUntil:Date.now()+60000}]) {
+    {owner:"tela-diagnostics-v1",mode:"until-disabled",enabledUntil:1},
+    {owner:"tela-diagnostics-v1",mode:"unknown",enabledUntil:Date.now()+60000}]) {
     writeFileSync(path,JSON.stringify(record));expect(privateDiagnosticCaptureEnabled(root)).toBe(false);
   }
   rmSync(path);const target=join(root,"target.json");
-  writeFileSync(target,JSON.stringify({owner:"chatgpt-tela-diagnostics-v1",mode:"until-disabled",enabledUntil:0}));
+  writeFileSync(target,JSON.stringify({owner:"tela-diagnostics-v1",mode:"until-disabled",enabledUntil:0}));
   symlinkSync(target,path);expect(privateDiagnosticCaptureEnabled(root)).toBe(false);
 });
 test("concurrent tool calls retain originating request even when abort is delivered elsewhere", async () => {
@@ -322,14 +322,14 @@ test("invalid diagnostic metadata cannot stop primary tools; original exception 
 });
 test("failure bursts create a canonical incident asynchronously and coalesce file work", async () => {
   const root=fixture(); process.env.TELA_DIAGNOSTIC_FILE=join(root,"events.jsonl");
-  emitDiagnosticEvent("chatgpt_tela_test","turn_failed"); emitDiagnosticEvent("chatgpt_tela_test","turn_failed");
+  emitDiagnosticEvent("tela_test","turn_failed"); emitDiagnosticEvent("tela_test","turn_failed");
   await new Promise<void>(resolve=>setImmediate(resolve)); const records=listDiagnosticIncidents(join(root,"diagnostics"));
   expect(records).toHaveLength(1); expect(readDiagnosticIncident(join(root,"diagnostics"),records[0]!.ref)).toMatchObject({occurrences:2});
 });
 test("explicit failure incident returns a reference only after the matching file is readable", () => {
   const root = fixture();
   process.env.TELA_DIAGNOSTIC_FILE = join(root, "events.jsonl");
-  const result = emitDiagnosticIncident("chatgpt_tela_codex", "web_delegation_failed", {
+  const result = emitDiagnosticIncident("tela_codex", "web_delegation_failed", {
     operation_fingerprint: fp("job-1"), failure_class: "unknown", failure_stage: "turn_observe",
     next_action: "reconcile_exact_turn", thread_linked: true, turn_linked: true,
   });
@@ -401,7 +401,7 @@ test("a burst of more than 32 distinct failures keeps every canonical incident w
   process.env.TELA_DIAGNOSTIC_FILE = join(root, "events.jsonl");
   try {
     for (let index = 0; index < 40; index++) withDiagnosticContext({ scope_fingerprint: fp(`burst-${index}`) }, () =>
-      emitDiagnosticEvent("chatgpt_tela_work", "burst_failed", { reason_class: "input_rejected" }));
+      emitDiagnosticEvent("tela_work", "burst_failed", { reason_class: "input_rejected" }));
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(listDiagnosticIncidents(join(root, "diagnostics"))).toHaveLength(40);
   } finally {
@@ -459,7 +459,7 @@ test("author mismatch structure retains only closed first-character classes and 
     expect(event("web_history_cleanup_unproven", { ...fields, author_first_kind: invalid })).not.toHaveProperty("author_first_kind");
   }
   const path = join(fixture(), "events.jsonl");
-  writeFileSync(path, JSON.stringify({ ts: new Date().toISOString(), event: "chatgpt_tela_work",
+  writeFileSync(path, JSON.stringify({ ts: new Date().toISOString(), event: "tela_work",
     stage: "web_history_cleanup_unproven", ...fields, author_first_kind: "format", author_body: "PRIVATE_BODY", connector_name: "PRIVATE_NAME" }) + "\n");
   const stored = readDiagnosticTail(path).events[0]!;
   expect(stored).toMatchObject({ ...fields, author_first_kind: "format" });

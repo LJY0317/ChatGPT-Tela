@@ -154,7 +154,7 @@ describe("Electron browser host", () => {
       sandbox: true,
       spellcheck: false,
     });
-    expect(options[0]?.webPreferences?.partition).toMatch(/^persist:chatgpt-tela-/);
+    expect(options[0]?.webPreferences?.partition).toMatch(/^persist:tela-/);
     expect(options[1]?.webPreferences?.partition).toBe(options[0]?.webPreferences?.partition);
     expect(windows[0]?.events).toEqual(["load:https://chatgpt.com/"]);
 
@@ -221,7 +221,7 @@ describe("Electron browser host", () => {
       }
     }
 
-    const userDataDir = resolve("/tmp/chatgpt-tela-electron-host-test");
+    const userDataDir = resolve("/tmp/tela-electron-host-test");
     const host = await createElectronMainProcessBrowserHost({
       profileId: "profile-main",
       userDataDir,
@@ -244,7 +244,7 @@ describe("Electron browser host", () => {
 
     const lease = await host.acquire({ taskId: "task", epochId: "epoch" });
     expect(events).toEqual(["user-data-set", "app-ready", "window-created"]);
-    expect(createdOptions[0]?.webPreferences?.partition).toMatch(/^persist:chatgpt-tela-/);
+    expect(createdOptions[0]?.webPreferences?.partition).toMatch(/^persist:tela-/);
     await host.release(lease.leaseId);
     await host.close();
   });
@@ -289,7 +289,7 @@ describe("Electron browser host", () => {
   test("isolated userData requires a runtime that can set it", async () => {
     await expect(createElectronMainProcessBrowserHost({
       profileId: "profile-main",
-      userDataDir: "/tmp/chatgpt-tela-electron-host-test",
+      userDataDir: "/tmp/tela-electron-host-test",
       async loadRuntime() {
         return {
           app: { async whenReady() {} },
@@ -300,7 +300,7 @@ describe("Electron browser host", () => {
   });
 
   test("an already-ready Electron app may reuse only the exact preconfigured userData path", async () => {
-    const existing = resolve("/tmp/chatgpt-tela-preconfigured-user-data");
+    const existing = resolve("/tmp/tela-preconfigured-user-data");
     const runtime = {
       app: {
         setPath() { throw new Error("late setPath should not run"); },
@@ -319,7 +319,7 @@ describe("Electron browser host", () => {
 
     await expect(createElectronMainProcessBrowserHost({
       profileId: "wrong-ready-profile",
-      userDataDir: "/tmp/chatgpt-tela-different-user-data",
+      userDataDir: "/tmp/tela-different-user-data",
       loadRuntime: async () => runtime,
     })).rejects.toThrow("must be configured before app readiness");
   });

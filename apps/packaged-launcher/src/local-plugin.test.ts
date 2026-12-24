@@ -72,7 +72,7 @@ async function preparedPluginHostFixture(root: string, codexScript = "#!/bin/sh\
 test("hung native command hits the timeout bound for both refresh and status and records safe per-command diagnostics", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-plugin-timeout-"));
   const events: StructuralDiagnosticEvent[] = [];
-  const unobserve = observeDiagnosticEvents(event => { if (event.event === "chatgpt_tela_update") events.push(event); });
+  const unobserve = observeDiagnosticEvents(event => { if (event.event === "tela_update") events.push(event); });
   try {
     const f = await preparedPluginHostFixture(root);
     const hangScript = join(root, "hang.js");
@@ -119,7 +119,7 @@ test("hung native command hits the timeout bound for both refresh and status and
 test("per-command diagnostics distinguish list/add actions and ok/failed/timeout outcomes without leaking paths or accounts", async () => {
   const root = mkdtempSync(join(tmpdir(), "tela-plugin-diag-"));
   const events: StructuralDiagnosticEvent[] = [];
-  const unobserve = observeDiagnosticEvents(event => { if (event.event === "chatgpt_tela_update") events.push(event); });
+  const unobserve = observeDiagnosticEvents(event => { if (event.event === "tela_update") events.push(event); });
   try {
     const f = await preparedPluginHostFixture(root);
     const pluginId = "tela-local-chat@personal-account-secret";

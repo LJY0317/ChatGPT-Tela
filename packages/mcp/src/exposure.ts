@@ -37,7 +37,7 @@ export interface McpExposureProvider {
 
 /**
  * An HTTPS endpoint whose lifecycle is owned elsewhere, such as a Tailscale Funnel managed by
- * DevSpace. ChatGPT Tela verifies and uses the boundary without acquiring a second tunnel.
+ * DevSpace. Tela verifies and uses the boundary without acquiring a second tunnel.
  */
 export class ExistingHttpsExposure implements McpExposureProvider {
   readonly kind = "existing-https-endpoint";
@@ -71,6 +71,6 @@ export class ExistingHttpsExposure implements McpExposureProvider {
   }
 
   async stop(): Promise<void> {
-    // External endpoint lifecycle is intentionally not owned by ChatGPT Tela.
+    // External endpoint lifecycle is intentionally not owned by Tela.
   }
 }

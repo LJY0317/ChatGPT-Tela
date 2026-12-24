@@ -421,13 +421,13 @@ test("existing Chat client parent links one HTTP patch result and one failure wi
       () => client.call("apply_patch", argumentsFor(bad)))).rejects.toBeInstanceOf(ServiceHttpError);
     expect(readFileSync(join(f.root, "client.txt"), "utf8")).toBe("PRIVATE_CLIENT_BODY\n");
     const rows = readDiagnosticTail(log).events;
-    const calls = rows.filter(row => row.event === "chatgpt_tela_chat" && row.stage.startsWith("capability_call_")
+    const calls = rows.filter(row => row.event === "tela_chat" && row.stage.startsWith("capability_call_")
       && row.capability === "apply_patch");
     expect(calls).toHaveLength(4);
     expect(new Set(calls.map(row => row.request_fingerprint)).size).toBe(2);
     for (const call of calls) {
       expect(call.parent_fingerprint).toBe(parent);
-      expect(rows.some(row => row.event === "chatgpt_tela_http" && row.stage === "http_response_finished"
+      expect(rows.some(row => row.event === "tela_http" && row.stage === "http_response_finished"
         && row.request_fingerprint === call.request_fingerprint && row.parent_fingerprint === parent)).toBe(true);
     }
     expect(calls.map(row => row.stage)).toContain("capability_call_complete");

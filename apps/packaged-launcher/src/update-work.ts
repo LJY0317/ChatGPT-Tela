@@ -16,6 +16,6 @@ export async function settleOwnedUpdateWork(installId: string, paths: ProductPat
       await client.call("cancel_process", { workspace_id: process.workspaceId, operation_id: process.operationId });
       count++;
     }
-    emitDiagnosticEvent("chatgpt_tela_update", "work_interruption_requested", { service, count });
+    emitDiagnosticEvent("tela_update", "work_interruption_requested", { service, count });
   }
 }

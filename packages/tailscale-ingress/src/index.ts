@@ -292,7 +292,7 @@ export async function checkTailscaleBackendHealth(
     const code = commandFailureCode(error);
     health = Object.freeze({ state: code } as TailscaleBackendHealth);
   }
-  emitDiagnosticEvent("chatgpt_tela_ingress", "tailscale_backend_check", {
+  emitDiagnosticEvent("tela_ingress", "tailscale_backend_check", {
     state: health.state,
     duration_ms: diagnosticDurationMs(startedAt),
     ...snapshot,
@@ -495,13 +495,13 @@ export class TailscaleFunnelLeaseManager {
     try {
       const snapshot = await this.status(signal);
       const states = leases.map(lease => inspectTailscaleFunnelLease(lease, snapshot));
-      for (const state of states) emitDiagnosticEvent("chatgpt_tela_ingress", "inspect_complete", {
+      for (const state of states) emitDiagnosticEvent("tela_ingress", "inspect_complete", {
         state: state.state,
         duration_ms: diagnosticDurationMs(startedAt),
       });
       return states;
     } catch (error) {
-      emitDiagnosticEvent("chatgpt_tela_ingress", "inspect_failed", {
+      emitDiagnosticEvent("tela_ingress", "inspect_failed", {
         duration_ms: diagnosticDurationMs(startedAt),
       });
       throw error;
@@ -513,26 +513,26 @@ export class TailscaleFunnelLeaseManager {
     input: { readonly adoptExisting?: boolean; readonly signal?: AbortSignal } = {},
   ): Promise<TailscaleFunnelLeaseApplyResult> {
     const startedAt = Date.now();
-    emitDiagnosticEvent("chatgpt_tela_ingress", "acquire_start");
+    emitDiagnosticEvent("tela_ingress", "acquire_start");
     const manifest = readOwnershipManifest(this.#manifestPath);
     const manifestState = exactManifestResource(manifest, this.#installId, lease);
     if (manifestState === "drift") throw new Error("Tailscale route manifest identity drifted; refusing to overwrite it");
     const observed = await this.inspect(lease, input.signal);
     if (observed.state === "drift") {
-      emitDiagnosticEvent("chatgpt_tela_ingress", "acquire_preserved_drift", {
+      emitDiagnosticEvent("tela_ingress", "acquire_preserved_drift", {
         duration_ms: diagnosticDurationMs(startedAt),
       });
       return Object.freeze({ state: "preserved", lease, detail: observed.reason, mutated: false });
     }
     if (observed.state === "owned") {
       if (manifestState === "exact") {
-        emitDiagnosticEvent("chatgpt_tela_ingress", "acquire_already_owned", {
+        emitDiagnosticEvent("tela_ingress", "acquire_already_owned", {
           duration_ms: diagnosticDurationMs(startedAt),
         });
         return Object.freeze({ state: "already-owned", lease, detail: "existing Funnel route is already owned by this Tela install", mutated: false });
       }
       if (input.adoptExisting !== true) {
-        emitDiagnosticEvent("chatgpt_tela_ingress", "acquire_external_match", {
+        emitDiagnosticEvent("tela_ingress", "acquire_external_match", {
           duration_ms: diagnosticDurationMs(startedAt),
         });
         return Object.freeze({ state: "external-match", lease,
@@ -558,7 +558,7 @@ export class TailscaleFunnelLeaseManager {
       throw new Error("Tailscale Funnel apply could not be verified; ownership intent was preserved", { cause: commandError ?? error });
     }
     if (verified.state === "owned") {
-      emitDiagnosticEvent("chatgpt_tela_ingress", "acquire_verified", {
+      emitDiagnosticEvent("tela_ingress", "acquire_verified", {
         command_reported_failure: commandError !== undefined,
         duration_ms: diagnosticDurationMs(startedAt),
       });
@@ -580,18 +580,18 @@ export class TailscaleFunnelLeaseManager {
     signal?: AbortSignal,
   ): Promise<TailscaleFunnelLeaseApplyResult> {
     const startedAt = Date.now();
-    emitDiagnosticEvent("chatgpt_tela_ingress", "release_start");
+    emitDiagnosticEvent("tela_ingress", "release_start");
     const manifest = readOwnershipManifest(this.#manifestPath);
     const manifestState = exactManifestResource(manifest, this.#installId, lease);
     if (manifestState === "drift") {
-      emitDiagnosticEvent("chatgpt_tela_ingress", "release_preserved_manifest_drift", {
+      emitDiagnosticEvent("tela_ingress", "release_preserved_manifest_drift", {
         duration_ms: diagnosticDurationMs(startedAt),
       });
       return Object.freeze({ state: "preserved", lease, detail: "manifest identity drifted; route was preserved", mutated: false });
     }
     const observed = await this.inspect(lease, signal);
     if (manifestState === "missing") {
-      emitDiagnosticEvent("chatgpt_tela_ingress", "release_unowned", {
+      emitDiagnosticEvent("tela_ingress", "release_unowned", {
         observed_state: observed.state,
         duration_ms: diagnosticDurationMs(startedAt),
       });
@@ -602,7 +602,7 @@ export class TailscaleFunnelLeaseManager {
         mutated: false });
     }
     if (observed.state === "drift") {
-      emitDiagnosticEvent("chatgpt_tela_ingress", "release_preserved_route_drift", {
+      emitDiagnosticEvent("tela_ingress", "release_preserved_route_drift", {
         duration_ms: diagnosticDurationMs(startedAt),
       });
       return Object.freeze({ state: "preserved", lease, detail: observed.reason, mutated: false });
@@ -610,7 +610,7 @@ export class TailscaleFunnelLeaseManager {
     if (observed.state === "absent") {
       await unregisterOwnedResource({ path: this.#manifestPath, installId: this.#installId,
         productVersion: this.#productVersion, resourceId: tailscaleFunnelOwnedResource(lease).id });
-      emitDiagnosticEvent("chatgpt_tela_ingress", "release_already_absent", {
+      emitDiagnosticEvent("tela_ingress", "release_already_absent", {
         duration_ms: diagnosticDurationMs(startedAt),
       });
       return Object.freeze({ state: "already-absent", lease, detail: "owned route is already absent; stale ownership record removed", mutated: true });
@@ -628,7 +628,7 @@ export class TailscaleFunnelLeaseManager {
     if (verified.state === "absent") {
       await unregisterOwnedResource({ path: this.#manifestPath, installId: this.#installId,
         productVersion: this.#productVersion, resourceId: tailscaleFunnelOwnedResource(lease).id });
-      emitDiagnosticEvent("chatgpt_tela_ingress", "release_verified", {
+      emitDiagnosticEvent("tela_ingress", "release_verified", {
         command_reported_failure: commandError !== undefined,
         duration_ms: diagnosticDurationMs(startedAt),
       });

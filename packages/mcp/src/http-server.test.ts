@@ -207,11 +207,11 @@ describe("custom MCP Streamable HTTP server", () => {
     const firstTransport = new StreamableHTTPClientTransport(server.endpointUrl, {
       requestInit: { headers: { authorization: `Bearer ${server.bearerToken}` } },
     });
-    const first = new Client({ name: "chatgpt-tela-capacity-first", version: "0.0.0" }, { capabilities: {} });
+    const first = new Client({ name: "tela-capacity-first", version: "0.0.0" }, { capabilities: {} });
     const secondTransport = new StreamableHTTPClientTransport(server.endpointUrl, {
       requestInit: { headers: { authorization: `Bearer ${server.bearerToken}` } },
     });
-    const second = new Client({ name: "chatgpt-tela-capacity-second", version: "0.0.0" }, { capabilities: {} });
+    const second = new Client({ name: "tela-capacity-second", version: "0.0.0" }, { capabilities: {} });
     try {
       await first.connect(firstTransport as unknown as Transport);
       expect(server.activeSessionCount).toBe(1);

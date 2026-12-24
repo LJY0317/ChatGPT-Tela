@@ -21,7 +21,7 @@ export async function traceDiagnosticToolCall<T>(tool: string, arguments_: unkno
     const origin = diagnosticContext(); const startedAt = Date.now();
     let aborted = metadata.signal?.aborted === true; let outcome = "completed"; let resultBytes: number | undefined;
     let errorResult = false;
-    const emit = (stage: string, fields: Record<string,string|number|boolean> = {}) => withDiagnosticContext(origin, () => emitDiagnosticEvent("chatgpt_tela_mcp", stage, { ...(toolFingerprint ? { tool_fingerprint: toolFingerprint } : {}), ...fields }));
+    const emit = (stage: string, fields: Record<string,string|number|boolean> = {}) => withDiagnosticContext(origin, () => emitDiagnosticEvent("tela_mcp", stage, { ...(toolFingerprint ? { tool_fingerprint: toolFingerprint } : {}), ...fields }));
     const onAbort = () => { aborted = true; emit("tool_abort_signalled"); };
     const requestBytes = diagnosticSerializedBytes(arguments_);
     capturePrivateDiagnosticValue("tool_request",arguments_);

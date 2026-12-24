@@ -18,7 +18,7 @@ describe("privacy-safe diagnostic events", () => {
   test("configured rotating JSONL does not duplicate every event to stderr; manual output remains", () => {
     const root=mkdtempSync(join(tmpdir(),"tela-single-diagnostic-sink-"));
     const path=join(root,"events.jsonl"), module=new URL("./diagnostic-events.ts",import.meta.url).href;
-    const script=`import { emitDiagnosticEvent } from ${JSON.stringify(module)}; emitDiagnosticEvent('chatgpt_tela_test','single_record');`;
+    const script=`import { emitDiagnosticEvent } from ${JSON.stringify(module)}; emitDiagnosticEvent('tela_test','single_record');`;
     try {
       const stored=spawnSync(process.execPath,["--eval",script],{env:{...process.env,TELA_DIAGNOSTIC_FILE:path}});
       expect(stored.status).toBe(0);
@@ -36,7 +36,7 @@ describe("privacy-safe diagnostic events", () => {
       writeFileSync(path, "x".repeat(65_537));
       const module = new URL("./diagnostic-events.ts", import.meta.url).href;
       const result = spawnSync(process.execPath, ["--eval",
-        `import { emitDiagnosticEvent } from ${JSON.stringify(module)}; emitDiagnosticEvent("chatgpt_tela_update", "worker_started");`], {
+        `import { emitDiagnosticEvent } from ${JSON.stringify(module)}; emitDiagnosticEvent("tela_update", "worker_started");`], {
         env: { ...process.env, TELA_DIAGNOSTIC_FILE: path, TELA_DIAGNOSTIC_MAX_BYTES: "65536" },
       });
       expect(result.status).toBe(0);
@@ -57,13 +57,13 @@ describe("privacy-safe diagnostic events", () => {
   });
 
   test("sensitive field names are rejected without throwing to callers", () => {
-    const directory = mkdtempSync(join(tmpdir(), "chatgpt-tela-diagnostics-filter-"));
+    const directory = mkdtempSync(join(tmpdir(), "tela-diagnostics-filter-"));
     const path = join(directory, "diagnostics.jsonl");
     process.env.TELA_DIAGNOSTIC_FILE = path;
     try {
-      emitDiagnosticEvent("chatgpt_tela_test", "safe_stage", { status: "ready", count: 2 });
-      emitDiagnosticEvent("chatgpt_tela_test", "unsafe_stage", { prompt: "do not log me" });
-      emitDiagnosticEvent("chatgpt_tela_test", "unsafe_stage", { local_path: "/private/user/path" });
+      emitDiagnosticEvent("tela_test", "safe_stage", { status: "ready", count: 2 });
+      emitDiagnosticEvent("tela_test", "unsafe_stage", { prompt: "do not log me" });
+      emitDiagnosticEvent("tela_test", "unsafe_stage", { local_path: "/private/user/path" });
     } finally {
       // afterEach restores the environment; remove the fixture after reading below.
     }
@@ -83,7 +83,7 @@ describe("privacy-safe diagnostic events", () => {
     const path = join(directory, "diagnostics.jsonl");
     process.env.TELA_DIAGNOSTIC_FILE = path;
     try {
-      emitDiagnosticEvent("chatgpt_tela_work", "web_turn_identity_rejected", {
+      emitDiagnosticEvent("tela_work", "web_turn_identity_rejected", {
         reason_class: "unproven_rekey", parent_user_present: false,
         parent_fingerprint_matches: false, matching_user_count: 1,
         user_count: 1, prior_user_present: true, new_lineage_count: 1,
@@ -96,11 +96,11 @@ describe("privacy-safe diagnostic events", () => {
   });
 
   test("configured JSONL sink receives only normalized safe events", () => {
-    const directory = mkdtempSync(join(tmpdir(), "chatgpt-tela-diagnostics-"));
+    const directory = mkdtempSync(join(tmpdir(), "tela-diagnostics-"));
     const path = join(directory, "diagnostics.jsonl");
     process.env.TELA_DIAGNOSTIC_FILE = path;
-    emitDiagnosticEvent("chatgpt_tela_test", "persisted", { status: "ready", count: 3 });
-    emitDiagnosticEvent("chatgpt_tela_test", "blocked", { secret: "never-write" });
+    emitDiagnosticEvent("tela_test", "persisted", { status: "ready", count: 3 });
+    emitDiagnosticEvent("tela_test", "blocked", { secret: "never-write" });
     const stored = readFileSync(path, "utf8");
     expect(JSON.parse(stored.trim()) as { ts?: string }).toMatchObject({
       ts: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),

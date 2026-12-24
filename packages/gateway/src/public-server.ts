@@ -14,9 +14,9 @@ import { chatCapabilityAnnotations, isStandardChatToolCapability, LocalChatPermi
 import { presentChatResult } from "./chat-result-presentation";
 import { standardChatToolDescription } from "./standard-chat-tool-presentation";
 import {
-  CHATGPT_TELA_REVIEW_RESOURCE_MIME_TYPE,
-  CHATGPT_TELA_REVIEW_RESOURCE_URI,
-  CHATGPT_TELA_REVIEW_WIDGET_HTML,
+  TELA_REVIEW_RESOURCE_MIME_TYPE,
+  TELA_REVIEW_RESOURCE_URI,
+  TELA_REVIEW_WIDGET_HTML,
 } from "./review-widget";
 
 export interface PublicChatBackend {
@@ -57,14 +57,14 @@ export function createPublicMcpServer(input: PublicMcpInput): McpServer {
   const authMetadata = input.oauthScope ? { securitySchemes: [{ type: "oauth2", scopes: [input.oauthScope] }] } : undefined;
   // The review resource is only useful on connections that can call show_changes.
   if (!input.localPermissionMode || input.localPermissionMode === "full") {
-    server.registerResource("tela-chat-review", CHATGPT_TELA_REVIEW_RESOURCE_URI, {
+    server.registerResource("tela-chat-review", TELA_REVIEW_RESOURCE_URI, {
       title: "Tela Chat review",
       description: "Card for reviewing workspace changes.",
-      mimeType: CHATGPT_TELA_REVIEW_RESOURCE_MIME_TYPE,
+      mimeType: TELA_REVIEW_RESOURCE_MIME_TYPE,
     }, async () => ({ contents: [{
-      uri: CHATGPT_TELA_REVIEW_RESOURCE_URI,
-      mimeType: CHATGPT_TELA_REVIEW_RESOURCE_MIME_TYPE,
-      text: CHATGPT_TELA_REVIEW_WIDGET_HTML,
+      uri: TELA_REVIEW_RESOURCE_URI,
+      mimeType: TELA_REVIEW_RESOURCE_MIME_TYPE,
+      text: TELA_REVIEW_WIDGET_HTML,
       _meta: { ui: { prefersBorder: true, csp: { connectDomains: [], resourceDomains: [] } } },
     }] }));
   }
@@ -96,7 +96,7 @@ export function createPublicMcpServer(input: PublicMcpInput): McpServer {
       inputSchema: contract.inputSchema as Tool["inputSchema"],
       execution: { taskSupport: "forbidden" },
       ...((authMetadata || contract.capability === "show_changes") ? { _meta: { ...authMetadata,
-          ...(contract.capability === "show_changes" ? { ui: { resourceUri: CHATGPT_TELA_REVIEW_RESOURCE_URI } } : {}) } } : {}),
+          ...(contract.capability === "show_changes" ? { ui: { resourceUri: TELA_REVIEW_RESOURCE_URI } } : {}) } } : {}),
       annotations: chatCapabilityAnnotations(contract.capability, contract.semantics) };
   };
   server.server.setRequestHandler(ListToolsRequestSchema, async () => {
@@ -170,7 +170,7 @@ export function createPublicMcpServer(input: PublicMcpInput): McpServer {
           : error instanceof LocalChatPermissionError
             ? { reason_class: "permission_rejected" as const }
             : diagnosticFailureFields(error);
-        emitDiagnosticEvent("chatgpt_tela_mcp", "tool_pre_dispatch_rejected", {
+        emitDiagnosticEvent("tela_mcp", "tool_pre_dispatch_rejected", {
           phase: preDispatchPhase,
           ...failure,
           ...(requestId !== undefined ? { rpc_fingerprint: diagnosticFingerprint(String(requestId)) } : {}),

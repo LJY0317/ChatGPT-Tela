@@ -169,21 +169,21 @@ async function main(): Promise<void> {
       });
     const observedAt = new Date().toISOString();
     const relays = Array.isArray(result.relays) ? result.relays : [];
-    const timeline: StructuralDiagnosticEvent[] = relays.map(row => ({ ts: observedAt, event: "chatgpt_tela_ingress",
+    const timeline: StructuralDiagnosticEvent[] = relays.map(row => ({ ts: observedAt, event: "tela_ingress",
       stage: row.state === "unavailable" ? "public_relay_failed" : "public_relay_observed",
       phase: String(row.stage), relay_index: Number(row.index), tcp_connected: Boolean(row.tcpConnected),
       tls_connected: Boolean(row.tlsConnected), duration_ms: Number(row.durationMs),
       ...(row.errorCode ? { failure_class: String(row.errorCode).toLowerCase() } : {}),
       ...(typeof row.httpStatus === "number" ? { http_status: row.httpStatus } : {}),
     }));
-    if (result.localIngress) timeline.push({ ts: observedAt, event: "chatgpt_tela_ingress", stage: "local_ingress_counter_observed",
+    if (result.localIngress) timeline.push({ ts: observedAt, event: "tela_ingress", stage: "local_ingress_counter_observed",
       observed: result.localIngress.observed,
       ...(result.localIngress.before !== undefined ? { count_before: result.localIngress.before } : {}),
       ...(result.localIngress.after !== undefined ? { count_after: result.localIngress.after } : {}),
       ...(result.localIngress.delta !== undefined ? { count_delta: result.localIngress.delta } : {}),
       ...(result.localIngress.counterResetObserved !== undefined ? { counter_reset_observed: result.localIngress.counterResetObserved } : {}),
     });
-    timeline.push({ ts: observedAt, event: "chatgpt_tela_ingress", stage: "public_ingress_probe",
+    timeline.push({ ts: observedAt, event: "tela_ingress", stage: "public_ingress_probe",
       phase: String(result.stage ?? "http"), state: String(result.state), relay_count: relays.length,
       mcp_observed: result.mcpContract !== "not-probed", mcp_verified: result.mcpContract === "verified" });
     const ref = writeDiagnosticIncident(join(paths.logsRoot, "diagnostics"), {

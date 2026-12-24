@@ -6,7 +6,7 @@ and Antigravity through their own command-line tools. Official ChatGPT Desktop a
 Native Codex keep working independently.
 
 This is a development preview. The default branch can be built from source, and
-[Releases](https://github.com/LJY0317/ChatGPT-Tela/releases) has a macOS Apple silicon
+[Releases](https://github.com/LJY0317/Tela/releases) has a macOS Apple silicon
 package for manual installation. It is ad-hoc signed and does not update itself; later
 signed releases can.
 

@@ -65,7 +65,7 @@ export class LocalServiceClient {
       });
       phase = "decode";
       const value = await response.json().catch(error => {
-        emitDiagnosticEvent("chatgpt_tela_service", "service_response_decode_failed", {
+        emitDiagnosticEvent("tela_service", "service_response_decode_failed", {
           service: this.descriptor.service, phase: "decode", http_status: response.status,
           ...diagnosticFailureFields(error), abort_observed: signal?.aborted === true,
         });
@@ -91,7 +91,7 @@ export class LocalServiceClient {
       }
       return value;
     } catch (error) {
-      emitDiagnosticEvent("chatgpt_tela_service", "service_request_failed", {
+      emitDiagnosticEvent("tela_service", "service_request_failed", {
         service: this.descriptor.service, phase, ...diagnosticFailureFields(error),
         duration_ms: diagnosticDurationMs(started), abort_observed: signal?.aborted === true,
       });

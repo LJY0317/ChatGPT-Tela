@@ -245,7 +245,6 @@ test("Chat-only MCP isolates two explicit device installations and never falls b
     })();
     expect(JSON.stringify(publicTools)).not.toContain("read-delegation-result");
     expect(JSON.stringify(publicTools)).not.toContain("read-open-web-tabs");
-    expect(JSON.stringify(publicTools)).not.toContain("Contents/MacOS/chatgpt-tela");
     for (const label of ["one", "two"]) {
       const home = join(root, label);
       const allowed = join(home, "workspace");
@@ -278,8 +277,6 @@ test("Chat-only MCP isolates two explicit device installations and never falls b
       expect(listed.map(x => x.name).sort()).toEqual(
         STANDARD_CHAT_TOOL_CAPABILITIES.map(item => item).sort(),
       );
-      expect(listed.some(tool => tool.name.startsWith("chatgpt_tela_"))).toBe(false);
-      expect(publicTools.some(tool => tool.name === "chatgpt_tela_chat_capability_call")).toBe(false);
       const result = await client.callTool({ name: "open_workspace",
         arguments: { path: instance.allowed } });
       const workspace = JSON.parse(((result as { content: readonly { text: string }[] }).content[0]!).text) as { workspace_id: string };
@@ -483,7 +480,7 @@ test("local-mcp emits state-transition diagnostics for startup, backend failures
   const paths = resolveProductPaths({ home, environment: {} });
   const events: StructuralDiagnosticEvent[] = [];
   const stopObserving = observeDiagnosticEvents(event => {
-    if (event.event === "chatgpt_tela_service" && event.stage.startsWith("local_mcp_")) events.push(event);
+    if (event.event === "tela_service" && event.stage.startsWith("local_mcp_")) events.push(event);
   });
   let client: Client | undefined;
   let server: ReturnType<typeof createDeviceLocalChatMcpServer> | undefined;

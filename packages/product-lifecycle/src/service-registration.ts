@@ -332,7 +332,7 @@ function exactMarker(
 // The helper runs in the containing app, not a copied helper/login-item bundle.
 const macStatuses = ["enabled", "requiresApproval", "notRegistered", "notFound", "unknown"];
 function macRegistrationFailure(resource: ServiceRegistrationResource, action: string, fields: Record<string, string | number>) {
-  emitDiagnosticEvent("chatgpt_tela_service", "mac_background_registration_failed", {
+  emitDiagnosticEvent("tela_service", "mac_background_registration_failed", {
     service: resource.registrationId.split(".").at(-1) ?? "unknown", action, ...fields,
   });
 }
@@ -751,7 +751,7 @@ export class ServiceRegistrationManager {
       assertLaunchdJobDefinition(result.stdout, identity.definitionPath, identity.macBundleProgram);
       await sleep(MAC_LWCR_SETTLE_POLL_MS);
     }
-    emitDiagnosticEvent("chatgpt_tela_update", "lwcr_refresh_step", {
+    emitDiagnosticEvent("tela_update", "lwcr_refresh_step", {
       service, step: "post_unload", lwcr_stage: "stage2", unloaded, duration_ms: Date.now() - unloadStarted,
     });
     if (!unloaded) throw Error("LWCR refresh could not confirm launchd unload before re-registration");
@@ -770,7 +770,7 @@ export class ServiceRegistrationManager {
         const evidence = launchdJobFailureEvidence(result.stdout);
         lastRegisterEvidence = describeLaunchdEvidence(evidence);
         if (evidence.needsLWCRUpdate === "no") {
-          emitDiagnosticEvent("chatgpt_tela_update", "lwcr_refresh_step", {
+          emitDiagnosticEvent("tela_update", "lwcr_refresh_step", {
             service, step: "post_register", lwcr_stage: "refreshed", from_stage: "stage2", settled: true,
             duration_ms: Date.now() - registerStarted, launchd: lastRegisterEvidence.slice(0, 160),
           });
@@ -779,7 +779,7 @@ export class ServiceRegistrationManager {
       }
       await sleep(MAC_LWCR_SETTLE_POLL_MS);
     }
-    emitDiagnosticEvent("chatgpt_tela_update", "lwcr_refresh_step", {
+    emitDiagnosticEvent("tela_update", "lwcr_refresh_step", {
       service, step: "post_register", lwcr_stage: "stage2", settled: false,
       duration_ms: Date.now() - registerStarted, launchd: lastRegisterEvidence.slice(0, 160),
     });

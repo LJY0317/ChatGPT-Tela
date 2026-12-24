@@ -67,7 +67,7 @@ async function localIngressState(runner: TailscaleCommandRunner, probeFingerprin
       state.funnel_enabled_count = Object.values(routes.AllowFunnel ?? {}).filter(value => value === true).length;
     }
   } catch { /* same boundary: preserve transport evidence even without a snapshot */ }
-  emitDiagnosticEvent("chatgpt_tela_ingress", "public_ingress_local_snapshot", { probe_fingerprint: probeFingerprint, phase, ...state });
+  emitDiagnosticEvent("tela_ingress", "public_ingress_local_snapshot", { probe_fingerprint: probeFingerprint, phase, ...state });
   return state;
 }
 
@@ -133,7 +133,7 @@ export async function diagnosePublicIngress(endpoint: URL, resolverUrl: string, 
   options.signal?.throwIfAborted();
   const probeFingerprint = diagnosticFingerprint(randomUUID()), networkBefore = networkSnapshot();
   const identity = { probe_fingerprint: probeFingerprint, endpoint_fingerprint: diagnosticFingerprint(endpoint.origin + endpoint.pathname) };
-  emitDiagnosticEvent("chatgpt_tela_ingress", "public_ingress_probe_started", { ...identity, ...networkBefore });
+  emitDiagnosticEvent("tela_ingress", "public_ingress_probe_started", { ...identity, ...networkBefore });
   const resolver = new URL(resolverUrl);
   resolver.searchParams.set("name", endpoint.hostname);
   resolver.searchParams.set("type", "A");
@@ -142,7 +142,7 @@ export async function diagnosePublicIngress(endpoint: URL, resolverUrl: string, 
   const finish = (report: Record<string, unknown>) => {
     options.signal?.throwIfAborted();
     const networkAfter = networkSnapshot();
-    emitDiagnosticEvent("chatgpt_tela_ingress", report.state === "unavailable" ? "public_ingress_probe_failed" : "public_ingress_probe_finished", { ...identity, ...networkAfter,
+    emitDiagnosticEvent("tela_ingress", report.state === "unavailable" ? "public_ingress_probe_failed" : "public_ingress_probe_finished", { ...identity, ...networkAfter,
       ...(networkBefore.network_observed && networkAfter.network_observed
         ? { network_changed: networkBefore.network_fingerprint !== networkAfter.network_fingerprint } : {}),
       ...(typeof report.addressCount === "number" ? { relay_count: report.addressCount } : {}),
@@ -181,7 +181,7 @@ export async function diagnosePublicIngress(endpoint: URL, resolverUrl: string, 
             bytesRead: req.socket?.bytesRead, bytesWritten: req.socket?.bytesWritten,
             tcpConnected, tlsConnected,
           }));
-        emitDiagnosticEvent("chatgpt_tela_ingress", result.state === "unavailable" ? "public_relay_failed" : "public_relay_observed", {
+        emitDiagnosticEvent("tela_ingress", result.state === "unavailable" ? "public_relay_failed" : "public_relay_observed", {
           ...identity, relay_fingerprint: diagnosticFingerprint(address), relay_index: index, tcp_connected: tcpConnected, tls_connected: tlsConnected, duration_ms: durationMs,
           phase: String(result.stage), ...(typeof result.httpStatus === "number" ? { http_status: result.httpStatus } : {}),
           ...(typeof result.errorCode === "string" ? { failure_class: result.errorCode.toLowerCase() } : {}),
@@ -226,7 +226,7 @@ export async function diagnosePublicIngress(endpoint: URL, resolverUrl: string, 
   const localIngress: IngressCounterEvidence = { observed,
     ...(before !== undefined ? { before } : {}), ...(after !== undefined ? { after } : {}),
     ...(observed ? { counterResetObserved: after < before, ...(after >= before ? { delta: after - before } : {}) } : {}) };
-  if (runner) emitDiagnosticEvent("chatgpt_tela_ingress", "local_ingress_counter_observed", {
+  if (runner) emitDiagnosticEvent("tela_ingress", "local_ingress_counter_observed", {
     ...identity, observed, ...(observed ? { count_before: before, count_after: after, counter_reset_observed: after < before,
       ...(after >= before ? { count_delta: after - before } : {}) } : {}),
   });
@@ -234,7 +234,7 @@ export async function diagnosePublicIngress(endpoint: URL, resolverUrl: string, 
   const available = responsive.length > 0 && mcpContract !== "failed";
   const capabilityState = runner && !available ? await ingressCapabilities(runner, options.signal) : undefined;
   options.signal?.throwIfAborted();
-  if (capabilityState) emitDiagnosticEvent("chatgpt_tela_ingress", "public_ingress_capability_snapshot", { ...identity, ...capabilityState });
+  if (capabilityState) emitDiagnosticEvent("tela_ingress", "public_ingress_capability_snapshot", { ...identity, ...capabilityState });
   return finish({ ...(runner ? { localIngress, localStateAfter } : {}), state: available ? "http-responsive" : "unavailable",
     ...(capabilityState ? { capabilityState } : {}),
     ...(!available ? { stage: mcpContract === "failed" ? "mcp" : failed?.stage ?? "tcp" } : {}),

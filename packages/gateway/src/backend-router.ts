@@ -63,7 +63,7 @@ export class IndependentBackendRouter {
     const startedAt = Date.now();
     const client = this.#clients.get(service);
     if (!client) {
-      emitDiagnosticEvent("chatgpt_tela_gateway", "backend_status_unmounted", { service });
+      emitDiagnosticEvent("tela_gateway", "backend_status_unmounted", { service });
       return Object.freeze({ service, availability: "unavailable", detail: "backend is not mounted" });
     }
     const deadline = timeoutSignal(this.#timeoutMs, signal);
@@ -71,7 +71,7 @@ export class IndependentBackendRouter {
       deadline.signal.throwIfAborted();
       const status = await client.status(deadline.signal);
       if (status.service !== service) throw new Error("backend returned a different service identity");
-      emitDiagnosticEvent("chatgpt_tela_gateway", "backend_status_complete", {
+      emitDiagnosticEvent("tela_gateway", "backend_status_complete", {
         service,
         availability: status.state === "ready" ? "ready" : "degraded",
         duration_ms: diagnosticDurationMs(startedAt),
@@ -83,7 +83,7 @@ export class IndependentBackendRouter {
         ...(status.detail ? { detail: status.detail } : {}),
       });
     } catch (error) {
-      emitDiagnosticEvent("chatgpt_tela_gateway", "backend_status_failed", {
+      emitDiagnosticEvent("tela_gateway", "backend_status_failed", {
         ...diagnosticFailureFields(error), phase: "status",
         deadline_expired: deadline.signal.aborted && !signal?.aborted, parent_aborted: signal?.aborted === true,
         service,
@@ -114,21 +114,21 @@ export class IndependentBackendRouter {
     const startedAt = Date.now();
     const client = this.#clients.get(service);
     if (!client) {
-      emitDiagnosticEvent("chatgpt_tela_gateway", "backend_call_unmounted", { service });
+      emitDiagnosticEvent("tela_gateway", "backend_call_unmounted", { service });
       throw new BackendUnavailableError(service, `${service} backend is not mounted`);
     }
     const deadline = timeoutSignal(this.#timeoutMs, signal);
-    emitDiagnosticEvent("chatgpt_tela_gateway", "backend_call_start", { service });
+    emitDiagnosticEvent("tela_gateway", "backend_call_start", { service });
     try {
       deadline.signal.throwIfAborted();
       const result = await operation(client, deadline.signal);
-      emitDiagnosticEvent("chatgpt_tela_gateway", "backend_call_complete", {
+      emitDiagnosticEvent("tela_gateway", "backend_call_complete", {
         service,
         duration_ms: diagnosticDurationMs(startedAt),
       });
       return result;
     } catch (error) {
-      emitDiagnosticEvent("chatgpt_tela_gateway", "backend_call_failed", {
+      emitDiagnosticEvent("tela_gateway", "backend_call_failed", {
         ...diagnosticFailureFields(error), phase: "invoke",
         deadline_expired: deadline.signal.aborted && !signal?.aborted, parent_aborted: signal?.aborted === true,
         service,

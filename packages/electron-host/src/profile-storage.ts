@@ -54,7 +54,7 @@ function reconcileProfileCaches(userDataDir: string): void {
   if (realDirectory(partitions)) {
     for (const name of readdirSync(partitions)) {
       // Persisted Tela partition names, not arbitrary directories or links.
-      if (/^(?:chatgpt-tela|tela-gemini)-[a-f0-9]{24}$/.test(name)
+      if (/^tela-(?:gemini-)?[a-f0-9]{24}$/.test(name)
         && realDirectory(join(partitions, name))) roots.push(join(partitions, name));
     }
   }
@@ -87,7 +87,7 @@ export function configureProductBrowserStorage(
   catch (error) {
     // Cache maintenance is optional and must not prevent a signed-in profile
     // from starting. No authentication/session storage is included.
-    emitDiagnosticEvent("chatgpt_tela_browser", "profile_cache_cleanup_failed", {
+    emitDiagnosticEvent("tela_browser", "profile_cache_cleanup_failed", {
       reason_class: diagnosticFailureClass(error),
     });
   }

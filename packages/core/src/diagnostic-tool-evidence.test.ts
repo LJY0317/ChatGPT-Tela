@@ -10,7 +10,7 @@ test("MCP session evidence keeps two conversations separate and rejects reused R
   const s1="a".repeat(24), s2="b".repeat(24), c1="c".repeat(24), c2="d".repeat(24), rpc="e".repeat(24);
   let n=0;
   const row=(stage:string, fields:Record<string,string|number|boolean>)=>structuralDiagnosticEvent({
-    ts:new Date(Date.UTC(2026,10,1,0,0,n++)).toISOString(),event:"chatgpt_tela_mcp",stage,...fields,
+    ts:new Date(Date.UTC(2026,10,1,0,0,n++)).toISOString(),event:"tela_mcp",stage,...fields,
   })!;
   const rows=[
     row("mcp_rpc_received",{scope_fingerprint:s1,connection_fingerprint:c1,rpc_fingerprint:rpc,method_class:"tools_call",kind:"chat_call"}),
@@ -39,22 +39,22 @@ test("MCP Chat calls join one parent request to the capability result and HTTP c
   const row = (event: string, stage: string, fields: Record<string, string | number | boolean> = {}) =>
     structuralDiagnosticEvent({ ts: new Date(base + rows.length).toISOString(), event, stage, ...fields })!;
   const rows: StructuralDiagnosticEvent[] = [];
-  rows.push(row("chatgpt_tela_mcp", "mcp_rpc_received", { scope_fingerprint: scope, connection_fingerprint: connection,
+  rows.push(row("tela_mcp", "mcp_rpc_received", { scope_fingerprint: scope, connection_fingerprint: connection,
     rpc_fingerprint: rpc, request_fingerprint: parent, method_class: "tools_call", kind: "chat_call" }));
-  rows.push(row("chatgpt_tela_mcp", "tool_started", { scope_fingerprint: scope, rpc_fingerprint: rpc }));
-  rows.push(row("chatgpt_tela_chat", "capability_call_start", { scope_fingerprint: scope, request_fingerprint: child,
+  rows.push(row("tela_mcp", "tool_started", { scope_fingerprint: scope, rpc_fingerprint: rpc }));
+  rows.push(row("tela_chat", "capability_call_start", { scope_fingerprint: scope, request_fingerprint: child,
     parent_fingerprint: parent, capability_input_fingerprint: input, workspace_fingerprint: workspace,
     operation_fingerprint: operation, capability: "read_many" }));
-  rows.push(row("chatgpt_tela_chat", "capability_call_complete", { scope_fingerprint: scope, request_fingerprint: child,
+  rows.push(row("tela_chat", "capability_call_complete", { scope_fingerprint: scope, request_fingerprint: child,
     parent_fingerprint: parent, capability_input_fingerprint: input, workspace_fingerprint: workspace,
     operation_fingerprint: operation, duration_ms: 12, result_kind: "object", result_bytes: 420,
     result_present: true, result_empty: false, result_is_error: false }));
-  rows.push(row("chatgpt_tela_http", "http_response_finished", { scope_fingerprint: scope, request_fingerprint: child,
+  rows.push(row("tela_http", "http_response_finished", { scope_fingerprint: scope, request_fingerprint: child,
     parent_fingerprint: parent, status: 200, duration_ms: 18, socket_write_count: 1,
     socket_write_bytes: 512, delivery: "socket_write_only" }));
-  rows.push(row("chatgpt_tela_mcp", "mcp_rpc_emitted", { connection_fingerprint: connection, rpc_fingerprint: rpc,
+  rows.push(row("tela_mcp", "mcp_rpc_emitted", { connection_fingerprint: connection, rpc_fingerprint: rpc,
     delivery: "transport_send_returned", error_result: false }));
-  rows.push(row("chatgpt_tela_mcp", "tool_settled", { scope_fingerprint: scope, rpc_fingerprint: rpc, outcome: "completed" }));
+  rows.push(row("tela_mcp", "tool_settled", { scope_fingerprint: scope, rpc_fingerprint: rpc, outcome: "completed" }));
 
   expect(inspectMcpSessionCalls(rows)).toMatchObject([{
     callback: "settled", transport: "send_returned", modelReceipt: "not_observed",
@@ -72,7 +72,7 @@ test("MCP Chat calls join one parent request to the capability result and HTTP c
     correlation: "unique_parent_request", capabilityCall: { state: "started_without_settlement_observed" },
     httpResponse: { state: "not_observed" }, modelReceipt: "not_observed",
   });
-  const ambiguous = [...rows, row("chatgpt_tela_mcp", "mcp_rpc_received", { scope_fingerprint: scope,
+  const ambiguous = [...rows, row("tela_mcp", "mcp_rpc_received", { scope_fingerprint: scope,
     connection_fingerprint: connection, rpc_fingerprint: rpc, request_fingerprint: parent,
     method_class: "tools_call", kind: "chat_call" })];
   expect(inspectMcpSessionCalls(ambiguous)[0]?.chatHttp?.correlation).toBe("parent_request_ambiguous");
@@ -114,20 +114,20 @@ test("MCP evidence joins reused RPC ids through exact request fingerprints", () 
     const request = requests[i]!, connection = connections[i]!;
     const base = { scope_fingerprint: scope, rpc_fingerprint: rpc, request_fingerprint: request };
     const kind = i === 2 ? "chat_call" : "chat_inventory";
-    add("chatgpt_tela_mcp", "mcp_rpc_received", { ...base, connection_fingerprint: connection, method_class: "tools_call", kind });
-    add("chatgpt_tela_mcp", "tool_started", base);
-    if (i !== 2) add("chatgpt_tela_mcp", "mcp_chat_inventory_returned", { ...base, query_empty: i === 1, query_word_count: i === 0 ? 27 : 0, count: i === 0 ? 0 : 31 });
+    add("tela_mcp", "mcp_rpc_received", { ...base, connection_fingerprint: connection, method_class: "tools_call", kind });
+    add("tela_mcp", "tool_started", base);
+    if (i !== 2) add("tela_mcp", "mcp_chat_inventory_returned", { ...base, query_empty: i === 1, query_word_count: i === 0 ? 27 : 0, count: i === 0 ? 0 : 31 });
     else {
       const child = "f".repeat(24);
       const childBase = { scope_fingerprint: scope, request_fingerprint: child, parent_fingerprint: request };
-      add("chatgpt_tela_chat", "capability_call_start", childBase);
-      add("chatgpt_tela_chat", "capability_call_complete", { ...childBase, result_kind: "object", result_bytes: 22585 });
-      add("chatgpt_tela_http", "http_response_finished", { ...childBase, status: 200, delivery: "socket_write_only" });
+      add("tela_chat", "capability_call_start", childBase);
+      add("tela_chat", "capability_call_complete", { ...childBase, result_kind: "object", result_bytes: 22585 });
+      add("tela_http", "http_response_finished", { ...childBase, status: 200, delivery: "socket_write_only" });
     }
-    add("chatgpt_tela_mcp", "tool_settled", { ...base, outcome: "completed" });
-    add("chatgpt_tela_mcp", "mcp_rpc_emitted", { request_fingerprint: request, connection_fingerprint: connection,
+    add("tela_mcp", "tool_settled", { ...base, outcome: "completed" });
+    add("tela_mcp", "mcp_rpc_emitted", { request_fingerprint: request, connection_fingerprint: connection,
       rpc_fingerprint: rpc, delivery: "transport_send_returned", error_result: false, result_bytes: i === 1 ? 24162 : i === 2 ? 22821 : 41 });
-    add("chatgpt_tela_http", "http_response_finished", { request_fingerprint: request, status: 200, delivery: "socket_write_only", socket_write_bytes: i === 1 ? 24219 : i === 2 ? 22878 : 98 });
+    add("tela_http", "http_response_finished", { request_fingerprint: request, status: 200, delivery: "socket_write_only", socket_write_bytes: i === 1 ? 24219 : i === 2 ? 22878 : 98 });
   }
   const result = inspectMcpSessionCalls(rows);
   expect(result).toHaveLength(3);
@@ -143,7 +143,7 @@ test("MCP evidence joins reused RPC ids through exact request fingerprints", () 
   expect(inspectMcpSessionCalls([...rows, conflict])[0]).toMatchObject({ correlation: "ambiguous_or_missing", callback: "unattributed" });
   // Legacy callback rows without request IDs cannot be assigned across reused RPC IDs.
   const legacy = rows.map(row => {
-    if (row.event !== "chatgpt_tela_mcp" || row.stage === "mcp_rpc_received") return row;
+    if (row.event !== "tela_mcp" || row.stage === "mcp_rpc_received") return row;
     const { request_fingerprint: _, ...rest } = row; return rest;
   });
   expect(inspectMcpSessionCalls(legacy).map(r => r.correlation)).toEqual(Array(3).fill("ambiguous_or_missing"));

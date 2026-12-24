@@ -55,11 +55,11 @@ export async function startCustomMcpHttpExposure(input: {
 }
 
 /**
- * Bind ChatGPT Tela's local Streamable HTTP MCP server to a replaceable public HTTPS exposure.
+ * Bind Tela's local Streamable HTTP MCP server to a replaceable public HTTPS exposure.
  *
  * Existing operator-managed routes (for example a DevSpace-managed Tailscale Funnel) can simply
  * return an ExistingHttpsExposure from the factory. A future managed exposure can instead inspect
- * `local.endpointUrl` and create its own route. ChatGPT Tela owns only lifecycles it explicitly starts.
+ * `local.endpointUrl` and create its own route. Tela owns only lifecycles it explicitly starts.
  */
 async function startMcpHttpExposure(input: {
   readonly exposure: (local: McpHttpServer) => McpExposureProvider | Promise<McpExposureProvider>;

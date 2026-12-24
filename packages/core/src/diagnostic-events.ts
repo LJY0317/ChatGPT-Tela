@@ -48,7 +48,7 @@ function scheduleIncident(root: string, event: StructuralDiagnosticEvent) {
     occurrences: (previous?.occurrences ?? 0) + 1, failure: event };
   const bytes = Buffer.byteLength(JSON.stringify(record));
   if (pendingIncidentBytes - (previous?.bytes ?? 0) + bytes > DIAGNOSTIC_LIMITS.incidentBytes) {
-    emitDiagnosticEvent("chatgpt_tela_diagnostics", "incident_capture_omitted", { reason_class: "byte_budget", requested_bytes: bytes });
+    emitDiagnosticEvent("tela_diagnostics", "incident_capture_omitted", { reason_class: "byte_budget", requested_bytes: bytes });
     return;
   }
   pendingIncidentBytes += bytes - (previous?.bytes ?? 0);
@@ -134,7 +134,7 @@ function emitDiagnosticEventResult(
       recent.push(safe);
       if (recent.length > 128) recent.shift();
       const root = configuredDiagnosticRoot();
-      const contextReceiptMismatch = event === "chatgpt_tela_work" && stage === "context_attachment_receipt_mismatch";
+      const contextReceiptMismatch = event === "tela_work" && stage === "context_attachment_receipt_mismatch";
       if (options.scheduleIncident !== false && root
         && (contextReceiptMismatch || /(?:failed|error|timeout|crashed|unresponsive|rejected|anomaly)$/.test(stage))) {
         // Failure-triggered only. Never scan raw files, poll, capture payloads or block recovery.
@@ -182,7 +182,7 @@ type DaemonService = "gateway" | "chat";
 
 /** Record a classified fatal failure in the existing bounded incident store. */
 export function reportDaemonFailure(service: DaemonService, error: unknown, uncaught = false): void {
-  emitDiagnosticIncident("chatgpt_tela_service", uncaught ? "daemon_uncaught_failed" : "daemon_startup_failed", {
+  emitDiagnosticIncident("tela_service", uncaught ? "daemon_uncaught_failed" : "daemon_startup_failed", {
     service, ...diagnosticFailureFields(error),
   });
 }

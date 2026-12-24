@@ -143,7 +143,7 @@ test.each(["follow-up", "steer"] as const)("saved /app/ Task waits for target an
     { ...ready, composerText: "Follow-up", composerFocused: true },
     { ...ready, userMessages: [...ready.userMessages, "Follow-up"] }]);
   const events: StructuralDiagnosticEvent[] = [];
-  const stop = observeDiagnosticEvents(row => { if (row.event === "chatgpt_tela_gemini") events.push(row); });
+  const stop = observeDiagnosticEvents(row => { if (row.event === "tela_gemini") events.push(row); });
   try {
     const session = await harness.provider.openSession({ mode: "task", profileSlot: 1, conversationId, conversationUrl: url, minimumHistory });
     expect(session).toMatchObject({ mode: "task", conversationId, conversationUrl: url });
@@ -174,7 +174,7 @@ test("a mode conflict that survives history hydration refuses the saved Task bef
   const ready = { ...loading, userMessages: ["Previous question"] };
   const harness = providerHarness([loading, loading, ready]);
   const events: StructuralDiagnosticEvent[] = [];
-  const stop = observeDiagnosticEvents(row => { if (row.event === "chatgpt_tela_gemini") events.push(row); });
+  const stop = observeDiagnosticEvents(row => { if (row.event === "tela_gemini") events.push(row); });
   try {
     await expect(harness.provider.openSession({ mode: "task", profileSlot: 1, conversationId: "existing-1", conversationUrl: url }))
       .rejects.toMatchObject({ message: "Gemini conversation mode does not match the requested mode (requested: task, observed: chat)", failure: { submissionState: "not_submitted" } });
@@ -206,7 +206,7 @@ test.each(["landing", "account"] as const)("saved Task preparation survives a re
   harness.page.waitForReadOnlyTransition = (inspect, options, owner) =>
     observePageTransition(harness.page, inspect, options, owner, { current: () => ({ pending: false, signal: document.signal }) });
   const events: StructuralDiagnosticEvent[] = [];
-  const stop = observeDiagnosticEvents(row => { if (row.event === "chatgpt_tela_gemini") events.push(row); });
+  const stop = observeDiagnosticEvents(row => { if (row.event === "tela_gemini") events.push(row); });
   try {
     const session = await harness.provider.openSession({ mode: "task", profileSlot: 1, conversationUrl: url,
       conversationId: "private-fixture", expectedAccountFingerprint: geminiAccountFingerprintFromEmail(ready.accountEmail)! });
@@ -598,7 +598,7 @@ test("Gemini session, prompt, Send and acceptance diagnostics contain only struc
     pageSnapshot({ ...ready, users: [prompt] }),
   ]);
   const events: StructuralDiagnosticEvent[] = [];
-  const stop = observeDiagnosticEvents(row => { if (row.event === "chatgpt_tela_gemini") events.push(row); });
+  const stop = observeDiagnosticEvents(row => { if (row.event === "tela_gemini") events.push(row); });
   try {
     const session = await harness.provider.openSession({ mode: "chat", profileSlot: 1 });
     await harness.provider.submitTurn(session, { prompt });
@@ -867,7 +867,7 @@ test("waits for both the Task mode and a recreated composer after transient remo
     let revisions = 0;
     let waits = 0;
     const events: StructuralDiagnosticEvent[] = [];
-    const stop = observeDiagnosticEvents(row => { if (row.event === "chatgpt_tela_gemini") events.push(row); });
+    const stop = observeDiagnosticEvents(row => { if (row.event === "tela_gemini") events.push(row); });
     const transitionPage: BrowserPageAutomation = {
       ...page,
       async mutationRevision(signal) {
@@ -930,7 +930,7 @@ test("an unrecognized Task mode transition times out with payload-free candidate
     </script>
   `, async page => {
     const events: StructuralDiagnosticEvent[] = [];
-    const stop = observeDiagnosticEvents(row => { if (row.event === "chatgpt_tela_gemini") events.push(row); });
+    const stop = observeDiagnosticEvents(row => { if (row.event === "tela_gemini") events.push(row); });
     try {
       const { provider } = realDomProvider(page);
       await expect(provider.openSession({ mode: "task", profileSlot: 1 }))
@@ -1636,7 +1636,7 @@ test.each(["collapsed_preview", "full_hidden_body"] as const)(
     const prompt = "배터리 보호회로 설계 검증에서 확인할 항목과 재현 절차를 상세하게 설명해 주세요. ".repeat(64);
     expect(Buffer.byteLength(prompt, "utf8")).toBeGreaterThan(4199);
     const events: StructuralDiagnosticEvent[] = [];
-    const stop = observeDiagnosticEvents(row => { if (row.event === "chatgpt_tela_gemini") events.push(row); });
+    const stop = observeDiagnosticEvents(row => { if (row.event === "tela_gemini") events.push(row); });
     try {
       await withGeminiDom(quillFixture + `
         <main><user-query>Earlier unrelated user turn</user-query></main>
@@ -2251,7 +2251,7 @@ test.each(["mode-reveal", "mode-hidden", "connector-reveal", "connector-hidden"]
     </script>
   `, async page => {
     const events: StructuralDiagnosticEvent[] = [];
-    const stop = observeDiagnosticEvents(row => { if (row.event === "chatgpt_tela_gemini") events.push(row); });
+    const stop = observeDiagnosticEvents(row => { if (row.event === "tela_gemini") events.push(row); });
     let initialRevision: number | undefined;
     let clicks = 0;
     const guarded: BrowserPageAutomation = {
@@ -2340,7 +2340,7 @@ test.each(["late", "missing"] as const)("reopened Gemini waits for recorded hist
     </script>
   `, async page => {
     const events: StructuralDiagnosticEvent[] = [];
-    const stop = observeDiagnosticEvents(row => { if (row.event === "chatgpt_tela_gemini") events.push(row); });
+    const stop = observeDiagnosticEvents(row => { if (row.event === "tela_gemini") events.push(row); });
     const inputs: string[] = [];
     let armed = false;
     let waits = 0;
@@ -2412,7 +2412,7 @@ test("a partial connector mention fails before suggestion waiting and cannot aut
   try {
     await withGeminiDom(quillFixture + "<main><user-query>Previous question</user-query><model-response>Previous answer</model-response></main>", async page => {
       const events: StructuralDiagnosticEvent[] = [];
-      const stop = observeDiagnosticEvents(row => { if (row.event === "chatgpt_tela_gemini") events.push(row); });
+      const stop = observeDiagnosticEvents(row => { if (row.event === "tela_gemini") events.push(row); });
       let typed = 0, clears = 0, waits = 0, suggestions = 0;
       const guarded: BrowserPageAutomation = { ...page,
         async typeFocusedEditable(text, signal) {
@@ -2492,7 +2492,7 @@ test("observeTurn and steerTask record first content-free mismatch boundary with
     generating: false,
   });
   const events: StructuralDiagnosticEvent[] = [];
-  const stop = observeDiagnosticEvents(row => { if (row.event === "chatgpt_tela_gemini") events.push(row); });
+  const stop = observeDiagnosticEvents(row => { if (row.event === "tela_gemini") events.push(row); });
   try {
     // 1. Unmatched history (e.g. windowed DOM with baselineUserCount=22) stays running, refuses steering, and logs once.
     const harness = providerHarness([windowed, windowed, windowed, windowed]);
@@ -2561,7 +2561,7 @@ test("observeTurn and steerTask record first content-free mismatch boundary with
 test("ownership mismatch diagnostics emit once while generating and once after settling with later non-approval count", async () => {
   const events: StructuralDiagnosticEvent[] = [];
   const stop = observeDiagnosticEvents(row => {
-    if (row.event === "chatgpt_tela_gemini" && row.stage === "web_turn_ownership_unmatched") events.push(row);
+    if (row.event === "tela_gemini" && row.stage === "web_turn_ownership_unmatched") events.push(row);
   });
   const url = "https://gemini.google.com/task/unmatched-after-consent";
   try {
@@ -2919,7 +2919,7 @@ test("Task 11 to 10 history shift waits for explicit latest completion and logs 
   const harness = providerHarness([full], 1, [], undefined, () => snapshot);
   harness.page.waitForDomMutation = async revision => { snapshot = ++waits === 1 ? shifted : final; return revision + 1; };
   const events: StructuralDiagnosticEvent[] = [];
-  const stop = observeDiagnosticEvents(row => { if (row.event === "chatgpt_tela_gemini" && row.stage === "web_turn_task_completion_evidence") events.push(row); });
+  const stop = observeDiagnosticEvents(row => { if (row.event === "tela_gemini" && row.stage === "web_turn_task_completion_evidence") events.push(row); });
   try {
     const record = new FileTranscriptArchive({ directory }).save({ session: { ...archiveSession, usage: conversationUsage(turns) }, turns });
     const session = await harness.provider.openSession({ mode: "task", profileSlot: 1, conversationId, conversationUrl: url,
@@ -3034,7 +3034,7 @@ test("cancelTurn verifies owned conversation history before clicking and on conf
     { ...baseRunning, loginRequired: true },
   ];
   const events: StructuralDiagnosticEvent[] = [];
-  const stop = observeDiagnosticEvents(row => { if (row.event === "chatgpt_tela_gemini") events.push(row); });
+  const stop = observeDiagnosticEvents(row => { if (row.event === "tela_gemini") events.push(row); });
   try {
     for (const bad of blockedCases) {
       const blocked = providerHarness([baseRunning, bad]);

@@ -84,12 +84,12 @@ export async function dispatchOwnedInput(contents: ElectronWebContentsLike, inpu
   });
 }
 
-const MUTATION_CLOCK_KEY = "__chatgpt_tela_dom_mutation_clock_v1__";
+const MUTATION_CLOCK_KEY = "__tela_dom_mutation_clock_v1__";
 const MAX_MEMORY_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_MEMORY_FILE_COUNT = 10;
 
 const SET_FILE_INPUT_FILES = String.raw`function (argument) {
-  const marker = "chatgpt-tela-memory-file-input-v1"; void marker;
+  const marker = "tela-memory-file-input-v1"; void marker;
   const inputs = [...document.querySelectorAll(argument.selector)]
     .filter(element => element instanceof HTMLInputElement && element.type === "file");
   if (inputs.length !== 1) throw new Error("browser memory file input is not uniquely addressable");
@@ -122,7 +122,7 @@ const SET_FILE_INPUT_FILES = String.raw`function (argument) {
 }`;
 
 const SET_EXACT_FILE_CHOOSER_INPUT_FILES = String.raw`function (argument) {
-  const marker = "chatgpt-tela-memory-file-chooser-v1"; void marker;
+  const marker = "tela-memory-file-chooser-v1"; void marker;
   if (!(this instanceof HTMLInputElement) || this.type !== "file") {
     throw new Error("intercepted browser file chooser is not owned by a file input");
   }
@@ -147,7 +147,7 @@ const SET_EXACT_FILE_CHOOSER_INPUT_FILES = String.raw`function (argument) {
 }`;
 
 const INSERT_FOCUSED_TEXT = String.raw`function (argument) {
-  const marker = "chatgpt-tela-focused-insert-text-v1"; void marker;
+  const marker = "tela-focused-insert-text-v1"; void marker;
   let active = document.activeElement;
   while (active && active.shadowRoot && active.shadowRoot.activeElement) {
     active = active.shadowRoot.activeElement;
@@ -288,7 +288,7 @@ function mutationClockBootstrap(): string {
         for (const resolve of ready) resolve(revision);
       };
       const observer = new MutationObserver(notify);
-      document.addEventListener('chatgpt-tela-inspection-settled', notify);
+      document.addEventListener('tela-inspection-settled', notify);
       document.addEventListener('visibilitychange', notify);
       globalThis.addEventListener('focus', notify);
       globalThis.addEventListener('pageshow', notify);
@@ -344,7 +344,7 @@ const POINTER_HIT = String.raw`({ x, y, token, recheck }) => {
 }`;
 
 /**
- * Electron implementation of ChatGPT Tela's generic page-automation capability.
+ * Electron implementation of Tela's generic page-automation capability.
  *
  * DOM mutations and presentation events share one renderer-local monotonic revision.
  * The check and waiter registration run in one renderer task, with no polling or lost wakeup.
@@ -390,7 +390,7 @@ export class ElectronWebContentsPageAutomation implements BrowserPageAutomation 
     assertActive(this.webContents);
     if (signal?.aborted) throw abortError();
     const code = `Promise.resolve((${functionSource})(${argumentExpression(argument)}))`;
-    // Electron cannot cancel an executeJavaScript call that is already inside the renderer. ChatGPT Tela's
+    // Electron cannot cancel an executeJavaScript call that is already inside the renderer. Tela's
     // consequential Web actions are nevertheless never retried automatically after an abort/error.
     return withAbort(execute(code) as Promise<Result>, signal);
   }
@@ -517,7 +517,7 @@ export class ElectronWebContentsPageAutomation implements BrowserPageAutomation 
       }
       const resolved = await debuggerClient.sendCommand("DOM.resolveNode", {
         backendNodeId: opened.backendNodeId,
-        objectGroup: "chatgpt-tela-file-chooser",
+        objectGroup: "tela-file-chooser",
       }) as { object?: { objectId?: unknown } };
       const objectId = resolved.object?.objectId;
       if (typeof objectId !== "string" || !objectId) {
@@ -537,7 +537,7 @@ export class ElectronWebContentsPageAutomation implements BrowserPageAutomation 
     } finally {
       if (listener) debuggerClient.removeListener("message", listener);
       await debuggerClient.sendCommand("Page.setInterceptFileChooserDialog", { enabled: false }).catch(() => {});
-      await debuggerClient.sendCommand("Runtime.releaseObjectGroup", { objectGroup: "chatgpt-tela-file-chooser" }).catch(() => {});
+      await debuggerClient.sendCommand("Runtime.releaseObjectGroup", { objectGroup: "tela-file-chooser" }).catch(() => {});
       if (attachedHere && debuggerClient.isAttached()) {
         try { debuggerClient.detach(); } catch { /* best effort after exact operation */ }
       }

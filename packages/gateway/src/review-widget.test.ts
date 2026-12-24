@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
-import { CHATGPT_TELA_REVIEW_WIDGET_HTML } from "./review-widget";
+import { TELA_REVIEW_WIDGET_HTML } from "./review-widget";
 
 class Element {
   textContent = "";
@@ -27,7 +27,7 @@ function card(initial: unknown, options: { synchronous?: boolean } = {}) {
     sent.push(message);
     if (options.synchronous && message.id) listener({ source: parent, data: { jsonrpc: "2.0", id: message.id, result: {} } });
   } };
-  const script = CHATGPT_TELA_REVIEW_WIDGET_HTML.match(/<script type="module">([\s\S]*?)<\/script>/)![1]!;
+  const script = TELA_REVIEW_WIDGET_HTML.match(/<script type="module">([\s\S]*?)<\/script>/)![1]!;
   const done: Promise<void> = runInNewContext("(async () => {" + script + "})()", {
     document: { querySelector: el, createElement: () => new Element() },
     window: { parent, openai: initial, addEventListener(_: string, cb: typeof listener) { listener = cb; } },

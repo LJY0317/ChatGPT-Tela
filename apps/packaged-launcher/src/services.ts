@@ -91,7 +91,7 @@ async function runPackagedServicesOwned(args: readonly string[], input: {
       if (wasRunning) stopped.push(service);
       services.push({ service, state: action === "start" || restart ? "running" : "stopped" });
     } catch (error) {
-      emitDiagnosticEvent("chatgpt_tela_service", "service_control_failed", {
+      emitDiagnosticEvent("tela_service", "service_control_failed", {
         service, phase: action, ...diagnosticFailureFields(error),
       });
       services.push({ service, state: "failed" });
@@ -106,7 +106,7 @@ async function runPackagedServicesOwned(args: readonly string[], input: {
           catch (failure) {
             restoreFailures.push(peer);
             services.find(row => row.service === peer)!.state = "failed";
-            emitDiagnosticEvent("chatgpt_tela_service", "service_restore_failed", {
+            emitDiagnosticEvent("tela_service", "service_restore_failed", {
               service: peer, phase: "restore", ...diagnosticFailureFields(failure),
             });
           }

@@ -97,7 +97,7 @@ export function retainRendererNetworkObserver(
     const { startedAt, httpStatus, rpc, unary } = item.stream;
     if (unary && timestamp - startedAt < LONG_UNARY_RPC_MS) return;
     withDiagnosticContext(rendererContext(target), () => {
-      emitDiagnosticEvent("chatgpt_tela_browser", "renderer_stream_candidate", {
+      emitDiagnosticEvent("tela_browser", "renderer_stream_candidate", {
         phase, domain_class: "gemini", request_role: unary ? "long_unary" : item.readOnly ? "answer_channel" : "stream_candidate",
         rpc_name: rpc, surface_correlated: !!target,
         network_request_fingerprint: diagnosticFingerprint(JSON.stringify([item.webContentsId, id])),
@@ -192,7 +192,7 @@ export function retainRendererNetworkObserver(
       const requestRole = details.method === "POST" && responseClass === "event_stream" ? "stream_candidate"
         : details.method !== "POST" ? "auxiliary_candidate" : "unresolved_post";
       withDiagnosticContext(rendererContext(target), () => {
-        emitDiagnosticEvent("chatgpt_tela_browser", requestFailed || httpStatus === undefined ? "renderer_request_failed" : "renderer_http_failed", {
+        emitDiagnosticEvent("tela_browser", requestFailed || httpStatus === undefined ? "renderer_request_failed" : "renderer_http_failed", {
           network_request_fingerprint: diagnosticFingerprint(JSON.stringify([details.webContentsId ?? null, details.id])),
           domain_class: originClass, origin_fingerprint: diagnosticFingerprint(url.origin),
           route_fingerprint: diagnosticFingerprint(url.pathname),

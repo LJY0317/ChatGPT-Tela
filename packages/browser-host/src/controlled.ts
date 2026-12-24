@@ -48,7 +48,7 @@ function leaseId(): string {
 /** Never display injected Native transport text as a conversation title. */
 export function safeSurfaceLabel(title: string | undefined, index: number): string {
   const value = title?.trim() ?? "";
-  return !value || /\$chatgpt-tela|chatgpt_tela_transport_contract|Act as the model backend/i.test(value)
+  return !value || /Act as the model backend/i.test(value)
     ? `Web session ${index + 1}` : value.slice(0, 200);
 }
 

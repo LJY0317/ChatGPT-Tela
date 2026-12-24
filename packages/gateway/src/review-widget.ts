@@ -1,11 +1,11 @@
-export const CHATGPT_TELA_REVIEW_RESOURCE_URI = "ui://chatgpt-tela/review/v1.html";
-export const CHATGPT_TELA_REVIEW_RESOURCE_MIME_TYPE = "text/html;profile=mcp-app";
+export const TELA_REVIEW_RESOURCE_URI = "ui://tela/review/v1.html";
+export const TELA_REVIEW_RESOURCE_MIME_TYPE = "text/html;profile=mcp-app";
 
 /**
  * Self-contained MCP Apps review surface. It intentionally has no network access and treats every tool result
  * as untrusted data. All workspace paths and patch text are rendered through textContent, never HTML injection.
  */
-export const CHATGPT_TELA_REVIEW_WIDGET_HTML = String.raw`<!doctype html>
+export const TELA_REVIEW_WIDGET_HTML = String.raw`<!doctype html>
 <html>
 <head>
   <meta charset="utf-8" />
@@ -184,7 +184,7 @@ export const CHATGPT_TELA_REVIEW_WIDGET_HTML = String.raw`<!doctype html>
     render(metadata?.["tela/review"] ? { _meta: metadata } : metadata?.mcp_tool_result ?? metadata?.call_tool_result ?? { structuredContent: window.openai?.toolOutput });
     try {
       await request("ui/initialize", {
-        appInfo: { name: "chatgpt-tela-review", version: "1.0.0" },
+        appInfo: { name: "tela-review", version: "1.0.0" },
         appCapabilities: {},
         protocolVersion: "2026-01-26",
       });

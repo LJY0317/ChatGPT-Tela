@@ -10,13 +10,13 @@ describe("diagnostic workload summary", () => {
     const path = join(root, "chat.diagnostics.jsonl");
     const now = Date.parse("2026-09-29T04:00:00.000Z");
     writeFileSync(path, [
-      { ts: "2026-09-29T03:50:00.000Z", event: "chatgpt_tela_chat", stage: "capability_call_complete",
+      { ts: "2026-09-29T03:50:00.000Z", event: "tela_chat", stage: "capability_call_complete",
         capability: "read_many", result_bytes: 70_000, has_more: true },
-      { ts: "2026-09-29T03:55:00.000Z", event: "chatgpt_tela_codex", stage: "tool_invoke_complete",
+      { ts: "2026-09-29T03:55:00.000Z", event: "tela_codex", stage: "tool_invoke_complete",
         result_bytes: 300_000, request_bytes: 4_000, is_error: false },
-      { ts: "2026-09-29T02:00:00.000Z", event: "chatgpt_tela_chat", stage: "capability_call_complete",
+      { ts: "2026-09-29T02:00:00.000Z", event: "tela_chat", stage: "capability_call_complete",
         capability: "read", result_bytes: 999_999 },
-      { event: "chatgpt_tela_chat", stage: "capability_call_complete", capability: "read", result_bytes: 12 },
+      { event: "tela_chat", stage: "capability_call_complete", capability: "read", result_bytes: 12 },
     ].map(item => JSON.stringify(item)).join("\n") + "\n");
     try {
       const summary = summarizeDiagnosticWorkload({ paths: [path], minutes: 15, nowMs: now });

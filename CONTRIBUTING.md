@@ -14,8 +14,8 @@ Requirements:
 Clone and verify:
 
 ```sh
-git clone https://github.com/LJY0317/ChatGPT-Tela.git
-cd ChatGPT-Tela
+git clone https://github.com/LJY0317/Tela.git
+cd Tela
 bun install --frozen-lockfile
 bun run verify
 ```

@@ -1,5 +1,5 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { CHATGPT_TELA_REVIEW_RESOURCE_URI } from "./review-widget";
+import { TELA_REVIEW_RESOURCE_URI } from "./review-widget";
 
 /** What the model reads. The review card gets the fuller copy, which hosts keep out of the conversation. */
 const MODEL_PATCH_CHARS = 24_000;
@@ -61,7 +61,7 @@ export function presentChatResult(capability: string, value: unknown): CallToolR
   if (capability === "show_changes") {
     return {
       content: [{ type: "text", text: jsonText(modelReview(value)) }],
-      _meta: { ui: { resourceUri: CHATGPT_TELA_REVIEW_RESOURCE_URI }, "tela/review": cardReview(value) },
+      _meta: { ui: { resourceUri: TELA_REVIEW_RESOURCE_URI }, "tela/review": cardReview(value) },
     };
   }
   if (capability === "read" && typeof value.imageBase64 === "string" && typeof value.mimeType === "string") {

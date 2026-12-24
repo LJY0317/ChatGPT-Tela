@@ -62,7 +62,7 @@ export function capturePrivateDiagnosticValue(phase: "tool_request" | "tool_resu
   // why its private evidence is absent without exposing the evidence itself.
   const report = (reason: string, bytes?: number, ref?: string, verified = false) => {
     if (!failure) return;
-    emitDiagnosticEvent("chatgpt_tela_diagnostics", ref ? "private_capture_recorded" : "private_capture_omitted", {
+    emitDiagnosticEvent("tela_diagnostics", ref ? "private_capture_recorded" : "private_capture_omitted", {
       phase, reason_class: reason,
       ...(bytes === undefined ? {} : { requested_bytes: bytes }),
       ...(ref ? { item_fingerprint: diagnosticFingerprint(ref) } : {}),
@@ -76,7 +76,7 @@ export function capturePrivateDiagnosticValue(phase: "tool_request" | "tool_resu
     const context=diagnosticContext(); const operation=context.operation_fingerprint ?? context.request_fingerprint;
     if (!operation) { report("correlation_missing"); return; }
     const bytes=Buffer.from(JSON.stringify({ phase, context, value:redactDiagnosticValue(value) }));
-    if(bytes.length>256*1024) { emitDiagnosticEvent("chatgpt_tela_diagnostics", "private_capture_omitted", { phase, reason_class: "byte_budget", requested_bytes: bytes.length }); return; }
+    if(bytes.length>256*1024) { emitDiagnosticEvent("tela_diagnostics", "private_capture_omitted", { phase, reason_class: "byte_budget", requested_bytes: bytes.length }); return; }
     const ref=writePrivateDiagnosticArtifact(root,{kind:"json",bytes,operationFingerprint:operation,
       evidenceClass: failure ? "failure" : "trace"});
     if (ref && failure) registerPrivateDiagnosticArtifact(operation, ref);

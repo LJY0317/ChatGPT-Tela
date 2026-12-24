@@ -430,7 +430,7 @@ test("Gemini --model and --effort reach the production Electron composition befo
           };
         }
         if (code.includes("focusGeminiComposer")) return { count: 1, focused: true, text: "" };
-        if (code.includes("chatgpt-tela-focused-insert-text-v1")) {
+        if (code.includes("tela-focused-insert-text-v1")) {
           events.push("insert");
           const match = code.match(/JSON\.parse\(([\s\S]+)\)\)\)$/);
           const parsed = match ? JSON.parse(JSON.parse(match[1]!)) as { text?: string } : undefined;
@@ -2390,7 +2390,7 @@ test("fresh pre-send provider-open and provider-submit failures record correlate
         id: "gemini",
         async getCapabilities() { return { modes: ["task", "chat"], connectors: true, approvals: true, models: [] }; },
         async openSession(input) {
-          emitDiagnosticEvent("chatgpt_tela_work", "web_composer_waiting", { provider_kind: "gemini", status: "waiting" });
+          emitDiagnosticEvent("tela_work", "web_composer_waiting", { provider_kind: "gemini", status: "waiting" });
           if (selection.mode === "task") {
             taskOpenAttempt += 1;
             if (taskOpenAttempt === 2) {

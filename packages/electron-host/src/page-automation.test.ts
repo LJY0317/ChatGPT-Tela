@@ -61,7 +61,7 @@ class FakeWebContents implements ElectronWebContentsLike {
   executeJavaScript(code: string): Promise<unknown> {
     this.calls.push(code);
     if (code.includes("tela.pointerHit")) return Promise.resolve(true);
-    if (code.includes("chatgpt-tela-memory-file-input-v1")) {
+    if (code.includes("tela-memory-file-input-v1")) {
       return Promise.resolve({ count: 1, names: ["context.txt"] });
     }
     if (code.includes("return state.revision")) return Promise.resolve(this.revision);
@@ -116,12 +116,12 @@ describe("Electron WebContents page automation", () => {
   test("evaluate serializes caller data instead of interpolating executable input", async () => {
     const webContents = new FakeWebContents();
     const automation = new ElectronWebContentsPageAutomation(webContents, undefined, instant);
-    const hostile = `\"); globalThis.__chatgpt_tela_pwned = true; //`;
+    const hostile = `\"); globalThis.__tela_pwned = true; //`;
 
     expect(await automation.evaluate<string, string>("function (value) { return value; }", hostile)).toBe("evaluated");
     const code = webContents.calls[0]!;
     expect(code).toContain("JSON.parse");
-    expect(code).toContain("globalThis.__chatgpt_tela_pwned");
+    expect(code).toContain("globalThis.__tela_pwned");
     expect(code).toContain("\\\"");
   });
 
@@ -400,7 +400,7 @@ describe("Electron WebContents page automation", () => {
       [{ name: "context.txt", mimeType: "text/plain", bytes: Buffer.from("hello") }],
     );
 
-    const code = webContents.calls.find(value => value.includes("chatgpt-tela-memory-file-input-v1"))!;
+    const code = webContents.calls.find(value => value.includes("tela-memory-file-input-v1"))!;
     expect(code).toContain(Buffer.from("hello").toString("base64"));
     expect(code).toContain("DataTransfer");
     expect(code).not.toContain("/tmp/");
@@ -445,7 +445,7 @@ describe("Electron WebContents page automation", () => {
     ]);
     const call = webContents.debuggerCalls.find(item => item.method === "Runtime.callFunctionOn")!;
     expect(call.params?.objectId).toBe("file-input-object");
-    expect(String(call.params?.functionDeclaration)).toContain("chatgpt-tela-memory-file-chooser-v1");
+    expect(String(call.params?.functionDeclaration)).toContain("tela-memory-file-chooser-v1");
     expect(JSON.stringify(call.params?.arguments)).toContain(Buffer.from("chooser-bytes").toString("base64"));
     expect(JSON.stringify(call.params)).not.toContain("/tmp/");
     expect(webContents.debuggerInterceptFileChooser).toBe(false);
@@ -601,7 +601,7 @@ test("click and other automated input actions share the 400-600ms leading and tr
   await page.insertFocusedText("hello");
   expect(typingDelays).toEqual([600, 600]);
   expect(wc.calls).toHaveLength(1);
-  expect(wc.calls[0]).toContain("chatgpt-tela-focused-insert-text-v1");
+  expect(wc.calls[0]).toContain("tela-focused-insert-text-v1");
 });
 
 test("a cancelled waiter cannot dispatch and a failed gesture retains its trailing interval", async () => {

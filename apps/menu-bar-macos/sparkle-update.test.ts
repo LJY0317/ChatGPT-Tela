@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
 (process.platform === "darwin" ? test : test.skip)("Sparkle handles deferred termination and preserves Tela startup when the updater is unavailable", async () => {
-  const bundleId = `org.chatgpt-tela.disposable.${crypto.randomUUID()}`;
+  const bundleId = `org.tela.disposable.${crypto.randomUUID()}`;
   const root = mkdtempSync(join(tmpdir(), "tela-sparkle-delegate-"));
   const app = join(root, "Probe.app"), mac = join(app, "Contents/MacOS");
   const frameworkRoot = resolve("apps/menu-bar-macos/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64");

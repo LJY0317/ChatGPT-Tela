@@ -67,7 +67,7 @@ describe("dynamic Tela Chat backend", () => {
       const diagnostics = readFileSync(diagnosticPath, "utf8").trim().split("\n").map(line => JSON.parse(line));
       // The shared diagnostic stream intentionally includes HTTP transport
       // stages. Test the router's events by event type, not total line count.
-      expect(diagnostics.filter(item => item.event === "chatgpt_tela_gateway")
+      expect(diagnostics.filter(item => item.event === "tela_gateway")
         .map(item => [item.stage, item.service])).toEqual([
         ["backend_call_start", "chat"],
         ["backend_call_complete", "chat"],
@@ -75,7 +75,7 @@ describe("dynamic Tela Chat backend", () => {
         ["backend_call_complete", "chat"],
         ["backend_call_unmounted", "chat"],
       ]);
-      expect(diagnostics.some(item => item.event === "chatgpt_tela_http"
+      expect(diagnostics.some(item => item.event === "tela_http"
         && item.stage === "http_response_finished")).toBe(true);
       expect(readFileSync(diagnosticPath, "utf8")).not.toContain(token);
       expect(readFileSync(diagnosticPath, "utf8")).not.toContain("chatws_fixture");

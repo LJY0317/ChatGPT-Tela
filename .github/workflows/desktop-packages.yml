@@ -23,7 +23,7 @@ jobs:
             target: windows-x64
             platform: win32
             edition: full
-            package_name: ChatGPT-Tela
+            package_name: Tela
             extension: zip
           - job_name: windows-x64 (chat)
             os: windows-latest
@@ -37,7 +37,7 @@ jobs:
             target: linux-x64
             platform: linux
             edition: full
-            package_name: ChatGPT-Tela
+            package_name: Tela
             extension: tar.gz
     runs-on: ${{ matrix.os }}
     env:
@@ -84,7 +84,7 @@ jobs:
           bun run package:build \
             --edition full \
             --version "$baseline"
-          echo "TELA_BASELINE_PACKAGE=build/packages/$baseline/full-win32-x64/ChatGPT-Tela" >> "$GITHUB_ENV"
+          echo "TELA_BASELINE_PACKAGE=build/packages/$baseline/full-win32-x64/Tela" >> "$GITHUB_ENV"
       - name: Verify the extracted Windows archive with Task Scheduler
         if: runner.os == 'Windows'
         shell: powershell
@@ -111,8 +111,8 @@ jobs:
         shell: bash
         working-directory: ${{ env.TELA_PACKAGE_DIR }}
         run: |
-          archive="ChatGPT-Tela-$TELA_PACKAGE_VERSION-$TELA_PACKAGE_TARGET.tar.gz"
-          tar -czf "$archive" ChatGPT-Tela
+          archive="Tela-$TELA_PACKAGE_VERSION-$TELA_PACKAGE_TARGET.tar.gz"
+          tar -czf "$archive" Tela
           sha256sum "$archive" > SHA256SUMS.txt
       - name: Verify the extracted Linux archive with systemd
         if: runner.os == 'Linux'
@@ -128,14 +128,14 @@ jobs:
           }
           trap cleanup EXIT
           home_dir="$(getent passwd "$account" | cut -d: -f6)"
-          archive="$TELA_PACKAGE_DIR/ChatGPT-Tela-$TELA_PACKAGE_VERSION-$TELA_PACKAGE_TARGET.tar.gz"
+          archive="$TELA_PACKAGE_DIR/Tela-$TELA_PACKAGE_VERSION-$TELA_PACKAGE_TARGET.tar.gz"
           sudo -H -u "$account" tar -xzf - -C "$home_dir" < "$archive"
           sudo install -o "$account" -m 0644 apps/package-smoke/src/linux-acceptance.sh "$home_dir/linux-acceptance.sh"
           sudo loginctl enable-linger "$account"
           sudo systemctl start "user@$uid_number.service"
           sudo -H -u "$account" env XDG_RUNTIME_DIR="/run/user/$uid_number" \
             DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid_number/bus" \
-            bash "$home_dir/linux-acceptance.sh" "$home_dir/ChatGPT-Tela"
+            bash "$home_dir/linux-acceptance.sh" "$home_dir/Tela"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.package_name }}-${{ inputs.version }}-${{ matrix.target }}

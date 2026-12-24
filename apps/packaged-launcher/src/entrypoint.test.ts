@@ -346,7 +346,6 @@ test("one compiled runtime dispatches isolated daemons, CLI and a real owned com
     expect((await fileCall("apply_patch", { ...fileScope, patch: "*** Begin Patch\n*** Add File: ../unapproved-project/escaped.txt\n+forbidden\n*** End Patch" })).isError).toBe(true);
     expect(existsSync(join(outside, "escaped.txt"))).toBe(false);
     expect((await fileCall("exec_command", { ...fileScope, cmd: "echo forbidden > generic-command.txt" })).isError).toBe(true);
-    expect((await workspaceClient.callTool({ name: "chatgpt_tela_chat_capability_call", arguments: { capability: "exec_command", arguments: { ...fileScope, cmd: "echo forbidden > generic-command.txt" } } })).isError).toBe(true);
     expect(existsSync(join(project, "generic-command.txt"))).toBe(false);
     const command = await client.callTool({ name: "exec_command", arguments: { ...fileScope, cmd: "echo generic-runtime > generic-command.txt" } });
     expect(command.isError).not.toBe(true);
@@ -596,7 +595,6 @@ test("compiled Tela Chat payload runs isolated local Chat and optional Gateway w
         });
       }
       expect(remoteTools.find(t => t.name === "exec_command")?.annotations?.readOnlyHint).toBe(false);
-      expect((await remoteClient.callTool({ name: "chatgpt_tela_chat_capability_call", arguments: { capability: "list_worktrees" } })).isError).toBe(true);
     } finally { await remoteClient.close(); await publicGateway.close(); }
     const restrictedClient = new Client({ name: "chat-only-restricted", version: "1" });
     try {
@@ -633,7 +631,6 @@ test("compiled Tela Chat payload runs isolated local Chat and optional Gateway w
 
     expect(client.getInstructions()).toContain("Open an approved workspace");
     expect(client.getInstructions()).not.toContain("DevSpace");
-    expect(advertised.some(tool => tool.name.startsWith("chatgpt_tela_"))).toBe(false);
     expect(names).toContain("read");
     expect(names).not.toContain("tela_codex_tool_call");
     const call = (capability: string, args: Record<string, unknown>) => client!.callTool({ name: capability, arguments: args });

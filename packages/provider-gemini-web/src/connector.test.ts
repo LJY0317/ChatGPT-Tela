@@ -66,7 +66,7 @@ test("selects and verifies the requested Gemini connector pill", async () => {
 test("Gemini mention and chip diagnostics do not disclose the connector identity", async () => {
   const { page } = connectorPage({});
   const events: StructuralDiagnosticEvent[] = [];
-  const stop = observeDiagnosticEvents(row => { if (row.event === "chatgpt_tela_gemini") events.push(row); });
+  const stop = observeDiagnosticEvents(row => { if (row.event === "tela_gemini") events.push(row); });
   try { await selectGeminiConnector(page, "Tela Remote", () => {}); }
   finally { stop?.(); }
   expect(events.map(row => row.stage)).toContain("web_connector_selection_verified");
@@ -200,7 +200,7 @@ test.each([
       menu.addEventListener("click", () => { editor.innerHTML = "<strong>@Tela Remote</strong>"; menu.hidden = true; });
     </script>`, async page => {
     const events: StructuralDiagnosticEvent[] = [];
-    const stop = observeDiagnosticEvents(row => { if (row.event === "chatgpt_tela_gemini") events.push(row); });
+    const stop = observeDiagnosticEvents(row => { if (row.event === "tela_gemini") events.push(row); });
     let clicks = 0;
     const guarded: BrowserPageAutomation = { ...page,
       async pointerClick(point, signal, revalidate) {
@@ -276,7 +276,7 @@ test("Gemini revalidates the same suggestion element and its point after recomme
   await withGeminiDom(movingSuggestionFixture, async page => {
     let attempts = 0;
     const events: StructuralDiagnosticEvent[] = [];
-    const stop = observeDiagnosticEvents(row => { if (row.event === "chatgpt_tela_gemini") events.push(row); });
+    const stop = observeDiagnosticEvents(row => { if (row.event === "tela_gemini") events.push(row); });
     const moving: BrowserPageAutomation = { ...page,
       async pointerClick(point, signal, revalidate) {
         if (++attempts === 1) {

@@ -129,7 +129,7 @@ export function recordWebAskFailure(
   };
   if (request.sessionId) {
     try {
-      const receipt = emitDiagnosticIncident("chatgpt_tela_work", "web_continuation_failed", {
+      const receipt = emitDiagnosticIncident("tela_work", "web_continuation_failed", {
         scope_fingerprint: diagnosticFingerprint(request.sessionId),
         ...targetFields,
         kind: request.rotate ? "rotate" : request.followUp ? "follow_up" : request.prompt === "" ? "observe" : "continue",
@@ -144,7 +144,7 @@ export function recordWebAskFailure(
   try {
     const profileScope = request.providerId && request.profileSlot !== undefined && Number.isSafeInteger(request.profileSlot)
       ? diagnosticFingerprint(`${request.providerId}:${request.profileSlot}`) : undefined;
-    const receipt = emitDiagnosticIncident("chatgpt_tela_work", "web_ask_presend_failed", {
+    const receipt = emitDiagnosticIncident("tela_work", "web_ask_presend_failed", {
       ...(profileScope ? { scope_fingerprint: profileScope } : {}),
       ...targetFields,
       kind: "new",

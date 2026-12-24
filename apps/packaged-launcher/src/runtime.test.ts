@@ -215,7 +215,7 @@ describe("packaged service launcher", () => {
         version: 1,
         exposure: {
           kind: "existing-https",
-          publicUrl: "https://example.test/chatgpt-tela",
+          publicUrl: "https://example.test/tela",
           localPort: 18743,
           authentication: "none",
           allowUnauthenticatedPublicEndpoint: true,
@@ -233,7 +233,7 @@ describe("packaged service launcher", () => {
       expect(gateway.arguments).toEqual([]);
       expect(gateway.environment).toMatchObject({
         TELA_PRODUCT_VERSION: "1.2.3",
-        TELA_GATEWAY_PUBLIC_MCP_URL: "https://example.test/chatgpt-tela",
+        TELA_GATEWAY_PUBLIC_MCP_URL: "https://example.test/tela",
         TELA_GATEWAY_LOCAL_MCP_PORT: "18743",
       });
       expect(gateway.environment.TELA_DIAGNOSTIC_FILE)

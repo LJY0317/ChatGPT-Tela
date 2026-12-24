@@ -168,7 +168,6 @@ describe("Tela Chat historical review checkpoints", () => {
       expect(historical.patch).not.toContain("+later");
       expect(historical.untracked.find(item => item.path === "notes.txt"))
         .toMatchObject({ encoding: "utf8", content: "first note\n" });
-      expect(git(f.root, ["for-each-ref", "--format=%(refname)", "refs/chatgpt-tela"])).toBe("");
       expect(objectCount(f.root)).toBe(objectsBefore);
 
       await f.runtime.close();

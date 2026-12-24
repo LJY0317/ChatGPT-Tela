@@ -105,7 +105,7 @@ export async function startChatService(input: {
   const prepareShutdown = () => {
     try { assertShutdownReady(); }
     catch (error) {
-      emitDiagnosticEvent("chatgpt_tela_chat", "shutdown_rejected", {
+      emitDiagnosticEvent("tela_chat", "shutdown_rejected", {
         reason_class: activeCalls > 0 ? "active_calls" : "unresolved_work", active_calls: activeCalls,
       });
       throw error;
@@ -157,7 +157,7 @@ export async function startChatService(input: {
             });
           }
         } catch (cause) {
-          emitDiagnosticEvent("chatgpt_tela_chat", "shutdown_observation_failed", {
+          emitDiagnosticEvent("tela_chat", "shutdown_observation_failed", {
             phase: "wait", abort_observed: request.signal.aborted, ...diagnosticFailureFields(cause),
           });
           return Response.json({ error: "Chat shutdown readiness could not be verified" }, { status: 409 });
@@ -181,7 +181,7 @@ export async function startChatService(input: {
         return Response.json({contractVersion:1,service:"chat",fingerprint:workspacePolicyFingerprint ?? null});
       }
       if (request.method === "GET" && url.pathname === "/v1/capabilities") {
-        emitDiagnosticEvent("chatgpt_tela_chat", "capability_inventory", {
+        emitDiagnosticEvent("tela_chat", "capability_inventory", {
           count: input.tools?.capabilities.length ?? 0,
         });
         return Response.json({ contractVersion: 1, service: "chat",
@@ -241,7 +241,7 @@ export async function startChatService(input: {
               ? { operation_fingerprint: diagnosticFingerprint(args.operation_id) } : {}),
           };
           const startedAt = Date.now();
-          emitDiagnosticEvent("chatgpt_tela_chat", "capability_call_start", { ...correlation,
+          emitDiagnosticEvent("tela_chat", "capability_call_start", { ...correlation,
             capability: diagnosticCapability,
           });
           try {
@@ -249,7 +249,7 @@ export async function startChatService(input: {
             // Construct the reply before reporting completion: an unserializable
             // result is a failed delivery boundary, not a successful tool return.
             const response = Response.json({ contractVersion: 1, service: "chat", capability: record.capability, result });
-            emitDiagnosticEvent("chatgpt_tela_chat", "capability_call_complete", { ...correlation,
+            emitDiagnosticEvent("tela_chat", "capability_call_complete", { ...correlation,
               capability: diagnosticCapability,
               duration_ms: diagnosticDurationMs(startedAt),
               ...resultDiagnosticFields(result),
@@ -257,7 +257,7 @@ export async function startChatService(input: {
             return response;
           } catch (error) {
             if (error instanceof LocalChatPermissionError) {
-              emitDiagnosticEvent("chatgpt_tela_chat", "capability_call_failed", { ...correlation,
+              emitDiagnosticEvent("tela_chat", "capability_call_failed", { ...correlation,
                 capability: diagnosticCapability, duration_ms: diagnosticDurationMs(startedAt), reason_class: "permission_rejected",
                 phase: "capability" });
               return Response.json({ error: error.toJSON() }, { status: 403 });
@@ -272,7 +272,7 @@ export async function startChatService(input: {
                   .filter(line => /^\*\*\* (?:Add File|Update File|Delete File|Move to): /.test(line)) : [],
               });
             }
-            emitDiagnosticEvent("chatgpt_tela_chat", "capability_call_failed", { ...correlation,
+            emitDiagnosticEvent("tela_chat", "capability_call_failed", { ...correlation,
               capability: diagnosticCapability,
               duration_ms: diagnosticDurationMs(startedAt),
               ...diagnosticFailureFields(error), phase: "capability",

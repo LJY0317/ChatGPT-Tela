@@ -242,7 +242,7 @@ test("explicit surface selection never falls back to a different live generation
 
 
 test("surface inventory follows lease and title events without observing the page", async () => {
-  let title = "$chatgpt-tela <chatgpt_tela_transport_contract> private context";
+  let title = "Act as the model backend: private context";
   let titleChanged: (() => void) | undefined;
   let notifications = 0;
   const host = new ControlledBrowserHost(async () => ({

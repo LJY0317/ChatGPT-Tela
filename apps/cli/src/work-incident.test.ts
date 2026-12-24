@@ -11,9 +11,9 @@ describe("Work structural incident inspection", () => {
     const nowMs = Date.parse("2026-09-29T12:00:00.000Z");
     try {
       writeFileSync(path, [
-        { ts: "2026-09-29T11:59:58.000Z", event: "chatgpt_tela_work", stage: "web_turn_plan", logical_estimate: 123, prompt: "private prompt", path: "/private/repo" },
-        { ts: "2026-09-29T11:59:59.000Z", event: "chatgpt_tela_work", stage: "web_turn_timeout", duration_ms: 42, deadline_ms: 25, turn_phase: "accepted", operation_fingerprint: "a".repeat(24), tool_pending: false, output: "private output", arbitrary: "private token" },
-        { ts: "2026-09-29T12:00:00.000Z", event: "chatgpt_tela_chat", stage: "capability_call_complete", result_bytes: 99 },
+        { ts: "2026-09-29T11:59:58.000Z", event: "tela_work", stage: "web_turn_plan", logical_estimate: 123, prompt: "private prompt", path: "/private/repo" },
+        { ts: "2026-09-29T11:59:59.000Z", event: "tela_work", stage: "web_turn_timeout", duration_ms: 42, deadline_ms: 25, turn_phase: "accepted", operation_fingerprint: "a".repeat(24), tool_pending: false, output: "private output", arbitrary: "private token" },
+        { ts: "2026-09-29T12:00:00.000Z", event: "tela_chat", stage: "capability_call_complete", result_bytes: 99 },
       ].map(value => JSON.stringify(value)).join("\n"));
       const result = summarizeWorkIncident({ paths: [path], mode: "incident", nowMs });
       expect(result.status).toBe("ready");
@@ -33,7 +33,7 @@ describe("Work structural incident inspection", () => {
     const path = join(directory, "diagnostics.jsonl");
     const nowMs = Date.parse("2026-09-29T12:00:00.000Z");
     try {
-      writeFileSync(path, `${JSON.stringify({ ts: new Date(nowMs).toISOString(), event: "chatgpt_tela_work", stage: "web_turn_plan", retained_surface: true })}\n`);
+      writeFileSync(path, `${JSON.stringify({ ts: new Date(nowMs).toISOString(), event: "tela_work", stage: "web_turn_plan", retained_surface: true })}\n`);
       expect(summarizeWorkIncident({ paths: [path], mode: "incident", nowMs }).status).toBe("not-observed");
       const trace = summarizeWorkIncident({ paths: [path], mode: "trace", nowMs });
       expect(trace.timeline).toHaveLength(1);
@@ -45,7 +45,7 @@ describe("Work structural incident inspection", () => {
 
 test("model delivery and lifecycle fields remain available to Work incident analysis",()=>{
  const directory=mkdtempSync(join(tmpdir(),"tela-catalog-incident-"));const path=join(directory,"diagnostics.jsonl");const nowMs=Date.parse("2026-10-06T00:00:00Z");
- try{writeFileSync(path,JSON.stringify({ts:new Date(nowMs).toISOString(),event:"chatgpt_tela_codex",stage:"desktop_catalog_delivery_failed",connection_fingerprint:"b".repeat(24),kind:"external_client",status:"client_closed",web_model_count:3,native_model_count:8,hidden_web_model_count:0,include_hidden:true,pending_count:1,phase:"connecting",raw_model:"private-model",raw_error:"private-error"})+'\n');
+ try{writeFileSync(path,JSON.stringify({ts:new Date(nowMs).toISOString(),event:"tela_codex",stage:"desktop_catalog_delivery_failed",connection_fingerprint:"b".repeat(24),kind:"external_client",status:"client_closed",web_model_count:3,native_model_count:8,hidden_web_model_count:0,include_hidden:true,pending_count:1,phase:"connecting",raw_model:"private-model",raw_error:"private-error"})+'\n');
   const result=summarizeWorkIncident({paths:[path],mode:"incident",nowMs});const text=JSON.stringify(result);expect(text).toContain('"web_model_count":3');expect(text).toContain('"kind":"external_client"');expect(text).toContain('"status":"client_closed"');expect(text).toContain('"phase":"connecting"');expect(text).toContain('"connection_fingerprint":"'+"b".repeat(24)+'"');expect(text).not.toContain("private");
  }finally{rmSync(directory,{recursive:true,force:true});}
 });
@@ -53,7 +53,7 @@ test("model delivery and lifecycle fields remain available to Work incident anal
 test("existing trace separates MCP sessions, callback errors and transport receipts",()=>{
  const directory=mkdtempSync(join(tmpdir(),"tela-mcp-trace-")),path=join(directory,"diagnostics.jsonl");
  const nowMs=Date.parse("2026-11-01T12:00:00Z"),a="a".repeat(24),b="b".repeat(24),c="c".repeat(24),d="d".repeat(24),rpc="e".repeat(24);
- const row=(stage:string,fields:Record<string,unknown>)=>({ts:new Date(nowMs).toISOString(),event:"chatgpt_tela_mcp",stage,...fields});
+ const row=(stage:string,fields:Record<string,unknown>)=>({ts:new Date(nowMs).toISOString(),event:"tela_mcp",stage,...fields});
  try{
   writeFileSync(path,[
    row("mcp_rpc_received",{scope_fingerprint:a,connection_fingerprint:c,rpc_fingerprint:rpc,method_class:"tools_call",kind:"chat_call",arguments:"PRIVATE"}),

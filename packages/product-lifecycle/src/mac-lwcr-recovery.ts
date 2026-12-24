@@ -159,14 +159,14 @@ export async function recoverMacBundledAgentLwcr(input: {
 
   let stage2Observed = input.observed;
   if (input.observed.launchConstraintStage === "stage1") {
-    emitDiagnosticEvent("chatgpt_tela_update", "lwcr_resume_step", {
+    emitDiagnosticEvent("tela_update", "lwcr_resume_step", {
       service, step: "stage1", lwcr_stage: "stage1", elapsed_ms: Date.now() - resumeStarted, launchd: input.observed.detail.slice(0, 160),
     });
     const kickTimeoutMs = Math.min(STAGE1_KICKSTART_TIMEOUT_MS, Math.max(100, deadline - Date.now()));
     const kickStarted = Date.now();
     const advance = await startMac(kickTimeoutMs);
     const kickDurationMs = Date.now() - kickStarted;
-    emitDiagnosticEvent("chatgpt_tela_update", "lwcr_resume_step", {
+    emitDiagnosticEvent("tela_update", "lwcr_resume_step", {
       service, step: "stage1_kickstart", lwcr_stage: "stage1",
       exit_code: advance.exitCode, duration_ms: kickDurationMs, elapsed_ms: Date.now() - resumeStarted,
     });
@@ -174,7 +174,7 @@ export async function recoverMacBundledAgentLwcr(input: {
     // launchd throttle or immediate EX_CONFIG can return non-zero even when the job advances.
     const next = await waitForStage2OrRecovered({ service, observe, isRecovered: input.isRecovered, deadline });
     if ("timedOut" in next) {
-      emitDiagnosticEvent("chatgpt_tela_update", "lwcr_resume_step", {
+      emitDiagnosticEvent("tela_update", "lwcr_resume_step", {
         service, step: "stage1_timeout", lwcr_stage: "stage1",
         exit_code: advance.exitCode, duration_ms: kickDurationMs, elapsed_ms: Date.now() - resumeStarted,
         launchd: next.detail.slice(0, 160),
@@ -186,19 +186,19 @@ export async function recoverMacBundledAgentLwcr(input: {
     }
     if (input.isRecovered(next)) {
       const step = input.kickstartAfterRefresh ? "running" : "settled";
-      emitDiagnosticEvent("chatgpt_tela_update", "lwcr_resume_step", {
+      emitDiagnosticEvent("tela_update", "lwcr_resume_step", {
         service, step, lwcr_stage: step, from_stage: "stage1",
         elapsed_ms: Date.now() - resumeStarted, launchd: next.detail.slice(0, 160),
       });
       return { outcome: "recovered", observed: next };
     }
     stage2Observed = next;
-    emitDiagnosticEvent("chatgpt_tela_update", "lwcr_resume_step", {
+    emitDiagnosticEvent("tela_update", "lwcr_resume_step", {
       service, step: "stage2", lwcr_stage: "stage2", from_stage: "stage1",
       elapsed_ms: Date.now() - resumeStarted, launchd: stage2Observed.detail.slice(0, 160),
     });
   } else {
-    emitDiagnosticEvent("chatgpt_tela_update", "lwcr_resume_step", {
+    emitDiagnosticEvent("tela_update", "lwcr_resume_step", {
       service, step: "stage2", lwcr_stage: "stage2", elapsed_ms: Date.now() - resumeStarted, launchd: stage2Observed.detail.slice(0, 160),
     });
   }
@@ -211,17 +211,17 @@ export async function recoverMacBundledAgentLwcr(input: {
     resource,
     registrationManager: input.registrationManager,
   }).catch(error => {
-    emitDiagnosticEvent("chatgpt_tela_update", "lwcr_recovery", {
+    emitDiagnosticEvent("tela_update", "lwcr_recovery", {
       service, lwcr_stage: "stage2", launchd: stage2Observed.detail.slice(0, 160),
       outcome: "failed", duration_ms: Date.now() - started, elapsed_ms: Date.now() - resumeStarted,
     });
     throw error;
   });
-  emitDiagnosticEvent("chatgpt_tela_update", "lwcr_recovery", {
+  emitDiagnosticEvent("tela_update", "lwcr_recovery", {
     service, lwcr_stage: "refreshed", launchd: stage2Observed.detail.slice(0, 160),
     outcome: "refreshed", duration_ms: Date.now() - started, elapsed_ms: Date.now() - resumeStarted,
   });
-  emitDiagnosticEvent("chatgpt_tela_update", "lwcr_resume_step", {
+  emitDiagnosticEvent("tela_update", "lwcr_resume_step", {
     service, step: "refreshed", lwcr_stage: "refreshed", from_stage: "stage2",
     elapsed_ms: Date.now() - resumeStarted, launchd: stage2Observed.detail.slice(0, 160),
   });
@@ -292,7 +292,7 @@ export async function ensureMacBundledMenuBarAgentReady(input: {
   const initial = await observe();
   if (isMacLoginAgentHealthy(initial)) return;
 
-  emitDiagnosticEvent("chatgpt_tela_update", "lwcr_resume_step", {
+  emitDiagnosticEvent("tela_update", "lwcr_resume_step", {
     service: "menu-bar",
     step: "initial",
     lwcr_stage: initial.launchConstraintStage ?? (initial.state === "running" ? "running" : "none"),
@@ -323,7 +323,7 @@ export async function ensureMacBundledMenuBarAgentReady(input: {
         }
         throw error;
       }
-      emitDiagnosticEvent("chatgpt_tela_update", "lwcr_resume_step", {
+      emitDiagnosticEvent("tela_update", "lwcr_resume_step", {
         service: "menu-bar",
         step: "after_first_kickstart",
         lwcr_stage: current.launchConstraintStage ?? "none",
@@ -356,7 +356,7 @@ export async function ensureMacBundledMenuBarAgentReady(input: {
     if (recovery.outcome === "recovered") return;
     const finalObserved = await waitForLoginAgentSettled({ observe, deadline });
     if (finalObserved.launchConstraintViolation) {
-      emitDiagnosticEvent("chatgpt_tela_update", "lwcr_violation_final", {
+      emitDiagnosticEvent("tela_update", "lwcr_violation_final", {
         service: "menu-bar",
         launchd: finalObserved.detail.slice(0, 160),
       });
@@ -368,7 +368,7 @@ export async function ensureMacBundledMenuBarAgentReady(input: {
     if (finalObserved.evidence.needsLWCRUpdate === "yes") {
       throw new PackagedServiceTransitionError(`Launch Constraint violation persisted for menu-bar after one owned LWCR refresh (${finalObserved.detail})`);
     }
-    emitDiagnosticEvent("chatgpt_tela_update", "lwcr_resume_step", {
+    emitDiagnosticEvent("tela_update", "lwcr_resume_step", {
       service: "menu-bar",
       step: "settled",
       lwcr_stage: "settled",

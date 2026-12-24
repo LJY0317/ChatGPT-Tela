@@ -89,7 +89,7 @@ async function main(): Promise<void> {
     shutdownRequested: service.shutdownRequested,
     signals: process,
     close: stop,
-    refused() { emitDiagnosticEvent("chatgpt_tela_chat", "shutdown_incomplete", { reason_class: "local_shutdown_refused" }); },
+    refused() { emitDiagnosticEvent("tela_chat", "shutdown_incomplete", { reason_class: "local_shutdown_refused" }); },
   });
 }
 

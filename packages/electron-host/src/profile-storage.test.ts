@@ -7,7 +7,7 @@ import { configureProductBrowserStorage, PROFILE_AUX_CACHE_BYTES } from "./profi
 test("cache reconciliation owns the profile before clearing only regenerable directories", () => {
   const root = mkdtempSync(join(tmpdir(), "tela-profile-cache-"));
   try {
-    const partition = join(root, "Partitions", "chatgpt-tela-" + "a".repeat(24));
+    const partition = join(root, "Partitions", "tela-" + "a".repeat(24));
     const cache = join(partition, "Code Cache");
     const session = join(partition, "IndexedDB");
     const unknown = join(root, "Partitions", "unowned", "Code Cache");

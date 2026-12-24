@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 
 (process.platform === "darwin" ? test : test.skip)("opening an absent app does not reuse a running clone with the same bundle ID", () => {
   const root = mkdtempSync(join(tmpdir(), "tela-desktop-open-"));
-  const domain = `org.chatgpttela.disposable.${crypto.randomUUID()}`;
+  const domain = `org.tela.disposable.${crypto.randomUUID()}`;
   try {
     const appSource = join(root, "app.swift");
     writeFileSync(appSource, "import AppKit\nNSApplication.shared.run()\n");

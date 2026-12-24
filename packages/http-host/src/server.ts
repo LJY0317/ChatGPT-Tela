@@ -131,17 +131,17 @@ export async function startWebHttpServer(input: {
       last_socket_write_at_ms: lastWriteAt, last_socket_write_age_ms: lastWriteAt ? Math.max(0, Date.now() - lastWriteAt) : -1,
       delivery: "socket_write_only" });
     const written = (bytes: number) => { writeCount++; writeBytes += bytes; lastWriteAt = Date.now(); };
-    emitDiagnosticEvent("chatgpt_tela_http", "http_request_start", {
+    emitDiagnosticEvent("tela_http", "http_request_start", {
       method_class: ["GET", "POST", "DELETE", "OPTIONS"].includes(incoming.method ?? "") ? incoming.method!.toLowerCase() : "other",
     });
-    outgoing.once("finish", () => withDiagnosticContext(origin, () => emitDiagnosticEvent("chatgpt_tela_http", "http_response_finished", {
+    outgoing.once("finish", () => withDiagnosticContext(origin, () => emitDiagnosticEvent("tela_http", "http_response_finished", {
       duration_ms: diagnosticDurationMs(startedAt), status: outgoing.statusCode, ...transportEvidence(),
     })));
     const controller = new AbortController();
     activeRequests.add(controller);
     const disconnected = (source: "request_aborted" | "response_closed") => {
       if (!outgoing.writableFinished && !controller.signal.aborted) {
-        withDiagnosticContext(origin, () => emitDiagnosticEvent("chatgpt_tela_http", "http_transport_closed", {
+        withDiagnosticContext(origin, () => emitDiagnosticEvent("tela_http", "http_transport_closed", {
           duration_ms: diagnosticDurationMs(startedAt), reason_class: "remote_cancel_or_disconnect",
           close_source: source, headers_sent: outgoing.headersSent, request_complete: incoming.complete,
           ...transportEvidence(),
@@ -154,7 +154,7 @@ export async function startWebHttpServer(input: {
     const requestAborted = () => disconnected("request_aborted");
     const responseClosed = () => disconnected("response_closed");
     const responseError = (error: Error & { code?: string }) => withDiagnosticContext(origin, () =>
-      emitDiagnosticEvent("chatgpt_tela_http", "http_transport_error", {
+      emitDiagnosticEvent("tela_http", "http_transport_error", {
         duration_ms: diagnosticDurationMs(startedAt), headers_sent: outgoing.headersSent,
         reason_class: error.code === "ECONNRESET" ? "connection_reset" : error.code === "EPIPE" ? "broken_pipe"
           : error.code === "ETIMEDOUT" ? "socket_timeout" : "socket_error", ...transportEvidence(),
@@ -163,7 +163,7 @@ export async function startWebHttpServer(input: {
     outgoing.once("close", responseClosed);
     outgoing.once("error", responseError);
     const cancelled = () => {
-      withDiagnosticContext(origin, () => emitDiagnosticEvent("chatgpt_tela_http", "http_request_observer_aborted", {
+      withDiagnosticContext(origin, () => emitDiagnosticEvent("tela_http", "http_request_observer_aborted", {
         duration_ms: diagnosticDurationMs(startedAt), headers_sent: outgoing.headersSent,
         reason_class: controller.signal.reason instanceof Error && controller.signal.reason.message === "HTTP server stopped"
           ? "server_shutdown" : "remote_cancel_or_disconnect", ...transportEvidence(),
@@ -196,7 +196,7 @@ export async function startWebHttpServer(input: {
       requestBytes = body?.byteLength ?? 0;
       // Empty GET/status/catalog requests need no separate body-received record.
       // Preserve the upload boundary for requests that actually carry a body.
-      if (requestBytes > 0) emitDiagnosticEvent("chatgpt_tela_http", "http_request_received", { request_bytes: requestBytes });
+      if (requestBytes > 0) emitDiagnosticEvent("tela_http", "http_request_received", { request_bytes: requestBytes });
       const request = new Request(localRequestUrl(incoming, input.hostname, boundPort), {
         method: incoming.method ?? "GET",
         headers: requestHeaders(incoming.headers),
@@ -211,7 +211,7 @@ export async function startWebHttpServer(input: {
         const protocolTransition = response.status === 426
           && request.headers.get("upgrade")?.toLowerCase() === "websocket"
           && response.headers.get("upgrade")?.toLowerCase() === "websocket";
-        emitDiagnosticEvent("chatgpt_tela_http", protocolTransition ? "http_protocol_transition"
+        emitDiagnosticEvent("tela_http", protocolTransition ? "http_protocol_transition"
           : response.status >= 400 ? "http_response_error" : "http_response_ready", {
           status: response.status, duration_ms: responseReadyMs,
           ...(protocolTransition ? { reason_class: "upgrade_required" } : {}),
@@ -219,7 +219,7 @@ export async function startWebHttpServer(input: {
       }
       await writeResponse(response, outgoing, controller.signal, written);
     } catch (error) {
-      emitDiagnosticEvent("chatgpt_tela_http", "http_request_failed", { duration_ms: diagnosticDurationMs(startedAt), network_kind: classifyNetworkFailure(error), abort_observed: controller.signal.aborted, ...transportEvidence() });
+      emitDiagnosticEvent("tela_http", "http_request_failed", { duration_ms: diagnosticDurationMs(startedAt), network_kind: classifyNetworkFailure(error), abort_observed: controller.signal.aborted, ...transportEvidence() });
       if (outgoing.destroyed) return;
       if (outgoing.headersSent) {
         outgoing.destroy(error instanceof Error ? error : new Error(String(error)));
@@ -228,7 +228,7 @@ export async function startWebHttpServer(input: {
       const detail = error instanceof Error ? error.message : "internal HTTP server error";
       outgoing.statusCode = 500;
       outgoing.setHeader("content-type", "application/json");
-      outgoing.end(JSON.stringify({ error: { type: "chatgpt_tela_http_error", message: detail } }));
+      outgoing.end(JSON.stringify({ error: { type: "tela_http_error", message: detail } }));
     } finally {
       activeRequests.delete(controller);
       incoming.removeListener("aborted", requestAborted);

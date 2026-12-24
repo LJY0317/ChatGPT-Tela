@@ -144,7 +144,7 @@ Without --session or --new, ask lists this project's recent conversations and se
 Work has no time limit, so run ask in the background if your shell stops long commands. Results and refusals say what to do next. Never resend work whose delivery is uncertain.
 
 Details: tela web <command> --help, or
-https://github.com/LJY0317/ChatGPT-Tela/blob/main/docs/multi-provider-web-delegation.md`;
+https://github.com/LJY0317/Tela/blob/main/docs/multi-provider-web-delegation.md`;
 
 /** Only what a caller needs before running the command; results explain the rest. */
 const COMMAND_HELP: Readonly<Record<string, string>> = {

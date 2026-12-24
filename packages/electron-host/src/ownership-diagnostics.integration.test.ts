@@ -50,7 +50,7 @@ test("production Electron host lease reaches renderer failure attribution throug
     expect(typeof failed).toBe("function");
     withDiagnosticContext({ scope_fingerprint: scope, turn_fingerprint: turn, request_fingerprint: request,
       operation_fingerprint: operation, lease_fingerprint: diagnosticFingerprint(surface.leaseId) }, () => {
-      emitDiagnosticEvent("chatgpt_tela_work", "web_turn_plan", { context_mode: "retained-delta" });
+      emitDiagnosticEvent("tela_work", "web_turn_plan", { context_mode: "retained-delta" });
     });
     const details = { id: 91, webContentsId: 17, url: "https://gemini.google.com/conversation?private=1",
       method: "POST", resourceType: "xhr", fromCache: false, timestamp: 1000 };
@@ -58,7 +58,7 @@ test("production Electron host lease reaches renderer failure attribution throug
       responseHeaders: { "content-type": ["text/event-stream; charset=utf-8"] }, error: "net::ERR_ABORTED" });
     withDiagnosticContext({ scope_fingerprint: scope, turn_fingerprint: turn, request_fingerprint: request,
       operation_fingerprint: operation, lease_fingerprint: diagnosticFingerprint(surface.leaseId) }, () => {
-      emitDiagnosticEvent("chatgpt_tela_work", "web_turn_failed");
+      emitDiagnosticEvent("tela_work", "web_turn_failed");
     });
     await new Promise<void>(resolve => setImmediate(resolve));
 

@@ -12,7 +12,7 @@ export function registerTemporaryFixtureCleanup() {
     const absolute = resolve(directory);
     const filename = basename(absolute);
     if (realpathSync(dirname(absolute)) !== temporaryRoot
-      || !(filename.startsWith("tela-") || filename.startsWith("chatgpt-tela-maintenance-") || filename.startsWith("chatgpt-tela-lifecycle-"))
+      || !filename.startsWith("tela-")
       || (existsSync(absolute) && (lstatSync(absolute).isSymbolicLink() || !lstatSync(absolute).isDirectory()))) {
       throw new Error("Test fixture cleanup requires its exact owned temporary directory");
     }

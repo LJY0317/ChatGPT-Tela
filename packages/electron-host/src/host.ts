@@ -73,7 +73,7 @@ function observeSessionStorage(session: ElectronProfileSessionLike | undefined, 
   const signature = `${snapshot.state}:${snapshot.fingerprint ?? ""}`;
   if (observedStorage.get(session) === signature) return;
   observedStorage.set(session, signature);
-  withDiagnosticContext(origin, () => emitDiagnosticEvent("chatgpt_tela_browser", "session_storage_observed", {
+  withDiagnosticContext(origin, () => emitDiagnosticEvent("tela_browser", "session_storage_observed", {
     storage_state: snapshot.state,
     ...(snapshot.fingerprint ? { storage_generation_fingerprint: snapshot.fingerprint } : {}),
   }));
@@ -187,7 +187,7 @@ export function createElectronBrowserHost(input: {
       surface_fingerprint: diagnosticFingerprint(JSON.stringify([input.profileId, taskId, epochId])) };
     // Link renderer diagnostics to the logical epoch once; later network events
     // intentionally carry no stale Native turn authority.
-    withDiagnosticContext(origin, () => emitDiagnosticEvent("chatgpt_tela_browser", "renderer_surface_bound", {
+    withDiagnosticContext(origin, () => emitDiagnosticEvent("tela_browser", "renderer_surface_bound", {
       scope_fingerprint: diagnosticFingerprint(taskId), epoch_fingerprint: diagnosticFingerprint(epochId),
     }));
     const browserSession = (window.webContents as unknown as { readonly session?: ElectronProfileSessionLike }).session;
@@ -214,14 +214,14 @@ export function createElectronBrowserHost(input: {
       const previous = navigationChange;
       navigationChange = new AbortController();
       previous.abort();
-      withDiagnosticContext(origin, () => emitDiagnosticEvent("chatgpt_tela_browser", "renderer_navigation_observation", {
+      withDiagnosticContext(origin, () => emitDiagnosticEvent("tela_browser", "renderer_navigation_observation", {
         document_generation: documentGeneration, phase: error ? "failed" : pending ? "pending" : "ready",
       }));
     };
     const pageNavigation = { current: () => ({ pending: navigationPending,
       signal: navigationChange.signal, ...(navigationError ? { error: navigationError } : {}) }) };
     const invalidateDocument = (cause: string) => {
-      withDiagnosticContext(origin, () => emitDiagnosticEvent("chatgpt_tela_browser", "renderer_document_invalidated", {
+      withDiagnosticContext(origin, () => emitDiagnosticEvent("tela_browser", "renderer_document_invalidated", {
         document_generation: documentGeneration, reason_class: cause,
       }));
       documentController.abort(new Error("owned browser document was replaced or lost"));
@@ -287,7 +287,7 @@ export function createElectronBrowserHost(input: {
     ] as const) {
       const listener = (...args: unknown[]) => {
         observed++;
-        withDiagnosticContext(origin, () => emitDiagnosticEvent("chatgpt_tela_browser", stage, {
+        withDiagnosticContext(origin, () => emitDiagnosticEvent("tela_browser", stage, {
           event_count: observed,
           document_generation: documentGeneration,
           ...(["unresponsive", "responsive"].includes(event)
@@ -362,7 +362,7 @@ export function createElectronBrowserHost(input: {
       window.setBounds?.({ width, height });
     };
     const recordInspection = (action: string) => withDiagnosticContext(origin, () =>
-      emitDiagnosticEvent("chatgpt_tela_browser", "inspection_window_action", {
+      emitDiagnosticEvent("tela_browser", "inspection_window_action", {
         action, owned_document_live: !documentController.signal.aborted, document_generation: documentGeneration,
         observation_revision: inspection.observationCurrent().revision,
         observation_pending: inspection.observationCurrent().pending,
@@ -473,7 +473,7 @@ export function createElectronBrowserHost(input: {
           shutdownSignal,
         );
         if (drain.initialCount > 0) {
-          withDiagnosticContext(origin, () => emitDiagnosticEvent("chatgpt_tela_browser", "renderer_release_network_drain", {
+          withDiagnosticContext(origin, () => emitDiagnosticEvent("tela_browser", "renderer_release_network_drain", {
             timed_out: drain.timedOut,
             remaining_count: drain.remainingCount,
             initial_count: drain.initialCount,

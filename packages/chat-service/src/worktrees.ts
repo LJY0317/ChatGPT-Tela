@@ -30,7 +30,7 @@ import { ChatWorkspaceRegistry, type ChatWorkspace } from "./workspaces";
 
 const execFileAsync = promisify(execFile);
 const MAX_GIT_OUTPUT = 4 * 1024 * 1024;
-const WORKTREE_MARKER = "chatgpt-tela-owner-v1.json";
+const WORKTREE_MARKER = "tela-owner-v1.json";
 /** An unused worktree is retired after this long, and only when nothing in it would be lost. */
 export const MANAGED_WORKTREE_IDLE_MS = 30 * 24 * 60 * 60 * 1000;
 

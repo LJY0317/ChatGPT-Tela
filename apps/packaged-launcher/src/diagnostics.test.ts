@@ -33,7 +33,7 @@ test("packaged incidents use bounded product sources and never embed private pay
   const logsRoot = mkdtempSync(join(tmpdir(), "tela-packaged-diagnostics-"));
   try {
     writeFileSync(join(logsRoot, "web.diagnostics.jsonl"), JSON.stringify({
-      ts: "2026-10-08T00:00:00Z", event: "chatgpt_tela_work", stage: "web_turn_timeout",
+      ts: "2026-10-08T00:00:00Z", event: "tela_work", stage: "web_turn_timeout",
       prompt: "synthetic private payload", url: "https://synthetic-private.example",
     }) + "\n");
     const record = runPackagedDiagnosticsCommand(["diagnostics", "record", "--at",

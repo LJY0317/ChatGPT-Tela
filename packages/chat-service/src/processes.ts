@@ -388,7 +388,7 @@ export class ChatProcessManager {
         // Any archive failure leaves the original hot evidence intact.
         try { this.#archiveCompleted([...this.#operations.values()]); }
         catch (error) {
-          emitDiagnosticEvent("chatgpt_tela_chat", "process_completion_archive_failed", {
+          emitDiagnosticEvent("tela_chat", "process_completion_archive_failed", {
             reason_class: diagnosticFailureClass(error),
             registry_count: this.#operations.size, archive_limit: MAX_COMPLETED_ARCHIVE,
           });
@@ -400,7 +400,7 @@ export class ChatProcessManager {
         this.#archive = new ProcessCompletionArchive(`${this.#storePath}.completed.sqlite`, this.#requestKey, MAX_COMPLETED_ARCHIVE);
       }
     } catch (error) {
-      emitDiagnosticEvent("chatgpt_tela_chat", "process_recovery_failed", {
+      emitDiagnosticEvent("tela_chat", "process_recovery_failed", {
         phase: recoveryPhase,
         reason_class: diagnosticFailureClass(error),
         registry_count: this.#operations.size,
@@ -425,7 +425,7 @@ export class ChatProcessManager {
     const contents = `${JSON.stringify(store, null, 2)}\n`;
     const bytes = Buffer.byteLength(contents, "utf8");
     if (bytes > MAX_STORE_BYTES) {
-      emitDiagnosticEvent("chatgpt_tela_chat", "process_state_storage_failed", {
+      emitDiagnosticEvent("tela_chat", "process_state_storage_failed", {
         reason_class: "storage_capacity", store_bytes: bytes, store_limit_bytes: MAX_STORE_BYTES,
         registry_count: this.#operations.size,
       });
@@ -434,7 +434,7 @@ export class ChatProcessManager {
     try {
       replaceProcessState(this.#storePath, contents);
     } catch (error) {
-      emitDiagnosticEvent("chatgpt_tela_chat", "process_state_storage_failed", {
+      emitDiagnosticEvent("tela_chat", "process_state_storage_failed", {
         reason_class: diagnosticFailureClass(error) === "storage_capacity" ? "storage_capacity" : "storage_failure",
         store_bytes: bytes, store_limit_bytes: MAX_STORE_BYTES,
         registry_count: this.#operations.size,
@@ -487,7 +487,7 @@ export class ChatProcessManager {
     }
     // Ordinary completions are not incidents. Keep this structural receipt
     // for a one-off legacy backlog drain, not every short shell command.
-    if (completed.length > 1) emitDiagnosticEvent("chatgpt_tela_chat", "process_completion_archived", {
+    if (completed.length > 1) emitDiagnosticEvent("tela_chat", "process_completion_archived", {
       registry_count: this.#operations.size, archived_count: this.#archive.count(),
       archive_limit: MAX_COMPLETED_ARCHIVE,
     });
@@ -498,7 +498,7 @@ export class ChatProcessManager {
     catch (error) {
       // The command has already completed. Failed completion archival
       // cannot revoke its committed hot receipt or authorize replay.
-      emitDiagnosticEvent("chatgpt_tela_chat", "process_completion_archive_failed", {
+      emitDiagnosticEvent("tela_chat", "process_completion_archive_failed", {
         reason_class: diagnosticFailureClass(error),
         registry_count: this.#operations.size, archive_limit: MAX_COMPLETED_ARCHIVE,
       });
@@ -546,7 +546,7 @@ export class ChatProcessManager {
         for (const operation of expiredUnclaimed) this.#noLiveOwner.delete(operation.operationId);
       } catch (error) {
         for (const operation of expiredUnclaimed) this.#operations.set(operation.operationId, operation);
-        emitDiagnosticEvent("chatgpt_tela_chat", "process_retirement_failed", {
+        emitDiagnosticEvent("tela_chat", "process_retirement_failed", {
           reason_class: diagnosticFailureClass(error), registry_count: this.#operations.size,
         });
       }
@@ -919,7 +919,7 @@ export class ChatProcessManager {
     try {
       this.#prune(true);
     } catch (error) {
-      emitDiagnosticEvent("chatgpt_tela_chat", "process_retirement_failed", {
+      emitDiagnosticEvent("tela_chat", "process_retirement_failed", {
         reason_class: diagnosticFailureClass(error), registry_count: this.#operations.size,
         registry_limit: MAX_OPERATIONS,
       });
@@ -930,7 +930,7 @@ export class ChatProcessManager {
       withDiagnosticContext({
         operation_fingerprint: diagnosticFingerprint(operationId),
         scope_fingerprint: diagnosticFingerprint(workspace.id),
-      }, () => emitDiagnosticEvent("chatgpt_tela_chat", "process_capacity_rejected", {
+      }, () => emitDiagnosticEvent("tela_chat", "process_capacity_rejected", {
         reason_class: "capacity_exhausted", registry_count: occupancy.registryCount,
         registry_limit: occupancy.registryLimit, unknown_count: occupancy.unknownCount,
         active_count: occupancy.activeCount,
@@ -946,7 +946,7 @@ export class ChatProcessManager {
     const startedAt = new Date().toISOString();
     const diagnostic = diagnosticContext();
     const diagnosticOrigin = { ...diagnostic, operation_fingerprint: diagnosticFingerprint(operationId), scope_fingerprint: diagnostic.scope_fingerprint ?? diagnosticFingerprint(workspace.id) };
-    const processDiagnostic = (stage: string, fields: Record<string, string | number | boolean> = {}) => withDiagnosticContext(diagnosticOrigin, () => emitDiagnosticEvent("chatgpt_tela_chat", stage, {
+    const processDiagnostic = (stage: string, fields: Record<string, string | number | boolean> = {}) => withDiagnosticContext(diagnosticOrigin, () => emitDiagnosticEvent("tela_chat", stage, {
       duration_ms: diagnosticDurationMs(Date.parse(startedAt)), ...fields,
     }));
     const reserved: DurableOperation = Object.freeze({
@@ -1206,19 +1206,19 @@ export class ChatProcessManager {
       operation_fingerprint: diagnosticFingerprint(operation.operationId),
       wait_kind: "completion",
     };
-    emitDiagnosticEvent("chatgpt_tela_chat", "process_wait_started", diagnostic);
+    emitDiagnosticEvent("tela_chat", "process_wait_started", diagnostic);
     try {
       const current = await this.#awaitSettlement(operation, input.signal);
       if (!["exited", "signaled", "spawn_failed"].includes(current.state)) {
         throw new Error("the process owner returned without a terminal result");
       }
       const snapshot = await this.#snapshot(current, true);
-      emitDiagnosticEvent("chatgpt_tela_chat", "process_wait_completed", {
+      emitDiagnosticEvent("tela_chat", "process_wait_completed", {
         ...diagnostic, duration_ms: diagnosticDurationMs(startedAt), state: snapshot.state,
       });
       return snapshot;
     } catch (error) {
-      emitDiagnosticEvent("chatgpt_tela_chat", "process_wait_failed", {
+      emitDiagnosticEvent("tela_chat", "process_wait_failed", {
         ...diagnostic, duration_ms: diagnosticDurationMs(startedAt),
         reason_class: input.signal?.aborted ? "observer_aborted" : diagnosticFailureClass(error),
         abort_observed: input.signal?.aborted === true,

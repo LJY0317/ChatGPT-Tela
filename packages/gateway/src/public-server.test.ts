@@ -5,8 +5,8 @@ import { observeDiagnosticEvents, type StructuralDiagnosticEvent } from "@tela/c
 import { LocalChatPermissionError, type ChatCapabilityContract } from "@tela/service-protocol";
 import { createPublicMcpServer } from "./public-server";
 import {
-  CHATGPT_TELA_REVIEW_RESOURCE_MIME_TYPE,
-  CHATGPT_TELA_REVIEW_RESOURCE_URI,
+  TELA_REVIEW_RESOURCE_MIME_TYPE,
+  TELA_REVIEW_RESOURCE_URI,
 } from "./review-widget";
 
 function text(result: Awaited<ReturnType<Client["callTool"]>>): string {
@@ -46,8 +46,7 @@ test("local ordinary MCP tools follow runtime capabilities and share the origina
     expect((await list()).map(t => t.name).sort()).toEqual([
       "read", "show_changes",
     ].sort());
-    expect((await invoke("show_changes"))._meta).toMatchObject({ ui: { resourceUri: CHATGPT_TELA_REVIEW_RESOURCE_URI } });
-    expect((await client.callTool({ name: "chatgpt_tela_chat_capability_call", arguments: { capability: "read", arguments: args } })).isError).toBe(true);
+    expect((await invoke("show_changes"))._meta).toMatchObject({ ui: { resourceUri: TELA_REVIEW_RESOURCE_URI } });
     catalog.push(contract("apply_patch", "workspace_write"), contract("future_runtime_tool", "workspace_write"));
     const listed = await list();
     const patch = listed.find(t => t.name === "apply_patch");
@@ -63,7 +62,6 @@ test("local ordinary MCP tools follow runtime capabilities and share the origina
     expect((await invoke("apply_patch")).isError).toBe(true);
     expect((await list()).some(t => t.name === "apply_patch")).toBe(false);
     expect((await invoke("apply_patch")).isError).toBe(true);
-    expect((await client.callTool({ name: "chatgpt_tela_codex_tool_call", arguments: {} })).isError).toBe(true);
   } finally { await client.close(); await server.close(); }
 });
 
@@ -157,7 +155,6 @@ test("standard local view advertises direct read-only tools, never the mixed-eff
     expect(tools.every(t => t.annotations?.readOnlyHint === true)).toBe(true);
     expect(client.getInstructions()).not.toContain("DevSpace");
     expect(client.getInstructions()).toContain("reuse its workspace_id");
-    expect((await client.callTool({ name: "chatgpt_tela_chat_capability_call", arguments: { capability: "list_directory" } })).isError).toBe(true);
     expect((await client.callTool({ name: "list_worktrees", arguments: {} })).isError).toBe(true);
     expect(JSON.parse(text(await client.callTool({ name: "list_directory", arguments: {} })))).toEqual({ capability: "list_directory" });
   } finally { await client.close(); await server.close(); }
@@ -175,7 +172,7 @@ test("pre-dispatch rejections emit bounded reason_class without payloads or post
   let denyLookup = false;
   const events: StructuralDiagnosticEvent[] = [];
   const stop = observeDiagnosticEvents(event => {
-    if (event.event === "chatgpt_tela_mcp") events.push(event);
+    if (event.event === "tela_mcp") events.push(event);
   });
   const server = createPublicMcpServer({
     transport: "remote",

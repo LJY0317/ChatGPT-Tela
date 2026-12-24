@@ -96,7 +96,7 @@ export class LocalServiceSupervisor {
     const descriptor = readServiceRuntimeDescriptor(input.descriptorPath);
     if (!descriptor) {
       if (this.#observedStatus.get(input.service) !== "absent") {
-        emitDiagnosticEvent("chatgpt_tela_service", "descriptor_absent", { service: input.service });
+        emitDiagnosticEvent("tela_service", "descriptor_absent", { service: input.service });
         this.#observedStatus.set(input.service, "absent");
       }
       return undefined;
@@ -110,7 +110,7 @@ export class LocalServiceSupervisor {
       const status = await new LocalServiceClient(exact).status(deadline.signal, { shutdownReadiness: input.shutdownReadiness === true });
       const observation = `${exact.instanceId}:${status.state}`;
       if (this.#observedStatus.get(input.service) !== observation) {
-        emitDiagnosticEvent("chatgpt_tela_service", "status_ready", {
+        emitDiagnosticEvent("tela_service", "status_ready", {
           service: input.service, state: status.state, duration_ms: diagnosticDurationMs(startedAt),
         });
         this.#observedStatus.set(input.service, observation);
@@ -120,7 +120,7 @@ export class LocalServiceSupervisor {
       this.#observedStatus.delete(input.service);
       if (error instanceof ServiceHttpError || error instanceof ServiceStatusValidationError) throw error;
       if (pidAlive(exact.pid)) {
-        emitDiagnosticEvent("chatgpt_tela_service", "status_endpoint_failed", {
+        emitDiagnosticEvent("tela_service", "status_endpoint_failed", {
           service: input.service,
           duration_ms: diagnosticDurationMs(startedAt),
         });
@@ -128,7 +128,7 @@ export class LocalServiceSupervisor {
       }
       // Observation never unlinks a shared pathname: a successor may publish
       // at any time. The runtime owner cleans up; a new owner publishes atomically.
-      emitDiagnosticEvent("chatgpt_tela_service", "stale_descriptor_observed", {
+      emitDiagnosticEvent("tela_service", "stale_descriptor_observed", {
         service: input.service,
         duration_ms: diagnosticDurationMs(startedAt),
       });
@@ -174,7 +174,7 @@ export class LocalServiceSupervisor {
         throw error;
       });
       if (existing) {
-        emitDiagnosticEvent("chatgpt_tela_service", "ensure_reused", {
+        emitDiagnosticEvent("tela_service", "ensure_reused", {
           service: input.service,
           duration_ms: diagnosticDurationMs(startedAt),
         });
@@ -196,7 +196,7 @@ export class LocalServiceSupervisor {
         },
       });
       child.unref();
-      emitDiagnosticEvent("chatgpt_tela_service", "spawned", { service: input.service });
+      emitDiagnosticEvent("tela_service", "spawned", { service: input.service });
       const deadline = Date.now() + timeoutMs;
       let lastError: unknown;
       while (Date.now() < deadline) {
@@ -214,7 +214,7 @@ export class LocalServiceSupervisor {
           const requestDeadline = deadlineSignal(500);
           try {
             const status = await new LocalServiceClient(exact).status(requestDeadline.signal);
-            emitDiagnosticEvent("chatgpt_tela_service", "ensure_ready", {
+            emitDiagnosticEvent("tela_service", "ensure_ready", {
               service: input.service,
               duration_ms: diagnosticDurationMs(startedAt),
             });
@@ -227,7 +227,7 @@ export class LocalServiceSupervisor {
         }
       }
       if (child.pid && pidAlive(child.pid)) child.kill("SIGTERM");
-      emitDiagnosticEvent("chatgpt_tela_service", "ensure_failed", {
+      emitDiagnosticEvent("tela_service", "ensure_failed", {
         service: input.service,
         duration_ms: diagnosticDurationMs(startedAt),
       });
@@ -249,10 +249,10 @@ export class LocalServiceSupervisor {
     const deadline = startedAt + budget;
     const running = await this.current({ service: input.service, descriptorPath: input.descriptorPath });
     if (!running) {
-      emitDiagnosticEvent("chatgpt_tela_service", "shutdown_already_stopped", { service: input.service });
+      emitDiagnosticEvent("tela_service", "shutdown_already_stopped", { service: input.service });
       return false;
     }
-    emitDiagnosticEvent("chatgpt_tela_service", "shutdown_start", { service: input.service });
+    emitDiagnosticEvent("tela_service", "shutdown_start", { service: input.service });
     if (Date.now() >= deadline) throw new Error("service shutdown deadline expired before request");
     const requestDeadline = deadlineSignal(Math.min(2_000, deadline - Date.now()));
     try {
@@ -265,7 +265,7 @@ export class LocalServiceSupervisor {
       // still be draining children; never restore over an unfinished shutdown.
       if (!pidAlive(running.descriptor.pid)) {
         // The daemon owns descriptor cleanup. After its exit this shared path may belong to a successor.
-        emitDiagnosticEvent("chatgpt_tela_service", "shutdown_complete", {
+        emitDiagnosticEvent("tela_service", "shutdown_complete", {
           service: input.service,
           duration_ms: diagnosticDurationMs(startedAt),
         });
@@ -273,7 +273,7 @@ export class LocalServiceSupervisor {
       }
       await sleep(100);
     }
-    emitDiagnosticEvent("chatgpt_tela_service", "shutdown_timeout", {
+    emitDiagnosticEvent("tela_service", "shutdown_timeout", {
       service: input.service,
       duration_ms: diagnosticDurationMs(startedAt),
     });

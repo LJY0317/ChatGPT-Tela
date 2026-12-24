@@ -67,7 +67,7 @@ describe("packaged binary payload ownership", () => {
       const source = join(root, "source.app"), target = join(root, "installed.app"), metadataRoot = join(root, "state/app");
       mkdirSync(join(source, "Contents/MacOS"), { recursive: true });
       copyFileSync("/bin/echo", join(source, "Contents/MacOS/probe"));
-      writeFileSync(join(source, "Contents/Info.plist"), `<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>probe</string><key>CFBundleIdentifier</key><string>org.chatgpt-tela.signature-fixture</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>`);
+      writeFileSync(join(source, "Contents/Info.plist"), `<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>probe</string><key>CFBundleIdentifier</key><string>org.tela.signature-fixture</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>`);
       execFileSync("/usr/bin/codesign", ["--force", "--sign", "-", source], { stdio: "pipe" });
       const manifestPath = join(root, "state/ownership-v1.json");
       const manifest = await ensureOwnershipManifest({ path: manifestPath, productVersion: "1.2.3" });

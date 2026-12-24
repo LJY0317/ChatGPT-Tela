@@ -1833,7 +1833,7 @@ test("broker correlates submitted receipt and final outcome once per ask across 
         id: "gemini",
         async getCapabilities() { return { modes: ["task", "chat"], connectors: true, approvals: true, models: [] }; },
         async openSession(input) {
-          emitDiagnosticEvent("chatgpt_tela_work", "web_composer_waiting", {
+          emitDiagnosticEvent("tela_work", "web_composer_waiting", {
             provider_kind: "gemini", status: "waiting",
           });
           if (selection.model === "fail-open") {
@@ -1932,7 +1932,7 @@ test("broker correlates submitted receipt and final outcome once per ask across 
 
     expect(byReq(completedFp!).filter(e => e.stage === "web_composer_waiting")).toHaveLength(1);
     expect(byReq(completedFp!).filter(e => e.stage === "web_ask_submitted_receipt")).toEqual([expect.objectContaining({
-      event: "chatgpt_tela_work", stage: "web_ask_submitted_receipt", scope_fingerprint: scopeFp,
+      event: "tela_work", stage: "web_ask_submitted_receipt", scope_fingerprint: scopeFp,
       provider_kind: "gemini", profile_slot: 1, mode: "task", kind: "new",
       delegation_fingerprint: diagnosticFingerprint(completed.session.id),
       turn_fingerprint: diagnosticFingerprint(completed.turn.id),
@@ -1940,7 +1940,7 @@ test("broker correlates submitted receipt and final outcome once per ask across 
       status: "running", state: "submitted", submitted: true, archive_error: false,
     })]);
     expect(byReq(completedFp!).filter(e => e.stage === "web_ask_outcome")).toEqual([expect.objectContaining({
-      event: "chatgpt_tela_work", stage: "web_ask_outcome", scope_fingerprint: scopeFp,
+      event: "tela_work", stage: "web_ask_outcome", scope_fingerprint: scopeFp,
       provider_kind: "gemini", profile_slot: 1, mode: "task", kind: "new",
       delegation_fingerprint: diagnosticFingerprint(completed.session.id),
       turn_fingerprint: diagnosticFingerprint(completed.turn.id),

@@ -179,7 +179,7 @@ describe("service registration ownership", () => {
     const definitionPath = join(root, "systemd", "tela-chat.service");
     const markerPath = join(root, "markers", "chat.json");
     const definition = { platform: "linux" as const,
-      content: "[Unit]\nDescription=ChatGPT Tela Chat\n[Service]\nExecStart=/fixture/tela chat\n[Install]\nWantedBy=default.target\n" };
+      content: "[Unit]\nDescription=Tela Chat\n[Service]\nExecStart=/fixture/tela chat\n[Install]\nWantedBy=default.target\n" };
     const runner = new LinuxInstallFixtureRunner(definitionPath);
     const manifest = createOwnershipManifest("1.2.3");
     writeOwnershipManifest(manifestPath, manifest);

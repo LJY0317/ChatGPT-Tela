@@ -162,7 +162,7 @@ async function startMcpHttpServer(input: {
   };
 
   const reportSessionCloseFailure = (error: unknown): void => {
-    emitDiagnosticEvent("chatgpt_tela_mcp", "mcp_session_close_failed", diagnosticFailureFields(error));
+    emitDiagnosticEvent("tela_mcp", "mcp_session_close_failed", diagnosticFailureFields(error));
   };
 
   const armIdleTimer = (sessionId: string, entry: SessionEntry): void => {
@@ -225,7 +225,7 @@ async function startMcpHttpServer(input: {
     transport.send = async (...args) => {
       try { await send(...args); }
       catch (error) {
-        emitDiagnosticEvent("chatgpt_tela_mcp", "mcp_transport_send_failed", { connection_fingerprint: connectionFingerprint, ...diagnosticFailureFields(error) });
+        emitDiagnosticEvent("tela_mcp", "mcp_transport_send_failed", { connection_fingerprint: connectionFingerprint, ...diagnosticFailureFields(error) });
         throw error;
       }
       observeMcpEnvelope(args[0], connectionFingerprint, "emitted");
@@ -296,11 +296,11 @@ async function startMcpHttpServer(input: {
       // authorized only by its bearer token, and hosted clients (Gemini) send
       // their own Origin while registering, so it is not refused there.
       if (!oauth && request.headers.has("origin")) {
-        emitDiagnosticEvent("chatgpt_tela_mcp", "mcp_http_rejected", { reason_class: "browser_origin", http_status: 403 });
+        emitDiagnosticEvent("tela_mcp", "mcp_http_rejected", { reason_class: "browser_origin", http_status: 403 });
         return errorResponse(403, "Browser-origin MCP requests are not accepted");
       }
       if (bearerToken !== undefined && !sameSecret(bearer(request), bearerToken)) {
-        emitDiagnosticEvent("chatgpt_tela_mcp", "mcp_http_rejected", { reason_class: "authentication_rejected", http_status: 401 });
+        emitDiagnosticEvent("tela_mcp", "mcp_http_rejected", { reason_class: "authentication_rejected", http_status: 401 });
         return Response.json({
           jsonrpc: "2.0",
           error: { code: -32001, message: `Invalid ${PRODUCT_BRAND.name} MCP authorization` },
@@ -309,7 +309,7 @@ async function startMcpHttpServer(input: {
       }
       const verification = oauth?.verifyRequest(request);
       if (oauth && verification && !verification.ok) {
-        emitDiagnosticEvent("chatgpt_tela_mcp", "mcp_http_rejected", {
+        emitDiagnosticEvent("tela_mcp", "mcp_http_rejected", {
           reason_class: `oauth_token_${verification.reason}`,
           http_status: 401,
         });
@@ -329,7 +329,7 @@ async function startMcpHttpServer(input: {
         try {
           parsedBody = await request.json();
         } catch {
-          emitDiagnosticEvent("chatgpt_tela_mcp", "mcp_http_rejected", { reason_class: "invalid_json", http_status: 400,
+          emitDiagnosticEvent("tela_mcp", "mcp_http_rejected", { reason_class: "invalid_json", http_status: 400,
             connection_observed: false, connection_header_present: sessionId !== undefined });
           return errorResponse(400, "MCP request body must be valid JSON");
         }
@@ -357,7 +357,7 @@ async function startMcpHttpServer(input: {
         entryClass = !entry ? "missing" : oauth && entry.grantId !== principal?.grantId ? "grant_mismatch" : "closed";
         if (!stateless || entryClass === "grant_mismatch" || request.method !== "POST") {
           if (request.method === "POST") observeMcpEnvelope(parsedBody, undefined, "received");
-          emitDiagnosticEvent("chatgpt_tela_mcp", "mcp_http_rejected", { reason_class: "unknown_connection", http_status: 404,
+          emitDiagnosticEvent("tela_mcp", "mcp_http_rejected", { reason_class: "unknown_connection", http_status: 404,
             entry_class: entryClass, connection_observed: false, connection_header_present: true });
           return errorResponse(404, "Unknown or closed MCP session");
         }
@@ -375,7 +375,7 @@ async function startMcpHttpServer(input: {
         try {
           const entry = await createSession(url, principal.grantId, true);
           void lifecycle.responseFinished.then(() => closeEntry(undefined, entry)).catch(reportSessionCloseFailure);
-          emitDiagnosticEvent("chatgpt_tela_mcp", "mcp_stateless_request", {
+          emitDiagnosticEvent("tela_mcp", "mcp_stateless_request", {
             connection_header_present: sessionId !== undefined, ...(entryClass ? { entry_class: entryClass } : {}),
             connection_fingerprint: entry.connectionFingerprint,
           });
@@ -388,7 +388,7 @@ async function startMcpHttpServer(input: {
 
       if (request.method !== "POST" || !isInitializeRequest(parsedBody)) {
         if (request.method === "POST") observeMcpEnvelope(parsedBody, undefined, "received");
-        emitDiagnosticEvent("chatgpt_tela_mcp", "mcp_http_rejected", { reason_class: "missing_connection", http_status: 400,
+        emitDiagnosticEvent("tela_mcp", "mcp_http_rejected", { reason_class: "missing_connection", http_status: 400,
           connection_observed: false, connection_header_present: request.headers.has("mcp-session-id"),
           protocol_header_present: request.headers.has("mcp-protocol-version") });
         return errorResponse(400, "MCP request requires a valid session or initialize request");
