@@ -1,4 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
+import { imageMimeType } from "@tela/core";
 import type { ChatWorkspaceRegistry } from "./workspaces";
 import { resolveExistingWorkspacePath } from "./paths";
 
@@ -23,15 +24,6 @@ export interface ChatImageReadResult {
   readonly mimeType: string;
   readonly sizeBytes: number;
   readonly imageBase64: string;
-}
-
-function imageMimeType(bytes: Buffer): string | undefined {
-  if (bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
-  if (bytes.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) return "image/jpeg";
-  const head = bytes.subarray(0, 12).toString("latin1");
-  if (head.startsWith("GIF87a") || head.startsWith("GIF89a")) return "image/gif";
-  if (head.startsWith("RIFF") && head.endsWith("WEBP")) return "image/webp";
-  return undefined;
 }
 
 export interface ChatReadManyResult extends ChatReadResult {

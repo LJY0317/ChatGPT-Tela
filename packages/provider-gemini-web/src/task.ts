@@ -1,3 +1,4 @@
+import type { BrowserMemoryFile } from "@tela/browser-host";
 import { EventEmitter, once } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -100,7 +101,7 @@ export interface GeminiTaskProvider {
   getTurnCheckpoint(session: DelegationSession, turnId: string): GeminiTurnCheckpoint | undefined;
   getObservationUnconfirmedReason?(session: DelegationSession, turnId: string): string | undefined;
   restoreTurn(session: DelegationSession, checkpoint: GeminiTurnCheckpoint): void;
-  steerTask(session: DelegationSession, turnId: string, instruction: string, steeringId?: string): Promise<void>;
+  steerTask(session: DelegationSession, turnId: string, instruction: string, steeringId?: string, attachments?: readonly BrowserMemoryFile[]): Promise<void>;
   cancelTurn(session: DelegationSession, turnId: string): Promise<boolean>;
   approvePendingToolCall(
     session: DelegationSession,
@@ -685,7 +686,7 @@ export class GeminiTaskAdapter {
     }
   }
 
-  async steerTask(taskId: string, instruction: string, steeringId: string = randomUUID()): Promise<GeminiTaskSnapshot> {
+  async steerTask(taskId: string, instruction: string, steeringId: string = randomUUID(), attachments?: readonly BrowserMemoryFile[]): Promise<GeminiTaskSnapshot> {
     if (!instruction.trim()) throw new Error("Gemini Task steering instruction must be non-empty");
     if (!validTaskId(steeringId)) throw new Error("Gemini Task steering id must be a UUID");
     const fingerprint = steeringFingerprint(instruction);
@@ -724,7 +725,7 @@ export class GeminiTaskAdapter {
       });
       this.store.write(pending);
       try {
-        await this.options.provider.steerTask(session, current.turn!.id, instruction, steeringId);
+        await this.options.provider.steerTask(session, current.turn!.id, instruction, steeringId, attachments);
         const checkpoint = this.options.provider.getTurnCheckpoint(session, current.turn!.id);
         const confirmed = checkpoint?.steering?.at(-1);
         if (!checkpoint || checkpoint.id !== current.turn!.id || checkpoint.prompt !== current.turn!.prompt

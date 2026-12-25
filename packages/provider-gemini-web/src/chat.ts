@@ -8,6 +8,7 @@ import {
   waitForUiRecheck, waitForDomMutationOrRecheck,
   ComposerDraftStore, clearOwnedTextDraft, normalizeComposerDraftText, type ComposerDraftRecord,
   type BrowserHost,
+  type BrowserMemoryFile,
   type BrowserPageAutomation,
   type BrowserSurfaceLease,
 } from "@tela/browser-host";
@@ -42,6 +43,7 @@ import {
   type GeminiApprovalObservation,
   type GeminiApprovalSnapshot,
 } from "./approval";
+import { attachGeminiImages } from "./attachments";
 import { selectGeminiConnector } from "./connector";
 import { describeHistoryEntry, HistoryRenameFence, hasAgentHistoryPrefix, historyConversationFingerprint, historyPrefixState, settleHistoryAnimations, type ObservedHistoryPrefix } from "./history-title";
 import { geminiDiagnostic, geminiFailureReason } from "./diagnostics";
@@ -216,6 +218,8 @@ export interface GeminiWebChatProviderOptions {
   readonly profileSlot: number;
   readonly profileUserDataDir?: string;
   readonly connectorName?: string;
+  /** Pictures for the prompt this runtime was made for; steering brings its own. */
+  readonly attachments?: readonly BrowserMemoryFile[];
   readonly approvalPolicy?: GeminiApprovalPolicy;
   readonly model?: string;
   readonly effort?: string;
@@ -229,6 +233,7 @@ export interface GeminiSubmitTurnInput extends SubmitDelegationTurnInput {
   readonly model?: string;
   readonly effort?: string;
   readonly requireIdle?: boolean;
+  readonly attachments?: readonly BrowserMemoryFile[];
 }
 
 /** Read-only Task response controls. A generic copy button inside answer/code,
@@ -1630,6 +1635,12 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       }, state.controller.signal);
       snapshot = await this.observe(state);
     }
+    const attachments = steering ? input.attachments : this.options.attachments;
+    if (attachments?.length) {
+      boundary = "attachment";
+      await attachGeminiImages(state.page, attachments, state.controller.signal);
+      snapshot = await this.observe(state);
+    }
     boundary = "composer";
     this.assertPreparationConversation(state, snapshot);
     assertHistory();
@@ -2346,7 +2357,8 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       ...(checkpoint.steering ? { steering: checkpoint.steering.map(entry => ({ ...entry })) } : {}) });
   }
 
-  async steerTask(session: DelegationSession, turnId: string, instruction: string, steeringId?: string): Promise<void> {
+  async steerTask(session: DelegationSession, turnId: string, instruction: string, steeringId?: string,
+    attachments?: readonly BrowserMemoryFile[]): Promise<void> {
     const state = this.requireSession(session);
     const turn = state.turns.get(turnId);
     if (session.mode !== "task" || !turn) {
@@ -2355,7 +2367,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     if (!instruction.trim()) throw new Error("Gemini Task steering instruction must be non-empty");
     // Steering uses the same pre-input ownership/mode readiness as follow-up;
     // the /app/ route heuristic alone cannot override a saved Task mode.
-    await this.submitTurn(session, { prompt: instruction }, { turn, ...(steeringId !== undefined ? { steeringId } : {}) });
+    await this.submitTurn(session, { prompt: instruction, ...(attachments?.length ? { attachments } : {}) }, { turn, ...(steeringId !== undefined ? { steeringId } : {}) });
   }
 
   async steerTurn(session: DelegationSession, turnId: string, instruction: string, operationId: string): Promise<GeminiNativeSteeringResult> {

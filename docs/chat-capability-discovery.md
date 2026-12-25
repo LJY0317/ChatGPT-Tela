@@ -10,7 +10,7 @@ call, so a listed tool is neither permission nor proof of success.
 | `open_workspace` | Opens an approved folder and returns its instructions; creates private review state |
 | `list_directory` | Bounded; reports partial coverage |
 | `search_text` | Searches the files Git tracks or would add first, then ignored ones. `scanComplete=false` means project files were missed; `ignoredFilesPartial` concerns ignored files only |
-| `read`, `read_many` | Exact relative files and ranges; `max_total_lines` bounds a batch. `read` returns the text as `fileText`, or a PNG, JPEG, GIF or WebP up to 5 MiB as an image. `read_many` returns `files` |
+| `read`, `read_many` | Exact relative files and ranges; `max_total_lines` bounds a batch. `read` returns the text as `fileText`, or a PNG, JPEG, GIF or WebP up to 5 MiB as an image (Gemini web does not show it to its model; use `tela web ask --attach`). `read_many` returns `files` |
 | `apply_patch` | Applies file changes as one transaction; inspect before repeating |
 | `exec_command` | Runs with the OS user's permissions under an operation ID |
 | `write_stdin` | Input to a live process, or its new output when `chars` is omitted; may consume output |

@@ -14,6 +14,8 @@ tela web connect --provider gemini
 tela web ask --answer --prompt 'Summarize this repository'
 # Long or multi-line prompt, with a connected app for file and command tools:
 tela web ask --connector "Tela Remote" --prompt-file prompt.txt
+# Show pictures to Gemini (repeat --attach for more):
+tela web ask --attach render.png --prompt 'What should change in this model?'
 # Continue, or start separately:
 tela web ask --session ID --follow-up --prompt-file change.txt
 tela web ask --new "unrelated topic" --prompt-file prompt.txt
@@ -27,7 +29,7 @@ value that contains double quotes; use `--prompt-file` there.
 
 | Provider | Mode | Supports |
 | --- | --- | --- |
-| gemini | task (default), chat | Follow-up, steering, cancel, recovery, model, thinking level, connector |
+| gemini | task (default), chat | Follow-up, steering, cancel, recovery, model, thinking level, connector, pictures |
 | ai-studio | playground | Text prompts and model selection only |
 
 Omit `--mode`. Gemini Chat is a fallback only: Gemini may accept a Chat prompt
@@ -291,6 +293,17 @@ general access; the provider controls consent for each action. A Gemini Task
 follow-up inherits the connector confirmed on the Task just before it, unless
 you pass `--connector` or `--no-connector` (not both). New and rotated
 conversations inherit none.
+
+Gemini passes only the text of a connector's result to its model, so it cannot
+see a picture it opens with Tela Remote's `read` (checked 2026-12-25). Attach the
+picture to a follow-up, or let the Task do it itself: with Tela Remote it can run
+`tela web steer --session TASK_ID --attach IMAGE --prompt TEXT; sleep 5` and look
+at its own output while it works. Tell it so in the prompt; it finds its running
+`TASK_ID` with `tela web tasks`. The picture appears 2–3 seconds after `steer`
+returns, hence the pause. A Task made, attached and read three pictures this way.
+`--attach IMAGE` takes PNG, JPEG, GIF or WebP, up to 10 files and 10 MiB in
+total. The pictures are uploaded to Gemini, and nothing is sent until every
+upload has finished. They are not kept in Tela's saved conversation.
 
 `web approval --set off|full_access` controls whether Tela clicks tool approvals
 for you. The default is `full_access`, and an explicit `off` survives re-login

@@ -5,7 +5,7 @@ import type { GeminiApprovalPolicy } from "./approval";
 import type { GeminiWebProfile } from "./index";
 import { GeminiTaskAdapter } from "./task";
 
-export interface GeminiWebRuntimeOptions extends Pick<GeminiWebChatProviderOptions, "listTranscripts" | "onActivity"> {
+export interface GeminiWebRuntimeOptions extends Pick<GeminiWebChatProviderOptions, "listTranscripts" | "onActivity" | "attachments"> {
   readonly profile: GeminiWebProfile;
   readonly browserHost: BrowserHost;
   readonly connectorName?: string;
@@ -31,6 +31,7 @@ export function createGeminiWebRuntime(options: GeminiWebRuntimeOptions): Gemini
     profileUserDataDir: profile.userDataDir,
     ...(options.approvalPolicy !== undefined ? { approvalPolicy: options.approvalPolicy } : {}),
     ...(options.connectorName ? { connectorName: options.connectorName } : {}),
+    ...(options.attachments?.length ? { attachments: options.attachments } : {}),
     ...(options.model ? { model: options.model } : {}),
     ...(options.effort !== undefined ? { effort: options.effort } : {}),
     ...(options.listTranscripts ? { listTranscripts: options.listTranscripts } : {}),

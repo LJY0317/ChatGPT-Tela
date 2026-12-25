@@ -1744,6 +1744,41 @@ test("web steer resolves saved non-task sessions by provider, mode and slot, sup
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("--attach reads pictures in the caller's process and refuses anything else before asking", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-web-attach-"));
+  try {
+    const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("body")]);
+    writeFileSync(join(root, "one.png"), png);
+    writeFileSync(join(root, "two.txt"), Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+    writeFileSync(join(root, "notes.png"), "text");
+    writeFileSync(join(root, "big.png"), Buffer.concat([png, Buffer.alloc(10 * 1024 * 1024)]));
+    const asks: WebAskRequest[] = [];
+    let prompt = "look";
+    const options = { cwd: root, config: enabledConfig(["gemini", "ai-studio"]), readPrompt: async () => prompt,
+      handlers: { ask: (request: WebAskRequest) => { asks.push(request); return { ok: true }; } } };
+    const ask = (...args: string[]) => runWebCommand(["ask", "--provider", "gemini", ...args], options);
+    await ask("--attach", "one.png", "--attach", join(root, "two.txt"));
+    expect(asks[0]?.attachments).toEqual([
+      { name: "one.png", mimeType: "image/png", base64: png.toString("base64") },
+      { name: "two.txt", mimeType: "image/jpeg", base64: "/9j/4A==" },
+    ]);
+    await expect(ask("--attach", "notes.png")).rejects.toThrow("only PNG, JPEG, GIF and WebP");
+    await expect(ask("--attach", "missing.png")).rejects.toThrow("Cannot attach missing.png");
+    await expect(ask("--attach", "big.png")).rejects.toThrow("10 MiB");
+    await expect(ask(...Array.from({ length: 11 }, () => ["--attach", "one.png"]).flat())).rejects.toThrow("up to 10");
+    await expect(runWebCommand(["ask", "--provider", "ai-studio", "--attach", "one.png"], options)).rejects.toThrow("only for Gemini");
+    const controls: unknown[] = [];
+    await runWebCommand(["steer", "--session", "running-task", "--attach", "one.png"], { ...options,
+      archive: { read: () => undefined } as unknown as FileTranscriptArchive,
+      broker: async (_scope, message) => { controls.push(message); return { ok: true }; } });
+    expect(controls).toEqual([{ kind: "control", request: { command: "steer", sessionId: "running-task", profileSlot: 1,
+      instruction: "look", attachments: [{ name: "one.png", mimeType: "image/png", base64: png.toString("base64") }] } }]);
+    prompt = "";
+    await expect(ask("--session", "s1", "--attach", "one.png")).rejects.toThrow("requires a prompt");
+    expect(asks).toHaveLength(1);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("--no-connector parses cleanly, rejects conflicts with --connector, and rejects AI Studio", async () => {
   const asks: WebAskRequest[] = [];
   const options = {

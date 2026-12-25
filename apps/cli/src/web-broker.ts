@@ -1317,7 +1317,8 @@ export async function serveProfileBroker(options: ProfileBrokerOptions): Promise
           const active = [...controls.values()].find(item => keys.has(item.identity.taskId) || keys.has(item.identity.sessionId));
           if (active) {
             const operation: LiveControlOperation = message.request.command === "steer"
-              ? { command: "steer", instruction: message.request.instruction, steeringId: randomUUID() } : { command: "cancel" };
+              ? { command: "steer", instruction: message.request.instruction, steeringId: randomUUID(),
+                ...(message.request.attachments ? { attachments: message.request.attachments } : {}) } : { command: "cancel" };
             end({ result: await active.control(operation) }); return;
           }
         } else {

@@ -18,12 +18,12 @@ import {
   type WebDelegationAskResult, type WebDelegationConfig, type WebDelegationProvider, type WebDelegationOrchestratorOptions,
   type WebApprovalAutomation, type WebExecutionMode, type WebProviderId, type DelegationCleanupMode, type DelegationSession, type DelegationSubmissionState, type DelegationTurn, type ArchivedDelegationTranscript,
 } from "@tela/web-delegation-core";
-import type { WebAskRequest, WebCleanupRequest, WebModelsRequest } from "./web-command";
+import type { WebAskAttachment, WebAskRequest, WebCleanupRequest, WebModelsRequest } from "./web-command";
 export type LiveControlOperation =
-  | { readonly command: "steer"; readonly instruction: string; readonly steeringId: string }
+  | { readonly command: "steer"; readonly instruction: string; readonly steeringId: string; readonly attachments?: readonly WebAskAttachment[] }
   | { readonly command: "cancel" };
 
-export type WebRuntimeRequest = WebModelsRequest & Pick<WebAskRequest, "model" | "effort" | "connector" | "replaceDraft"> & { readonly approvalAutomation?: WebApprovalAutomation };
+export type WebRuntimeRequest = WebModelsRequest & Pick<WebAskRequest, "model" | "effort" | "connector" | "attachments" | "replaceDraft"> & { readonly approvalAutomation?: WebApprovalAutomation };
 export type WebCommandArchive = Pick<FileTranscriptArchive, "save" | "read" | "list" | "markUserContinued" | "markRemoteDeleted" | "recordRemoteCleanupUnproven">;
 
 export interface WebAskResult extends WebDelegationAskResult {
@@ -95,7 +95,7 @@ export type WebTaskControlRequest = {
   readonly profileSlot: number;
   readonly sessionId: string;
 } & (
-  { readonly command: "steer"; readonly instruction: string } | { readonly command: "cancel"; readonly liveOnly?: true; readonly turnId?: string }
+  { readonly command: "steer"; readonly instruction: string; readonly attachments?: readonly WebAskAttachment[] } | { readonly command: "cancel"; readonly liveOnly?: true; readonly turnId?: string }
 );
 
 function steeringSummary(task: GeminiTask) {
@@ -173,11 +173,15 @@ function resolveTaskId(tasks: GeminiTaskAdapter, sessionId: string, profileSlot:
 
 export type WebTaskControlResult = ReturnType<typeof taskSummary> & { confirmed: boolean; submissionState?: DelegationSubmissionState; steeringCount?: number; runtimeError?: string };
 
+function browserFiles(attachments: readonly WebAskAttachment[] = []) {
+  return attachments.map(({ name, mimeType, base64 }) => ({ name, mimeType, bytes: Buffer.from(base64, "base64") }));
+}
+
 async function controlGeminiTask(adapter: GeminiTaskAdapter, taskId: string, operation: LiveControlOperation): Promise<WebTaskControlResult> {
   if (operation.command === "steer") {
     let task: GeminiTask;
     try {
-      task = await adapter.steerTask(taskId, operation.instruction, operation.steeringId);
+      task = await adapter.steerTask(taskId, operation.instruction, operation.steeringId, browserFiles(operation.attachments));
     } catch (error) {
       // Only the receipt for this dispatch can turn an exception into a
       // steering result. Never attribute an older failure to it.
@@ -218,7 +222,8 @@ export async function runWebTaskControl(request: WebTaskControlRequest, createRu
       }, recovery.archive, async () => {}, recovery.config, false, undefined, undefined, true);
     }
     result = await controlGeminiTask(adapter, taskId, request.command === "steer"
-      ? { command: "steer", instruction: request.instruction, steeringId: randomUUID() }
+      ? { command: "steer", instruction: request.instruction, steeringId: randomUUID(),
+        ...(request.attachments ? { attachments: request.attachments } : {}) }
       : { command: "cancel" });
     if (request.command === "steer" && recovery && saved) {
       // An orphaned control has no ask observer to project the newly acquired
@@ -480,6 +485,7 @@ export async function createElectronWebRuntime(
       wrapProvider: (provider: GeminiWebChatProvider) => serializeProviderPreparation(provider, shared.input),
       approvalPolicy: request.approvalAutomation === "full_access" ? "always" : "off",
       ...(request.connector !== undefined ? { connectorName: request.connector } : {}),
+      ...(request.attachments?.length ? { attachments: browserFiles(request.attachments) } : {}),
       // Task creation supplies its selection explicitly; steering must not reopen its picker.
       ...(request.mode === "chat" && request.model ? { model: request.model } : {}),
       ...(request.mode === "chat" && request.effort ? { effort: request.effort } : {}),

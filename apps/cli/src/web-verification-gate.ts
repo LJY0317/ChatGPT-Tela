@@ -253,7 +253,8 @@ function defaultGateState(scope: { readonly providerId: WebProviderId; readonly 
 
 function stripPromptOnTerminal(item: QueuedVerificationRequest): QueuedVerificationRequest {
   if (item.status !== "completed" && item.status !== "failed" && item.status !== "cancelled") return item;
-  return { ...item, request: { ...item.request, prompt: "" } };
+  const { attachments: _attachments, ...request } = item.request;
+  return { ...item, request: { ...request, prompt: "" } };
 }
 
 export function readVerificationGate(scope: { readonly providerId: WebProviderId; readonly profileSlot: number }): VerificationGateState {

@@ -14,6 +14,7 @@ export * from "./profile-browser-error";
 export * from "./windows-powershell";
 export * from "./product-identity";
 export * from "./text-input";
+export * from "./image-type";
 export * from "./bug-report-store";
 export * from "./quiet-watch";
 export * from "./project-identity";
