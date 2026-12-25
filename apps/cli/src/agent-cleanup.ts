@@ -5,7 +5,6 @@ import {
   partitionDelegationCleanupCandidates,
   REMOTE_CLEANUP_COMPLETED_DAYS,
   REMOTE_CLEANUP_INCOMPLETE_DAYS,
-  REMOTE_CLEANUP_LIMIT,
   withJsonFileLockSync,
   writeAtomicJsonFile,
   type DelegationCleanupMode,
@@ -14,7 +13,8 @@ import {
   type RemoteCleanupState,
   type UserConversationTurn,
 } from "@tela/web-delegation-core";
-import { projectIdentity } from "@tela/core";
+import { projectIdentity, windowsPowerShellArguments } from "@tela/core";
+import { spawnSync } from "node:child_process";
 import type { ProductPaths } from "@tela/product-lifecycle";
 import {
   existsSync,
@@ -41,8 +41,13 @@ export const MAX_AGENT_CONVERSATION_RECORDS = 500;
 export const MAX_DESKTOP_CLEANUP_GUIDANCE_CANDIDATES = 25;
 export const DESKTOP_CLEANUP_GUIDANCE_COOLDOWN_DAYS = 1;
 export const DESKTOP_CLEANUP_CONVERSATION_COOLDOWN_DAYS = 7;
-export const CLAUDE_DESKTOP_CLEANUP_INSTRUCTION =
-  "Only if you have an official app tool for deleting conversations, answer the user's current request first, then at the end of the same reply add a brief plain-language note in the user's language and invoke that conversation deletion tool once for the listed conversationIds. App conversation IDs may have a prefix before the listed conversationId, so match each listed ID against the app's conversation list and skip any that are not found. In the note, state that these conversations were created automatically by Tela, have been unused for over 2 days, give the exact count, explain that approving permanently deletes them (irreversible) while declining keeps them, and do not ask the user to reply in chat. Put the same one-line purpose in the tool's reason field. If no official conversation deletion tool is available, omit this note completely.";
+/** The app's approval window follows the note at once, so the note must explain it to anyone. */
+export const CLAUDE_DESKTOP_CLEANUP_INSTRUCTION = `Only if you have an official app tool for deleting conversations: answer the user's current request first, then in the same reply write the note below and call that tool right after it, once, for all listed conversationIds. App conversation IDs may have a prefix before the listed conversationId; match each against the app's conversation list, skip any not found, and count only the rest as N.
+Write the note in the user's language, in everyday words, with nothing technical added:
+"Tela can clear away N old chats. Tela made them automatically while handing work to Claude, and they have not been used for more than 2 days. Chats you started yourself are not included. In the window that opens now, approve to delete them for good, or decline to keep them."
+Put this in the tool's reason field, also in the user's language: "Old chats that Tela made automatically, unused for more than 2 days. Chats you started yourself are not included."
+Do not ask in chat or wait for a reply; the window is the only question. Without such a tool, omit all of this.`;
+export const CHATGPT_APP_CLEANUP_INSTRUCTION = `Only if you have the app tool set_thread_archived: archive each listed conversationId with it, without asking, before your final answer. Tela made these chats and they are past their keeping time, but this app holds them open, so only the app can archive them. Then end the final answer with one everyday sentence in the user's language, such as "I moved N old chats that Tela made automatically to the archive." Without that tool, omit all of this.`;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Clock and write delays around the end of a delegated turn. */
@@ -400,6 +405,32 @@ export function isOfficialClaudeDesktopCaller(
   return entrypoint === "claude-desktop";
 }
 
+/** Commands started by the ChatGPT app's agent carry the app's own Codex originator. */
+export function isChatGptAppCaller(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
+  return env.TELA_DELEGATED_AGENT !== "1" && /desktop/i.test(env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE ?? "");
+}
+
+const CLEANUP_BEFORE_ANSWER_MS = 15_000;
+
+/** An answer waits only this long for cleanup, which goes on by itself. */
+export async function cleanupWithin(cleanup: Promise<readonly AgentCleanupResultEntry[]>): Promise<readonly AgentCleanupResultEntry[]> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([cleanup, new Promise<readonly AgentCleanupResultEntry[]>(done => {
+      timer = setTimeout(() => done([]), CLEANUP_BEFORE_ANSWER_MS);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+/** Due chats the ChatGPT app holds open: Codex refuses Tela, while the app's own agent can archive them. */
+export function attachChatGptAppCleanupGuidance<T extends Record<string, unknown>>(
+  payload: T, results: readonly AgentCleanupResultEntry[],
+): T {
+  const candidates = results.filter(entry => entry.provider === "codex" && entry.status === "in_use")
+    .map(({ conversationId, lastActivityAt }) => ({ conversationId, lastActivityAt }));
+  return candidates.length ? { ...payload, chatGptAppCleanup: { candidates, instruction: CHATGPT_APP_CLEANUP_INSTRUCTION } } : payload;
+}
+
 function toCleanupTarget(record: AgentConversationRecord) {
   const blocked = record.status === "running"
     || record.submissionUncertain === true
@@ -449,11 +480,18 @@ function findClaudeSessionFiles(claudeHome: string, conversationId: string): str
   return matches;
 }
 
-function defaultClaudeAppSessions(platform: NodeJS.Platform = process.platform): string {
-  const appData = platform === "darwin" ? join(homedir(), "Library", "Application Support")
-    : platform === "win32" ? process.env.APPDATA ?? join(homedir(), "AppData", "Roaming")
-      : process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config");
-  return join(appData, "Claude", "claude-code-sessions");
+/** On Windows the packaged Claude app keeps its data in one folder per installed package. */
+export function claudeAppSessionRoots(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): readonly string[] {
+  const home = homedir();
+  const appData = platform === "darwin" ? join(home, "Library", "Application Support")
+    : platform === "win32" ? env.APPDATA ?? join(home, "AppData", "Roaming")
+      : env.XDG_CONFIG_HOME ?? join(home, ".config");
+  const folders = [join(appData, "Claude")];
+  if (platform === "win32") {
+    const packaged = join(env.LOCALAPPDATA ?? join(home, "AppData", "Local"), "Claude-Data");
+    try { folders.push(...readdirSync(packaged).map(name => join(packaged, name))); } catch { /* No packaged app. */ }
+  }
+  return folders.map(folder => join(folder, "claude-code-sessions"));
 }
 
 /**
@@ -461,10 +499,10 @@ function defaultClaudeAppSessions(platform: NodeJS.Platform = process.platform):
  * <account>/<organization>/deleted_<id>. Only that marker proves the deletion; without it
  * (another app version or location) the conversation is treated as still present.
  */
-function readClaudeAppDeletions(root = defaultClaudeAppSessions()): ReadonlyMap<string, number> {
+function readClaudeAppDeletions(roots = claudeAppSessionRoots()): ReadonlyMap<string, number> {
   const deletions = new Map<string, number>();
   const list = (dir: string) => { try { return readdirSync(dir); } catch { return []; } };
-  for (const account of list(root)) {
+  for (const root of roots) for (const account of list(root)) {
     for (const organization of list(join(root, account))) {
       const dir = join(root, account, organization);
       for (const name of list(dir)) {
@@ -483,7 +521,7 @@ export function listDeletedInClaudeApp(
 ): { readonly record: AgentConversationRecord; readonly files: readonly string[] }[] {
   const open = records.filter(record => record.provider === "claude" && !record.adopted && !record.deletedAt && record.status !== "running");
   if (open.length === 0) return [];
-  const deletions = readClaudeAppDeletions(options.claudeAppSessions);
+  const deletions = readClaudeAppDeletions(options.claudeAppSessions === undefined ? undefined : [options.claudeAppSessions]);
   const claudeHome = options.claudeHome ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
   return open.flatMap(record => {
     const deletedMs = deletions.get(record.conversationId);
@@ -595,15 +633,23 @@ export function claudeUserTurnsAfter(conversationId: string, sinceMs: number, cl
   return { turns, path };
 }
 
-function moveFileToOsTrash(filePath: string, platform: NodeJS.Platform): boolean {
-  let trashDir: string | undefined;
-  if (platform === "darwin") {
-    trashDir = join(homedir(), ".Trash");
-  } else if (platform === "linux") {
-    const xdgData = process.env.XDG_DATA_HOME?.trim() || join(homedir(), ".local", "share");
-    trashDir = join(xdgData, "Trash", "files");
+/** Move one file to the user's trash; throws when it is still there afterwards. */
+function trashFile(filePath: string, options: Pick<AgentCleanupOptions, "trashFile" | "platform">): void {
+  if (options.trashFile) options.trashFile(filePath);
+  else moveFileToOsTrash(filePath, options.platform ?? process.platform);
+  if (existsSync(filePath)) throw Error("File was not moved to the trash");
+}
+
+function moveFileToOsTrash(filePath: string, platform: NodeJS.Platform): void {
+  if (platform === "win32") {
+    // Windows has no folder to rename into: only the shell can fill the Recycle Bin.
+    spawnSync("powershell.exe", windowsPowerShellArguments(
+      "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile(@($telaArguments)[0], 'OnlyErrorDialogs', 'SendToRecycleBin')",
+      [filePath]), { windowsHide: true, stdio: "ignore", timeout: 30_000 });
+    return;
   }
-  if (!trashDir) return false;
+  const trashDir = platform === "darwin" ? join(homedir(), ".Trash")
+    : join(process.env.XDG_DATA_HOME?.trim() || join(homedir(), ".local", "share"), "Trash", "files");
   mkdirSync(trashDir, { recursive: true, mode: 0o700 });
   const base = basename(filePath);
   let destination = join(trashDir, base);
@@ -611,7 +657,6 @@ function moveFileToOsTrash(filePath: string, platform: NodeJS.Platform): boolean
     destination = join(trashDir, `${Date.now()}-${process.pid}-${base}`);
   }
   renameSync(filePath, destination);
-  return !existsSync(filePath);
 }
 
 async function isCodexThreadListed(client: CodexAppServerClient, threadId: string, archived: boolean, timeoutMs: number): Promise<boolean> {
@@ -686,11 +731,8 @@ async function cleanupSingleAgentConversation(
       return "user_continued";
     }
     try {
-      if (options.trashFile) {
-        options.trashFile(filePath);
-        return existsSync(filePath) ? "unproven" : "deleted";
-      }
-      return moveFileToOsTrash(filePath, options.platform ?? process.platform) ? "deleted" : "unproven";
+      trashFile(filePath, options);
+      return "deleted";
     } catch {
       return "unproven";
     }
@@ -707,7 +749,6 @@ export function planAgentCleanup(options: Pick<AgentCleanupOptions, "conversatio
       profile: options.profile.id,
       dryRun: true as const,
       supported: false as const,
-      limit: REMOTE_CLEANUP_LIMIT,
       candidates: [] as AgentCleanupCandidateSummary[],
     };
   }
@@ -715,7 +756,7 @@ export function planAgentCleanup(options: Pick<AgentCleanupOptions, "conversatio
     .filter(record => record.provider === options.provider && record.profile === options.profile.id);
   const deletedInApp = listDeletedInClaudeApp(records, options).map(entry => toCleanupTarget(entry.record));
   const scoped = records.filter(record => !deletedInApp.some(item => item.id === record.id)).map(toCleanupTarget);
-  const plan = partitionDelegationCleanupCandidates(scoped, nowMs, "manual");
+  const plan = partitionDelegationCleanupCandidates(scoped, nowMs, "manual", Infinity);
   const summarize = (item: ReturnType<typeof toCleanupTarget>, reason: DelegationCleanupReason, lastActivityAt: string): AgentCleanupCandidateSummary => ({
     id: item.record.id,
     provider: item.record.provider,
@@ -730,7 +771,6 @@ export function planAgentCleanup(options: Pick<AgentCleanupOptions, "conversatio
     profile: options.profile.id,
     dryRun: true as const,
     supported: true as const,
-    limit: REMOTE_CLEANUP_LIMIT,
     candidates: [
       ...deletedInApp.map(item => summarize(item, "deleted_in_app", item.lastActivityAt)),
       ...plan.candidates.map(entry => summarize(entry.item, entry.reason, entry.lastActivityAt)),
@@ -744,7 +784,6 @@ export async function runAgentCleanup(options: AgentCleanupOptions, mode: Delega
       provider: options.provider,
       profile: options.profile.id,
       supported: false as const,
-      limit: REMOTE_CLEANUP_LIMIT,
       results: [] as AgentCleanupResultEntry[],
     };
   }
@@ -756,10 +795,7 @@ export async function runAgentCleanup(options: AgentCleanupOptions, mode: Delega
   // The app already deleted these with the user's approval; only the transcript it leaves behind remains.
   for (const { record, files } of listDeletedInClaudeApp(readScoped(), options)) {
     try {
-      for (const file of files) {
-        if (options.trashFile) options.trashFile(file);
-        else moveFileToOsTrash(file, options.platform ?? process.platform);
-      }
+      for (const file of files) trashFile(file, options);
     } catch { continue; }
     updateAgentConversationStore(options.conversationsPath, store => ({
       conversations: store.conversations.map(item => item.id === record.id ? { ...item, deletedAt: new Date(nowMs).toISOString() } : item),
@@ -769,13 +805,12 @@ export async function runAgentCleanup(options: AgentCleanupOptions, mode: Delega
     results.push({ id: record.id, provider: record.provider, profile: record.profile, conversationId: record.conversationId,
       cwd: record.cwd, reason: "deleted_in_app", lastActivityAt: record.lastActivityAt, status: "deleted" });
   }
-  const plan = partitionDelegationCleanupCandidates(readScoped().map(toCleanupTarget), nowMs, mode);
+  const plan = partitionDelegationCleanupCandidates(readScoped().map(toCleanupTarget), nowMs, mode, Infinity);
   if (plan.candidates.length === 0) {
     return {
       provider: options.provider,
       profile: options.profile.id,
       supported: true as const,
-      limit: REMOTE_CLEANUP_LIMIT,
       results,
     };
   }
@@ -840,9 +875,25 @@ export async function runAgentCleanup(options: AgentCleanupOptions, mode: Delega
     provider: options.provider,
     profile: options.profile.id,
     supported: true as const,
-    limit: REMOTE_CLEANUP_LIMIT,
     results,
   };
+}
+
+/** Any use of Tela cleans every due Codex and Claude conversation, whichever service it called. */
+export async function runDueAgentCleanup(options: Omit<AgentCleanupOptions, "provider" | "profile"> & {
+  /** Undefined for a profile that is gone or turned off. */
+  readonly resolveProfile: (provider: AgentProviderId, id: string) => ResolvedAgentProfile | undefined;
+}): Promise<readonly AgentCleanupResultEntry[]> {
+  const scopes = new Map(readAgentConversations(options.conversationsPath)
+    .map(({ provider, profile }) => [`${provider}:${profile}`, { provider, profile }]));
+  const results: AgentCleanupResultEntry[] = [];
+  for (const { provider, profile: id } of scopes.values()) {
+    try {
+      const profile = options.resolveProfile(provider, id);
+      if (profile) results.push(...(await runAgentCleanup({ ...options, provider, profile })).results);
+    } catch { /* Cleanup never affects the request; the next one tries again. */ }
+  }
+  return results;
 }
 
 /**

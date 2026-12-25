@@ -301,6 +301,7 @@ export async function runningWebSessions(scopes: readonly ProfileScope[]): Promi
 const providers = WEB_PROVIDER_IDS;
 const descriptorName = "tela-web-broker-v1.json";
 const idleMs = 3000;
+const BROKER_RECONNECT_LIMIT = 3;
 // Generation and human approval have no general provider deadline. Bound only
 // unattended observation, not the lifetime of a connected caller's turn.
 const detachedObservationMs = 60 * 60 * 1000;
@@ -509,6 +510,29 @@ export async function waitForWebCapacityIdle(
   }
 }
 
+/** Gemini keeps working when Tela's browser dies. Once the request is known to be
+ * delivered, reopen its conversation and wait for the answer; never send it again. */
+async function sendUntilSettled(first: Descriptor, scope: ProfileScope, message: BrokerRequest,
+  start: (scope: ProfileScope) => Promise<void>, progress: (line: string) => void, compatible: (d: Descriptor) => void) {
+  let sessionId: string | undefined;
+  const watch = (line: string) => { sessionId = /^submitted session_id=(\S+)/.exec(line)?.[1] ?? sessionId; progress(line); };
+  for (let broker = first, next = message, left = BROKER_RECONNECT_LIMIT; ; left--) {
+    try { return await send(broker, next, watch); }
+    catch (error) {
+      const lost = error instanceof WebAskRefusal && error.stage === "broker_transport" && readDescriptor(scope)?.generation !== broker.generation;
+      if (!lost || !sessionId || left <= 0 || message.kind !== "ask" || scope.providerId !== "gemini" || message.request.mode !== "task") throw error;
+      progress(`Tela's browser stopped, but Gemini already has the request. Reconnecting to session_id=${sessionId}; nothing is sent again.`);
+      const { providerId, mode, profileSlot, noAutoApproval } = message.request;
+      next = { kind: "ask", request: { providerId, mode, profileSlot, sessionId, prompt: "", ...(noAutoApproval ? { noAutoApproval } : {}) } };
+      await start(scope);
+      const reopened = readDescriptor(scope);
+      if (!reopened) throw error;
+      compatible(reopened);
+      broker = reopened;
+    }
+  }
+}
+
 export async function invokeProfileBroker(scope: ProfileScope, message: BrokerRequest,
   start: (scope: ProfileScope) => Promise<void>, progress = (line: string) => console.error(line), installation?: Installation): Promise<unknown> {
   const compatible = (d: Descriptor) => {
@@ -518,7 +542,7 @@ export async function invokeProfileBroker(scope: ProfileScope, message: BrokerRe
   const current = readDescriptor(scope);
   if (current) {
     compatible(current);
-    const reply = await send(current, message, progress);
+    const reply = await sendUntilSettled(current, scope, message, start, progress, compatible);
     if (reply) return reply.result;
   }
   // Closing an absent inspection is a successful no-op, never a startup.
@@ -533,7 +557,7 @@ export async function invokeProfileBroker(scope: ProfileScope, message: BrokerRe
   const d = readDescriptor(scope);
   if (!d) throw new ProfileBrowserInUseError(`${scope.providerId} profile ${scope.profileSlot} is busy with a running delegation or login setup; try again when it finishes.`);
   compatible(d);
-  const reply = await send(d, message, progress);
+  const reply = await sendUntilSettled(d, scope, message, start, progress, compatible);
   if (!reply) throw Error("Web broker closed before accepting this request");
   return reply.result;
 }
@@ -559,10 +583,14 @@ export async function startProfileBroker(executable: string, entrypoint: string,
     ...(installed ? [installed.installId, installed.version] : [])];
   // Hosts stop a command together with its descendants. A shell that exits at once
   // leaves the broker without this CLI as a parent, so work of other callers survives.
-  const [command, commandArgs] = process.platform === "win32" ? [executable, args]
+  const windows = process.platform === "win32";
+  const [command, commandArgs] = windows
+    ? [process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", `"start "" /b ${[executable, ...args].map(value => `"${value}"`).join(" ")}"`]]
     : ["/bin/sh", ["-c", '"$@" &', "sh", executable, ...args]];
   const child = spawn(command, commandArgs, {
-    ...(cwd ? { cwd } : {}), detached: true, stdio: ["ignore", "pipe", "ignore"],
+    ...(cwd ? { cwd } : {}), detached: !windows, stdio: ["ignore", "pipe", "ignore"],
+    // A shell without a console would not pass the startup pipe on.
+    windowsHide: true, windowsVerbatimArguments: windows,
   });
   let output = "";
   try {
@@ -572,9 +600,7 @@ export async function startProfileBroker(executable: string, entrypoint: string,
       child.once("error", error => finish(false, error));
       // "close" follows stdout, so any status line above is read first. A broker
       // that dies without one crashed during startup: it is not a busy profile.
-      child.once("close", (code, signal) => finish(false,
-        Error(process.platform === "win32" ? `Web browser runtime exited during startup (${signal ?? "exit code " + code})`
-          : "Web browser runtime exited during startup")));
+      child.once("close", () => finish(false, Error("Web browser runtime exited during startup")));
       child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
         // Electron on Windows can write a blank line (or CRLF) to a piped
         // stdout before the runtime's own status; the status is the first

@@ -2,8 +2,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
-import { formatDelegationConversationTitle, isRemoteCleanupSupportedProvider } from "@tela/web-delegation-core";
+import { formatDelegationConversationTitle, isRemoteCleanupSupportedProvider, parseWebDelegationConfig } from "@tela/web-delegation-core";
 import {
+  claudeAppSessionRoots,
   attachClaudeDesktopCleanupGuidance,
   claudeUserTurnsAfter,
   CLAUDE_DESKTOP_CLEANUP_INSTRUCTION,
@@ -18,7 +19,7 @@ import {
   writeAgentConversations,
   type AgentConversationRecord,
 } from "./agent-cleanup";
-import { formatAgentConversationTitle, runAgentCli, type AgentCommandSpec } from "./agent-command";
+import { cleanUpAgentConversations, formatAgentConversationTitle, runAgentCli, type AgentCommandSpec } from "./agent-command";
 import {
   CodexAppServerRpcError,
   type CodexAppServerClient,
@@ -26,7 +27,7 @@ import {
   type CodexAppServerNotification,
   type CodexThread,
 } from "./codex-app-server";
-import { runWebCommand } from "./web-command";
+import { runWebCli, runWebCommand } from "./web-command";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const BASE_NOW = Date.parse("2026-12-22T00:00:00.000Z");
@@ -912,9 +913,81 @@ test("a conversation deleted in the Claude app loses its leftover transcript and
       runner: async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false }),
       trashFile: (file: string) => { trashed.push(file); rmSync(file); } };
     expect(planAgentCleanup(options).candidates).toMatchObject([{ conversationId: "gone", reason: "deleted_in_app" }]);
+    // A transcript that could not be moved to the trash stays due.
+    expect((await runAgentCleanup({ ...options, trashFile: () => {} })).results).toEqual([]);
     expect((await runAgentCleanup(options)).results).toMatchObject([{ conversationId: "gone", reason: "deleted_in_app", status: "deleted" }]);
     expect(trashed).toEqual([join(projectDir, "gone.jsonl")]);
     expect(existsSync(join(projectDir, "used-again.jsonl"))).toBe(true);
     expect((await runAgentCleanup(options)).results).toEqual([]);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("the packaged Windows Claude app's own data folder is searched for deletions", () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-claude-roots-"));
+  try {
+    mkdirSync(join(root, "Local", "Claude-Data", "claude_package"), { recursive: true });
+    const env = { APPDATA: join(root, "Roaming"), LOCALAPPDATA: join(root, "Local") };
+    expect(claudeAppSessionRoots("win32", env)).toEqual([
+      join(root, "Roaming", "Claude", "claude-code-sessions"),
+      join(root, "Local", "Claude-Data", "claude_package", "claude-code-sessions"),
+    ]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("one use of Tela archives every due Codex chat, and the ChatGPT app's agent is given those the app holds open", async () => {
+  const root = makeTempDir("tela-chatgpt-app-");
+  const configPath = join(root, "profiles-v1.json");
+  const conversationsPath = join(root, "conversations-v1.json");
+  const priorExitCode = process.exitCode;
+  try {
+    await runAgentCli(["profile", "set", "--provider", "codex", "--profile", "default", "--enabled", "true"], { configPath, conversationsPath, writeStdout: () => {} });
+    const threads = new Map<string, FakeCodexCleanupThread>();
+    const seed = (id: string, held = false) => {
+      const at = BASE_NOW - 3 * DAY_MS;
+      threads.set(id, { id, ...(held ? { activeWriterOnArchive: true } : {}),
+        turns: [{ id: "t", status: "completed", startedAt: Math.floor(at / 1000), items: [{ type: "userMessage", startedAtMs: at }] }] });
+      recordAgentConversation(conversationsPath, { provider: "codex", profile: "default", conversationId: id, cwd: root, status: "completed", now: at });
+    };
+    for (let i = 0; i < 40; i++) seed(`free-${i}`);
+    seed("held", true);
+    const archivedCalls: string[] = [];
+    const deps = { configPath, conversationsPath, claudeHome: join(root, "claude"), now: () => BASE_NOW, cleanupMode: "auto" as const,
+      readPrompt: async () => "hello", codexAppServer: createFakeCodexCleanupFactory({ threads, archivedCalls, askThreadId: "new" }) };
+    const ask = async (env: Record<string, string>) => {
+      let out = "";
+      await runAgentCli(["ask", "--provider", "codex", "--cwd", root, "--new", "check"], { ...deps, env, writeStdout: text => { out += text; } });
+      return JSON.parse(out);
+    };
+    const app = { CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "Codex Desktop" };
+    const answered = await ask(app);
+    expect(answered.chatGptAppCleanup.candidates.map((c: { conversationId: string }) => c.conversationId)).toEqual(["held"]);
+    expect(archivedCalls).toHaveLength(40);
+    // Only the app's own agent has the tool, so nobody else hears about it.
+    expect((await ask({})).chatGptAppCleanup).toBeUndefined();
+    expect((await ask({ ...app, TELA_DELEGATED_AGENT: "1" })).chatGptAppCleanup).toBeUndefined();
+    // Once the app archived it, Tela records that and stops listing it.
+    const held = threads.get("held")!;
+    delete held.activeWriterOnArchive;
+    held.archived = true;
+    expect((await ask(app)).chatGptAppCleanup).toBeUndefined();
+    expect(readAgentConversations(conversationsPath).find(r => r.conversationId === "held")?.archivedAt).toBeDefined();
+    // A Gemini request does the same cleanup and gets the same list.
+    seed("held-2", true);
+    const printed: string[] = [];
+    const log = console.log;
+    console.log = (text: string) => { printed.push(text); };
+    try {
+      const at = new Date(BASE_NOW).toISOString();
+      await runWebCli(["ask", "--provider", "gemini", "--new", "check", "--no-connector", "--prompt", "hi"], {
+        config: parseWebDelegationConfig({ providers: { gemini: { enabled: true } } }), conversationsPath, claudeHome: deps.claudeHome, env: app, now: deps.now,
+        cleanUpAgentConversations: () => cleanUpAgentConversations(deps),
+        handlers: { ask: async () => ({ session: { id: "s", providerId: "gemini", mode: "task", profileSlot: 1, status: "ready", createdAt: at, updatedAt: at },
+          turn: { id: "t", sessionId: "s", prompt: "hi", answer: "ok", status: "completed", submissionState: "submitted", createdAt: at, updatedAt: at } }) as never },
+      });
+    } finally { console.log = log; }
+    expect(JSON.parse(printed.at(-1)!).chatGptAppCleanup.candidates).toMatchObject([{ conversationId: "held-2" }]);
+  } finally {
+    process.exitCode = priorExitCode ?? 0;
+    rmSync(root, { recursive: true, force: true });
+  }
 });

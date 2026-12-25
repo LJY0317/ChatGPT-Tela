@@ -272,6 +272,7 @@ export interface ConversationOwnershipReceipt {
 }
 
 export const MAX_CONVERSATION_AUTHOR_RECEIPTS = 256;
+/** Web pages only: many deletions in a row can bring up a human check. Local cleanup has no limit. */
 export const REMOTE_CLEANUP_LIMIT = 5;
 export const REMOTE_CLEANUP_UNPROVEN_DEFER_MS = 1 * DAY_MS;
 export const REMOTE_CLEANUP_MAX_UNPROVEN_ATTEMPTS = 3;
@@ -373,6 +374,7 @@ export function partitionDelegationCleanupCandidates<T extends DelegationCleanup
   entries: readonly T[],
   now = Date.now(),
   mode: DelegationCleanupMode = "auto",
+  limit = REMOTE_CLEANUP_LIMIT,
 ) {
   const active: Array<{ readonly item: T; readonly reason: DelegationCleanupReason; readonly lastActivityAt: string; readonly lastAttemptAt: string }> = [];
   const deferred: Array<{ readonly item: T; readonly reason: DelegationCleanupReason; readonly lastActivityAt: string; readonly unprovenCount: number; readonly lastAttemptAt: string; readonly deferredUntil: string }> = [];
@@ -397,7 +399,7 @@ export function partitionDelegationCleanupCandidates<T extends DelegationCleanup
   deferred.sort((a, b) => a.deferredUntil.localeCompare(b.deferredUntil)
     || a.item.id.localeCompare(b.item.id));
   return {
-    candidates: active.slice(0, REMOTE_CLEANUP_LIMIT).map(({ item, reason, lastActivityAt }) => ({ item, reason, lastActivityAt })),
+    candidates: active.slice(0, limit).map(({ item, reason, lastActivityAt }) => ({ item, reason, lastActivityAt })),
     deferred,
   };
 }

@@ -732,7 +732,8 @@ export class WebDelegationOrchestrator {
       const logicalSession: DelegationSession = { ...session, ...options, ...archived?.session,
         kind: options.kind ?? archived?.session.kind ?? session.kind ?? "saved",
         ownership: archived?.session.ownership ?? options.ownership ?? "unknown",
-        ...(session.accountFingerprint !== undefined ? { accountFingerprint: session.accountFingerprint } : {}) };
+        ...(session.accountFingerprint !== undefined ? { accountFingerprint: session.accountFingerprint } : {}),
+        ...(session.accountEmail !== undefined ? { accountEmail: session.accountEmail } : {}) };
       this.onSessionOwner?.(logicalSession);
       const turns = archived?.turns ?? this.manager.getTranscriptSnapshot(session.id)?.turns ?? [];
       progress = { turns: new Map(turns.map(turn => [turn.id, turn])), logicalSession,
@@ -838,7 +839,8 @@ export class WebDelegationOrchestrator {
       const current = this.manager.getSessionSnapshot(progress.runtimeSessionId);
       session = { ...session, ...(current.conversationId !== undefined ? { conversationId: current.conversationId } : {}),
         ...(current.conversationUrl !== undefined ? { conversationUrl: current.conversationUrl } : {}),
-        ...(current.accountFingerprint !== undefined ? { accountFingerprint: current.accountFingerprint } : {}) };
+        ...(current.accountFingerprint !== undefined ? { accountFingerprint: current.accountFingerprint } : {}),
+        ...(current.accountEmail !== undefined ? { accountEmail: current.accountEmail } : {}) };
       this.onSessionOwner?.(session);
       const metadata = this.manager.getTranscriptSnapshot(progress.runtimeSessionId);
       const model = metadata?.model ?? progress.previous?.model;

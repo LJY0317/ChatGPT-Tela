@@ -366,15 +366,15 @@ test("Electron broker fixture exits quietly on EPIPE without leaving an orphan w
   }
 }, 15000);
 
-test.skipIf(process.platform === "win32")("a broker is not a descendant of the command that started it", async () => {
-  const root = mkdtempSync(join(tmpdir(), "tela-broker-parent-"));
+test("a broker is not a descendant of the command that started it", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela broker & parent-"));
   const oldRoot = process.env.TELA_PROFILE_ROOT;
   process.env.TELA_PROFILE_ROOT = root;
   try {
     const entrypoint = join(root, "parent.js");
     // Refusing with its parent's ID ends the start, so nothing is left running.
     writeFileSync(entrypoint, `setTimeout(() => {
-      const parent = require("node:child_process").execFileSync("ps", ["-o", "ppid=", "-p", String(process.pid)]).toString().trim();
+      const parent = process.platform === "win32" ? process.ppid : require("node:child_process").execFileSync("ps", ["-o", "ppid=", "-p", String(process.pid)]).toString().trim();
       process.stdout.write("refusal:parent=" + parent + "\\n");
     }, 300);\n`);
     const error = await startProfileBroker(process.execPath, entrypoint, { providerId: "ai-studio", profileSlot: 1 })
@@ -383,8 +383,8 @@ test.skipIf(process.platform === "win32")("a broker is not a descendant of the c
     expect(parent).toBeGreaterThan(0);
     expect(parent).not.toBe(process.pid);
     // The shell in between has already exited.
-    const command = spawnSync("ps", ["-o", "args=", "-p", String(parent)], { encoding: "utf8" }).stdout;
-    expect(command).not.toContain(entrypoint);
+    if (process.platform === "win32") expect(isProcessAlive(parent)).toBe(false);
+    else expect(spawnSync("ps", ["-o", "args=", "-p", String(parent)], { encoding: "utf8" }).stdout).not.toContain(entrypoint);
   } finally {
     if (oldRoot === undefined) delete process.env.TELA_PROFILE_ROOT; else process.env.TELA_PROFILE_ROOT = oldRoot;
     rmSync(root, { recursive: true, force: true });

@@ -1,4 +1,4 @@
-import { AGENT_USAGE, runAgentCli } from "./agent-command";
+import { AGENT_USAGE, cleanUpAgentConversations, runAgentCli } from "./agent-command";
 import { readCliVersions } from "./agent-models";
 import { BUG_USAGE, runBugCli } from "./bug-command";
 import { runWebCli, WEB_USAGE } from "./web-command";
@@ -465,7 +465,8 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "web") {
-    await runWebCli(process.argv.slice(3), { paths: productPaths, repoRoot });
+    await runWebCli(process.argv.slice(3), { paths: productPaths, repoRoot,
+      cleanUpAgentConversations: () => cleanUpAgentConversations({ paths: productPaths }) });
     return;
   }
   if (command === "agent") {

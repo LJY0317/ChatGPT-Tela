@@ -37,6 +37,8 @@ export interface WebAskResult extends WebDelegationAskResult {
   readonly userTurns?: ReturnType<typeof describeUserTurns>;
   /** The prompt was sent, but the settled conversation cannot prove its answer. */
   readonly reconciliation?: { readonly state: "unconfirmed"; readonly reason: string };
+  /** What that conversation shows last. Check that it answers this request before using it. */
+  readonly unverifiedAnswer?: string;
 }
 
 export interface WebExistingDraftResult {
@@ -776,14 +778,13 @@ function applyTaskFallback(result: WebAskResult, config: WebDelegationConfig, ar
 }
 
 function geminiUnconfirmedObservationMessage(sessionId: string, reason: string): string {
-  return `Gemini Task is not generating and ownership could not be proven (${reason}); local observation ended. The prompt was already sent; do not resend. Resume read-only with \`tela web ask --provider gemini --mode task --session ${sessionId} --wait --answer\`.`;
+  return `Gemini stopped and Tela could not confirm its final answer (${reason}). Do not resend. If unverifiedAnswer is present, check that it answers this request and use it. Look again: tela web ask --session ${sessionId} --wait --answer. Release it: tela web cancel --session ${sessionId}`;
 }
 
 /** Everything a Task needs to work in the caller's folder. The conversation's own ID ties its calls and pictures to it. */
 export function folderInstructions(workspace: NonNullable<WebAskRequest["workspace"]>, sessionId: string): string {
-  return `\n\n---\n${workspace.optional
-    ? `If this request needs files or commands, use the connected Tela tools, which run on the user's computer, starting in ${workspace.path}. Before any other Tela tool,`
-    : `Work in ${workspace.path} on the user's computer through the connected Tela tools. First`} call open_workspace with path "${jobWorkspaceId(workspace.id, sessionId)}" exactly as written, and follow the instructions it returns. Then use the workspace_id it returns in every call.\nYou cannot see a picture that you open with these tools. To look at one, run the following command and keep working; the picture appears in this conversation when the command ends: tela web steer --session ${sessionId} --attach IMAGE_PATH --prompt "Look at this and continue."; sleep 5`;
+  return `\n\n---\n${workspace.optional ? "If this needs files or commands, work" : "Work"} in ${workspace.path} on the user's computer with the connected Tela tools. First call open_workspace with path "${jobWorkspaceId(workspace.id, sessionId)}" exactly, and use the workspace_id it returns in every call.
+These tools cannot show you a picture. To see one, run this and keep working; it appears here when the command ends: tela web steer --session ${sessionId} --attach IMAGE_PATH --prompt "Look at this and continue."; sleep 5`;
 }
 
 /** Use the Task adapter as the only submit/restore owner. The archive is a projection, not a second sender. */
@@ -795,6 +796,7 @@ async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskR
   let previous: ArchivedDelegationTranscript<WebProviderId> | undefined;
   let observationError: string | undefined;
   let reconciliation: WebAskResult["reconciliation"];
+  let unverifiedAnswer: string | undefined;
   let parent: GeminiTask | undefined;
   let predecessor: DelegationSession | undefined;
   let rotationReason: string | undefined;
@@ -836,7 +838,7 @@ async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskR
       // no live owner, use the same read-only Task recovery as empty stdin.
       // A still-active provider turn remains ineligible for another Send.
       if (task.status === "starting" || task.status === "running" || task.status === "waiting_approval") {
-        task = await adapter.restoreTask(task.taskId, true, previous) ?? task;
+        task = await adapter.restoreTask(task.taskId, true) ?? task;
       }
       if (task.status === "starting" || task.status === "running" || task.status === "waiting_approval") {
         throw new WebAskRefusal("unresolved_turn", "Gemini Task is active; use web steer for new instructions", "session_admission");
@@ -853,7 +855,7 @@ async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskR
       if (previous && saved?.status === "completed" && saved.answer !== undefined) previous = syncTaskArchive(previous, task, archive);
       if (saved?.status !== "completed" || saved.answer === undefined) {
         const observed = task.status === "completed" && task.answer !== undefined
-          ? task : await adapter.restoreTask(task.taskId, true, previous);
+          ? task : await adapter.restoreTask(task.taskId, true);
         if (observed?.status !== "completed" || observed.answer === undefined) {
           throw new WebAskRefusal("unresolved_turn", "Gemini Task final answer could not be recovered before follow-up", "observation");
         }
@@ -865,6 +867,7 @@ async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskR
           ...(task.conversationId !== undefined ? { conversationId: task.conversationId } : {}),
           ...(task.conversationUrl !== undefined ? { conversationUrl: task.conversationUrl } : {}),
           ...(task.accountFingerprint !== undefined ? { accountFingerprint: task.accountFingerprint } : {}),
+      ...(task.accountEmail !== undefined ? { accountEmail: task.accountEmail } : {}),
         };
         const turn = projectTaskTurn(observed, id);
         const turns = [...(previous?.turns ?? []).filter(item => item.id !== turn.id), turn];
@@ -938,7 +941,8 @@ async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskR
       ...(task.callerReasonNote !== undefined ? { callerReasonNote: task.callerReasonNote } : {}),
       ...(task.conversationId !== undefined ? { conversationId: task.conversationId } : {}),
       ...(task.conversationUrl !== undefined ? { conversationUrl: task.conversationUrl } : {}),
-      ...(task.accountFingerprint !== undefined ? { accountFingerprint: task.accountFingerprint } : {}) };
+      ...(task.accountFingerprint !== undefined ? { accountFingerprint: task.accountFingerprint } : {}),
+      ...(task.accountEmail !== undefined ? { accountEmail: task.accountEmail } : {}) };
     const turn = projectTaskTurn(task, sessionId);
     const turns = [...(previous?.turns ?? [])];
     const index = turns.findIndex(item => item.id === turn.id);
@@ -973,7 +977,7 @@ async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskR
       ...(task.parentTaskId !== undefined ? { parentTaskId: task.parentTaskId } : {}),
       ...(task.sessionId !== undefined && task.sessionId !== sessionId ? { runtimeSessionId: task.sessionId } : {}),
       ...(observationError !== undefined ? { observationError } : {}),
-      ...(reconciliation !== undefined ? { reconciliation } : {}) };
+      ...(reconciliation !== undefined ? { reconciliation, ...(unverifiedAnswer !== undefined ? { unverifiedAnswer } : {}) } : {}) };
     let saved: WebAskResult;
     try {
       const model = task.model ?? previous?.model;
@@ -989,15 +993,15 @@ async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskR
     try {
       for (;;) {
         if (signal?.aborted) return result;
-        const recoveryRecord = result.transcript;
-        const revision = eventDriven && task.status === "running" ? await adapter.taskRevision(task.taskId, recoveryRecord) : undefined;
-        const observed = await adapter.getTask(task.taskId, false, recoveryRecord);
+        const revision = eventDriven && task.status === "running" ? await adapter.taskRevision(task.taskId) : undefined;
+        const observed = await adapter.getTask(task.taskId);
         if (!observed) throw new Error("Gemini Task disappeared during observation");
         task = observed;
         observationError = undefined;
         reconciliation = undefined;
         if (task.status === "running" && observed.observationUnconfirmedReason) {
           reconciliation = { state: "unconfirmed", reason: observed.observationUnconfirmedReason };
+          unverifiedAnswer = observed.unverifiedAnswer;
           observationError = geminiUnconfirmedObservationMessage(sessionId, observed.observationUnconfirmedReason);
           emitDiagnosticEvent("tela_work", "web_observer_released_unconfirmed", {
             provider_kind: "gemini",
@@ -1016,7 +1020,7 @@ async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskR
           || result.turn.steeringInputBytes !== task.steeringInputBytes || result.lastSteeringStatus !== task.lastSteeringStatus
           || result.lastSteeringError !== steeringSummary(task).lastSteeringError || result.observationError) result = record();
         if (task.status !== "running") return result;
-        if (eventDriven) { if (revision !== undefined) await adapter.waitForTaskChange(task.taskId, revision, signal, recoveryRecord); }
+        if (eventDriven) { if (revision !== undefined) await adapter.waitForTaskChange(task.taskId, revision, signal); }
         else await delay(500, undefined, { signal }); // Snapshot-only injected fixtures.
       }
     } catch (error) {
@@ -1043,26 +1047,9 @@ async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskR
     // Identical ownership and transcript projection as an empty-stdin resume,
     // but one observation only: a genuine running Task must remain controllable
     // immediately instead of entering the long-lived ask observation loop.
-    const observed = await adapter.restoreTask(task.taskId, true, previous);
+    const observed = await adapter.restoreTask(task.taskId, true);
     if (!observed) throw new Error("Gemini Task disappeared during read-only recovery");
     task = observed;
-    result = record();
-    return { result, resume: observe };
-  }
-  if (request.sessionId !== undefined && !request.followUp && !request.rotate && task.status === "running") {
-    // The broker already excluded a live owner. A disconnected observer's
-    // checkpoint is not permission to occupy the profile again indefinitely.
-    try {
-      const observed = await adapter.restoreTask(task.taskId, true, previous);
-      if (!observed) throw new Error("Gemini Task disappeared during read-only recovery");
-      task = observed;
-      if (task.status === "running" && observed.observationUnconfirmedReason) {
-        reconciliation = { state: "unconfirmed", reason: observed.observationUnconfirmedReason };
-        observationError = geminiUnconfirmedObservationMessage(sessionId, observed.observationUnconfirmedReason);
-      } else if (task.status === "running" || task.status === "waiting_approval") {
-        observationError = "Gemini Task final answer is not yet proven; the submitted turn was not replayed";
-      }
-    } catch (error) { observationError = error instanceof Error ? error.message : String(error); }
     result = record();
     return { result, resume: observe };
   }

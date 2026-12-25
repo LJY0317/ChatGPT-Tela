@@ -11,6 +11,7 @@ import {
   BROWSER_MAIN_FRAME_HTTP_STATUS,
   BROWSER_MUTATING_NETWORK_OBSERVER,
   BROWSER_PAGE_AUTOMATION,
+  BrowserPointerTargetChangedError,
   ControlledBrowserHost,
   type BrowserMutatingSaveResult,
   type BrowserPageAutomation,
@@ -79,7 +80,7 @@ type GeminiTriggerFailureMode =
 
 function createFixture(options: { readonly locale?: Locale; readonly renameMode?: RenameMode; readonly scroll?: ScrollScenario;
   readonly mode?: "chat" | "task"; readonly selectedConnector?: string;
-  readonly maxLength?: number; readonly clipPrefix?: boolean; readonly changeConfirm?: boolean;
+  readonly maxLength?: number; readonly clipPrefix?: boolean; readonly changeConfirm?: boolean; readonly confirmMoves?: boolean; readonly rowCovered?: boolean;
   readonly editorValueOnOpen?: (title: string) => string;
   readonly triggerFailure?: GeminiTriggerFailureMode;
   readonly readbackStalls?: boolean;
@@ -113,7 +114,7 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
   let assistantMessages = [{ text: "answer", complete: true, failed: false, busy: false }];
   let approvalCards: { fingerprint: string; buttons: [] }[] = [];
   let generating = false;
-  let opens = 0, hovered = false, confirmEnabled = false;
+  let opens = 0, hovered = false, confirmEnabled = false, dialogOpened = false, rowCovered = options.rowCovered ?? false;
   const clicks: number[] = [];
   const navigations: string[] = [];
   let titleProbeCount = 0;
@@ -234,7 +235,7 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
           setRangeText(this: FakeInputElement, text: string) { this.value = editorValue = text; }, dispatchEvent() {},
         });
         renameInput.value = editorValue;
-        const renameConfirm = named(new FakeElement({ role: "button" }, 51), labels.renameConfirm);
+        const renameConfirm = named(new FakeElement({ role: "button" }, options.confirmMoves && !dialogOpened ? 49 : 51), labels.renameConfirm);
         // Angular enables the button one DOM update after the value changes.
         renameConfirm.disabled = !confirmEnabled;
         const renameDialog = new FakeElement({ role: "dialog", "aria-label": labels.renameHeading });
@@ -272,6 +273,7 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
           getElementById() { return null; },
           elementFromPoint(x: number, y: number) {
             if (viewport && [link.x, trigger1.x, trigger2.x].includes(x) && (y < 0 || y >= 400)) return null;
+            if (x === link.x && rowCovered) return overlay;
             if (x === trigger1.x && options.triggerFailure === "trigger_occluded_in_row") return link;
             if (x === trigger1.x && options.triggerFailure === "trigger_occluded_external") return overlay;
             return x === trigger1.x && !hovered ? link : allHitTargets.find(el => el.x === x) ?? null;
@@ -335,7 +337,8 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
     async pointerMove() { hovered = true; },
     async pointerClick(point: { x: number; y: number }, _signal?: AbortSignal, revalidate?: () => Promise<boolean>) {
       if (point.x === 51 && options.changeConfirm) editorValue = "Different editor";
-      if (revalidate && !await revalidate()) throw new Error("target changed");
+      if (point.x === 49) dialogOpened = true;
+      if (revalidate && !await revalidate()) throw new BrowserPointerTargetChangedError();
       clicks.push(point.x);
       if (point.x === 2 && phase === "closed") {
         route = CONV_URL;
@@ -406,6 +409,7 @@ function createFixture(options: { readonly locale?: Locale; readonly renameMode?
     async waitForDomMutation() {
       if (editorValue.startsWith("[Tela Agent]") && !confirmEnabled) { confirmEnabled = true; return; }
       if (humanDuringTitleWait) { humanDuringTitleWait = false; humanInput(); return; }
+      if (rowCovered) { rowCovered = false; return; }
       if (pendingTitle !== undefined) { title = pendingTitle; pendingTitle = undefined; return; }
       if (options.triggerFailure || options.readbackStalls || !linkedMenu) {
         throw new DOMException("The operation timed out.", "TimeoutError");
@@ -628,11 +632,11 @@ test("ambiguous targets, unlinked menu, wrong dialog, extra control, wrong accou
 }));
 
 test("a page that renders after navigation, or holds a recorded approval choice, is still Tela's own conversation", () => withRecord(async record => {
-  for (const variant of ["late", "approved"] as const) {
-    const f = createFixture();
+  for (const variant of ["late", "covered", "approved"] as const) {
+    const f = createFixture({ rowCovered: variant === "covered" });
     try {
       if (variant === "late") f.setRenderingLate();
-      else {
+      else if (variant === "approved") {
         f.setUserMessages(["question", "항상 허용"]);
         f.setAnswers(["let me check", "answer"]);
       }
@@ -668,6 +672,7 @@ test("first saved Gemini title prefixes the original live lease once, including 
     { title: "No room for body", maxLength: 13, renamed: false, editorOpened: true },
     { title: "Unexpected clipping", clipPrefix: true, renameMode: "inline", renamed: false, editorOpened: true, rollback: true },
     { title: "Changed before confirm", changeConfirm: true, renamed: false, editorOpened: true },
+    { title: "Dialog still opening", confirmMoves: true, renamed: true },
     { title: "", renamed: false },
   ] as const) {
     const f = createFixture(scenario);
@@ -689,6 +694,7 @@ test("first saved Gemini title prefixes the original live lease once, including 
       expect(turn?.status).toBe("completed");
       expect(turn?.id).toBe(submitted.id);
       expect(f.provider.getAccountFingerprint(session)).toBe(ACCOUNT);
+      expect(f.provider.getAccountEmail(session)).toBe(EMAIL);
       const logicalId = "logical-" + session.id;
       const current = archive.save({
         session: { ...session, id: logicalId, kind: "saved", ownership: "created", accountFingerprint: ACCOUNT,
@@ -1024,9 +1030,9 @@ test("real DOM finds the conversation entry in a sidebar rendered inside main, n
   }
 }, 20_000);
 
-test("real DOM targets are measured after a finite opening animation, without waiting for an endless one", async () => {
+test("real DOM targets are measured after a finite opening animation, without waiting for it or an endless one", async () => {
   await withGeminiDom(`<style>@keyframes open { from { transform: translateY(80px) } } @keyframes spin { to { rotate: 360deg } }
-    #dialog { animation: open 300ms } #spinner { animation: spin 1s infinite }</style><div id="dialog">Rename</div><i id="spinner">.</i>`,
+    #dialog { animation: open 20s } #spinner { animation: spin 1s infinite }</style><div id="dialog">Rename</div><i id="spinner">.</i>`,
     async page => {
       const top = () => page.evaluate<null, number>(`() => Math.round(document.getElementById("dialog").getBoundingClientRect().top)`, null);
       const started = Date.now();
@@ -1836,19 +1842,20 @@ test("real DOM reveals and opens only the unique sidebar conversation from a dif
   }, ENTRYPOINT + "/other-conversation");
 });
 
-test("cleanup sidebar pagination scrolls to load older rows, stops at end_of_list, and stops on route change", async () => {
-  const runPaginationCase = async (mode: "appears_after_scroll" | "end_of_list" | "route_changes") => {
+test("cleanup sidebar pagination scrolls to load older rows, stops at end_of_list, stops on route change, and waits for a list that is still filling", async () => {
+  const runPaginationCase = async (mode: "appears_after_scroll" | "end_of_list" | "route_changes" | "still_filling") => {
     let route = CONV_URL;
     let batch = 0;
     let scrollTop = 0;
     let scrollHeight = 1200;
     let mutationRev = 0;
+    let filling = mode === "still_filling";
     const scrollEffects: (string | undefined)[] = [];
 
     const buildLinks = () => {
       const scroller = Object.assign(new FakeElement(), { clientHeight: 400, clientTop: 0 });
       const rows: FakeElement[] = [];
-      const baseCount = 3 + batch * 2;
+      const baseCount = filling ? 1 : 3 + batch * 2;
       for (let i = 0; i < baseCount; i++) {
         const link = new FakeElement({ href: `/app/other${i}` }, 2);
         link.innerText = link.textContent = `Recent ${i}`;
@@ -1860,7 +1867,7 @@ test("cleanup sidebar pagination scrolls to load older rows, stops at end_of_lis
       hiddenTarget.style.display = "none";
       hiddenTarget.parentElement = scroller;
       rows.push(hiddenTarget);
-      if (mode === "appears_after_scroll" && batch >= 2) {
+      if ((mode === "appears_after_scroll" && batch >= 2) || (mode === "still_filling" && !filling)) {
         const target = new FakeElement({ href: `/app/${CONV_ID}` }, 2);
         target.innerText = target.textContent = "Older Target Chat";
         target.parentElement = scroller;
@@ -1868,7 +1875,7 @@ test("cleanup sidebar pagination scrolls to load older rows, stops at end_of_lis
       }
       scroller.selectors["a[href]"] = rows;
       Object.defineProperties(scroller, {
-        scrollHeight: { get: () => scrollHeight },
+        scrollHeight: { get: () => filling ? 300 : scrollHeight },
         scrollTop: {
           get: () => scrollTop,
           set: (next: number) => {
@@ -1924,7 +1931,10 @@ test("cleanup sidebar pagination scrolls to load older rows, stops at end_of_lis
         }) as Result;
       },
       async mutationRevision() { return mutationRev; },
-      async waitForDomMutation() { throw new DOMException("The operation timed out.", "TimeoutError"); },
+      async waitForDomMutation() {
+        if (filling) { filling = false; return; }
+        throw new DOMException("The operation timed out.", "TimeoutError");
+      },
     } as unknown as BrowserPageAutomation;
 
     const surface = { capability: (cap: { key: symbol }) => cap.key === BROWSER_PAGE_AUTOMATION.key ? page : undefined } as never;
@@ -1938,6 +1948,9 @@ test("cleanup sidebar pagination scrolls to load older rows, stops at end_of_lis
       stop?.();
     }
   };
+
+  const filled = await runPaginationCase("still_filling");
+  expect(filled).toMatchObject({ title: "Older Target Chat", scrollEffects: [], scrollEvents: [] });
 
   const found = await runPaginationCase("appears_after_scroll");
   expect(found.title).toBe("Older Target Chat");

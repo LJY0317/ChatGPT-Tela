@@ -32,7 +32,8 @@ import {
 import type { GeminiTask } from "@tela/provider-gemini-web";
 import { JOB_ACTIVITY_DIRECTORY, readJobActivity } from "@tela/chat-service";
 import { withWebInspectionHint } from "./web-inspect";
-import { agentConversationsPath, attachClaudeDesktopCleanupGuidance } from "./agent-cleanup";
+import { agentConversationsPath, attachChatGptAppCleanupGuidance, attachClaudeDesktopCleanupGuidance, cleanupWithin,
+  isChatGptAppCaller, type AgentCleanupResultEntry } from "./agent-cleanup";
 import { listQueuedVerificationEntries } from "./web-verification-gate";
 
 export const WEB_USAGE = [
@@ -146,6 +147,8 @@ export interface WebCommandOptions {
   readonly cwd?: string;
   readonly conversationsPath?: string;
   readonly claudeHome?: string;
+  /** Clears old Codex and Claude conversations that Tela created; never fails. */
+  readonly cleanUpAgentConversations?: () => Promise<readonly AgentCleanupResultEntry[]>;
 }
 
 /** Gemini Chat remains available, but a caller must know it can accept a prompt and never answer. */
@@ -443,13 +446,18 @@ export async function runWebCommand(args: readonly string[], options: WebCommand
       return describeWebProfile(next, target.providerId, target.explicitSlot, listPresent(target.providerId).includes(target.explicitSlot));
     }
     const scopeProviders = target.providerId ? [target.providerId] : WEB_PROVIDER_IDS;
+    const records = (options.archive ?? new FileTranscriptArchive()).list({ readOnly: true });
     const profiles = scopeProviders.flatMap(id => {
       const presentSlots = listPresent(id);
       const presentSet = new Set(presentSlots);
       const slots = target.explicitSlot !== undefined
         ? [target.explicitSlot]
         : [...new Set([...presentSlots, ...configuredWebProfileSlots(config, id)])].sort((a, b) => a - b);
-      return slots.map(slot => describeWebProfile(config, id, slot, presentSet.has(slot)));
+      return slots.map(slot => {
+        const account = records.filter(({ session }) => session.providerId === id && session.profileSlot === slot && session.accountEmail)
+          .sort((a, b) => sessionActivity(b) - sessionActivity(a))[0]?.session.accountEmail;
+        return { ...describeWebProfile(config, id, slot, presentSet.has(slot)), ...(account ? { account } : {}) };
+      });
     });
     return { profiles };
   }
@@ -1207,6 +1215,8 @@ export async function resolvePromptInput(
 }
 
 export async function readStandardInput(stream: AsyncIterable<Uint8Array | string> = process.stdin): Promise<string> {
+  // Nothing is piped in from a terminal; waiting there looked like a hang.
+  if (stream === process.stdin && process.stdin.isTTY) return "";
   const chunks: Buffer[] = [];
   for await (const chunk of stream) chunks.push(Buffer.from(chunk));
   // Provider composers store line breaks as LF; a Windows CRLF prompt (for
@@ -1244,13 +1254,17 @@ function activitySummary(result: WebAskCommandResult, paths: WebCommandOptions["
 
 /** A clean completed ask omits the echoed prompt and, unless requested or unsaved, the answer. */
 function compactCompletedAsk(result: WebAskCommandResult, answerRequested: boolean): unknown {
-  const { turn, transcript, ...rest } = result;
+  const { turn, transcript, session, conversationPolicy: policy, taskId: _task, runtimeSessionId: _runtime, ...rest } = result;
   if (turn?.status !== "completed" || turn.submissionState === "unconfirmed" || result.webContext?.requiresAttention
     || ["error", "archiveError", "observationError", "runtimeError", "inspect"].some(key => key in result)) return result;
-  const { prompt: _prompt, answer, ...metadata } = turn;
-  if (answerRequested || !transcript?.turnCount || answer === undefined) return { ...rest, turn: { ...metadata, answer } };
-  return { ...rest, turn: { ...metadata, answerBytes: Buffer.byteLength(answer) },
-    retrieve: `tela web transcripts --session ${transcript.sessionId} --turn ${turn.id}` };
+  // Only what the caller acts on. The saved conversation has the rest.
+  const { id, profileSlot, conversationId, conversationUrl } = session;
+  const inline = answerRequested || !transcript?.turnCount || turn.answer === undefined;
+  return { session: { id, profileSlot, conversationId, conversationUrl }, ...rest,
+    ...(policy && policy.nextAction !== "continue" ? { conversationPolicy: policy } : {}),
+    turn: { id: turn.id, status: turn.status, submissionState: turn.submissionState, model: turn.modelObservation?.observed,
+      ...(inline ? { answer: turn.answer } : { answerBytes: Buffer.byteLength(turn.answer!) }) },
+    ...(inline ? {} : { retrieve: `tela web transcripts --session ${transcript.sessionId} --turn ${turn.id}` }) };
 }
 
 export async function runWebCli(args: readonly string[], options: WebCommandOptions = {}): Promise<void> {
@@ -1366,6 +1380,11 @@ export async function runWebCli(args: readonly string[], options: WebCommandOpti
     if (textOnlyReason !== undefined) result = { ...result as object,
       toolAccess: `None: Gemini could not open files or run commands here. ${textOnlyReason}` };
   }
+  const agentCleanup = isAsk && dispatched ? options.cleanUpAgentConversations?.() : undefined;
+  if (agentCleanup && isChatGptAppCaller(options.env) && result && typeof result === "object" && "turn" in result
+    && (result as WebAskCommandResult).turn.status === "completed") {
+    result = attachChatGptAppCleanupGuidance(result as Record<string, unknown>, await cleanupWithin(agentCleanup));
+  }
   const printable = isAsk && result && typeof result === "object" && "turn" in result ? compactCompletedAsk(result as WebAskCommandResult, args.includes("--answer")) : result;
   if (printable !== undefined) console.log(typeof printable === "string" ? printable : JSON.stringify(printable, null, isAsk ? undefined : 2));
   if (result && typeof result === "object" && ("turn" in result || "submissionState" in result && "error" in result)) {
@@ -1375,6 +1394,7 @@ export async function runWebCli(args: readonly string[], options: WebCommandOpti
   if (result && typeof result === "object" && "confirmed" in result && (result.confirmed !== true || "runtimeError" in result || "archiveError" in result)) {
     process.exitCode = 1;
   }
+  await agentCleanup;
 }
 
 /** Hosts show Tela's own Remote connector under its configured display name

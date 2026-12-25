@@ -52,6 +52,7 @@ export interface GeminiTask {
   readonly conversationId?: string;
   readonly conversationUrl?: string;
   readonly accountFingerprint?: string;
+  readonly accountEmail?: string;
   readonly prompt: string;
   readonly model?: ProviderModel;
   readonly reasoningEffort?: string;
@@ -63,6 +64,8 @@ export interface GeminiTask {
   readonly lastSteeredAt?: string;
   readonly lastSteeringId?: string;
   readonly lastSteeringFingerprint?: string;
+  /** Kept until its delivery is known, so a reopened page can show whether it arrived. */
+  readonly lastSteeringPrompt?: string;
   readonly lastSteeringStatus?: "pending" | "accepted" | "unknown" | "not_submitted";
   readonly lastSteeringError?: string;
   readonly createdAt: string;
@@ -76,6 +79,8 @@ export interface GeminiTaskSnapshot extends GeminiTask {
   readonly answer?: string;
   /** Ephemeral observation-only reason when a settled Task cannot prove ownership. */
   readonly observationUnconfirmedReason?: string;
+  /** What the page shows last in that state. It may belong to somebody else's request. */
+  readonly unverifiedAnswer?: string;
 }
 
 export interface GeminiTaskProvider {
@@ -91,16 +96,18 @@ export interface GeminiTaskProvider {
   submitTurn(session: DelegationSession, input: { readonly prompt: string; readonly model?: string; readonly effort?: string; readonly requireIdle?: boolean; readonly replaceDraft?: boolean }): Promise<DelegationTurn>;
   discoverModels?(session: DelegationSession): Promise<readonly ProviderModel[]>;
   inspectConversation?(session: DelegationSession, record: ArchivedDelegationTranscript): Promise<ConversationInspection>;
-  observeTurn(session: DelegationSession, turnId: string, readOnly?: boolean, recoveryRecord?: ArchivedDelegationTranscript): Promise<DelegationTurn | undefined>;
-  turnRevision?(session: DelegationSession, turnId: string, recoveryRecord?: ArchivedDelegationTranscript): Promise<number>;
-  waitForTurnChange?(session: DelegationSession, turnId: string, revision: number, signal?: AbortSignal, recoveryRecord?: ArchivedDelegationTranscript): Promise<void>;
+  observeTurn(session: DelegationSession, turnId: string, readOnly?: boolean): Promise<DelegationTurn | undefined>;
+  turnRevision?(session: DelegationSession, turnId: string): Promise<number>;
+  waitForTurnChange?(session: DelegationSession, turnId: string, revision: number, signal?: AbortSignal): Promise<void>;
   closeSession(session: DelegationSession): Promise<void>;
   getConversationId(session: DelegationSession): string | undefined;
   getConversationUrl?(session: DelegationSession): string | undefined;
   getAccountFingerprint?(session: DelegationSession): string | undefined;
+  getAccountEmail?(session: DelegationSession): string | undefined;
   getTurnCheckpoint(session: DelegationSession, turnId: string): GeminiTurnCheckpoint | undefined;
   getObservationUnconfirmedReason?(session: DelegationSession, turnId: string): string | undefined;
-  restoreTurn(session: DelegationSession, checkpoint: GeminiTurnCheckpoint): void;
+  getUnverifiedAnswer?(session: DelegationSession, turnId: string): string | undefined;
+  restoreTurn(session: DelegationSession, checkpoint: GeminiTurnCheckpoint, uncertainSteering?: { readonly steeringId: string; readonly prompt: string }): void;
   steerTask(session: DelegationSession, turnId: string, instruction: string, steeringId?: string, attachments?: readonly BrowserMemoryFile[]): Promise<void>;
   cancelTurn(session: DelegationSession, turnId: string): Promise<boolean>;
   approvePendingToolCall(
@@ -323,6 +330,24 @@ function parseTask(value: unknown, profileSlot: number): GeminiTask {
     }
   }
   return Object.freeze({ ...task }) as GeminiTask;
+}
+
+function steeringUncertain(task: Pick<GeminiTask, "lastSteeringStatus">): boolean {
+  return task.lastSteeringStatus === "pending" || task.lastSteeringStatus === "unknown";
+}
+
+/** An uncertain instruction arrived if the page shows it. One whose process died did not
+ * arrive if the reopened turn finished without it; a live page may still be adding it. */
+function settleSteering<T extends Pick<GeminiTask, "lastSteeringStatus" | "lastSteeringId" | "lastSteeringPrompt" | "steeringCount" | "steeringInputBytes">>(
+  task: T, checkpoint: GeminiTurnCheckpoint | undefined, status: GeminiTaskStatus): T {
+  if (!steeringUncertain(task) || !checkpoint) return task;
+  const steering = checkpoint.steering ?? [];
+  const arrived = steering.some(entry => entry.steeringId !== undefined && entry.steeringId === task.lastSteeringId);
+  if (!arrived && (status !== "completed" || task.lastSteeringStatus !== "pending")) return task;
+  const { lastSteeringPrompt: _settled, ...rest } = task;
+  return { ...rest, ...(arrived ? { lastSteeringStatus: "accepted", steeringCount: steering.length,
+    steeringInputBytes: steering.reduce((total, entry) => total + Buffer.byteLength(entry.prompt), 0) }
+    : { lastSteeringStatus: "not_submitted" }) } as T;
 }
 
 function steeringFingerprint(instruction: string): string {
@@ -577,6 +602,7 @@ export class GeminiTaskAdapter {
         const conversationId = this.options.provider.getConversationId(session);
         const conversationUrl = this.options.provider.getConversationUrl?.(session) ?? session.conversationUrl;
         const accountFingerprint = task.accountFingerprint ?? this.options.provider.getAccountFingerprint?.(session);
+        const accountEmail = this.options.provider.getAccountEmail?.(session);
         const conversation = conversationScope({
           ...(conversationId ? { conversationId } : {}),
           ...(conversationUrl ? { conversationUrl } : {}),
@@ -591,6 +617,7 @@ export class GeminiTaskAdapter {
           ...task,
           ...conversation,
           ...(accountFingerprint !== undefined ? { accountFingerprint } : {}),
+          ...(accountEmail !== undefined ? { accountEmail } : {}),
           turn: checkpoint,
           ...(model !== undefined ? { model } : {}),
           ...(input.effort !== undefined ? { reasoningEffort: input.effort.normalize("NFKC").replace(/\s+/g, " ").trim() } : {}),
@@ -629,22 +656,15 @@ export class GeminiTaskAdapter {
     });
   }
 
-  private recoveryRecord(task: GeminiTask, record?: ArchivedDelegationTranscript): ArchivedDelegationTranscript | undefined {
-    return record && task.archiveSessionId === record.session.id && task.turn
-      && task.steeringCount === (task.turn.steering?.length ?? 0)
-      && task.lastSteeringStatus !== "pending" && task.lastSteeringStatus !== "unknown"
-      ? record : undefined;
-  }
-
-  async taskRevision(taskId: string, recoveryRecord?: ArchivedDelegationTranscript): Promise<number | undefined> {
+  async taskRevision(taskId: string): Promise<number | undefined> {
     const task = this.requireTask(taskId);
     const session = this.sessions.get(taskId);
     if (!session || !task.turn) return undefined; // Exact recovery must first reopen its saved conversation.
     if (!this.options.provider.turnRevision) throw Error("Gemini Task has no active event observation");
-    return this.options.provider.turnRevision(session, task.turn.id, this.recoveryRecord(task, recoveryRecord));
+    return this.options.provider.turnRevision(session, task.turn.id);
   }
 
-  async waitForTaskChange(taskId: string, revision: number, signal?: AbortSignal, recoveryRecord?: ArchivedDelegationTranscript): Promise<void> {
+  async waitForTaskChange(taskId: string, revision: number, signal?: AbortSignal): Promise<void> {
     const task = this.requireTask(taskId);
     const session = this.sessions.get(taskId);
     if (!session || !task.turn || !this.options.provider.waitForTurnChange) throw Error("Gemini Task has no active event observation");
@@ -653,20 +673,20 @@ export class GeminiTaskAdapter {
     const wait = new AbortController();
     const owner = signal ? AbortSignal.any([signal, wait.signal]) : wait.signal;
     try { await Promise.race([
-      this.options.provider.waitForTurnChange(session, task.turn.id, revision, owner, this.recoveryRecord(task, recoveryRecord)),
+      this.options.provider.waitForTurnChange(session, task.turn.id, revision, owner),
       once(this.changes, taskId, { signal: owner }),
     ]); } finally { wait.abort(); }
   }
 
-  async getTask(taskId: string, readOnly = false, recoveryRecord?: ArchivedDelegationTranscript): Promise<GeminiTaskSnapshot | undefined> {
+  async getTask(taskId: string, readOnly = false): Promise<GeminiTaskSnapshot | undefined> {
     return this.withTaskOperation(taskId, async () => {
       const task = this.store.read(taskId);
-      return task ? this.observeRecord(task, readOnly, recoveryRecord) : undefined;
+      return task ? this.observeRecord(task, readOnly) : undefined;
     });
   }
 
-  async restoreTask(taskId: string, readOnly = false, recoveryRecord?: ArchivedDelegationTranscript): Promise<GeminiTaskSnapshot | undefined> {
-    return this.getTask(taskId, readOnly, recoveryRecord);
+  async restoreTask(taskId: string, readOnly = false): Promise<GeminiTaskSnapshot | undefined> {
+    return this.getTask(taskId, readOnly);
   }
 
   listTasks(): readonly GeminiTask[] {
@@ -719,6 +739,7 @@ export class GeminiTaskAdapter {
         ...base,
         lastSteeringId: steeringId,
         lastSteeringFingerprint: fingerprint,
+        lastSteeringPrompt: instruction,
         lastSteeringStatus: "pending",
         lastSteeredAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
@@ -732,8 +753,9 @@ export class GeminiTaskAdapter {
           || confirmed?.steeringId !== steeringId || confirmed.prompt !== instruction) {
           throw new Error("Gemini accepted steering checkpoint could not be retained");
         }
+        const { lastSteeringPrompt: _delivered, ...settled } = pending;
         const accepted: GeminiTask = Object.freeze({
-          ...pending,
+          ...settled,
           turn: checkpoint,
           steeringCount: current.steeringCount + 1,
           steeringInputBytes: (current.steeringInputBytes ?? 0) + Buffer.byteLength(instruction, "utf8"),
@@ -817,7 +839,7 @@ export class GeminiTaskAdapter {
     await Promise.all(sessions.map(session => this.options.provider.closeSession(session)));
   }
 
-  private async observeRecord(task: GeminiTask, readOnly = false, recoveryRecord?: ArchivedDelegationTranscript): Promise<GeminiTaskSnapshot> {
+  private async observeRecord(task: GeminiTask, readOnly = false): Promise<GeminiTaskSnapshot> {
     // A later turn can change the visible answer; an old completed Task is immutable.
     if (task.status === "completed" && this.store.list().some(candidate => candidate.parentTaskId === task.taskId && geminiTaskBlocksFollowUp(candidate))) {
       return Object.freeze({ ...task });
@@ -853,7 +875,7 @@ export class GeminiTaskAdapter {
     const session = await this.requireSession(task);
     if (!session) return Object.freeze({ ...this.requireTask(task.taskId) });
     const activeTask = this.store.read(task.taskId) ?? task;
-    const turn = await this.options.provider.observeTurn(session, activeTask.turn!.id, readOnly, this.recoveryRecord(activeTask, recoveryRecord));
+    const turn = await this.options.provider.observeTurn(session, activeTask.turn!.id, readOnly);
     if (activeTask.status === "completed" && turn?.status !== "completed") {
       return Object.freeze({ ...activeTask });
     }
@@ -883,7 +905,7 @@ export class GeminiTaskAdapter {
         : turn.status === "failed" ? "failed"
           : turn.status === "cancelled" ? "cancelled" : "running";
     const updated: GeminiTask = Object.freeze({
-      ...baseTask,
+      ...settleSteering(baseTask, checkpoint, status),
       ...(checkpoint ? { turn: checkpoint } : {}),
       ...conversation,
       status,
@@ -898,13 +920,15 @@ export class GeminiTaskAdapter {
       geminiDiagnostic("web_task_observed", { status: updated.status, previous_status_known: true,
         approval_count: updated.pendingApproval?.cardCount ?? 0, has_conversation: hasGeminiTaskConversation(updated) });
     }
-    const unconfirmedReason = status === "running" && updated.lastSteeringStatus !== "pending"
+    const unconfirmedReason = status === "running"
       ? this.options.provider.getObservationUnconfirmedReason?.(session, activeTask.turn!.id)
       : undefined;
+    const unverifiedAnswer = unconfirmedReason ? this.options.provider.getUnverifiedAnswer?.(session, activeTask.turn!.id) : undefined;
     return Object.freeze({
       ...updated,
       ...(status === "completed" && turn.answer !== undefined ? { answer: turn.answer } : {}),
       ...(unconfirmedReason ? { observationUnconfirmedReason: unconfirmedReason } : {}),
+      ...(unconfirmedReason && unverifiedAnswer ? { unverifiedAnswer } : {}),
     });
   }
 
@@ -934,7 +958,8 @@ export class GeminiTaskAdapter {
         || (task.accountFingerprint !== undefined && session.accountFingerprint !== task.accountFingerprint)) {
         throw new Error("Gemini restored a session with mismatched Task ownership");
       }
-      this.options.provider.restoreTurn(session, task.turn);
+      this.options.provider.restoreTurn(session, task.turn, steeringUncertain(task) && task.lastSteeringId && task.lastSteeringPrompt
+        ? { steeringId: task.lastSteeringId, prompt: task.lastSteeringPrompt } : undefined);
     } catch (error) {
       await this.options.provider.closeSession(session);
       throw error;

@@ -4,6 +4,7 @@ import {
   BROWSER_INPUT_OWNERSHIP,
   BROWSER_MUTATING_NETWORK_OBSERVER,
   BROWSER_PAGE_AUTOMATION,
+  BrowserPointerTargetChangedError,
   waitForDomMutationOrRecheck,
   type BrowserMutatingRequestOutcome,
   type BrowserSurfaceLease,
@@ -193,7 +194,7 @@ const GEMINI_HISTORY_ACTION = String.raw`function (request) {
   }
   if (stage === "deleteSettled") {
     const onLanding = /^\/(?:app|task|tasks)?\/?$/.test(location.pathname) && !currentConvId;
-    return { settled: !dialogs.length && (onLanding || (currentConvId === id && !matchingLinks.filter(visible).length)) };
+    return { dialogCount: dialogs.length, settled: !dialogs.length && (onLanding || (currentConvId === id && !matchingLinks.filter(visible).length)) };
   }
   if (currentConvId !== id && stage !== "title" && stage !== "reveal") {
     return stage === "trigger"
@@ -670,7 +671,8 @@ export async function findGeminiHistoryTitleForCleanup(
     if (initial === null) return undefined;
     const direct = readableGeminiHistoryTitle(initial);
     if (direct) return direct;
-    if ((initial?.rowCount ?? 0) > 0 && (initial?.visibleLinkCount ?? 0) === 0) break;
+    // The list fills after the conversation itself; its first rows cannot be scrolled yet.
+    if (initial?.scrollerFound) break;
     try { await waitForDomMutationOrRecheck(page, revision, initialDeadline); } catch { break; }
   }
   if ((initial?.visibleLinkCount ?? 0) > 0) return undefined;
@@ -788,6 +790,9 @@ export async function clickGeminiSidebarConversation(
   }
 }
 
+/** A slow computer needs about four seconds per step; a ready page never waits this long. */
+const HISTORY_UI_TIMEOUT_MS = 15_000;
+
 /** Execute official Gemini conversation rename or delete UI with exact-target
  * proof, revalidation before every consequential click, and content-free
  * diagnostics at each stage. Never retries a destructive click. */
@@ -831,20 +836,33 @@ export async function mutateGeminiHistory(
   const probe = (phase: GeminiHistoryStage, expected = title) => observe(phase, expected, fenced);
   const samePoint = (a: Point | undefined, b: Point | undefined) => !!a && !!b && a.x === b.x && a.y === b.y;
   const click = async (p: Point | undefined, recheck: () => Promise<Point | undefined>, authority = false) => {
-    if (!p || !intact()) throw Error("target_unproven");
-    await page!.pointerClick(p, fenced, async () => {
-      const proven = intact() && (!authority || await prove());
-      const now = proven && intact() ? await recheck() : undefined;
-      if (samePoint(p, now) && intact()) return true;
-      geminiDiagnostic("web_history_click_refused", { action, phase: stage, proven, intact: intact(),
-        target_state: now ? "moved" : "missing", ...(now ? { shift_x: now.x - p.x, shift_y: now.y - p.y } : {}),
-        ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}) });
-      return false;
-    });
+    // A dialog in a hidden window can still be opening seconds later. A refused
+    // click sent no input, so follow the same proven target to its new place.
+    let target = p;
+    for (let moves = 0; ; moves++) {
+      if (!target || !intact()) throw Error("target_unproven");
+      const aim: Point = target;
+      let now: Point | undefined;
+      try {
+        await page!.pointerClick(aim, fenced, async () => {
+          const proven = intact() && (!authority || await prove());
+          now = proven && intact() ? await recheck() : undefined;
+          if (samePoint(aim, now) && intact()) return true;
+          geminiDiagnostic("web_history_click_refused", { action, phase: stage, proven, intact: intact(),
+            target_state: now ? "moved" : "missing", ...(now ? { shift_x: now.x - aim.x, shift_y: now.y - aim.y } : {}),
+            ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}) });
+          return false;
+        });
+        return;
+      } catch (error) {
+        if (!(error instanceof BrowserPointerTargetChangedError) || !now || moves >= 4) throw error;
+        target = now;
+      }
+    }
   };
   const wait = async (phase: GeminiHistoryStage, accept: (value: GeminiHistoryProbe) => boolean, expected: string | null = title, diagPhase?: GeminiHistoryDiagnosticPhase): Promise<GeminiHistoryProbe> => {
     stage = diagPhase ?? (phase === "deleteSettled" ? "delete_settled" : phase === "sidebarPresence" ? "title" : phase);
-    const deadline = AbortSignal.any([fenced, AbortSignal.timeout(5000)]);
+    const deadline = AbortSignal.any([fenced, AbortSignal.timeout(HISTORY_UI_TIMEOUT_MS)]);
     while (intact() && !deadline.aborted) {
       const revision = await page!.mutationRevision(deadline);
       const value = await observe(phase, expected, deadline);
@@ -865,7 +883,9 @@ export async function mutateGeminiHistory(
   try {
     if (!page || !intact() || !await prove()) throw Error("ownership_unproven");
     // The row's menu button is usable only while the pointer is over the row.
-    let entry = await probe("title");
+    // The page can still be drawing over a row that is already in the list.
+    let entry: GeminiHistoryProbe | null | undefined = await wait("title",
+      value => value.title !== undefined && (value.title !== title || !!value.point || !!value.scroll), undefined, "trigger");
     while (entry?.title === title && !entry.point && entry.scroll) {
       stage = "reveal";
       if (!intact() || !await prove()) throw Error("ownership_unproven");
@@ -1014,8 +1034,11 @@ export async function mutateGeminiHistory(
       await wait("deleteSettled", value => value.settled === true);
       settled = true;
     } catch { /* Never repeat Delete; absence is proven by fresh navigation. */ }
+    // A dialog that is still open tells a missed click from a slow deletion.
+    const dialogCount = settled ? 0 : (await probe("deleteSettled").catch(() => undefined))?.dialogCount;
     geminiDiagnostic("web_history_mutation_verified", {
       action, verified: settled, verification_scope: "delete_settled_dom",
+      ...(dialogCount !== undefined ? { dialog_count: dialogCount } : {}),
       ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
     });
     return true;

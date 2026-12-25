@@ -1175,7 +1175,7 @@ test.each(["follow_up", "cancel", "still_running", "cancel_running", "resume_com
   archive.save({ session: { id: logicalSession, providerId: "gemini", mode: "task", profileSlot: 2, status: "ready",
     conversationId: "saved-conversation", createdAt: taskTime, updatedAt: taskTime },
     turns: [{ id: turnId, sessionId: logicalSession, status: "running", prompt: parent.prompt, createdAt: taskTime, updatedAt: taskTime }] });
-  let sends = 0, cancels = 0, restores = 0, closes = 0, parentRecoveryRecords = 0;
+  let sends = 0, cancels = 0, restores = 0, closes = 0, observations = 0;
   const successorId = otherTaskId;
   const provider: GeminiTaskProvider & WebDelegationProvider = {
     id: "gemini",
@@ -1189,12 +1189,11 @@ test.each(["follow_up", "cancel", "still_running", "cancel_running", "resume_com
       expect(input).toMatchObject({ prompt: "next assignment", requireIdle: true });
       return { id: successorId, sessionId: session.id, status: "running", prompt: input.prompt, createdAt: taskTime, updatedAt: taskTime };
     },
-    async observeTurn(session, id, readOnly?: boolean, recoveryRecord?: { readonly session: { readonly id: string } }) {
+    async observeTurn(session, id, readOnly?: boolean) {
       if (id === turnId) {
-        expect(readOnly).toBe(true);
-        if (recoveryRecord?.session.id === logicalSession) parentRecoveryRecords++;
+        if (!command.startsWith("resume")) expect(readOnly).toBe(true);
       }
-      const running = (command === "still_running" || command === "cancel_running" || command === "resume_running") && id === turnId && cancels === 0;
+      const running = (command === "still_running" || command === "cancel_running" || command === "resume_running" && ++observations < 3) && id === turnId && cancels === 0;
       const cancelled = command === "cancel_running" && id === turnId && cancels > 0;
       return { id, sessionId: session.id, status: cancelled ? "cancelled" : running ? "running" : "completed",
         prompt: id === turnId ? parent.prompt : "next assignment",
@@ -1223,12 +1222,6 @@ test.each(["follow_up", "cancel", "still_running", "cancel_running", "resume_com
       const result = await runWebCommand(["ask", "--provider", "gemini", "--slot", "2", "--session", logicalSession],
         { ...options, readPrompt: async () => "" }) as WebAskCommandResult;
       expect({ sends, cancels, restores, closes }).toEqual({ sends: 0, cancels: 0, restores: 1, closes: 1 });
-      expect(parentRecoveryRecords).toBe(1);
-      if (command === "resume_running") {
-        expect(result).toMatchObject({ turn: { status: "running", submissionState: "submitted" }, observationError: expect.any(String) });
-        expect(archive.read(logicalSession)?.turns[0]).toMatchObject({ id: turnId, status: "running" });
-        return;
-      }
       expect(result.turn).toMatchObject({ status: "completed", answer: "recovered original answer" });
       expect(archive.read(logicalSession)?.turns[0]).toMatchObject({ id: turnId, status: "completed", answer: "recovered original answer" });
       return;
@@ -1239,7 +1232,6 @@ test.each(["follow_up", "cancel", "still_running", "cancel_running", "resume_com
       expect({ sends, cancels }).toEqual({ sends: 0, cancels: 0 });
       expect(archive.read(logicalSession)?.turns[0]).toMatchObject({ id: turnId, status: "running" });
       expect(restores).toBeGreaterThan(0);
-      expect(parentRecoveryRecords).toBeGreaterThan(0);
       return;
     }
     if (command === "cancel_running") {
@@ -1248,7 +1240,6 @@ test.each(["follow_up", "cancel", "still_running", "cancel_running", "resume_com
       expect({ sends, cancels }).toEqual({ sends: 0, cancels: 1 });
       expect(archive.read(logicalSession)?.turns[0]).toMatchObject({ id: turnId, status: "cancelled" });
       expect(restores).toBeGreaterThan(0);
-      expect(parentRecoveryRecords).toBeGreaterThan(0);
       return;
     }
     if (command === "follow_up") {
@@ -1261,7 +1252,6 @@ test.each(["follow_up", "cancel", "still_running", "cancel_running", "resume_com
       expect({ sends, cancels }).toEqual({ sends: 0, cancels: 0 });
     }
     expect(restores).toBeGreaterThan(0);
-    expect(parentRecoveryRecords).toBeGreaterThan(0);
     expect(archive.read(logicalSession)?.turns[0]).toMatchObject({
       id: turnId, status: "completed", answer: "recovered original answer",
     });
@@ -1580,6 +1570,7 @@ test("--replaces rejects invalid flag combinations or ineligible sessions and pr
       async observeTurn(session) { return { id: turnId, sessionId: session.id, status: "completed", submissionState: "submitted", prompt: "retry prompt", answer: "done", createdAt: now, updatedAt: now, completedAt: now }; },
       async closeSession() {},
       getConversationId() { return "abcd1234"; },
+      getAccountEmail() { return "owner@example.com"; },
       getTurnCheckpoint() { return { id: turnId, prompt: "retry prompt", createdAt: now, baselineUserCount: 0, baselineAssistantCount: 0 }; },
       restoreTurn() {}, async steerTask() {}, async cancelTurn() { return false; },
       async approvePendingToolCall() { throw Error("unused"); }, async observeApprovalProgress() { throw Error("unused"); },
@@ -1592,6 +1583,8 @@ test("--replaces rejects invalid flag combinations or ineligible sessions and pr
     expect(taskAdapter.listTasks()[0]?.replacesSessionId).toBe(oldCreated.session.id);
     expect(JSON.stringify(result)).not.toContain("Old chat unavailable");
     expect(archive.read(result.session.id)?.session.callerReasonNote).toBe("Old chat unavailable");
+    // The profile list reads the account from here; the answer itself does not repeat it.
+    expect(archive.read(result.session.id)?.session.accountEmail).toBe("owner@example.com");
     expect(JSON.stringify(await runWebCommand(["sessions", "--brief"], options))).toContain("Old chat unavailable");
     expect(JSON.stringify(await runWebCommand(["sessions"], options))).not.toContain("Old chat unavailable");
     await expect(runWebCommand(["ask", "--reason-note", "why"], options)).rejects.toThrow("replaced by --new");
@@ -1821,7 +1814,7 @@ test("a new Gemini Task gets the caller's folder by default and still goes out a
     const workspace = { id: "chatws_1", path: root, optional: true as const };
     expect((await ask()).workspace).toEqual(workspace);
     expect((await ask("--session", "s1", "--rotate")).workspace).toEqual(workspace);
-    expect(folderInstructions(workspace, taskId)).toContain("If this request needs files or commands");
+    expect(folderInstructions(workspace, taskId)).toContain("If this needs files or commands");
     for (const args of [["--no-connector"], ["--connector", "DevSpace"], ["--mode", "chat"], ["--session", "s1", "--follow-up"]]) {
       expect((await ask(...args)).workspace).toBeUndefined();
     }
@@ -2386,6 +2379,11 @@ test("per-profile disable/enable, aliases, single-eligible slot selection, and o
       { providerId: "ai-studio", profileSlot: 1, present: true, providerEnabled: true, enabled: true, effectiveState: "enabled", concurrency: 2 },
       { providerId: "ai-studio", profileSlot: 2, alias: "Work", present: true, providerEnabled: true, profileEnabled: false, enabled: false, effectiveState: "disabled_by_profile", concurrency: 4 },
     ]);
+    // A profile shows the account its latest conversation used.
+    const record = (accountEmail: string, updatedAt: string) => ({ session: { providerId: "ai-studio", profileSlot: 2, accountEmail, updatedAt }, turns: [] });
+    const accounts = { list: () => [record("old@example.com", "2026-01-01T00:00:00Z"), record("new@example.com", "2026-01-02T00:00:00Z")] };
+    expect(await runWebCommand(["profiles", "--provider", "ai-studio"], { paths, listPresentProfiles, archive: accounts as never }))
+      .toMatchObject({ profiles: [{ profileSlot: 1 }, { profileSlot: 2, account: "new@example.com" }] });
     const cfg = await runWebCommand(["config"], { paths }) as { providers: Record<string, { profiles?: unknown }> };
     expect(cfg.providers["ai-studio"]?.profiles).toEqual({ "2": { alias: "Work", enabled: false } });
 

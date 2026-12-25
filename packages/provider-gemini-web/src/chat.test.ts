@@ -915,6 +915,27 @@ test("waits for both the Task mode and a recreated composer after transient remo
   }, "https://gemini.google.com/");
 }, 10_000);
 
+test("a Task mode control that moves under the click is clicked at its new place", async () => {
+  await withGeminiDom(quillFixture + `
+    <button id="chat" aria-pressed="true">Chat</button>
+    <button id="task" aria-pressed="false">Task</button>
+    <script>
+      const task = document.getElementById("task");
+      task.addEventListener("click", () => {
+        // The first click only meets the page while it is moving the control.
+        if (!task.style.marginLeft) { task.style.marginLeft = "200px"; return; }
+        document.getElementById("chat").setAttribute("aria-pressed", "false");
+        task.setAttribute("aria-pressed", "true");
+      });
+    </script>
+  `, async page => {
+    const { provider } = realDomProvider(page);
+    const session = await provider.openSession({ mode: "task", profileSlot: 1 });
+    expect(session.mode).toBe("task");
+    await provider.closeSession(session);
+  }, GEMINI_WEB_ENTRYPOINT);
+});
+
 test("an unrecognized Task mode transition times out with payload-free candidate evidence", async () => {
   await withGeminiDom(quillFixture + `
     <button id="chat" aria-pressed="true">Chat</button>
@@ -944,7 +965,7 @@ test("an unrecognized Task mode transition times out with payload-free candidate
       expect(JSON.stringify(events)).not.toContain("SENSITIVE_");
     } finally { stop?.(); }
   }, "https://gemini.google.com/");
-}, 10_000);
+});
 
 test("Gemini Task observes once while unrelated DOM animations churn, then immediately observes completion", async () => {
   const directory = mkdtempSync(join(tmpdir(), "tela-gemini-idle-observation-"));
@@ -2606,127 +2627,80 @@ test("ownership mismatch diagnostics emit once while generating and once after s
   } finally { stop?.(); }
 });
 
-test.each(["verified", "steered", "old steer tail", "wrong old steer answer", "gap after old steer", "wrong steer", "missing steer", "later after steer", "prior controls missing", "prior busy", "prior failed", "missing receipt", "duplicate", "forged prompt", "forged prior answer", "unpaired", "foreign account", "missing account", "foreign route", "later user", "incomplete", "latest legacy action only", "latest busy", "approval body",
-  "decorated authors", "literal connector prefix", "wrong connector", "double prefix", "extra suffix", "missing heading proof", "decorated duplicate",
-  "adjacent prior control", "wrong adjacent prior control answer",
-  "leading approval choice", "leading approval single turn", "leading approval forged prior", "expanded history"] as const)(
-  "shifted Task completion is observation-only and requires unique archived lineage (%s)", async variant => {
-    const directory = mkdtempSync(join(tmpdir(), "tela-shifted-task-"));
+const OWNED_REOPENED_PAGES = ["request visible", "steered", "only steering visible", "interrupted steer arrived", "decorated",
+  "leading approval choice", "leading approval only", "expanded history"] as const;
+test.each([...OWNED_REOPENED_PAGES, "wrong steer", "missing steer", "later after steer", "forged prompt", "repeated request", "unpaired",
+  "foreign account", "missing account", "foreign route", "later user", "incomplete", "latest legacy action only", "latest busy",
+  "approval body", "wrong connector", "double prefix", "extra suffix", "missing heading proof"] as const)(
+  "a reopened Task page that lost older messages is matched by its newest requests (%s)", async variant => {
     const accountEmail = "fixture@example.com";
     const accountFingerprint = geminiAccountFingerprintFromEmail(accountEmail)!;
     const conversationId = "long-task-fixture";
     const url = "https://gemini.google.com/app/" + conversationId;
-    const now = new Date().toISOString();
-    const archiveSession: DelegationSession = { id: "archive-fixture", providerId: "gemini", mode: "task", profileSlot: 1,
-      kind: "saved", ownership: "created", status: "ready", accountFingerprint, conversationId, conversationUrl: url, createdAt: now, updatedAt: now };
     const connector = "Fixture Connector";
-    const prior = variant === "literal connector prefix" ? "@" + connector + " Private earlier question" : "Private earlier question";
     const prompt = "Private final question";
     const answer = "Private final answer";
-    const decorated = ["decorated authors", "literal connector prefix", "wrong connector", "double prefix", "extra suffix", "missing heading proof", "decorated duplicate"].includes(variant);
-    const steered = variant.includes("steer");
-    const instruction = "Additional instruction";
-    const checkpoint = { id: "final-turn", prompt, createdAt: now,
-      ...(steered ? { steering: [{ prompt: instruction, baselineUserCount: 23, baselineAssistantCount: 23,
-        steeringId: "8fe9b0e2-60d6-4e89-81ee-4258fe298189" }] } : {}),
-      baselineUserCount: variant === "expanded history" ? 1 : 22,
-      baselineAssistantCount: variant === "expanded history" ? 0 : 22,
+    const decorated = ["decorated", "wrong connector", "double prefix", "extra suffix", "missing heading proof"].includes(variant);
+    const instructions = variant === "only steering visible" || variant === "interrupted steer arrived" ? ["Look at 1", "Look at 2", "Look at 3"]
+      : variant.includes("steer") ? ["Additional instruction"] : [];
+    const uncertain = { steeringId: "8fe9b0e2-60d6-4e89-81ee-4258fe298190", prompt: "Look at 4" };
+    const checkpoint = { id: "final-turn", prompt, createdAt: new Date().toISOString(),
+      baselineUserCount: variant === "expanded history" ? 1 : 22, baselineAssistantCount: variant === "expanded history" ? 0 : 22,
+      ...(instructions.length ? { steering: instructions.map((text, i) => ({ prompt: text, baselineUserCount: 23 + i, baselineAssistantCount: 23 + i,
+        steeringId: "8fe9b0e2-60d6-4e89-81ee-4258fe29810" + i })) } : {}),
       ...(decorated ? { selectedConnector: connector } : {}) };
-    const archived = (id: string, question: string, result?: string): DelegationTurn => ({
-      id, sessionId: archiveSession.id, prompt: question, submissionState: "submitted",
-      status: result ? "completed" : "running", createdAt: now, updatedAt: now,
-      ...(result ? { answer: result, completedAt: now } : {}),
-    });
-    const done = (text: string) => ({ text, complete: true, failed: false, busy: false });
-    const users = [prior, prompt];
-    const assistants = [done("Verified previous answer"), done(answer)] as (ReturnType<typeof done> & {
-      taskCompletion?: { marker: boolean; action: boolean; scopedAction: boolean };
-    })[];
-    if (steered && variant !== "missing steer") {
-      users.push(variant === "wrong steer" ? "Quoting " + instruction : instruction);
-      assistants.splice(1, 0, done("Intermediate text"));
-      if (variant === "later after steer") { users.push("Foreign request"); assistants.push(done("Foreign answer")); }
-    }
-    if (variant === "prior controls missing") assistants[0] = { ...assistants[0]!, complete: false };
-    if (variant === "prior busy") assistants[0] = { ...assistants[0]!, complete: false, busy: true };
-    if (variant === "prior failed") assistants[0] = { ...assistants[0]!, complete: false, failed: true };
-    if (variant === "forged prompt") users[1] = "Unrelated text quoting " + prompt;
-    if (variant === "forged prior answer") assistants[0] = done("Unverified answer");
-    if (variant === "later user") { users.push("Unrelated new request"); assistants.push(done("Unrelated answer")); }
-    if (variant === "incomplete") assistants[1] = { ...assistants[1]!, complete: false };
-    if (variant === "latest legacy action only") assistants[1] = { ...assistants[1]!,
-      taskCompletion: { marker: false, action: false, scopedAction: false } };
-    if (variant === "latest busy") assistants[1] = { ...assistants[1]!, busy: true };
-    if (variant.includes("old steer")) {
-      users.unshift("Earlier steering", "Earlier second steering");
-      assistants.unshift(done("Earlier partial"), done(variant === "wrong old steer answer" ? "Foreign answer" : "Earlier answer"));
-      if (variant === "gap after old steer") { users.splice(3, 0, "Foreign question"); assistants.splice(3, 0, done("Foreign answer")); }
-    }
-    if (variant.includes("adjacent prior control")) {
-      users.splice(1, 0, "Earlier instruction");
-      assistants[0] = done("Earlier partial");
-      assistants.splice(1, 0, done(variant === "adjacent prior control" ? "Verified previous answer" : "Foreign answer"));
-    }
-    if (variant === "expanded history") {
-      users.unshift("Earlier distinct request");
-      assistants.unshift(done("Earlier answer"));
-    }
-    if (variant.startsWith("leading approval")) {
-      if (variant === "leading approval single turn") { users.shift(); assistants.shift(); }
-      if (variant === "leading approval forged prior") assistants[0] = done("Unverified answer");
-      users.unshift("Allow once");
-      assistants.unshift(done("Earlier approval answer"));
-    }
+    const users = instructions.length > 1 ? instructions.slice(1)
+      : [variant === "repeated request" ? prompt : "Private earlier question", variant === "forged prompt" ? "Unrelated text quoting " + prompt : prompt,
+        ...(variant === "missing steer" ? [] : instructions.map(text => variant === "wrong steer" ? "Quoting " + text : text))];
+    if (variant === "interrupted steer arrived") users.push(uncertain.prompt);
+    if (variant === "later after steer" || variant === "later user") users.push("Foreign request");
+    if (variant === "expanded history") users.unshift("Earlier distinct request");
+    if (variant === "leading approval only") users.shift();
+    if (variant.startsWith("leading approval")) users.unshift("Allow once");
+    const assistants = users.map((_, i) => ({ text: i === users.length - 1 ? answer : "Earlier answer " + i, complete: true, failed: false, busy: false,
+      ...(i === users.length - 1 && variant === "incomplete" ? { complete: false } : {}),
+      ...(i === users.length - 1 && variant === "latest busy" ? { busy: true } : {}),
+      ...(i === users.length - 1 && variant === "latest legacy action only" ? { taskCompletion: { marker: false, action: false, scopedAction: false } } : {}) }));
     const details = users.map((content, i) => {
       if (variant.startsWith("leading approval") && i === 0) return { content, collapsed: false, approvalChoice: true };
-      if (!decorated || (variant === "literal connector prefix" && i === 0)) return { content, collapsed: false };
-      const prefix = variant === "wrong connector" && i === 0 ? "@Other Connector " : "@" + connector + " ";
-      const body = prefix + (variant === "double prefix" && i === 0 ? prefix : "") + content
-        + (variant === "extra suffix" && i === 0 ? " unverified suffix" : "");
-      return { content: "Fixture screen-reader heading " + body, collapsed: false,
-        ...(variant === "missing heading proof" && i === 0 ? {} : { recoveryContent: body }) };
+      if (!decorated) return { content, collapsed: false };
+      const prefix = variant === "wrong connector" ? "@Other Connector " : "@" + connector + " ";
+      const body = prefix + (variant === "double prefix" ? prefix : "") + content + (variant === "extra suffix" ? " unverified suffix" : "");
+      return { content: "Fixture screen-reader heading " + body, collapsed: false, ...(variant === "missing heading proof" ? {} : { recoveryContent: body }) };
     });
-    const base = { ...pageSnapshot({ mode: "task", url, conversationId, users, assistants }),
+    const base = { ...pageSnapshot({ mode: "task", url, conversationId, users: details.map(detail => detail.content), assistants }),
       accountEmail, historyPaired: variant !== "unpaired", userMessageDetails: details };
     const shifted = { ...base,
       ...(variant === "foreign account" ? { accountEmail: "other@example.com" } : variant === "missing account" ? { accountEmail: undefined } : {}),
       ...(variant === "foreign route" ? { conversationId: "foreign-task", url: "https://gemini.google.com/app/foreign-task" } : {}),
     };
     const harness = providerHarness([base], 1, [], undefined, () => shifted);
+    const session = await harness.provider.openSession({ mode: "task", profileSlot: 1, conversationId, conversationUrl: url,
+      expectedAccountFingerprint: accountFingerprint });
     try {
-      const archive = new FileTranscriptArchive({ directory });
-      const turns = [
-        { ...archived("older-turn", variant === "duplicate" || variant === "decorated duplicate" ? prompt : "Earlier distinct request", "Earlier answer"),
-          ...(variant.includes("old steer") ? { steeringInputBytes: 10 } : {}) },
-        { ...archived("prior-turn", prior, "Verified previous answer"),
-          ...(variant.includes("adjacent prior control") ? { steeringInputBytes: 10 } : {}) },
-        { ...archived(checkpoint.id, prompt), ...(steered ? { steeringInputBytes: Buffer.byteLength(instruction) } : {}) },
-      ];
-      const record = archive.save({ session: { ...archiveSession, usage: conversationUsage(turns) }, turns });
-      expect(record.session.ownershipReceipt?.authors).toHaveLength(3);
-      const session = await harness.provider.openSession({ mode: "task", profileSlot: 1, conversationId, conversationUrl: url,
-        expectedAccountFingerprint: accountFingerprint });
-      try {
-        harness.provider.restoreTurn(session, { ...checkpoint,
-          ...(variant === "approval body" ? { approvalBodyFingerprint: new Bun.CryptoHasher("sha256").update(answer).digest("hex") } : {}) });
-        const recovered = await harness.provider.observeTurn(session, checkpoint.id, true, variant === "missing receipt" ? undefined : record);
-        if (variant === "verified" || variant === "steered" || variant === "old steer tail" || variant === "adjacent prior control" || variant === "prior controls missing" || variant === "decorated authors" || variant === "literal connector prefix" || variant === "leading approval choice" || variant === "expanded history") {
-          expect(recovered).toMatchObject({ status: "completed", answer });
-          expect(harness.provider.getTurnCheckpoint(session, checkpoint.id)).toMatchObject(checkpoint);
-          expect(await harness.provider.observeTurn(session, checkpoint.id, true)).toMatchObject({ status: "running" });
-          await expect(harness.provider.steerTask(session, checkpoint.id, "New instruction")).rejects.toMatchObject({
-            failure: { submissionState: "not_submitted" },
-          });
-          expect(await harness.provider.cancelTurn(session, checkpoint.id)).toBe(false);
-        } else {
-          expect(recovered?.status).not.toBe("completed");
-          expect(recovered?.answer).toBeUndefined();
-        }
-        expect(harness.typed).toEqual([]);
-        expect(harness.pressed).toEqual([]);
-        expect(harness.clicked).toEqual([]);
-      } finally { await harness.provider.closeSession(session); }
-    } finally { rmSync(directory, { recursive: true, force: true }); }
+      harness.provider.restoreTurn(session, { ...checkpoint,
+        ...(variant === "approval body" ? { approvalBodyFingerprint: new Bun.CryptoHasher("sha256").update(answer).digest("hex") } : {}) },
+        variant === "interrupted steer arrived" ? uncertain : undefined);
+      const recovered = await harness.provider.observeTurn(session, checkpoint.id, true);
+      if ((OWNED_REOPENED_PAGES as readonly string[]).includes(variant)) {
+        expect(recovered).toMatchObject({ status: "completed", answer });
+        expect(harness.provider.getTurnCheckpoint(session, checkpoint.id)?.steering?.map(entry => entry.prompt) ?? [])
+          .toEqual(variant === "interrupted steer arrived" ? [...instructions, uncertain.prompt] : instructions);
+        // Reading is looser than sending.
+        await expect(harness.provider.steerTask(session, checkpoint.id, "New instruction")).rejects.toMatchObject({
+          failure: { submissionState: "not_submitted" },
+        });
+      } else {
+        expect(recovered?.status).not.toBe("completed");
+        expect(recovered?.answer).toBeUndefined();
+        expect(harness.provider.getUnverifiedAnswer(session, checkpoint.id)).toBe(
+          ["wrong steer", "missing steer", "later after steer", "forged prompt", "repeated request", "unpaired", "missing account", "later user", "incomplete", "latest legacy action only",
+            "wrong connector", "double prefix", "extra suffix", "missing heading proof"].includes(variant) ? answer : undefined);
+      }
+      expect(harness.typed).toEqual([]);
+      expect(harness.pressed).toEqual([]);
+      expect(harness.clicked).toEqual([]);
+    } finally { await harness.provider.closeSession(session); }
   });
 
 test("Task completion controls must belong to the response, not its answer content or another turn", async () => {
@@ -2927,13 +2901,16 @@ test("Task 11 to 10 history shift waits for explicit latest completion and logs 
     try {
       harness.provider.restoreTurn(session, { id: latest.id, prompt: latest.prompt, createdAt: now, baselineUserCount: 10, baselineAssistantCount: 10,
         selectedConnector: connector });
-      const revision = await harness.provider.turnRevision(session, latest.id, record);
-      expect(await harness.provider.turnRevision(session, latest.id, record)).toBe(revision);
-      await harness.provider.waitForTurnChange(session, latest.id, revision, AbortSignal.timeout(1000), record);
+      const revision = await harness.provider.turnRevision(session, latest.id);
+      expect(await harness.provider.turnRevision(session, latest.id)).toBe(revision);
+      // The idle page without an answer wakes the wait once, which starts its deadline.
+      await harness.provider.waitForTurnChange(session, latest.id, revision, AbortSignal.timeout(1000));
+      expect(waits).toBe(1);
+      await harness.provider.waitForTurnChange(session, latest.id, await harness.provider.turnRevision(session, latest.id), AbortSignal.timeout(1000));
       expect(waits).toBe(2);
-      expect(await harness.provider.observeTurn(session, latest.id, true, record)).toMatchObject({ status: "completed", answer });
+      expect(await harness.provider.observeTurn(session, latest.id, true)).toMatchObject({ status: "completed", answer });
       expect(events.map(row => row.reason_class)).toEqual(["response_empty", "response_incomplete", "reconciled"]);
-      expect(events[1]).toMatchObject({ phase: "shifted", recovery_record_known: true, history_paired: true, response_complete: false });
+      expect(events[1]).toMatchObject({ phase: "shifted", history_paired: true, response_complete: false });
       expect(events[2]).toMatchObject({ completion_scoped_action: true, response_complete: true });
       expect(JSON.stringify(events)).not.toContain("Fixture question");
       expect(JSON.stringify(events)).not.toContain(answer);
@@ -2978,7 +2955,7 @@ test("shifted Task recovery matches collapsed prompts whose full body lives in h
   };
   const altered = {
     ...shifted,
-    userMessageDetails: shifted.userMessageDetails.map((detail, i) => i === 0
+    userMessageDetails: shifted.userMessageDetails.map((detail, i, all) => i === all.length - 1
       ? { ...detail, hiddenContents: ["@" + connector + " Altered prompt"] } : detail),
   };
   try {
@@ -2988,7 +2965,7 @@ test("shifted Task recovery matches collapsed prompts whose full body lives in h
       const session = await harness.provider.openSession({ mode: "task", profileSlot: 1, conversationId, conversationUrl: url, expectedAccountFingerprint: accountFingerprint });
       try {
         harness.provider.restoreTurn(session, { id: latest.id, prompt: latest.prompt, createdAt: now, baselineUserCount: 10, baselineAssistantCount: 10, selectedConnector: connector });
-        const observed = await harness.provider.observeTurn(session, latest.id, true, record);
+        const observed = await harness.provider.observeTurn(session, latest.id, true);
         expect(observed?.status).toBe(expectedStatus);
         if (expectedStatus === "completed") expect(observed?.answer).toBe(answer);
       } finally { await harness.provider.closeSession(session); }
@@ -3025,12 +3002,21 @@ test("cancelTurn verifies owned conversation history before clicking and on conf
   expect(ok.clicked).toEqual([point]);
   await ok.provider.closeSession(okSession);
 
+  // A reopened page that lost the earlier turns still shows this Task's own request last.
+  const shifted = providerHarness([{ ...baseRunning, userMessages: ["Secret owned prompt"] }, { ...baseRunning, userMessages: ["Secret owned prompt"] },
+    { ...baseRunning, userMessages: ["Secret owned prompt"] }, { ...stopped, userMessages: ["Secret owned prompt"] }]);
+  const shiftedSession = await shifted.provider.openSession({ mode: "task", profileSlot: 1, conversationId: "cancel-23", conversationUrl: url });
+  shifted.provider.restoreTurn(shiftedSession, checkpoint);
+  expect(await shifted.provider.cancelTurn(shiftedSession, checkpoint.id)).toBe(true);
+  expect(shifted.clicked).toEqual([point]);
+  await shifted.provider.closeSession(shiftedSession);
+
   // 2. Unowned conversation, wrong account, or external user tail refuses to click Stop.
   const blockedCases = [
     { ...baseRunning, url: "https://gemini.google.com/app/other", conversationId: "other" },
     { ...baseRunning, accountEmail: "other@example.com" },
     { ...baseRunning, userMessages: ["Earlier turn", "Secret owned prompt", "External user message"] },
-    { ...baseRunning, userMessages: ["Secret owned prompt"] },
+    { ...baseRunning, userMessages: ["Unrelated prompt"] },
     { ...baseRunning, loginRequired: true },
   ];
   const events: StructuralDiagnosticEvent[] = [];
@@ -3244,40 +3230,40 @@ test("settled unproven Task does not promote 0/0->1/1 mismatch, wakes turnRevisi
     try {
       harness.provider.restoreTurn(session, { id: turnId, prompt, createdAt: now, baselineUserCount: 0, baselineAssistantCount: 0 });
       // 1) While generating=true on 0/0, keep observing (no unconfirmedReason).
-      expect(await harness.provider.observeTurn(session, turnId, false, record)).toMatchObject({ status: "running", submissionState: "submitted" });
+      expect(await harness.provider.observeTurn(session, turnId, false)).toMatchObject({ status: "running", submissionState: "submitted" });
       expect(harness.provider.getObservationUnconfirmedReason(session, turnId)).toBeUndefined();
-      const generatingRev = await harness.provider.turnRevision(session, turnId, record);
+      const generatingRev = await harness.provider.turnRevision(session, turnId);
 
       // 2) Once generating=false on 0/0, keep status=running (never guess completed/failed), record history_shape, and wake turnRevision.
       current = emptySettled;
-      expect(await harness.provider.observeTurn(session, turnId, false, record)).toMatchObject({ status: "running", submissionState: "submitted" });
+      expect(await harness.provider.observeTurn(session, turnId, false)).toMatchObject({ status: "running", submissionState: "submitted" });
       expect(harness.provider.getObservationUnconfirmedReason(session, turnId)).toBeUndefined();
-      const settledRev = await harness.provider.turnRevision(session, turnId, record);
+      const settledRev = await harness.provider.turnRevision(session, turnId);
       expect(settledRev).not.toBe(generatingRev);
 
       // A generating rerender restarts confirmation; only a sustained settled state is reported.
       setSystemTime(Date.now() + 29_000);
       current = emptyGenerating;
-      await harness.provider.observeTurn(session, turnId, false, record);
+      await harness.provider.observeTurn(session, turnId, false);
       current = emptySettled;
-      await harness.provider.observeTurn(session, turnId, false, record);
+      await harness.provider.observeTurn(session, turnId, false);
       setSystemTime(Date.now() + 29_000);
-      await harness.provider.observeTurn(session, turnId, false, record);
+      await harness.provider.observeTurn(session, turnId, false);
       expect(harness.provider.getObservationUnconfirmedReason(session, turnId)).toBeUndefined();
       setSystemTime(Date.now() + 2_000);
-      expect(await harness.provider.turnRevision(session, turnId, record)).not.toBe(settledRev);
+      expect(await harness.provider.turnRevision(session, turnId)).not.toBe(settledRev);
       // The confirmation deadline returns the wait without any DOM change.
-      await harness.provider.waitForTurnChange(session, turnId, settledRev, undefined, record);
+      await harness.provider.waitForTurnChange(session, turnId, settledRev, undefined);
       expect(harness.provider.getObservationUnconfirmedReason(session, turnId)).toBe("history_shape");
 
       // 3) 0/0 -> 1/1 with mismatched prompt must NOT promote to completed.
       current = mismatchedOneToOne;
-      expect(await harness.provider.observeTurn(session, turnId, true, record)).toMatchObject({ status: "running", submissionState: "submitted" });
-      expect(harness.provider.getObservationUnconfirmedReason(session, turnId)).toBe("history_shape");
+      expect(await harness.provider.observeTurn(session, turnId, true)).toMatchObject({ status: "running", submissionState: "submitted" });
+      expect(harness.provider.getUnverifiedAnswer(session, turnId)).toBe("Unrelated answer");
 
       // 4) Read-only resume once matching prompt and completed response appear recovers the answer.
       current = matchingCompleted;
-      expect(await harness.provider.observeTurn(session, turnId, true, record)).toMatchObject({ status: "completed", answer });
+      expect(await harness.provider.observeTurn(session, turnId, true)).toMatchObject({ status: "completed", answer });
       expect(harness.provider.getObservationUnconfirmedReason(session, turnId)).toBeUndefined();
       expect(harness.typed).toEqual([]);
       expect(harness.pressed).toEqual([]);

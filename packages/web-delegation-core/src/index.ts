@@ -92,6 +92,8 @@ export interface DelegationSession<P extends ArchivedWebProviderId = WebProvider
   /** Last settled work outcome, retained across body compaction. */
   readonly lastSettledOutcome?: "completed" | "failed" | "cancelled";
   readonly accountFingerprint?: string;
+  /** Shown to the owner only; accountFingerprint decides ownership. */
+  readonly accountEmail?: string;
   readonly predecessorSessionId?: string;
   readonly rotationReason?: string;
   readonly replacesSessionId?: string;
@@ -228,6 +230,7 @@ export interface WebDelegationProvider {
   getConversationId?(session: DelegationSession): string | undefined;
   getConversationUrl?(session: DelegationSession): string | undefined;
   getAccountFingerprint?(session: DelegationSession): string | undefined;
+  getAccountEmail?(session: DelegationSession): string | undefined;
   /** Only provider-verified execution metadata belongs in this snapshot. */
   getTranscript?(session: DelegationSession): SaveDelegationTranscriptInput;
   /** Read-only, positive proof that the owner has continued a created conversation. */
@@ -431,9 +434,12 @@ export class WebDelegationManager {
     const conversationUrl = session.status === "ready" ? this.requireProvider(session.providerId).getConversationUrl?.(session) ?? session.conversationUrl : session.conversationUrl;
     const accountFingerprint = session.accountFingerprint
       ?? (session.status === "ready" ? this.requireProvider(session.providerId).getAccountFingerprint?.(session) : undefined);
+    const accountEmail = session.accountEmail
+      ?? (session.status === "ready" ? this.requireProvider(session.providerId).getAccountEmail?.(session) : undefined);
     return Object.freeze({ ...session, ...(conversationId !== undefined ? { conversationId } : {}),
       ...(conversationUrl !== undefined ? { conversationUrl } : {}),
-      ...(accountFingerprint !== undefined ? { accountFingerprint } : {}) });
+      ...(accountFingerprint !== undefined ? { accountFingerprint } : {}),
+      ...(accountEmail !== undefined ? { accountEmail } : {}) });
   }
 
   getTranscriptSnapshot(sessionId: string): SaveDelegationTranscriptInput | undefined {

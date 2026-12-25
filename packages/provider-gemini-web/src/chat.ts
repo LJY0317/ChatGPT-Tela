@@ -170,7 +170,9 @@ interface GeminiTurnState {
   /** Read from the existing approval observer, never a second DOM recognizer. */
   observedApprovalFingerprint?: string;
   /** Settled without ownership proof since this time; any other observation clears it. */
-  unconfirmed?: { readonly reason: TaskCompletionReason; readonly since: number };
+  unconfirmed?: { readonly reason: TaskCompletionReason; readonly since: number; readonly answer?: string };
+  /** Interrupted while it was being sent; only the page can show whether it arrived. */
+  uncertainSteering?: { readonly steeringId: string; readonly prompt: string };
   ownershipMismatchState?: "generating" | "settled";
   responseMismatchReported?: boolean;
   taskCompletionEvidence?: string;
@@ -317,7 +319,7 @@ export function shiftedTaskAuthorContent(copy: Element): string | undefined {
 
 /** Read-only label of the unique visible model picker button, matching
  * model-discovery's trigger selector without clicking or opening any menu. */
-function readGeminiSelectedModelLabel(composer: Element | undefined): string | undefined {
+function readGeminiSelectedModelLabel(): string | undefined {
   const visible = (element: Element): element is HTMLElement => {
     if (!(element instanceof HTMLElement)) return false;
     const style = getComputedStyle(element);
@@ -333,14 +335,9 @@ function readGeminiSelectedModelLabel(composer: Element | undefined): string | u
   const labelled = explicit.length > 0 ? explicit : buttons.filter(button => /model|모델|mode|모드/i.test(
     normalize(button.getAttribute("aria-label") || button.getAttribute("title") || button.textContent),
   ));
-  const composerRect = composer?.getBoundingClientRect();
-  const nearby = composerRect ? buttons.filter(button => {
-    const rect = button.getBoundingClientRect();
-    return Math.abs(rect.top - composerRect.top) <= Math.max(160, window.innerHeight * 0.35)
-      && rect.bottom >= composerRect.top - 100;
-  }) : [];
-  const candidates = labelled.length === 1 ? labelled : labelled.length > 1 ? [] : nearby;
-  const target = candidates.length === 1 ? candidates[0] : undefined;
+  // Without a recognizable picker the model is unknown; a lone button near the
+  // composer was the upload menu.
+  const target = labelled.length === 1 ? labelled[0] : undefined;
   if (!target) return undefined;
   const clone = target.cloneNode(true) as Element;
   clone.querySelectorAll("mat-icon, [aria-hidden='true'], [role='menu'], [role='listbox']").forEach(node => node.remove());
@@ -665,7 +662,7 @@ function observeGeminiPage(expectedMode: WebExecutionMode | undefined, inspectAp
     /error|failed|try again|something went wrong|quota|rate limit|permission|forbidden|429|403|오류|실패|문제가 발생|할당량|한도|권한/i.test(pageAlertText)
     ? pageAlertText.replace(/\s+/g, " ").trim().slice(0, 512) : undefined;
   let accountEvidence: GeminiPageSnapshot["accountEvidence"];
-  const selectedModelLabel = readSelectedModelLabel(composer);
+  const selectedModelLabel = readSelectedModelLabel();
   const accountEmail = readAccountEmail(evidence => { accountEvidence = evidence; });
   return {
     url: url.href,
@@ -834,38 +831,34 @@ function taskResponseComplete(response?: GeminiMessage): boolean {
   return evidence ? evidence.marker || evidence.action || evidence.scopedAction : response?.complete === true;
 }
 
-type TaskCompletionReason = "record_missing" | "receipt_invalid" | "session_mismatch" | "account_unverified"
-  | "conversation_mismatch" | "mode_conflict" | "active_response" | "history_unpaired" | "steering_history"
-  | "history_shape" | "author_mismatch" | "duplicate_author" | "prior_answer_missing" | "prior_answer_mismatch"
-  | "prior_response_unavailable" | "response_missing" | "response_empty" | "response_incomplete"
-  | "response_busy" | "response_failed" | "latest_answer_mismatch" | "approval_body" | "completed" | "reconciled";
+type TaskCompletionReason = "account_unverified" | "mode_conflict" | "active_response" | "history_unpaired"
+  | "history_shape" | "author_mismatch" | "duplicate_author" | "response_missing" | "response_empty" | "response_incomplete"
+  | "response_busy" | "response_failed" | "approval_body" | "completed" | "reconciled";
 
 /** Ownership and generation evidence can flap for seconds while Gemini rerenders.
  * Only a state that stays settled and unproven this long may end observation. */
 const UNPROVEN_SETTLED_CONFIRMATION_MS = 30_000;
+/** Pauses between two steps of a working Task lasted up to 9.2 s (117 observed on 2026-12-25). */
+const CANCEL_SETTLED_CONFIRMATION_MS = 15_000;
 
 function unprovenSettledRemaining(turn: GeminiTurnState | undefined): number | undefined {
   return turn?.unconfirmed && Math.max(0, turn.unconfirmed.since + UNPROVEN_SETTLED_CONFIRMATION_MS - Date.now());
 }
 
 function isUnprovenSettledTaskReason(reason: TaskCompletionReason): boolean {
-  return reason !== "reconciled" && reason !== "completed" && reason !== "active_response"
-    && reason !== "response_missing" && reason !== "response_empty" && reason !== "response_incomplete"
-    && reason !== "response_busy" && reason !== "response_failed" && reason !== "approval_body";
+  return !["reconciled", "completed", "active_response", "response_busy", "response_failed", "approval_body"].includes(reason);
 }
 
 /** Report only changes in bounded, content-free completion evidence. In
  * particular, streaming text/length changes must not generate a log stream. */
 function reportTaskCompletion(turn: GeminiTurnState, snapshot: GeminiPageSnapshot, phase: "strict" | "shifted",
-  reason: TaskCompletionReason, response?: GeminiMessage, record?: ArchivedDelegationTranscript,
-  shapeEvidence?: Readonly<Record<string, string | number | boolean>>): boolean {
+  reason: TaskCompletionReason, response?: GeminiMessage): boolean {
   const fields = {
-    phase, reason_class: reason, recovery_record_known: !!record, history_paired: snapshot.historyPaired === true,
+    phase, reason_class: reason, history_paired: snapshot.historyPaired === true,
     generating: snapshot.generating, response_present: !!response, response_has_text: !!response?.text.trim(),
     response_complete: taskResponseComplete(response), response_busy: response?.busy === true,
     response_failed: response?.failed === true, completion_marker: response?.taskCompletion?.marker === true,
     completion_action: response?.taskCompletion?.action === true, completion_scoped_action: response?.taskCompletion?.scopedAction === true,
-    ...(shapeEvidence ?? {}),
   };
   const signature = JSON.stringify(fields);
   if (turn.taskCompletionEvidence === signature) return false;
@@ -938,138 +931,43 @@ function geminiUserTurnsAfter(snapshot: GeminiPageSnapshot, recorded: number): U
   });
 }
 
-/** Read-only reconciliation of a truncated prefix. A matching prompt alone is
- * not proof: require the archived, unique author suffix and at least one
- * independently recorded completed answer, paired in the live DOM. Never
- * change the checkpoint offsets or use this result for provider input. */
-function recoverShiftedTaskAnswer(state: GeminiSessionState, snapshot: GeminiPageSnapshot,
-  turn: GeminiTurnState, record?: ArchivedDelegationTranscript): {
-    reason: TaskCompletionReason; response?: GeminiMessage; shapeEvidence?: Readonly<Record<string, string | number | boolean>>;
-  } {
-  const block = (reason: TaskCompletionReason, shapeEvidence?: Readonly<Record<string, string | number | boolean>>) =>
-    ({ reason, ...(shapeEvidence ? { shapeEvidence } : {}) });
-  const session = record?.session;
-  const receipt = session?.ownershipReceipt;
+/** A reopened long conversation shows only its latest messages, so the original
+ * request may be missing. In the exact saved conversation, the Task owns the page
+ * when its newest visible requests are the Task's own latest ones, in order.
+ * This only reads and stops; sending still needs the recorded offsets. */
+function recentTaskRequests(state: GeminiSessionState, snapshot: GeminiPageSnapshot, turn: GeminiTurnState): TaskCompletionReason | undefined {
   const account = geminiAccountFingerprintFromEmail(snapshot.accountEmail);
-  if (!record || !session) return block("record_missing");
-  if (state.session.mode !== "task" || session.providerId !== "gemini"
-    || session.mode !== "task" || session.profileSlot !== state.session.profileSlot || session.status === "closed"
-    || session.kind !== "saved" || session.ownership !== "created" || session.remoteDeletedAt) return block("session_mismatch");
-  if (!receipt || receipt.version !== 1 || receipt.authors.length !== session.usage?.submittedTurns
-    || receipt.authors.some(author => !author.spacedFingerprint)
-    || record.turns.some(item => item.id !== turn.id && unresolvedDelegationTurn(item))) return block("receipt_invalid");
-  if (!account || account !== state.session.accountFingerprint || account !== session.accountFingerprint
-    || account !== receipt.accountFingerprint) return block("account_unverified");
-  if (!state.conversationId || state.conversationId !== snapshot.conversationId || state.conversationId !== session.conversationId
-    || state.conversationId !== receipt.conversationId) return block("conversation_mismatch");
-  if (snapshot.explicitModeAmbiguous || snapshot.explicitMode === "chat") return block("mode_conflict");
-  if (snapshot.generating || snapshot.stopControlCount || snapshot.approval.cards.length) return block("active_response");
-  if (!snapshot.historyPaired) return block("history_unpaired");
-  const steering = turn.steering ?? [];
-  const details = snapshot.userMessageDetails;
-  if (!details || details.length !== snapshot.userMessages.length
-    || details.length !== snapshot.assistantMessages.length) {
-    return block("history_shape", {
-      shape_detail: !details ? "details_missing" : details.length !== snapshot.userMessages.length
-        ? "detail_user_count_mismatch" : "detail_assistant_count_mismatch",
-      user_count: snapshot.userMessages.length,
-      assistant_count: snapshot.assistantMessages.length,
-      detail_count: details?.length ?? -1,
-      receipt_author_count: receipt.authors.length,
-      baseline_user_count: turn.baselineUserCount,
-      baseline_assistant_count: turn.baselineAssistantCount,
-      steering_count: steering.length,
-    });
-  }
-  const requests = details.flatMap((detail, index) => detail.approvalChoice ? [] : [index]);
-  // The receipt has one author per Task. Confirmed steering entries belong
-  // to its final author, even when approval choices occur between them.
-  const instructions = requests.splice(Math.max(0, requests.length - steering.length));
-  let priorBoundaryVerified = false;
-  // Older Task receipts contain one question and the final answer, but
-  // their intermediate steering messages occupy additional DOM rows.
-  // Trim such a prefix only at the recorded final answer of that Task.
-  const priorSteered = record.turns.filter(item => item.id !== turn.id && item.steeringInputBytes).at(-1);
-  if (priorSteered) {
-    const boundary = receipt.authors.findIndex(author => author.turnId === priorSteered.id);
-    const suffixSize = receipt.authors.length - boundary - 1;
-    if (suffixSize < 1 || (suffixSize === 1 && requests.length <= suffixSize)) {
-      return block("history_shape", {
-        shape_detail: "prior_steered_suffix",
-        prior_steered_suffix: suffixSize,
-        receipt_author_count: receipt.authors.length,
-        request_count: requests.length,
-        user_count: snapshot.userMessages.length,
-        assistant_count: snapshot.assistantMessages.length,
-      });
-    }
-    if (boundary >= 0 && requests.length > suffixSize) {
-      const first = requests[requests.length - suffixSize]!;
-      const previous = snapshot.assistantMessages[first - 1];
-      if (!previous?.text.trim() || previous.busy || previous.failed
-        || conversationBodyFingerprint(previous.text) !== receipt.authors[boundary]!.answerFingerprint) {
-        return block("prior_answer_mismatch");
-      }
-      priorBoundaryVerified = true;
-      requests.splice(0, requests.length - suffixSize);
-    }
-  }
-  const last = requests.at(-1);
-  const authors = receipt.authors.slice(-requests.length);
-  const latest = authors.at(-1);
-  if (last === undefined || (requests.length < 2 && !priorBoundaryVerified) || authors.length !== requests.length) {
-    const shapeDetail = last === undefined || (requests.length < 2 && !priorBoundaryVerified)
-      ? "requests_too_short"
-      : "authors_length_mismatch";
-    return block("history_shape", {
-      shape_detail: shapeDetail,
-      request_count: requests.length,
-      receipt_author_count: receipt.authors.length,
-      user_count: snapshot.userMessages.length,
-      assistant_count: snapshot.assistantMessages.length,
-      baseline_user_count: turn.baselineUserCount,
-      baseline_assistant_count: turn.baselineAssistantCount,
-      steering_count: steering.length,
-    });
-  }
-  for (const [i, entry] of steering.entries()) {
-    const detail = details[instructions[i]!]!;
-    if (!entry.steeringId || !matchesVerifiedGeminiAuthor([detail.content, detail.recoveryContent ?? "", ...(detail.hiddenContents ?? [])], {
+  if (!account || account !== state.session.accountFingerprint) return "account_unverified";
+  if (snapshot.explicitModeAmbiguous || snapshot.explicitMode === "chat") return "mode_conflict";
+  const requests = geminiRequestIndexes(snapshot);
+  if (!requests.length) return "history_shape";
+  const written = (at: number, entry: Pick<GeminiPromptCheckpoint, "prompt" | "selectedConnector">) => {
+    const detail = snapshot.userMessageDetails?.[at];
+    return matchesVerifiedGeminiAuthor([snapshot.userMessages[at] ?? "", detail?.content ?? "", detail?.recoveryContent ?? "", ...(detail?.hiddenContents ?? [])], {
       questionFingerprint: conversationBodyFingerprint(entry.prompt),
       spacedFingerprint: conversationBodyFingerprint(compactText(entry.prompt)),
-    }, entry.selectedConnector)) return block("steering_history");
+    }, entry.selectedConnector ?? turn.selectedConnector);
+  };
+  const endsWith = (entries: readonly GeminiPromptCheckpoint[]) => {
+    const size = Math.min(entries.length, requests.length);
+    return entries.slice(-size).every((entry, i) => written(requests[requests.length - size + i]!, entry));
+  };
+  const sent: readonly GeminiPromptCheckpoint[] = [turn, ...(turn.steering ?? [])];
+  let total = sent.length;
+  if (!endsWith(sent)) {
+    // The process ended while this instruction was being sent. Seeing it here proves that it arrived.
+    const uncertain = turn.uncertainSteering;
+    const previous = sent.at(-1)!;
+    const arrived = uncertain && { ...uncertain, baselineUserCount: previous.baselineUserCount + 1,
+      baselineAssistantCount: previous.baselineAssistantCount + 1,
+      ...(turn.selectedConnector ? { selectedConnector: turn.selectedConnector } : {}) };
+    if (!arrived || !endsWith([...sent, arrived])) return "author_mismatch";
+    turn.steering = [...(turn.steering ?? []), arrived];
+    delete turn.uncertainSteering;
+    total++;
   }
-  const steeringBytes = steering.reduce((total, entry) => total + Buffer.byteLength(entry.prompt, "utf8"), 0);
-  if (latest?.turnId !== turn.id || latest.questionFingerprint !== conversationBodyFingerprint(turn.prompt)
-    || !record.turns.some(item => item.id === turn.id && item.prompt === turn.prompt
-      && item.submissionState === "submitted" && !item.failure && (item.steeringInputBytes ?? 0) === steeringBytes)
-    || geminiPromptAt(snapshot, last, turn.prompt, turn.selectedConnector) !== "exact") return block("author_mismatch");
-  for (let i = 0; i < requests.length; i++) {
-    const at = requests[i]!;
-    const author = authors[i]!;
-    // Exact full-body proof first. Only this read-only reconciliation may
-    // remove the verified connector prefix once, including on prior authors,
-    // or use the detached body without the provider's screen-reader heading.
-    const detail = details[at]!;
-    const bodies = [detail.content, ...(detail.recoveryContent !== undefined ? [detail.recoveryContent] : []), ...(detail.hiddenContents ?? [])];
-    if (!matchesVerifiedGeminiAuthor(bodies, author, turn.selectedConnector)) {
-      return block("author_mismatch");
-    }
-    if (receipt.authors.filter(item => item.spacedFingerprint === author.spacedFingerprint).length !== 1) return block("duplicate_author");
-    const response = snapshot.assistantMessages[(requests[i + 1] ?? details.length) - 1];
-    if (i < requests.length - 1) {
-      // An archived completed answer's exact digest is stronger evidence than
-      // historical action buttons, which may be absent after virtualization.
-      if (!author.answerFingerprint) return block("prior_answer_missing");
-      if (!response?.text.trim() || response.busy || response.failed) return block("prior_response_unavailable");
-      if (conversationBodyFingerprint(response.text) !== author.answerFingerprint) return block("prior_answer_mismatch");
-    } else {
-      const reason = taskResponseBlocker(response);
-      if (reason) return block(reason);
-      if (author.answerFingerprint && conversationBodyFingerprint(response!.text) !== author.answerFingerprint) return block("latest_answer_mismatch");
-    }
-  }
-  return { reason: "reconciled", response: snapshot.assistantMessages.at(-1)! };
+  const before = requests[requests.length - total - 1];
+  return before !== undefined && written(before, turn) ? "duplicate_author" : undefined;
 }
 
 /** Only the original, exactly accepted live author can re-anchor a Task
@@ -1457,7 +1355,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
         profileSlot: input.profileSlot,
         ...(conversationId ? { conversationId } : {}),
         ...(conversationUrl ? { conversationUrl } : {}),
-        ...(accountFingerprint ? { accountFingerprint } : {}),
+        ...(accountFingerprint ? { accountFingerprint, accountEmail: snapshot.accountEmail! } : {}),
         status: "ready",
         createdAt: now,
         updatedAt: now,
@@ -1981,9 +1879,9 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     return geminiApprovalAuthorIndex(snapshot, turn, liveProof);
   }
 
-  async turnRevision(session: DelegationSession, turnId: string, recoveryRecord?: ArchivedDelegationTranscript): Promise<number> {
+  async turnRevision(session: DelegationSession, turnId: string): Promise<number> {
     const state = this.requireSession(session);
-    const turn = await this.observeTurn(session, turnId, false, recoveryRecord);
+    const turn = await this.observeTurn(session, turnId);
     const turnState = state.turns.get(turnId);
     const approvalFingerprint = turnState?.observedApprovalFingerprint;
     // Wake once when the state settles, so the wait gets a deadline, and once when it is confirmed.
@@ -2005,8 +1903,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     return createHash("sha256").update(revision).digest().readUIntBE(0, 6);
   }
 
-  async waitForTurnChange(session: DelegationSession, turnId: string, revision: number, signal?: AbortSignal,
-    recoveryRecord?: ArchivedDelegationTranscript): Promise<void> {
+  async waitForTurnChange(session: DelegationSession, turnId: string, revision: number, signal?: AbortSignal): Promise<void> {
     const state = this.requireSession(session);
     const owner = signal ? AbortSignal.any([signal, state.controller.signal]) : state.controller.signal;
     const waitForSemanticChange = async (waitSignal: AbortSignal): Promise<void> => {
@@ -2015,7 +1912,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       let domRevision = await state.page.mutationRevision(waitSignal);
       for (;;) {
         waitSignal.throwIfAborted();
-        if (await this.turnRevision(session, turnId, recoveryRecord) !== revision) return;
+        if (await this.turnRevision(session, turnId) !== revision) return;
         waitSignal.throwIfAborted();
         domRevision = await state.page.waitForDomMutation(domRevision, waitSignal);
       }
@@ -2034,8 +1931,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     await waitForSemanticChange(owner);
   }
 
-  async observeTurn(session: DelegationSession, turnId: string, readOnly = false,
-    recoveryRecord?: ArchivedDelegationTranscript): Promise<DelegationTurn | undefined> {
+  async observeTurn(session: DelegationSession, turnId: string, readOnly = false): Promise<DelegationTurn | undefined> {
     const state = this.requireSession(session);
     const turnState = state.turns.get(turnId);
     if (!turnState) return undefined;
@@ -2048,9 +1944,9 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     // proved. The bounded Send observation does not depend on this observer.
     if (turnState.nativeSteering) {
       await turnState.nativeSteering.result;
-      return this.observeTurn(session, turnId, readOnly, recoveryRecord);
+      return this.observeTurn(session, turnId, readOnly);
     }
-    if (beforeSteering !== turnState.steering) return this.observeTurn(session, turnId, readOnly, recoveryRecord);
+    if (beforeSteering !== turnState.steering) return this.observeTurn(session, turnId, readOnly);
     if (snapshot.activityKey !== turnState.activityKey) {
       if (snapshot.activityKey !== undefined) turnState.activityKey = snapshot.activityKey;
       this.options.onActivity?.();
@@ -2224,25 +2120,30 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     }
     delete turnState.approvalDispatch;
     if (session.mode === "task") {
+      const noteUnproven = (reason: TaskCompletionReason, last?: GeminiMessage) => {
+        if (snapshot.generating || snapshot.stopControlCount || snapshot.approval.cards.length || !isUnprovenSettledTaskReason(reason)) return;
+        turnState.unconfirmed = { reason, since: previousUnconfirmed?.reason === reason ? previousUnconfirmed.since : Date.now(),
+          ...(last?.text.trim() && !last.busy && !last.failed ? { answer: last.text } : {}) };
+      };
       if (!ownsPrompt) {
-        const recovered = recoverShiftedTaskAnswer(state, snapshot, turnState, recoveryRecord);
-        const reason = recovered.response && createHash("sha256").update(recovered.response.text).digest("hex") === turnState.approvalBodyFingerprint
-          ? "approval_body" : recovered.reason;
-        const changed = reportTaskCompletion(turnState, snapshot, "shifted", reason, snapshot.assistantMessages.at(-1), recoveryRecord, recovered.shapeEvidence);
-        if (recovered.response && reason === "reconciled") {
+        const recent = snapshot.assistantMessages.at(-1);
+        const reason = recentTaskRequests(state, snapshot, turnState)
+          ?? (snapshot.generating || snapshot.stopControlCount || snapshot.approval.cards.length ? "active_response"
+            : !snapshot.historyPaired ? "history_unpaired"
+              : recent && createHash("sha256").update(recent.text).digest("hex") === turnState.approvalBodyFingerprint ? "approval_body"
+                : taskResponseBlocker(recent) ?? "reconciled");
+        const changed = reportTaskCompletion(turnState, snapshot, "shifted", reason, recent);
+        if (reason === "reconciled") {
           if (changed) geminiDiagnostic("web_turn_history_reconciled", { user_count: snapshot.userMessages.length,
             assistant_count: snapshot.assistantMessages.length, baseline_user_count: turnState.baselineUserCount });
-          return Object.freeze({ ...base, status: "completed", answer: recovered.response.text, completedAt: now });
+          return Object.freeze({ ...base, status: "completed", answer: recent!.text, completedAt: now });
         }
-        if (!snapshot.generating && !snapshot.stopControlCount && !snapshot.approval.cards.length
-          && isUnprovenSettledTaskReason(reason)) {
-          turnState.unconfirmed = previousUnconfirmed?.reason === reason
-            ? previousUnconfirmed : { reason, since: Date.now() };
-        }
+        noteUnproven(reason, recent);
       } else {
         const reason = responseFingerprint !== undefined && responseFingerprint === turnState.approvalBodyFingerprint
           ? "approval_body" : snapshot.generating ? "active_response" : taskResponseBlocker(response) ?? "completed";
         reportTaskCompletion(turnState, snapshot, "strict", reason, response);
+        noteUnproven(reason, response);
       }
     }
     // An approval card can temporarily disappear while its text remains in the
@@ -2314,6 +2215,10 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     return this.requireSession(session).session.accountFingerprint;
   }
 
+  getAccountEmail(session: DelegationSession): string | undefined {
+    return this.requireSession(session).session.accountEmail;
+  }
+
   getTurnCheckpoint(session: DelegationSession, turnId: string): GeminiTurnCheckpoint | undefined {
     const turn = this.requireSession(session).turns.get(turnId);
     if (!turn) return undefined;
@@ -2336,7 +2241,12 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     return unprovenSettledRemaining(turn) === 0 ? turn?.unconfirmed?.reason : undefined;
   }
 
-  restoreTurn(session: DelegationSession, checkpoint: GeminiTurnCheckpoint): void {
+  getUnverifiedAnswer(session: DelegationSession, turnId: string): string | undefined {
+    return this.requireSession(session).turns.get(turnId)?.unconfirmed?.answer;
+  }
+
+  restoreTurn(session: DelegationSession, checkpoint: GeminiTurnCheckpoint,
+    uncertainSteering?: { readonly steeringId: string; readonly prompt: string }): void {
     const state = this.requireSession(session);
     if (session.mode !== "task" || !checkpoint.id.trim() || !checkpoint.prompt.trim()
       || !Number.isSafeInteger(checkpoint.baselineUserCount) || checkpoint.baselineUserCount < 0
@@ -2353,7 +2263,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
       }
       return;
     }
-    state.turns.set(checkpoint.id, { ...checkpoint,
+    state.turns.set(checkpoint.id, { ...checkpoint, ...(uncertainSteering ? { uncertainSteering } : {}),
       ...(checkpoint.steering ? { steering: checkpoint.steering.map(entry => ({ ...entry })) } : {}) });
   }
 
@@ -2453,7 +2363,8 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     if (!turn || (session.mode === "chat" && !turn.liveLeaseOwned)) throw new Error("Gemini turn is not owned by this session");
     const owns = (current: GeminiPageSnapshot): boolean => {
       if (current.loginRequired || current.pageError) return false;
-      const accepted = geminiAcceptedPrompt(current, turn);
+      const accepted = geminiAcceptedPrompt(current, turn)
+        ?? (session.mode === "task" && recentTaskRequests(state, current, turn) === undefined ? "exact" : undefined);
       if (!accepted) return false;
       if (session.mode === "chat" && !state.conversationId && !state.conversationUrl
         && (!state.createdHere || state.turns.size !== 1 || turn.baselineUserCount !== 0
@@ -2465,8 +2376,26 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
         return false;
       }
     };
-    const snapshot = await this.observe(state);
+    // Task completion observation also reads the message bodies that a reopened page is matched by.
+    const observe = () => session.mode === "task"
+      ? state.page.evaluate<boolean, GeminiPageSnapshot>(observeGeminiTurnPageSource, true, state.controller.signal) : this.observe(state);
+    const settled = (current: GeminiPageSnapshot): boolean => {
+      if (session.mode !== "task" || current.loginRequired || current.pageError || current.generating
+        || current.stopControlCount || current.approval.cards.length || !current.userMessages.length) return false;
+      try { this.assertConversation(state, current); return true; } catch { return false; }
+    };
+    const snapshot = await observe();
     const owned = owns(snapshot);
+    // Nothing is left to stop. A pause between two steps does not last through the confirmation.
+    if (settled(snapshot)) {
+      const resumed = await waitForUiRecheck(async signal => {
+        for (let revision = await state.page.mutationRevision(signal); ; revision = await state.page.waitForDomMutation(revision, signal)) {
+          if (!settled(await observe())) return true;
+        }
+      }, state.controller.signal, CANCEL_SETTLED_CONFIRMATION_MS);
+      // A turn that finished keeps its answer; only one that stopped without it is cancelled.
+      if (!resumed) return (await this.observeTurn(session, turnId, true))?.status === "running";
+    }
     if (!owned || !snapshot.generating || snapshot.stopControlCount !== 1 || !snapshot.stopControlPoint) {
       const promptMatched = owned || geminiAcceptedPrompt(snapshot, turn) !== undefined;
       geminiDiagnostic("web_cancel_unavailable", {
@@ -2484,7 +2413,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     try {
       await state.page.pointerClick(point, state.controller.signal, async () => {
         try {
-          const current = await this.observe(state);
+          const current = await observe();
           return Boolean(owns(current) && current.generating && current.stopControlCount === 1
             && current.stopControlPoint && current.stopControlPoint.x === point.x && current.stopControlPoint.y === point.y);
         } catch { return false; }
@@ -2498,11 +2427,11 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     const signal = deadline ? AbortSignal.any([state.controller.signal, deadline]) : state.controller.signal;
     try {
       while (true) {
-        const current = await this.observe(state);
+        const current = await observe();
         if (!owns(current)) return false;
         if (!current.generating) return true;
         const revision = await state.page.mutationRevision(signal);
-        const updated = await this.observe(state);
+        const updated = await observe();
         if (!owns(updated)) return false;
         if (!updated.generating) return true;
         await state.page.waitForDomMutation(revision, signal);
@@ -2839,7 +2768,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     const targetUrl = session.conversationUrl ?? legacyConversationUrl(this.entrypoint, id, session.mode);
     if (!validGeminiConversationUrl(targetUrl, this.entrypoint)) return finish("unproven", { reasonClass: "conversation_url_invalid" });
     const leaseId = randomUUID();
-    const ownerSignal = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(60000)]);
+    const ownerSignal = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(180_000)]);
     geminiDiagnostic("web_history_cleanup_started", {
       mode: session.mode,
       ...(conversationFingerprint ? { conversation_fingerprint: conversationFingerprint } : {}),
@@ -2888,9 +2817,10 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
         }
         return ownership.state;
       };
-      // The conversation, header and sidebar render after navigation completes.
+      // The conversation, header and sidebar render after navigation completes,
+      // which took about 20 seconds on a slow Windows laptop.
       const rendered = async <T>(read: () => Promise<T | undefined>): Promise<T | undefined> => {
-        const deadline = AbortSignal.any([ownerSignal, AbortSignal.timeout(15000)]);
+        const deadline = AbortSignal.any([ownerSignal, AbortSignal.timeout(60_000)]);
         while (stillCurrent()) {
           const revision = await page.mutationRevision(deadline);
           const value = await read();
@@ -3059,11 +2989,15 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
             });
             // Where the click landed and whether the control moved or changed right after it.
             const after = await read(true);
+            const moved = after.point !== undefined
+              && (after.point.x !== target.point.x || after.point.y !== target.point.y);
             geminiDiagnostic("web_mode_click_observed", { mode,
               click_x: Math.round(target.point.x), click_y: Math.round(target.point.y),
               target_count_after: after.count, target_hit_after: after.hit === true,
-              target_moved_after: after.point !== undefined
-                && (after.point.x !== target.point.x || after.point.y !== target.point.y) });
+              target_moved_after: moved });
+            // The page moved the control under the click, so the click missed it.
+            // Choosing a mode again changes nothing else.
+            if (moved && (await this.observe({ page }, owner)).mode !== mode) continue;
             break;
           } catch (error) {
             if (!(error instanceof BrowserPointerTargetChangedError)) throw error;
@@ -3288,7 +3222,7 @@ export class GeminiWebChatProvider implements WebDelegationProvider {
     // created here belongs to whichever account the page shows.
     if (!state.session.accountFingerprint && state.createdHere && !state.turns.size) {
       const accountFingerprint = geminiAccountFingerprintFromEmail(snapshot.accountEmail);
-      if (accountFingerprint) state.session = Object.freeze({ ...state.session, accountFingerprint });
+      if (accountFingerprint) state.session = Object.freeze({ ...state.session, accountFingerprint, accountEmail: snapshot.accountEmail! });
     }
   }
 

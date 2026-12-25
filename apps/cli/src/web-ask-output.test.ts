@@ -6,7 +6,7 @@ const answer = "Finding: ".concat("the retry path reuses the saved receipt. ".re
 const prompt = "Review the retry path and report only defects. ".repeat(12);
 const stamp = "2026-12-22T00:00:00.000Z";
 const session = { id: "s-1", providerId: "gemini", mode: "task", profileSlot: 1, conversationId: "c-1",
-  conversationUrl: "https://gemini.google.com/app/c-1", status: "ready", createdAt: stamp, updatedAt: stamp, owner: "agent-a" };
+  conversationUrl: "https://gemini.google.com/app/c-1", status: "ready", createdAt: stamp, updatedAt: stamp };
 const completed = { session, runtimeSessionId: "rt-1",
   turn: { id: "t-1", sessionId: "s-1", status: "completed", prompt, answer, submissionState: "submitted",
     modelObservation: { selectionId: "m", label: "Model" }, createdAt: stamp, updatedAt: stamp, completedAt: stamp },
@@ -36,7 +36,7 @@ test("completed ask is compact; answer only when requested", async () => {
   expect(compact.turn.answer).toBeUndefined();
   expect(compact.turn.prompt).toBeUndefined();
   expect(compact.turn).toMatchObject({ id: "t-1", status: "completed", submissionState: "submitted", answerBytes: Buffer.byteLength(answer) });
-  expect(compact.session).toMatchObject({ id: "s-1", owner: "agent-a", conversationId: "c-1" });
+  expect(compact.session).toEqual({ id: "s-1", profileSlot: 1, conversationId: "c-1", conversationUrl: session.conversationUrl });
   expect(compact.retrieve).toBe("tela web transcripts --session s-1 --turn t-1");
   const full = JSON.parse(await print(completed, ["--answer"]));
   expect(full.turn.answer).toBe(answer);

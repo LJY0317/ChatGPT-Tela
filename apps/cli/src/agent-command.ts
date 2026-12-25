@@ -26,8 +26,11 @@ import {
   ACTIVITY_TOLERANCE_MS,
   claudeUserTurnsAfter,
   agentConversationsPath,
+  attachChatGptAppCleanupGuidance,
   attachClaudeDesktopCleanupGuidance,
+  cleanupWithin,
   continuableAgentConversations,
+  isChatGptAppCaller,
   isCodexThreadGone,
   listDeletedInClaudeApp,
   markAgentConversationDeleted,
@@ -36,7 +39,9 @@ import {
   readAgentConversations,
   recordAgentConversation,
   runAgentCleanup,
+  runDueAgentCleanup,
   touchAgentConversation,
+  type AgentCleanupResultEntry,
   type AgentConversationRecord,
 } from "./agent-cleanup";
 import {
@@ -949,6 +954,38 @@ function describeAgentConversation(record: AgentConversationRecord, at: number) 
   };
 }
 
+function cleanupModeOf(config: AgentConfig, deps: AgentDeps, paths: ProductPaths): DelegationCleanupMode {
+  if (deps.cleanupMode) return deps.cleanupMode;
+  if (config.conversationPolicy?.cleanup) return config.conversationPolicy.cleanup;
+  try {
+    return loadWebDelegationConfig(paths).conversationPolicy.cleanup;
+  } catch {
+    return "auto";
+  }
+}
+
+/** Automatic cleanup of the Codex and Claude conversations that Tela created. Never fails its caller. */
+export async function cleanUpAgentConversations(deps: AgentDeps = {}): Promise<readonly AgentCleanupResultEntry[]> {
+  try {
+    const paths = deps.paths ?? resolveProductPaths();
+    const config = readAgentConfig(deps.configPath ?? agentConfigPath(paths));
+    if (cleanupModeOf(config, deps, paths) !== "auto") return [];
+    return await runDueAgentCleanup({
+      conversationsPath: deps.conversationsPath
+        ?? (deps.configPath ? join(dirname(deps.configPath), "conversations-v1.json") : agentConversationsPath(paths)),
+      runner: deps.runner ?? runSystemAgentCommand, now: deps.now ?? Date.now, platform: deps.platform ?? process.platform,
+      resolveProfile: (provider, id) => {
+        const profile = resolveAgentProfile(config, provider, id);
+        return profile.enabled ? profile : undefined;
+      },
+      ...(deps.codexHomeFallback ? { codexHomeFallback: deps.codexHomeFallback } : {}),
+      ...(deps.claudeHome ? { claudeHome: deps.claudeHome } : {}),
+      ...(deps.trashFile ? { trashFile: deps.trashFile } : {}),
+      ...(deps.codexAppServer ? { codexAppServer: deps.codexAppServer } : {}),
+    });
+  } catch { return []; }
+}
+
 export async function runAgentCli(args: readonly string[], deps: AgentDeps = {}): Promise<void> {
   const paths = deps.paths ?? resolveProductPaths();
   const configFile = deps.configPath ?? agentConfigPath(paths);
@@ -966,30 +1003,12 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
   const readPrompt = deps.readPrompt ?? readStdinText;
   const cwdFallback = deps.cwdFallback ?? (() => process.cwd());
 
-  const resolveCleanupMode = (config: AgentConfig): DelegationCleanupMode => {
-    if (deps.cleanupMode) return deps.cleanupMode;
-    if (config.conversationPolicy?.cleanup) return config.conversationPolicy.cleanup;
-    try {
-      return loadWebDelegationConfig(paths).conversationPolicy.cleanup;
-    } catch {
-      return "auto";
-    }
-  };
-
-  const runPostAskCleanup = async (config: AgentConfig, provider: AgentProviderId, profile: ResolvedAgentProfile): Promise<void> => {
-    if (resolveCleanupMode(config) !== "auto" || !isDelegationCleanupSupportedProvider(provider)) return;
-    try {
-      await runAgentCleanup({
-        conversationsPath: conversationsFile, provider, profile, runner, now, platform,
-        ...(deps.codexHomeFallback ? { codexHomeFallback: deps.codexHomeFallback } : {}),
-        ...(deps.claudeHome ? { claudeHome: deps.claudeHome } : {}),
-        ...(deps.trashFile ? { trashFile: deps.trashFile } : {}),
-        ...(deps.codexAppServer ? { codexAppServer: deps.codexAppServer } : {}),
-      });
-    } catch {
-      // Cleanup failure must never affect ask results.
-    }
-  };
+  const resolveCleanupMode = (config: AgentConfig): DelegationCleanupMode => cleanupModeOf(config, deps, paths);
+  let cleanup: ReturnType<typeof cleanUpAgentConversations> | undefined;
+  const cleanUpOnce = () => cleanup ??= cleanUpAgentConversations(deps);
+  /** The app's agent needs the list with the answer, so there cleanup runs first, for a bounded time. */
+  const withAppCleanup = async <T extends Record<string, unknown>>(payload: T, completed: boolean): Promise<T> =>
+    completed && isChatGptAppCaller(deps.env) ? attachChatGptAppCleanupGuidance(payload, await cleanupWithin(cleanUpOnce())) : payload;
 
   const emit = (payload: unknown, exitCode = 0) => {
     writeStdout(`${JSON.stringify(payload, null, 2)}\n`);
@@ -1542,7 +1561,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
 
             // Tells a model that stopped by itself from one that ran out of usage.
             const usageLimits = threadOpened ? await readCodexUsage(client, USAGE_READ_TIMEOUT_MS).catch(() => undefined) : undefined;
-            await emitAsk(attachClaudeDesktopCleanupGuidance({
+            await emitAsk(await withAppCleanup(attachClaudeDesktopCleanupGuidance({
               ok: turnResult.ok,
               provider,
               profile: profile.id,
@@ -1564,7 +1583,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
               env: deps.env,
               claudeHome: deps.claudeHome,
               now,
-            }), turnResult.ok ? 0 : 1);
+            }), turnResult.ok), turnResult.ok ? 0 : 1);
             emitted = true;
 
             // A conversation whose first turn was interrupted gets its prefix after a later one.
@@ -1577,7 +1596,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
           deps.codexAppServer,
         );
         if (emitted) {
-          await runPostAskCleanup(config, provider, profile);
+          await cleanUpOnce();
         }
       } catch (error) {
         if (!emitted) {
@@ -1750,7 +1769,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
           });
         } catch { /* ignore metadata store errors */ }
       }
-      await emitAsk(attachClaudeDesktopCleanupGuidance({
+      await emitAsk(await withAppCleanup(attachClaudeDesktopCleanupGuidance({
         ok,
         provider,
         profile: profile.id,
@@ -1771,8 +1790,8 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
         env: deps.env,
         claudeHome: deps.claudeHome,
         now,
-      }), ok ? 0 : 1);
-      await runPostAskCleanup(config, provider, profile);
+      }), ok), ok ? 0 : 1);
+      await cleanUpOnce();
     } catch (error) {
       await emitAsk({
         ok: false,

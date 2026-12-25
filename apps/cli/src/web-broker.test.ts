@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
 import { EventEmitter, once } from "node:events";
-import { createServer, request as httpRequest } from "node:http";
+import { createServer, request as httpRequest, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { randomUUID } from "node:crypto";
 import { diagnosticContext, diagnosticFingerprint, emitDiagnosticEvent, isCliRefusalError, observeDiagnosticEvents, readDiagnosticTail, type StructuralDiagnosticEvent } from "@tela/core";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { ComposerDraftStore, ControlledBrowserHost, BROWSER_PAGE_AUTOMATION, createComposerDraftOwner,
   type BrowserPageAutomation, type BrowserSurfaceLease } from "@tela/browser-host";
@@ -762,7 +763,7 @@ test.each(["complete", "join", "before_submit", "deadline", "shutdown"] as const
         changed("completed");
         broker = await startBroker();
         expect(await resume()).toMatchObject({ turn: { id: saved.turns[0]!.id, status: "completed", answer: "saved answer" } });
-        expect({ restores, readOnlyObservations }).toEqual({ restores: 1, readOnlyObservations: 1 });
+        expect({ restores, readOnlyObservations }).toEqual({ restores: 1, readOnlyObservations: 0 });
       }
       await broker.closed;
       expect(archive.read(sessionId)?.turns[0]).toMatchObject({ id: saved.turns[0]!.id, status: "completed", answer: "saved answer" });
@@ -777,7 +778,51 @@ test.each(["complete", "join", "before_submit", "deadline", "shutdown"] as const
       stop?.();
       f.cleanup();
     }
-  }, 10000);
+  });
+
+test.each(["delivered", "unknown"] as const)("a browser that dies during a Gemini Task reconnects only when the request was delivered (%s)", async variant => {
+  const f = profileFixture();
+  const scope = { providerId: "gemini", profileSlot: 1 } as const;
+  const path = join(resolveWebProfile("gemini", 1).userDataDir, "tela-web-broker-v1.json");
+  const requests: { kind: string; request: Record<string, unknown> }[] = [], lines: string[] = [], servers: Server[] = [];
+  const serve = async (generation: string, reply: (response: ServerResponse) => void) => {
+    const server = createServer((request, response) => {
+      let body = "";
+      request.on("data", chunk => { body += chunk; }).on("end", () => { requests.push(JSON.parse(body)); reply(response); });
+    });
+    servers.push(server);
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify({ version: 1, ...scope, pid: process.pid, port: (server.address() as AddressInfo).port,
+      token: "a".repeat(64), generation }), { mode: 0o600 });
+  };
+  try {
+    await serve("first", response => {
+      response.write(JSON.stringify({ progress: variant === "delivered" ? "submitted session_id=s-1 turn_id=t-1" : "opening" }) + "\n", () => {
+        rmSync(path);
+        response.destroy();
+      });
+    });
+    let starts = 0;
+    const asked = invokeProfileBroker(scope, { kind: "ask", request: { ...scope, mode: "task", prompt: "work", connector: "Tela Remote" } }, async () => {
+      starts++;
+      await serve("second", response => { response.end(JSON.stringify({ result: { answer: "done" } }) + "\n"); });
+    }, line => { lines.push(line); });
+    if (variant === "unknown") {
+      await expect(asked).rejects.toMatchObject({ code: "submission_unconfirmed" });
+      expect(starts).toBe(0);
+      expect(requests).toHaveLength(1);
+      return;
+    }
+    expect(await asked).toEqual({ answer: "done" });
+    expect(starts).toBe(1);
+    expect(requests[1]).toEqual({ kind: "ask", request: { ...scope, mode: "task", sessionId: "s-1", prompt: "" } });
+    expect(lines.at(-1)).toContain("nothing is sent again");
+  } finally {
+    for (const server of servers) { server.closeAllConnections(); server.close(); }
+    f.cleanup();
+  }
+});
 
 test.each(["cancel", "close"] as const)("Gemini Chat %s releases the exact live lease with no conversation ID", async command => {
   const f = profileFixture();
@@ -2097,7 +2142,7 @@ test.each(["attached", "detached"] as const)(
       expect(resumed.turn).toMatchObject({ id: saved.turns[0]!.id, status: "completed", answer: "recovered final answer" });
       expect(sends).toBe(1);
       expect(cancels).toBe(0);
-      expect({ restores, readOnlyObservations }).toEqual({ restores: 1, readOnlyObservations: 1 });
+      expect({ restores, readOnlyObservations }).toEqual({ restores: 1, readOnlyObservations: 0 });
     } finally {
       sockets.forEach(socket => socket.destroy());
       status = "completed"; emitChange();

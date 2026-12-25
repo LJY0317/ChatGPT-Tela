@@ -124,15 +124,13 @@ Promise<Record<string, string | number | boolean> | undefined> {
     DESCRIBE_HISTORY_ENTRY, { id, ...(title !== undefined ? { title } : {}) }, signal);
 }
 
-/** Menus and dialogs move while they animate in; a target measured then is stale. */
+/** Menus and dialogs move while they animate in; a target measured then is stale.
+ * A hidden window can render that movement seconds late, between a click's press
+ * and release, so jump to the end instead of waiting for it. */
 const SETTLE_ANIMATIONS = String.raw`function () {
-  const running = document.getAnimations().filter(a => a.playState === "running" && Number.isFinite(a.effect?.getComputedTiming().endTime));
-  // A hidden window renders frames slowly, so finished can resolve long after
-  // the time-based animation (and its layout) has ended; wait only that long.
-  const remaining = running.reduce((max, a) => Math.max(max,
-    (Number(a.effect.getComputedTiming().endTime) - Number(a.currentTime ?? 0)) / (a.playbackRate > 0 ? a.playbackRate : 1)), 0);
-  return Promise.race([Promise.allSettled(running.map(a => a.finished)),
-    new Promise(done => setTimeout(done, Math.min(1000, Math.ceil(remaining) + 50)))]).then(() => running.length);
+  const running = document.getAnimations().filter(a => a.playState === "running" && a.playbackRate !== 0 && Number.isFinite(a.effect?.getComputedTiming().endTime));
+  for (const a of running) a.finish();
+  return running.length;
 }`;
 
 export async function settleHistoryAnimations(page: BrowserPageAutomation, signal?: AbortSignal): Promise<void> {

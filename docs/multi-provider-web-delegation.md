@@ -101,7 +101,7 @@ rotation. Gemini Task follow-ups rotate only on request.
 prompt, stderr shows `submitted` with the session and turn IDs, and the task ID
 for Gemini Task.
 
-- A clean completed turn omits the prompt and answer and adds `answerBytes` and a
+- A clean completed turn has only what the caller acts on. It omits the prompt and answer and adds `answerBytes` and a
   `retrieve` command. `--answer` includes the answer. An answer that could not be
   saved locally is always included.
 - Waiting, failed, unconfirmed and `requiresAttention` results are printed in
@@ -109,7 +109,7 @@ for Gemini Task.
 - `web transcripts --session ID` prints a whole saved conversation, `--turn ID`
   one turn without its prompt, and `--full` adds full turns to the list.
   `historyTruncated` marks shortened history.
-- `conversationPolicy` says whether the conversation can be reused and why, with
+- `conversationPolicy`, omitted when the conversation can simply continue, says whether the conversation can be reused and why, with
   observed byte counts. Those are not token counts.
 - `runningCommands` appears when commands started during the work are still
   running, for example because a provider reached its own tool-call limit during
@@ -189,6 +189,13 @@ sends a prompt:
 tela web ask --session ID --wait --answer
 ```
 
+If Tela's browser dies while Gemini works, the waiting `ask` reopens the same
+conversation and keeps waiting, up to three times. It never sends the prompt again.
+
+If Gemini stays idle for 30 seconds and Tela cannot confirm a final answer, the
+result has `observationError` and, when the page shows one, `unverifiedAnswer`.
+Check that it answers your request. `tela web cancel` then releases the Task.
+
 `web tasks --slot N` lists Gemini Tasks even when no transcript was saved. Their
 Task ID works in place of a session ID; add `--provider gemini --slot N` when no
 transcript exists. The session ID stands for the latest sent or unresolved Task
@@ -265,6 +272,7 @@ switches under Work → **Show advanced options**.
 (`--clear-alias` removes it). Aliases have 1–64 characters, are unique per
 provider and cannot start with `-` or be a number. `--profile Work` then works
 in place of `--slot N`; add `--provider` if both providers use the name.
+`web profiles` also shows the Google `account` that a profile last used.
 
 For a new ask Tela chooses as follows:
 
@@ -423,8 +431,18 @@ archived; 7 days later it is deleted. Results report `archived` and `deleted`
 separately. Continuing it restores it first. Adding a message or unarchiving it
 yourself keeps it (`user_continued`) until an agent uses it again; only opening
 it does not. One that another program holds open is reported as `in_use` and
-tried after the next ask.
-`tela agent cleanup` runs this now.
+tried after the next ask. An ask made by the ChatGPT app's own agent returns
+those in `chatGptAppCleanup`, and that agent archives them with the app's tool,
+which works while the app is open.
+
+A Claude conversation shown in the Claude app is deleted only there. A due one is
+returned in `claudeDesktopCleanup` to an ask made from the Claude app, whose
+agent explains it in one plain note and opens the app's approval window. Declining
+keeps it, and it is offered again after 7 days at the earliest.
+
+Every `agent ask` and `web ask` cleans up all due conversations of both services,
+whichever program started them.
+`tela agent cleanup --provider codex|claude` runs it now.
 
 ## How it works
 
@@ -438,7 +456,9 @@ after it, clicks and keys are held for 40–60 ms, and single characters have
 the same. Reading and your own use of an inspection window are not delayed.
 
 A Task is complete only with completion evidence from its own response, not from
-elapsed time or a commit. When Gemini drops older messages from the page,
-recovery compares the remaining ones, including steering instructions, with the
-saved record. See [architecture](architecture.md#independent-web-execution) and
+elapsed time or a commit. A reopened page shows only the latest messages.
+Tela accepts its answer when the account and conversation match and the newest
+requests are the Task's own latest ones, in order; the original prompt need not
+be visible. This rule only reads and stops. Steering, including new pictures,
+still needs the whole recorded history, so it is refused on such a page. See [architecture](architecture.md#independent-web-execution) and
 [diagnostics](diagnostics.md#web-observation-and-recovery).
