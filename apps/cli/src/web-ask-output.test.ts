@@ -16,12 +16,13 @@ const completed = { session, runtimeSessionId: "rt-1",
     conversationUrl: "https://gemini.google.com/app/c-1", status: "ready", updatedAt: stamp, turnCount: 1,
     model: { selectionId: "m" }, reasoningEffort: "high", archivedAt: stamp } };
 
-async function print(result: unknown, args: readonly string[] = [], listRunningCommands?: WebCommandOptions["listRunningCommands"]) {
+async function print(result: unknown, args: readonly string[] = [], listRunningCommands?: WebCommandOptions["listRunningCommands"],
+  extra: Partial<WebCommandOptions> = {}) {
   const printed: string[] = [];
   const log = spyOn(console, "log").mockImplementation(value => { printed.push(String(value)); });
   const exit = process.exitCode;
   try { await runWebCli(["ask", "--provider", "gemini", ...args], { config: parseWebDelegationConfig({ providers: { gemini: { enabled: true } } }),
-    ...(listRunningCommands ? { listRunningCommands } : {}), listPresentProfiles: () => [1], handlers: { ask: () => result } as never, readPrompt: async () => "p" }); }
+    ...(listRunningCommands ? { listRunningCommands } : {}), listPresentProfiles: () => [1], handlers: { ask: () => result } as never, readPrompt: async () => "p", ...extra }); }
   finally { log.mockRestore(); process.exitCode = exit ?? 0; }
   return printed.join("\n");
 }
@@ -41,6 +42,16 @@ test("completed ask is compact; answer only when requested", async () => {
   expect(full.turn.answer).toBe(answer);
   expect(full.turn.prompt).toBeUndefined();
   expect(full.retrieve).toBeUndefined();
+});
+
+test("a result names the reason only when the caller's folder could not be added", async () => {
+  const remoteConnectorBlocker = async () => undefined;
+  const opened = JSON.parse(await print(completed, [], undefined, { remoteConnectorBlocker, openWorkspace: async path => ({ id: "w", path }) }));
+  expect(opened).toMatchObject({ activity: { toolCalls: 0 } });
+  expect(opened.toolAccess).toBeUndefined();
+  const refused = { remoteConnectorBlocker, openWorkspace: async () => { throw new Error("Tela Remote is off"); } };
+  expect(JSON.parse(await print(completed, [], undefined, refused)).toolAccess).toContain("Tela Remote is off");
+  expect(JSON.parse(await print(completed, ["--no-connector"], undefined, refused)).toolAccess).toBeUndefined();
 });
 
 test("an answer without a saved transcript is never dropped", async () => {

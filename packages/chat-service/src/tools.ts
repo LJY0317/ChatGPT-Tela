@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { emitDiagnosticEvent, diagnosticFingerprint } from "@tela/core";
+import { emitDiagnosticEvent, diagnosticFingerprint, jobWorkspaceId, parseJobWorkspaceId } from "@tela/core";
 import { CHAT_PROCESS_STORE_FILENAME } from "@tela/product-lifecycle/chat-process-storage";
 import { ChatChangeReviewer } from "./changes";
 import { ChatFileTools } from "./files";
@@ -8,10 +8,14 @@ import { ChatPatchTool } from "./patch";
 import { ChatProcessManager, type OwnedProcessWorkerConfig } from "./processes";
 import { ChatReviewCheckpointStore } from "./reviews";
 import { ChatWorkspaceRegistry } from "./workspaces";
+import { JobActivityLog } from "./job-activity";
 import { ChatManagedWorktreeManager } from "./worktrees";
 import { currentInstructionRevision, discoverWorkspaceInstructions } from "./workspace-instructions";
 import { LocalChatPermissionError, type LocalChatPermissionMode } from "@tela/service-protocol";
 import { assertLocalChatPermission } from "./capability-semantics";
+
+/** Under the Chat service's private state. */
+export const JOB_ACTIVITY_DIRECTORY = "job-activity";
 
 export const TELA_CHAT_CAPABILITIES = Object.freeze([
   "open_workspace",
@@ -286,6 +290,25 @@ export function createChatToolRuntime(input: {
 
     }
   };
+  const jobActivity = new JobActivityLog(join(input.stateRoot, JOB_ACTIVITY_DIRECTORY));
+  /** Runs a delegated conversation's call on the real folder and records it under that conversation. */
+  const callForJob = async (name: TelaChatCapability, inputValue: unknown, run: (args: unknown) => Promise<unknown>): Promise<unknown> => {
+    const args = inputValue as Record<string, unknown> | undefined;
+    const opening = name === "open_workspace";
+    const job = parseJobWorkspaceId(opening ? args?.path : args?.workspace_id);
+    if (!job) return run(inputValue);
+    const started = Date.now();
+    try {
+      const result = await run({ ...args, ...(opening
+        ? { path: workspaces.get(job.workspaceId).root } : { workspace_id: job.workspaceId }) });
+      jobActivity.record(job.jobId, name, args, started, { result });
+      return opening ? { ...result as object,
+        workspace_id: jobWorkspaceId((result as { workspace_id: string }).workspace_id, job.jobId) } : result;
+    } catch (error) {
+      jobActivity.record(job.jobId, name, args, started, { error });
+      throw error;
+    }
+  };
   return Object.freeze({
     workspaces,
     ...(worktrees ? { worktrees } : {}),
@@ -297,7 +320,8 @@ export function createChatToolRuntime(input: {
     reviews,
     get capabilities() { return capabilities(); },
     async call(name: TelaChatCapability, inputValue: unknown, signal?: AbortSignal, permissionMode: LocalChatPermissionMode = "full") {
-      return withInstructionRevision(name, inputValue, await dispatch(name, inputValue, signal, permissionMode));
+      return callForJob(name, inputValue, async args =>
+        withInstructionRevision(name, args, await dispatch(name, args, signal, permissionMode)));
     },
     assertCanClose() { processes.assertCanClose(); },
     waitUntilIdle(signal?: AbortSignal) { return processes.waitUntilResolved(signal); },

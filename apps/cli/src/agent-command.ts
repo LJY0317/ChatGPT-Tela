@@ -48,7 +48,7 @@ import {
   withCodexAppServer,
   type CodexAppServerClientFactory,
 } from "./codex-app-server";
-import { checkCliUpdate, claudeUsedModels, isModelFamily, needsNewerCli, resolveCodexModel, type CliVersionReader } from "./agent-models";
+import { checkCliUpdate, claudeUsedModels, isModelFamily, listCodexModels, needsNewerCli, readCodexUsage, resolveCodexModel, type CliVersionReader } from "./agent-models";
 import { isStandardInputRegularFile, resolvePromptInput } from "./web-command";
 import { loadWebDelegationConfig } from "./web-runtime";
 
@@ -60,6 +60,7 @@ const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 900_000;
 /** Bounds the steps around a request, such as opening the conversation. The work itself has no limit. */
 const PREPARE_TIMEOUT_MS = 120_000;
+const USAGE_READ_TIMEOUT_MS = 5_000;
 const TOUCH_INTERVAL_MS = 60_000;
 
 export const AGENT_USAGE: readonly string[] = Object.freeze([
@@ -1168,6 +1169,17 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
     const profile = resolveAgentProfile(config, provider, values.get("--profile"));
     const timeoutMs = parseTimeoutMs(values.get("--timeout-ms"));
 
+    if (provider === "codex") {
+      try {
+        const models = await withCodexAppServer({ cwd: cwdFallback(), ...(profile.codexHome ? { codexHome: profile.codexHome } : {}), timeoutMs: PREPARE_TIMEOUT_MS },
+          client => listCodexModels(client, PREPARE_TIMEOUT_MS), deps.codexAppServer);
+        emit({ ok: true, supported: true, provider, profile: profile.id, models });
+      } catch (error) {
+        emit({ ok: false, supported: true, provider, profile: profile.id, error: error instanceof Error ? error.message : String(error) }, 1);
+      }
+      return;
+    }
+
     if (provider !== "antigravity") {
       emit({
         ok: true,
@@ -1221,6 +1233,17 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
     const config = readAgentConfig(configFile);
     const profile = resolveAgentProfile(config, provider, values.get("--profile"));
     const timeoutMs = parseTimeoutMs(values.get("--timeout-ms"));
+
+    if (provider === "codex") {
+      try {
+        const limits = await withCodexAppServer({ cwd: cwdFallback(), ...(profile.codexHome ? { codexHome: profile.codexHome } : {}), timeoutMs: PREPARE_TIMEOUT_MS },
+          client => readCodexUsage(client, PREPARE_TIMEOUT_MS), deps.codexAppServer);
+        emit({ ok: true, supported: true, provider, profile: profile.id, limits });
+      } catch (error) {
+        emit({ ok: false, supported: true, provider, profile: profile.id, error: error instanceof Error ? error.message : String(error) }, 1);
+      }
+      return;
+    }
 
     if (provider !== "antigravity") {
       emit({
@@ -1517,6 +1540,8 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
               return;
             }
 
+            // Tells a model that stopped by itself from one that ran out of usage.
+            const usageLimits = threadOpened ? await readCodexUsage(client, USAGE_READ_TIMEOUT_MS).catch(() => undefined) : undefined;
             await emitAsk(attachClaudeDesktopCleanupGuidance({
               ok: turnResult.ok,
               provider,
@@ -1529,6 +1554,7 @@ export async function runAgentCli(args: readonly string[], deps: AgentDeps = {})
               response: turnResult.response,
               turnCompleted: turnResult.turnCompleted,
               ...(turnResult.usage !== undefined ? { usage: turnResult.usage } : {}),
+              ...(usageLimits?.length ? { usageLimits } : {}),
               ...(turnResult.errorMessage ? { error: turnResult.errorMessage } : {}),
               exitCode: turnResult.exitCode,
             }, {

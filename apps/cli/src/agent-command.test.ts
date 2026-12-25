@@ -67,6 +67,10 @@ function createFakeCodexFactory(options: {
           const all = options.models ?? [];
           return (params?.cursor ? { data: all.slice(2), nextCursor: null } : { data: all.slice(0, 2), nextCursor: all.length > 2 ? "2" : null }) as T;
         }
+        if (method === "account/rateLimits/read") {
+          return { rateLimits: { limitId: "codex", primary: { usedPercent: 23, windowDurationMins: 300, resetsAt: 1798200000 },
+            secondary: { usedPercent: 100, windowDurationMins: 10080, resetsAt: null }, rateLimitReachedType: "rate_limit_reached", planType: "pro" } } as T;
+        }
         if (method === "thread/start") {
           return { thread: { id: threadId, name: options.existingName ?? null }, ...(params?.model ? { model: params.model } : {}) } as T;
         }
@@ -412,6 +416,7 @@ test("profile set/list/alias, isolated CODEX_HOME, and defaultModel work end-to-
     expect(rpcCalls.map(c => c.method)).toEqual([
       "thread/start",
       "turn/start",
+      "account/rateLimits/read",
       "thread/read",
       "thread/name/set",
     ]);
@@ -421,7 +426,7 @@ test("profile set/list/alias, isolated CODEX_HOME, and defaultModel work end-to-
       sandbox: "danger-full-access",
       model: "gpt-5-codex",
     });
-    expect(rpcCalls[3]?.params).toEqual({ threadId: "thr_work_1", name: "[Tela Agent] reply ok" });
+    expect(rpcCalls[4]?.params).toEqual({ threadId: "thr_work_1", name: "[Tela Agent] reply ok" });
     const askJson = JSON.parse(askRes.stdout);
     expect(askJson).toMatchObject({
       ok: true,
@@ -437,12 +442,14 @@ test("profile set/list/alias, isolated CODEX_HOME, and defaultModel work end-to-
     const rmRes = await captureCli(["profile", "remove", "--provider", "codex", "--profile", "work"], { configPath });
     expect(JSON.parse(rmRes.stdout)).toMatchObject({ ok: true, removed: true });
 
-    const modelsCodex = await captureCli(["models", "--provider", "codex"], { configPath });
-    expect(JSON.parse(modelsCodex.stdout)).toMatchObject({ ok: true, supported: false, provider: "codex", models: [] });
-    const usageCodex = await captureCli(["usage", "--provider", "codex"], { configPath });
-    expect(JSON.parse(usageCodex.stdout)).toMatchObject({ ok: true, supported: false, provider: "codex" });
-    expect(modelsCodex.calls).toHaveLength(0);
-    expect(usageCodex.calls).toHaveLength(0);
+    const codexAppServer = createFakeCodexFactory({ models: [{ model: "gpt-6.2-sol" }, { model: "old", hidden: true }, { model: "gpt-6.1-terra" }] });
+    const modelsCodex = await captureCli(["models", "--provider", "codex"], { configPath, codexAppServer });
+    expect(JSON.parse(modelsCodex.stdout)).toMatchObject({ ok: true, supported: true, models: [{ id: "gpt-6.2-sol" }, { id: "gpt-6.1-terra" }] });
+    const limits = [{ limit: "codex", reached: "rate_limit_reached", windows: [
+      { hours: 5, usedPercent: 23, resetsAt: new Date(1798200000 * 1000).toISOString() }, { hours: 168, usedPercent: 100 }] }];
+    const usageCodex = await captureCli(["usage", "--provider", "codex"], { configPath, codexAppServer });
+    expect(JSON.parse(usageCodex.stdout)).toEqual({ ok: true, supported: true, provider: "codex", profile: "default", limits });
+    expect(askJson.usageLimits).toEqual(limits);
 
     await expect(captureCli([
       "ask",
@@ -592,7 +599,7 @@ test("ask --effort forwards verified flags for Codex and Claude (fresh/resume), 
       ["ask", "--provider", "codex", "--cwd", repoDir, "--effort", "medium", "--session", "thr_effort_1"],
       { configPath, prompt: "next", codexAppServer: createFakeCodexFactory({ threadId: "thr_effort_1", existingName: "[Tela Agent] hi", calls: resumeCalls }) },
     );
-    expect(resumeCalls.map(c => c.method)).toEqual(["thread/resume", "turn/start", "thread/read"]);
+    expect(resumeCalls.map(c => c.method)).toEqual(["thread/resume", "turn/start", "account/rateLimits/read", "thread/read"]);
     expect(resumeCalls[0]?.params).toMatchObject({
       threadId: "thr_effort_1",
       approvalPolicy: "never",
@@ -607,7 +614,7 @@ test("ask --effort forwards verified flags for Codex and Claude (fresh/resume), 
       ["ask", "--provider", "codex", "--cwd", repoDir, "--session", "thr_effort_1"],
       { configPath, prompt: "next", codexAppServer: createFakeCodexFactory({ threadId: "thr_effort_1", existingName: "[Tela Agent] hi", calls: archivedCalls, archived: true }) },
     );
-    expect(archivedCalls.map(c => c.method)).toEqual(["thread/resume", "thread/unarchive", "thread/resume", "turn/start", "thread/read"]);
+    expect(archivedCalls.map(c => c.method)).toEqual(["thread/resume", "thread/unarchive", "thread/resume", "turn/start", "account/rateLimits/read", "thread/read"]);
     expect(JSON.parse(codexArchived.stdout)).toMatchObject({ ok: true, sessionId: "thr_effort_1" });
 
     const omittedCalls: FakeCodexRpcCall[] = [];
@@ -1229,7 +1236,7 @@ test("profile family and effort defaults apply to new conversations only and the
     const resumed: FakeCodexRpcCall[] = [];
     await captureCli(["ask", "--provider", "codex", "--cwd", root, "--session", "thr_fake_1"],
       { configPath, prompt: "next", codexAppServer: createFakeCodexFactory({ existingName: "[Tela Agent] from file", calls: resumed, models }) });
-    expect(resumed.map(c => c.method)).toEqual(["thread/resume", "turn/start", "thread/read"]);
+    expect(resumed.map(c => c.method)).toEqual(["thread/resume", "turn/start", "account/rateLimits/read", "thread/read"]);
     expect(resumed.some(c => c.params && ("model" in c.params || "effort" in c.params))).toBe(false);
 
     const missing: FakeCodexRpcCall[] = [];

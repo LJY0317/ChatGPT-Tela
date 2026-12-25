@@ -352,7 +352,7 @@ export async function selectGeminiConnector(
       geminiDiagnostic("web_connector_suggestion_timeout", { ...evidence(suggestion), target_count: suggestion.count,
         observation_count: observations, reason_class: reason });
       if (reason === "missing" && !suggestion.hiddenCount) {
-        throw targetMismatch(`Connector "${normalizedName}" was not found in the Gemini web connector list. Check the connector name or connect it in Gemini web (app-only Local connectors are not visible in Gemini web). Nothing was sent.`);
+        throw targetMismatch(`Connector "${normalizedName}" was not found in the Gemini web connector list. Check the connector name or connect it in Gemini web (app-only Local connectors are not visible in Gemini web), or use --no-connector for a text-only answer. Nothing was sent.`);
       }
       throw new Error("Gemini connector suggestion could not be activated (" + reason + ")");
     } else {

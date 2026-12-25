@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { release } from "node:os";
 import { join } from "node:path";
 import {
+  appendBugReport,
   CliRefusalError,
   createBugReport,
   listBugReports,
@@ -20,17 +21,19 @@ import {
   type ProductPaths,
 } from "@tela/product-lifecycle";
 
-export const BUG_USAGE = "bug <report|list|show|resolve>";
+export const BUG_USAGE = "bug <report|list|show|note|resolve>";
 
 const BUG_HELP = `Usage:
   tela bug report --title "<one-line summary>" (--body-file <UTF-8 file> | --body "<short text>") [--ref <incident_ref>]...
   tela bug list [--status open|resolved|all] [--limit <1-200>]
   tela bug show --ref <bug_ref>
+  tela bug note --ref <bug_ref> (--body-file <UTF-8 file> | --body "<short text>")
   tela bug resolve --ref <bug_ref> [--note "<text>"]
 
 Notes:
   Reports are stored locally as private files under Tela logs (redacted best-effort, never auto-uploaded).
   Report code defects and also confusing help, errors or defaults, or anything that needed a workaround or repeated attempts.
+  Use note to add what you learn later about a reported cause instead of filing it again.
   Leave out other projects' content, full prompts and secrets; keep only what reproduces the problem.
   On Windows PowerShell 5.1, prefer --body-file with a UTF-8 file to avoid pipe/quote corruption.
 
@@ -129,14 +132,14 @@ function parseOptions(
   return { single, multi };
 }
 
-function resolveReportBody(single: ReadonlyMap<string, string>): string {
+function resolveReportBody(single: ReadonlyMap<string, string>, command = "report"): string {
   const hasBody = single.has("--body");
   const hasBodyFile = single.has("--body-file");
   if (hasBody && hasBodyFile) {
     throw new CliRefusalError("--body and --body-file are mutually exclusive");
   }
   if (!hasBody && !hasBodyFile) {
-    throw new CliRefusalError("bug report requires --body-file <path> or --body <text>");
+    throw new CliRefusalError(`bug ${command} requires --body-file <path> or --body <text>`);
   }
   if (hasBody) {
     const text = normalizeUtf8Text(single.get("--body")!);
@@ -209,6 +212,16 @@ export async function runBugCli(args: readonly string[], options: BugCommandOpti
     const ref = single.get("--ref");
     if (!ref) throw new CliRefusalError("bug show requires --ref <bug_ref>");
     const result = readBugReport(diagnosticsRoot, ref);
+    write(`${JSON.stringify(result, null, 2)}\n`);
+    return;
+  }
+
+  if (subcommand === "note") {
+    const { single } = parseOptions(rest, ["--ref", "--body", "--body-file"]);
+    const ref = single.get("--ref");
+    if (!ref) throw new CliRefusalError("bug note requires --ref <bug_ref>");
+    const result = appendBugReport(diagnosticsRoot, { ref, body: resolveReportBody(single, "note"),
+      ...(options.now !== undefined ? { now: options.now } : {}) });
     write(`${JSON.stringify(result, null, 2)}\n`);
     return;
   }

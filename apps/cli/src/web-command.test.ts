@@ -10,9 +10,9 @@ import { WebAskRefusal, classifyDelegationFailure, DelegationProviderFailureErro
 import { BROWSER_PAGE_AUTOMATION, BROWSER_USER_HIDE, BROWSER_INSPECTION_INPUT, ControlledBrowserHost, type BrowserPageAutomation, type BrowserSurfaceCapability } from "@tela/browser-host";
 import { GeminiTaskAdapter, GeminiWebChatProvider, GEMINI_TASK_RECOVERY_WARNING, type GeminiTask, type GeminiTaskProvider } from "@tela/provider-gemini-web";
 import type { ElectronWebContentsLike } from "@tela/electron-host";
-import { looksLikePowerShellAsciiLoss, ownRemoteConnectorName, readStandardInput, runWebCli, WEB_USAGE, runWebCommand, type WebAskCommandResult, type WebAskRequest, type WebConnectRequest, type WebExistingDraftResult, type WebModelsRequest } from "./web-command";
+import { ownRemoteConnectorName, looksLikePowerShellAsciiLoss, readStandardInput, runWebCli, WEB_USAGE, runWebCommand, type WebAskCommandResult, type WebAskRequest, type WebConnectRequest, type WebExistingDraftResult, type WebModelsRequest } from "./web-command";
 import { invokeProfileBroker, serveProfileBroker, type BrokerRequest, type ProfileScope } from "./web-broker";
-import { approvalContinuation, createElectronWebRuntime, createProfileWebHost, ProfileInputGate, type WebRuntimeFactory, type WebRuntimeRequest } from "./web-runtime";
+import { approvalContinuation, createElectronWebRuntime, createProfileWebHost, folderInstructions, ProfileInputGate, type WebRuntimeFactory, type WebRuntimeRequest } from "./web-runtime";
 import { ignoreBrokenPipe, writeStreamIgnoringBrokenPipe } from "./web-runtime-output";
 import { EventEmitter } from "node:events";
 
@@ -546,6 +546,9 @@ test("web tasks reads only the selected profile's existing metadata, newest upda
       sessionId: task.sessionId, conversationId: task.conversationId, status: task.status, updatedAt: task.updatedAt })) });
     expect(await runWebCommand(["tasks"], options)).toMatchObject({ tasks: [{ profileSlot: 1, sessionId: "first-profile" }] });
     expect(await runWebCommand(["tasks", "--slot", "3"], options)).toEqual({ tasks: [] });
+    expect(await runWebCommand(["tasks", "--slot", "2", "--limit", "1"], options)).toMatchObject({ tasks: [{ taskId: otherTaskId }] });
+    expect(((await runWebCommand(["tasks", "--slot", "2", "--running"], options)) as { tasks: { status: string }[] }).tasks
+      .every(task => task.status !== "completed")).toBe(true);
     expect(JSON.stringify(result)).not.toContain("private prompt");
   } finally {
     if (oldRoot === undefined) delete process.env.TELA_PROFILE_ROOT;
@@ -1535,7 +1538,6 @@ test("the canonical Tela Remote name selects this device's own Remote connector 
   const { mkdtempSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join: joinPath } = await import("node:path");
-  const { ownRemoteConnectorName } = await import("./web-command");
   const configRoot = mkdtempSync(joinPath(tmpdir(), "tela-connector-"));
   writeFileSync(joinPath(configRoot, "preferences-v1.json"), JSON.stringify({ version: 1, mcpDeviceName: "Desk" }));
   expect(ownRemoteConnectorName("Tela Remote", { configRoot })).toBe("Tela Remote (Desk)");
@@ -1776,6 +1778,63 @@ test("--attach reads pictures in the caller's process and refuses anything else 
     prompt = "";
     await expect(ask("--session", "s1", "--attach", "one.png")).rejects.toThrow("requires a prompt");
     expect(asks).toHaveLength(1);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("--cwd opens the folder first, selects Tela Remote and refuses what cannot use it", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-web-cwd-"));
+  try {
+    mkdirSync(join(root, "game"));
+    const asks: WebAskRequest[] = [], opened: string[] = [];
+    let refuse = false;
+    const options = { cwd: root, paths: { configRoot: root }, config: enabledConfig(["gemini", "ai-studio"]), readPrompt: async () => "build it",
+      openWorkspace: async (path: string) => { if (refuse) throw new Error("outside approved roots"); opened.push(path); return { id: "chatws_1", path }; },
+      handlers: { ask: (request: WebAskRequest) => { asks.push(request); return { ok: true }; } } };
+    const ask = (...args: string[]) => runWebCommand(["ask", "--provider", "gemini", ...args], options);
+    await ask("--cwd", "game");
+    expect(opened).toEqual([join(root, "game")]);
+    expect(asks[0]).toMatchObject({ prompt: "build it", connector: ownRemoteConnectorName("Tela Remote", { configRoot: root }), workspace: { id: "chatws_1", path: join(root, "game") } });
+    await expect(ask("--cwd", "missing")).rejects.toThrow("not a folder");
+    await expect(ask("--cwd", "game", "--connector", "DevSpace")).rejects.toThrow("remove --connector");
+    await expect(ask("--cwd", "game", "--no-connector")).rejects.toThrow("remove --no-connector");
+    await expect(ask("--cwd", "game", "--mode", "chat")).rejects.toThrow("only for Gemini Task");
+    await expect(runWebCommand(["ask", "--provider", "ai-studio", "--cwd", "game"], options)).rejects.toThrow("only for Gemini Task");
+    refuse = true;
+    await expect(ask("--cwd", "game")).rejects.toThrow("tela chat allow-root");
+    expect(asks).toHaveLength(1);
+    const text = folderInstructions({ id: "chatws_1", path: "/game" }, taskId);
+    expect(text).toContain(`open_workspace with path "chatws_1~${taskId}"`);
+    expect(text).toContain(`tela web steer --session ${taskId} --attach`);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a new Gemini Task gets the caller's folder by default and still goes out as text without it", async () => {
+  const root = mkdtempSync(join(tmpdir(), "tela-web-default-folder-"));
+  try {
+    const asks: WebAskRequest[] = [], reasons: string[] = [];
+    let blocked: string | undefined, refuse = false;
+    const options = { cwd: root, paths: { configRoot: root }, config: enabledConfig(["gemini", "ai-studio"]), readPrompt: async () => "hi",
+      remoteConnectorBlocker: async () => blocked, onTextOnly: (reason: string) => { reasons.push(reason); },
+      openWorkspace: async (path: string) => { if (refuse) throw new Error("outside approved roots"); return { id: "chatws_1", path }; },
+      handlers: { ask: (request: WebAskRequest) => { asks.push(request); return { ok: true }; } } };
+    const ask = async (...args: string[]) => { await runWebCommand(["ask", "--provider", "gemini", ...args], options); return asks.at(-1)!; };
+    const workspace = { id: "chatws_1", path: root, optional: true as const };
+    expect((await ask()).workspace).toEqual(workspace);
+    expect((await ask("--session", "s1", "--rotate")).workspace).toEqual(workspace);
+    expect(folderInstructions(workspace, taskId)).toContain("If this request needs files or commands");
+    for (const args of [["--no-connector"], ["--connector", "DevSpace"], ["--mode", "chat"], ["--session", "s1", "--follow-up"]]) {
+      expect((await ask(...args)).workspace).toBeUndefined();
+    }
+    await runWebCommand(["ask", "--provider", "ai-studio"], options);
+    expect(asks.at(-1)?.workspace).toBeUndefined();
+    expect(reasons).toEqual([]);
+    refuse = true;
+    expect(await ask()).not.toHaveProperty("connector");
+    refuse = false; blocked = "Tailscale is stopped";
+    expect(await ask()).not.toHaveProperty("workspace");
+    expect(asks.at(-1)).not.toHaveProperty("connector");
+    expect(reasons).toEqual([expect.stringContaining("outside approved roots"), "Tailscale is stopped"]);
+    await expect(ask("--cwd", ".")).rejects.toThrow("Tailscale is stopped");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

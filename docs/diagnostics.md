@@ -39,7 +39,7 @@ report it with `tool-review-blocked`. RPC sequence numbers are not unique.
 
 Free-text bug reports go to `tela bug report`. They stay local under
 `diagnostics/reports/` with limited retention and best-effort secret removal; see
-`tela bug --help`.
+`tela bug --help`. Add later findings with `tela bug note` instead of a second report.
 
 ### What evidence proves
 

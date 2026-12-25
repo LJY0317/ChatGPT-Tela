@@ -17,6 +17,8 @@ export * from "./processes";
 export * from "./reviews";
 export * from "./review-diff";
 export * from "./tools";
+export * from "./job-activity";
+export * from "./user-path";
 export * from "./workspaces";
 export * from "./worktrees";
 

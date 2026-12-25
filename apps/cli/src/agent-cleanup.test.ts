@@ -852,6 +852,7 @@ test("agent ask emits answer before post-ask cleanup and sets Codex/Claude title
     expect(events).toEqual([
       "rpc:thread/start",
       "rpc:turn/start",
+      "rpc:account/rateLimits/read",
       "emit",
       "rpc:thread/read",
       "rpc:thread/name/set",

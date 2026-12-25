@@ -26,22 +26,58 @@ export function newestCodexModel(ids: readonly string[], family: string): string
   }).sort((a, b) => compareVersions(b.version, a.version))[0]?.id;
 }
 
+type CodexModel = { readonly model?: string; readonly displayName?: string; readonly hidden?: boolean; readonly isDefault?: boolean;
+  readonly defaultReasoningEffort?: string; readonly supportedReasoningEfforts?: readonly { readonly reasoningEffort?: string }[] };
+
+/** The live list Codex offers this account. */
+export async function listCodexModels(client: CodexAppServerClient, timeoutMs: number) {
+  const models: { id: string; name?: string; default?: true; defaultEffort?: string; efforts?: string[] }[] = [];
+  let cursor: string | null | undefined;
+  do {
+    const page = await client.request<{ data?: readonly CodexModel[]; nextCursor?: string | null }>(
+      "model/list", cursor ? { cursor } : {}, timeoutMs);
+    for (const entry of page?.data ?? []) if (entry.model && !entry.hidden) {
+      const efforts = (entry.supportedReasoningEfforts ?? []).flatMap(item => item.reasoningEffort ? [item.reasoningEffort] : []);
+      models.push({ id: entry.model, ...(entry.displayName ? { name: entry.displayName } : {}), ...(entry.isDefault ? { default: true } : {}),
+        ...(entry.defaultReasoningEffort ? { defaultEffort: entry.defaultReasoningEffort } : {}), ...(efforts.length ? { efforts } : {}) });
+    }
+    cursor = page?.nextCursor;
+  } while (cursor);
+  return models;
+}
+
 /** Codex takes exact IDs only, so a family is resolved from the live list it offers this account. */
 export async function resolveCodexModel(client: CodexAppServerClient, model: string, timeoutMs: number): Promise<string> {
   if (!isModelFamily(model)) return model;
-  const ids: string[] = [];
-  let cursor: string | null | undefined;
-  do {
-    const page = await client.request<{ data?: readonly { model?: string; hidden?: boolean }[]; nextCursor?: string | null }>(
-      "model/list", cursor ? { cursor } : {}, timeoutMs);
-    for (const entry of page?.data ?? []) if (entry.model && !entry.hidden) ids.push(entry.model);
-    cursor = page?.nextCursor;
-  } while (cursor);
+  const ids = (await listCodexModels(client, timeoutMs)).map(entry => entry.id);
   const newest = newestCodexModel(ids, model);
   if (!newest) {
     throw new CliRefusalError(`Codex offers no "${model}" model. Nothing was sent. Available: ${ids.join(", ") || "none"}`);
   }
   return newest;
+}
+
+type CodexWindow = { readonly usedPercent?: number; readonly windowDurationMins?: number | null; readonly resetsAt?: number | null };
+type CodexLimits = { readonly limitId?: string | null; readonly limitName?: string | null; readonly primary?: CodexWindow | null;
+  readonly secondary?: CodexWindow | null; readonly rateLimitReachedType?: string | null };
+
+export interface CodexUsageLimit {
+  readonly limit: string;
+  /** Null when Codex reports no reached limit, so an early stop was not caused by one. */
+  readonly reached: string | null;
+  readonly windows: readonly { readonly hours?: number; readonly usedPercent: number; readonly resetsAt?: string }[];
+}
+
+/** The limits Codex itself reports for this account. Account and plan details are left out. */
+export async function readCodexUsage(client: CodexAppServerClient, timeoutMs: number): Promise<readonly CodexUsageLimit[]> {
+  const value = await client.request<{ rateLimits?: CodexLimits; rateLimitsByLimitId?: Record<string, CodexLimits> | null }>(
+    "account/rateLimits/read", {}, timeoutMs);
+  const limits = Object.entries(value?.rateLimitsByLimitId ?? {});
+  return (limits.length ? limits : value?.rateLimits ? [[value.rateLimits.limitId ?? "codex", value.rateLimits] as const] : [])
+    .map(([id, item]) => ({ limit: item.limitName ?? id, reached: item.rateLimitReachedType ?? null,
+      windows: [item.primary, item.secondary].flatMap(window => typeof window?.usedPercent !== "number" ? [] : [{
+        ...(window.windowDurationMins ? { hours: window.windowDurationMins / 60 } : {}), usedPercent: window.usedPercent,
+        ...(window.resetsAt ? { resetsAt: new Date(window.resetsAt * 1000).toISOString() } : {}) }]) }));
 }
 
 /** Claude Code reports usage per model; helper models may appear beside the main one. */

@@ -12,8 +12,9 @@ command. From a source checkout use `bun run cli -- web ...`.
 ```sh
 tela web connect --provider gemini
 tela web ask --answer --prompt 'Summarize this repository'
-# Long or multi-line prompt, with a connected app for file and command tools:
-tela web ask --connector "Tela Remote" --prompt-file prompt.txt
+# Starts in the current folder: changes files, runs commands, looks at its own pictures.
+# Choose another folder, or use --no-connector for a text-only answer:
+tela web ask --cwd /path/to/project --prompt-file prompt.txt
 # Show pictures to Gemini (repeat --attach for more):
 tela web ask --attach render.png --prompt 'What should change in this model?'
 # Continue, or start separately:
@@ -51,8 +52,7 @@ other settings alone.
 
 Signing in is enough for text work. For file or command work, connect **Tela
 Remote MCP** in Gemini web; **Tela Local MCP** is for apps on this computer.
-Setup does not check the connector. Each request with
-`--connector "Tela Remote"` does.
+Setup does not check the connector. Each request that uses it does.
 
 Each slot (1–99, default 1) is a separate browser profile with its own sign-in.
 Finish active work before setup, because one profile has one owner at a time.
@@ -294,13 +294,31 @@ follow-up inherits the connector confirmed on the Task just before it, unless
 you pass `--connector` or `--no-connector` (not both). New and rotated
 conversations inherit none.
 
+A new Gemini Task works in the caller's current folder, as `tela agent ask` does;
+`--cwd FOLDER` picks another approved folder and `--no-connector` sends text only.
+Its commands run with the user's full permissions: the folder is where it starts, not
+a limit. Text it reads on the web could therefore try to make it run something.
+Tela selects this computer's Tela Remote and adds the tool instructions to the
+prompt, including a workspace ID that belongs to that conversation only (`<workspace_id>~<session ID>`). Hosts open a new connection for
+every call, so this ID is what tells whose call it was. Follow-ups keep it.
+
+The result's `activity` counts the calls, commands, failures and patched files, and
+gives the seconds before the first call and inside calls; the rest is the model's own
+time. `web transcripts --session ID --turn TURN` lists every command with its exit
+code and time. It covers only calls made with that ID, and `patchedFiles` leaves out
+files that commands changed. Records stay on this computer for 30 days, without
+command output or file contents. Zero calls means that Gemini only wrote text.
+
+When the current folder cannot be used (Tela Remote is off, Tailscale is stopped, or
+the folder is not approved), the request goes out as text and `toolAccess` in the
+result gives the reason. With an explicit `--cwd` nothing is sent instead. If Tela
+Remote is on but not connected in Gemini web, the request fails before sending.
+
 Gemini passes only the text of a connector's result to its model, so it cannot
-see a picture it opens with Tela Remote's `read` (checked 2026-12-25). Attach the
-picture to a follow-up, or let the Task do it itself: with Tela Remote it can run
-`tela web steer --session TASK_ID --attach IMAGE --prompt TEXT; sleep 5` and look
-at its own output while it works. Tell it so in the prompt; it finds its running
-`TASK_ID` with `tela web tasks`. The picture appears 2–3 seconds after `steer`
-returns, hence the pause. A Task made, attached and read three pictures this way.
+see a picture it opens with Tela Remote's `read` (checked 2026-12-25). `--cwd`
+therefore tells the Task to attach its own pictures with
+`tela web steer --session ID --attach IMAGE --prompt TEXT; sleep 5`. The picture
+appears 2–3 seconds after `steer` returns, hence the pause.
 `--attach IMAGE` takes PNG, JPEG, GIF or WebP, up to 10 files and 10 MiB in
 total. The pictures are uploaded to Gemini, and nothing is sent until every
 upload has finished. They are not kept in Tela's saved conversation.

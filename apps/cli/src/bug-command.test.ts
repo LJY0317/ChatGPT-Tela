@@ -60,6 +60,11 @@ test("bug CLI reads Korean UTF-8 + BOM + CRLF --body-file and supports show/list
     const listed = JSON.parse(await run(["list"]));
     expect(listed.reports.map((r: { ref: string }) => r.ref)).toEqual([created.ref]);
 
+    await run(["note", "--ref", created.ref, "--body", "원인 확인"]);
+    const noted = JSON.parse(await run(["show", "--ref", created.ref]));
+    expect(noted).toMatchObject({ status: "open", createdAt: created.createdAt });
+    expect(noted.body).toMatch(/\n## Added 2.*Z\n원인 확인\n$/);
+
     const resolved = JSON.parse(await run(["resolve", "--ref", created.ref, "--note", "수정 완료"]));
     expect(resolved.status).toBe("resolved");
     expect(resolved.note).toBe("수정 완료");

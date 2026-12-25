@@ -6,7 +6,8 @@ import { runWebCli } from "../../cli/src/web-command";
 import { launchWebProfileSetup } from "../../cli/src/web-runtime";
 import { regularPayloadFile, verifyInstalledPackage } from "./runtime";
 import type { PackagedBootstrapOptions } from "./bootstrap";
-import { listChatProcesses } from "./maintenance";
+import { runPackagedRemoteMcpCommand } from "./remote-mcp";
+import { listChatProcesses, openChatWorkspace } from "./maintenance";
 import { invokeProfileBroker, startProfileBroker } from "../../cli/src/web-broker";
 
 /** Full-only composition. Models/ask/steer/cancel use the bundled runtime; tasks and transcripts remain local reads. */
@@ -17,6 +18,11 @@ export async function runPackagedWebCommand(
 ): Promise<void> {
   await runWebCli(args, {
     listRunningCommands: () => listChatProcesses(),
+    openWorkspace: async path => {
+      const remote = await runPackagedRemoteMcpCommand(["remote-mcp", "status"], { payloadRoot });
+      if (remote.desiredAdmission !== "allowed") throw new Error("Tela Remote is off or not set up on this computer (tela remote-mcp status)");
+      return openChatWorkspace(path);
+    },
     broker: async (scope, message) => {
       const owner = readOwnershipManifest(resolveProductPaths().installManifest);
       if (!owner) throw new CliRefusalError("packaged launcher requires an installed ownership manifest");

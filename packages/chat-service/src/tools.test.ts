@@ -4,8 +4,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { observeDiagnosticEvents } from "@tela/core";
-import { createChatToolRuntime } from "./tools";
+import { jobWorkspaceId, observeDiagnosticEvents } from "@tela/core";
+import { createChatToolRuntime, JOB_ACTIVITY_DIRECTORY } from "./tools";
+import { readJobActivity } from "./job-activity";
 import { registerTemporaryFixtureCleanup } from "../../../tests/support/temporary-fixtures";
 
 const removeFixture = registerTemporaryFixtureCleanup();
@@ -119,6 +120,38 @@ describe("Tela Chat first vertical slice", () => {
     } finally {
       await f.runtime.close();
       removeFixture(f.base);
+    }
+  });
+
+  test("a delegated conversation's calls run in the real folder and are recorded only under it", async () => {
+    const f = fixture();
+    const root = join(f.base, "state", JOB_ACTIVITY_DIRECTORY);
+    try {
+      const plain = await f.runtime.call("open_workspace", { path: f.root }) as { workspace_id: string };
+      const jobId = randomUUID(), other = randomUUID();
+      const since = new Date().toISOString();
+      const opened = await f.runtime.call("open_workspace", { path: jobWorkspaceId(plain.workspace_id, jobId) }) as { workspace_id: string; root: string };
+      expect(opened).toMatchObject({ workspace_id: jobWorkspaceId(plain.workspace_id, jobId), root: realpathSync(f.root) });
+      const workspace_id = opened.workspace_id;
+      await f.runtime.call("apply_patch", { workspace_id, patch: "*** Begin Patch\n*** Add File: new.txt\n+PRIVATE_BODY\n*** End Patch" });
+      const quick = await f.runtime.call("exec_command", { workspace_id, cmd: "exit 3" }) as { state: string };
+      expect(quick.state).toBe("exited");
+      // The command outlives its first call; a later one reports its end.
+      const slow = await f.runtime.call("exec_command", { workspace_id, cmd: "sleep 0.4", yield_time_ms: 0 }) as { operationId: string };
+      expect(readJobActivity(root, jobId, since)?.commands.at(-1)).toMatchObject({ command: "sleep 0.4", state: "running" });
+      await f.runtime.call("process_status", { workspace_id, operation_id: slow.operationId, wait_ms: 5_000 });
+      await expect(f.runtime.call("read", { workspace_id, path: "../outside" })).rejects.toThrow();
+      await f.runtime.call("read", { workspace_id: plain.workspace_id, path: "README.md" });
+      const activity = readJobActivity(root, jobId, since)!;
+      expect(activity).toMatchObject({ toolCalls: 6, failedCalls: 1, patchedFiles: ["new.txt"],
+        commands: [{ command: "exit 3", state: "exited", exitCode: 3 }, { command: "sleep 0.4", state: "exited", exitCode: 0 }] });
+      expect(JSON.stringify(activity)).not.toContain("PRIVATE_BODY");
+      expect(readJobActivity(root, jobId, new Date(Date.now() + 1_000).toISOString())?.toolCalls).toBe(0);
+      expect(readJobActivity(root, other, since)).toBeUndefined();
+      await expect(f.runtime.call("read", { workspace_id: jobWorkspaceId("chatws_missing", other), path: "README.md" })).rejects.toThrow("unknown");
+    } finally {
+      await f.runtime.close();
+      await removeFixture(f.base);
     }
   });
 

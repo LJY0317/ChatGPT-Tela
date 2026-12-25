@@ -7,7 +7,7 @@ import {
   lstatSync,
   mkdirSync,
 } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { delimiter, dirname, resolve } from "node:path";
 import type { ChatWorkspaceRegistry } from "./workspaces";
 import type { ManagedChatWorktreeConfig } from "./worktrees";
 import { resolveWorkspaceDirectory } from "./paths";
@@ -144,6 +144,8 @@ export interface OwnedProcessWorkerConfig {
   readonly workspaceStorePath: string;
   readonly approvedRootsPath: string;
   readonly managedWorktrees?: ManagedChatWorktreeConfig;
+  /** PATH of the user's own terminal; a background service inherits only system folders. */
+  readonly commandPath?: () => Promise<string | undefined>;
 }
 
 interface LiveSession {
@@ -713,11 +715,13 @@ export class ChatProcessManager {
   async #launchOwner(operation: DurableOperation, command: string, workingDirectory: string | undefined, interactive: boolean,
     tty?: Required<TerminalDimensions>): Promise<void> {
     const config = this.#ownerWorker!;
+    const userPath = await config.commandPath?.().catch(() => undefined);
     let child: ChildProcess;
     try {
       // Independent owner lifetime; manager death must not close command pipes or authorize replay.
       child = spawn(config.executable, ["--tela-operation-owner-v1"], {
         cwd: dirname(this.#storePath), detached: true, stdio: ["pipe", "pipe", "ignore"], windowsHide: true,
+        ...(userPath ? { env: { ...process.env, PATH: [userPath, process.env.PATH].filter(Boolean).join(delimiter) } } : {}),
       });
     } catch (error) {
       this.#update(operation.operationId, { executionMode: undefined, state: "spawn_failed", endedAt: new Date().toISOString() });

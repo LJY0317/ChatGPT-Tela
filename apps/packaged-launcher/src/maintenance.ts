@@ -33,6 +33,14 @@ export async function listChatProcesses(options: PackagedLifecycleOptions = {}) 
   finally { await client.close(); }
 }
 
+export async function openChatWorkspace(path: string, options: PackagedLifecycleOptions = {}): Promise<{ id: string; path: string }> {
+  const client = await maintenanceChatClient(options);
+  try {
+    const opened = await client.call("open_workspace", { path }) as { workspace_id: string; root: string };
+    return { id: opened.workspace_id, path: opened.root };
+  } finally { await client.close(); }
+}
+
 const OWNER = "maintenance-owner.json";
 function digest(data: string | Buffer): string { return createHash("sha256").update(data).digest("hex"); }
 function record(value: unknown): Record<string, any> {

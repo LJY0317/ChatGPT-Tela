@@ -68,6 +68,10 @@ sandbox shell commands. Path-based tools check scope; commands and nonempty
 process input run with the OS user's permissions. Change review uses a private
 baseline and never commits.
 
+Commands get a filtered environment without provider credentials. On macOS and Linux
+their PATH is the one of the user's own terminal: Chat runs the login shell once at
+start and at most hourly after that, and takes only PATH from it.
+
 ### Command ownership
 
 A command is reserved under its workspace and operation ID before it can start.

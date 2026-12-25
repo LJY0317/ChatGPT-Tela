@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { CliRefusalError, diagnosticFailureClass, diagnosticFingerprint, emitDiagnosticEvent, ProfileBrowserInUseError } from "@tela/core";
+import { CliRefusalError, diagnosticFailureClass, diagnosticFingerprint, emitDiagnosticEvent, jobWorkspaceId, ProfileBrowserInUseError } from "@tela/core";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -779,6 +779,13 @@ function geminiUnconfirmedObservationMessage(sessionId: string, reason: string):
   return `Gemini Task is not generating and ownership could not be proven (${reason}); local observation ended. The prompt was already sent; do not resend. Resume read-only with \`tela web ask --provider gemini --mode task --session ${sessionId} --wait --answer\`.`;
 }
 
+/** Everything a Task needs to work in the caller's folder. The conversation's own ID ties its calls and pictures to it. */
+export function folderInstructions(workspace: NonNullable<WebAskRequest["workspace"]>, sessionId: string): string {
+  return `\n\n---\n${workspace.optional
+    ? `If this request needs files or commands, use the connected Tela tools, which run on the user's computer, starting in ${workspace.path}. Before any other Tela tool,`
+    : `Work in ${workspace.path} on the user's computer through the connected Tela tools. First`} call open_workspace with path "${jobWorkspaceId(workspace.id, sessionId)}" exactly as written, and follow the instructions it returns. Then use the workspace_id it returns in every call.\nYou cannot see a picture that you open with these tools. To look at one, run the following command and keep working; the picture appears in this conversation when the command ends: tela web steer --session ${sessionId} --attach IMAGE_PATH --prompt "Look at this and continue."; sleep 5`;
+}
+
 /** Use the Task adapter as the only submit/restore owner. The archive is a projection, not a second sender. */
 async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskRequest, archive: WebCommandArchive,
   onActive: (taskId: string, sessionId: string) => Promise<void>, config: WebDelegationConfig, eventDriven = false, jobSignal?: AbortSignal,
@@ -888,7 +895,8 @@ async function executeGeminiTaskAsk(adapter: GeminiTaskAdapter, request: WebAskR
     const taskId = randomUUID();
     const archiveSessionId = parent ? previous!.session.id : randomUUID();
     claimTask?.({ taskId, sessionId: archiveSessionId });
-    try { task = await adapter.createTask({ taskId, prompt: request.prompt,
+    try { task = await adapter.createTask({ taskId,
+      prompt: request.workspace ? request.prompt + folderInstructions(request.workspace, archiveSessionId) : request.prompt,
       archiveSessionId,
       ...(request.replaceDraft === true ? { replaceDraft: true } : {}),
       ...(parent ? { parentTaskId: parent.taskId, previous: previous!, onUserTurns: (userTurns: readonly UserConversationTurn[]) => {

@@ -344,6 +344,22 @@ export function readBugReport(root: string, ref: string): BugReportRecord {
   return record as BugReportRecord;
 }
 
+/** Adds later evidence to a report, so one cause keeps one report. */
+export function appendBugReport(root: string, input: { readonly ref: string; readonly body: string; readonly now?: number },
+): { readonly ref: string; readonly status: BugReportStatus; readonly redactedCount: number } {
+  const existing = readBugReport(root, input.ref);
+  const added = redactSensitiveText(input.body.trim());
+  const now = input.now ?? Date.now();
+  const body = `${existing.body.trimEnd()}\n\n## Added ${new Date(now).toISOString()}\n${added.text}\n`;
+  if (Buffer.byteLength(body, "utf8") > BUG_REPORT_LIMITS.bodyBytes) {
+    throw new CliRefusalError(`the report would exceed ${BUG_REPORT_LIMITS.bodyBytes} bytes; add less text`);
+  }
+  const redactedCount = existing.redactedCount + added.redactedCount;
+  writeAtomicDiagnosticJson(join(reportsDir(root), `${existing.ref}.json`), { ...existing, body, redactedCount });
+  pruneBugReports(root, now);
+  return { ref: existing.ref, status: existing.status, redactedCount };
+}
+
 export function resolveBugReport(
   root: string,
   input: { readonly ref: string; readonly note?: string; readonly now?: number },

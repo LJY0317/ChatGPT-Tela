@@ -94,7 +94,8 @@ Claude Code requests open in the Claude app by themselves unless you pass
 holds each opened conversation until it quits, and Codex refuses follow-ups meanwhile.
 
 `tela agent profiles` lists profiles; a second Codex login needs its own `--codex-home`.
-`tela agent usage --provider antigravity` shows that provider's quota windows.
+`tela agent usage` shows the quota windows of Codex and Antigravity, and `tela agent models`
+their models. A Codex result includes `usageLimits`; `reached: null` means no limit stopped it.
 
 ## Documentation
 

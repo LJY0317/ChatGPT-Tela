@@ -18,3 +18,4 @@ export * from "./image-type";
 export * from "./bug-report-store";
 export * from "./quiet-watch";
 export * from "./project-identity";
+export * from "./job-workspace";

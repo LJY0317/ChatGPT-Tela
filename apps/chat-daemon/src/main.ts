@@ -10,6 +10,7 @@ import {
   createChatToolRuntime,
   readChatApprovedRootsConfig,
   startChatService,
+  userShellPath,
 } from "@tela/chat-service";
 import {
   readOwnershipManifest,
@@ -47,7 +48,7 @@ async function main(): Promise<void> {
       throw new Error("the running Chat executable does not match the installed owner-worker package");
     }
     return { executable, workspaceStorePath: join(paths.serviceState("chat"), "workspaces-v1.json"),
-      approvedRootsPath };
+      approvedRootsPath, commandPath: userShellPath() };
   })() : undefined;
   const tools = createChatToolRuntime({
     allowedRoots: roots.roots,
